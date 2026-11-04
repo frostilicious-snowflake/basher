@@ -167,6 +167,13 @@ struct App {
     /// moved into the agent thread for the duration of a turn and moved
     /// back when the turn ends.
     ai: Option<AiSession>,
+    /// The context ring's `(used, total)` token counts: the last assembled
+    /// view against the conversation's context size. `None` when there is
+    /// no conversation or no context size is configured (the ring is
+    /// hidden). Kept in sync when a turn starts and ends — while a turn
+    /// runs the state lives on the agent thread, so the ring shows the
+    /// last known usage.
+    context_usage: Option<(usize, usize)>,
     /// A running agent turn; `None` = the shell view.
     turn: Option<ActiveTurn>,
     /// The last line submitted to the shell (sticky-conversation
@@ -246,6 +253,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         dirty: true,
         last_hud: Instant::now(),
         ai: None,
+        context_usage: None,
         turn: None,
         pending: PendingLine::new(),
         sidecar: None,
@@ -384,6 +392,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             let expired = app.pending.submit(&line);
                             if expired && app.ai.is_some() {
                                 app.ai = None;
+                                app.context_usage = None;
                             }
                         }
                         match input::from_key(key) {
@@ -541,6 +550,16 @@ impl App {
         self.start_turn(input);
     }
 
+    /// The context ring's `(used, total)` for the current sticky
+    /// conversation: the last assembled view's token count against the
+    /// conversation's context size. `None` when there is no conversation
+    /// or no context size is configured.
+    fn context_usage_of(&self) -> Option<(usize, usize)> {
+        let session = self.ai.as_ref()?;
+        let total = session.state.context_size as usize;
+        (total > 0).then_some((session.state.last_view_tokens, total))
+    }
+
     /// Start an agent turn for `input`, moving the sticky conversation into
     /// the agent thread (it is sent back through the outcome channel when
     /// the turn ends). The sidecar is ensured on the agent thread so a
@@ -552,12 +571,19 @@ impl App {
         if self.ai.is_none() {
             let session_id = format!("conv-{}", chrono::Utc::now().timestamp_millis());
             let prompt = system_prompt(&self.config);
+            // The context size is captured at creation (it travels with the
+            // state across turns); 0 = unset → no compression, no ring.
+            let state = ConversationState::new(session_id, prompt)
+                .with_context_size(self.config.llm.context_size);
             self.ai = Some(AiSession {
-                state: ConversationState::new(session_id, prompt),
+                state,
                 read_only: self.read_only,
                 policy: ApprovalPolicy::default(),
             });
         }
+        // The ring keeps showing the conversation's last known usage while
+        // the turn runs (the state itself lives on the agent thread).
+        self.context_usage = self.context_usage_of();
         let Some(session) = self.ai.take() else {
             return;
         };
@@ -789,6 +815,7 @@ impl App {
             read_only: turn.read_only,
             policy: turn.policy,
         });
+        self.context_usage = self.context_usage_of();
         self.sidecar_info = sidecar_info.or_else(|| self.sidecar_info.clone());
 
         // The thread has already emitted `Finished` and sent the outcome;
@@ -866,8 +893,9 @@ impl App {
                     }
                 }
 
-                // HUD row on top.
-                hud::draw(f, hud_area, self.read_only);
+                // HUD row on top (with the context ring, when a
+                // conversation with a context size is active).
+                hud::draw(f, hud_area, self.read_only, self.context_usage);
 
                 // Short-lived one-line notice, bottom-left (e.g. an unknown
                 // built-in `:`-command).
