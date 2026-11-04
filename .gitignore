@@ -1,0 +1,26 @@
+# Rust artifacts
+target/
+**/*.rs.bak
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Token data (generated)
+data/tokens.json
+
+# Config (may contain secrets)
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
