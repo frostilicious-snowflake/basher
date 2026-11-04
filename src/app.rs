@@ -7,9 +7,11 @@
 //! to the PTY, and only redraws when something is dirty or the 1s HUD tick
 //! has elapsed.
 //!
-//! While an agent turn is running, the panel owns the screen and the
-//! keyboard: typed keys never reach the PTY, and the panel renders instead
-//! of the terminal grid.
+//! While an agent turn is running, the AI transcript is drawn inline — as
+//! plain lines directly below the shell's cursor, in the same emulator view
+//! (DC-019). The grid is always rendered; the keyboard is owned by the turn
+//! (typed keys never reach the PTY) and only `Esc` (stop/deny) and `y`/`n`
+//! (approval) are handled.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -34,6 +36,7 @@ use crate::agent::{
     AgentThread, ApprovalDecision, ApprovalPolicy, ChannelGate, ConversationState, FinishReason,
     LlmTransport,
 };
+use crate::ai::filter::LineFilter;
 use crate::ai::seam::CommandNotFoundDetector;
 use crate::ai::session::{input_for_seam, AiAvailability, AiSession, PendingLine, TurnOutcome};
 use crate::config::Config;
@@ -62,15 +65,8 @@ const KILL_LINE: &[u8] = &[0x15];
 /// How long [`App::end_turn`] waits for the agent thread to send back the
 /// conversation state (the thread sends it right after the `Finished` event).
 const TURN_OUTCOME_TIMEOUT: Duration = Duration::from_secs(1);
-/// The panel trace keeps at most this many blocks (the oldest is dropped).
-const MAX_BLOCKS: usize = 200;
-/// How many wrapped answer lines the AI panel shows.
-const VISIBLE_ANSWER_LINES: usize = 15;
-/// How many reasoning lines the expanded panel shows (per thinking block).
-const REASONING_VISIBLE_LINES: usize = 4;
-/// How many output lines the expanded panel shows for the most recent tool
-/// block.
-const OUTPUT_TAIL_LINES: usize = 6;
+/// The transcript keeps at most this many tool steps (the oldest is dropped).
+const MAX_ACTIVITY: usize = 200;
 
 /// Consume every crossterm event still queued (non-blocking).
 ///
@@ -97,202 +93,222 @@ fn flush_stdin() {
     }
 }
 
-/// One block of the structured trace the AI panel renders (phase H).
-///
-/// The blocks are kept in event order (chronological, newest last). The
-/// visible answer text is *not* a block: it is kept separately on
-/// [`ActiveTurn::answer`] and is always visible, collapsed or expanded.
+/// One tool step in the transcript (DC-019): the human summary and the final
+/// status. `call_id` pairs a `ToolStarted` with its `ToolFinished`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PanelBlock {
-    /// A "thinking…" block: the accumulated reasoning text.
-    Reasoning(String),
-    /// One tool step.
-    Tool {
-        call_id: String,
-        display: String,
-        /// `None` while the tool is running; `Some` once it finished.
-        ok: Option<bool>,
-        /// `None` while the tool is running.
-        duration_ms: Option<u64>,
-        /// The last few output lines, set when the tool finishes.
-        output_tail: Option<String>,
-    },
-    /// An inline loop notice, e.g. `(compressing: …)` — kept in
-    /// chronological order with the other blocks.
-    Notice(String),
+struct ActivityEntry {
+    call_id: String,
+    /// A short human summary (e.g. `ran: ls -la`, `reading src/main.rs`).
+    display: String,
+    /// `None` while the tool is running; `Some` once it finished.
+    ok: Option<bool>,
 }
 
-/// Drop the oldest blocks so the trace holds at most [`MAX_BLOCKS`] of
-/// them.
-fn trim_blocks(blocks: &mut Vec<PanelBlock>) {
-    while blocks.len() > MAX_BLOCKS {
-        blocks.remove(0);
+/// The visual role of a transcript line (drives the overlay's styling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TKind {
+    /// The `> Reasoning…` marker (dim).
+    Reasoning,
+    /// A tool step that succeeded (green `✓`).
+    ToolOk,
+    /// A tool step that failed (red `✗`).
+    ToolFail,
+    /// A tool step still running (dim `…`).
+    ToolRun,
+    /// An inline loop notice (dim).
+    Notice,
+    /// A line of the model's answer (normal text).
+    Answer,
+    /// A failed turn's final line (red).
+    Error,
+    /// The inline approval prompt (reverse video).
+    Approval,
+}
+
+/// One transcript line: its text plus the visual role that styles it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TLine {
+    text: String,
+    kind: TKind,
+}
+
+/// The composed inline transcript overlay (DC-019): the anchor screen row
+/// (one below the shell cursor) and the visible lines (the tail).
+#[derive(Debug, Clone)]
+struct Overlay {
+    /// The screen row (0-based within the visible screen) where the first
+    /// overlay line is drawn.
+    anchor_row: usize,
+    /// The visible lines (the tail, capped to the space below the cursor).
+    lines: Vec<TLine>,
+}
+
+/// Drop the oldest tool steps so the transcript holds at most
+/// [`MAX_ACTIVITY`] of them.
+fn trim_activity(activity: &mut Vec<ActivityEntry>) {
+    while activity.len() > MAX_ACTIVITY {
+        activity.remove(0);
     }
 }
 
-/// The pure core of the panel trace: apply one agent event to the block
-/// list and the answer text.
+/// Apply one agent event to the running turn's transcript state (the pure
+/// core of the inline overlay and the end-of-turn commit).
 ///
-/// Reasoning deltas merge into a trailing reasoning block (a new one
-/// starts when the last block is not a reasoning block); a tool start
-/// pushes a tool block; a tool finish completes it (status + duration +
-/// output tail); notices become inline notice blocks; content deltas
-/// extend the answer. Approval and `Finished` events do not touch the
-/// trace. The list is capped at [`MAX_BLOCKS`] (the oldest block is
-/// dropped).
-fn apply_event_to_blocks(blocks: &mut Vec<PanelBlock>, answer: &mut String, event: AgentEvent) {
+/// A reasoning delta marks the turn as having reasoned (the `> Reasoning…`
+/// marker); a tool start pushes an activity entry; a tool finish completes
+/// it (status); a notice is appended; content deltas extend the answer.
+/// Approval and `Finished` events are handled on the turn itself, not here.
+fn apply_event_to_turn(
+    answer: &mut String,
+    reasoning: &mut bool,
+    activity: &mut Vec<ActivityEntry>,
+    notes: &mut Vec<String>,
+    event: AgentEvent,
+) {
     match event {
-        AgentEvent::ReasoningDelta(text) => match blocks.last_mut() {
-            Some(PanelBlock::Reasoning(existing)) => existing.push_str(&text),
-            _ => blocks.push(PanelBlock::Reasoning(text)),
-        },
+        AgentEvent::ReasoningDelta(_) => {
+            *reasoning = true;
+        }
         AgentEvent::ContentDelta(text) => {
             answer.push_str(&text);
         }
         AgentEvent::ToolStarted {
             call_id, display, ..
         } => {
-            blocks.push(PanelBlock::Tool {
+            activity.push(ActivityEntry {
                 call_id,
                 display,
                 ok: None,
-                duration_ms: None,
-                output_tail: None,
             });
-            trim_blocks(blocks);
+            trim_activity(activity);
         }
-        AgentEvent::ToolFinished {
-            call_id,
-            ok,
-            output,
-            duration_ms,
-            ..
-        } => {
-            // The most recent tool block with this call id (tool ids are
-            // run-unique, so the first match would do too).
-            if let Some(pos) = blocks
-                .iter()
-                .rposition(|b| matches!(b, PanelBlock::Tool { call_id: id, .. } if *id == call_id))
-            {
-                if let PanelBlock::Tool {
-                    ok: out_ok,
-                    duration_ms: out_duration,
-                    output_tail,
-                    ..
-                } = &mut blocks[pos]
-                {
-                    *out_ok = Some(ok);
-                    *out_duration = Some(duration_ms);
-                    *output_tail = Some(output_tail_lines(&output, OUTPUT_TAIL_LINES));
-                }
+        AgentEvent::ToolFinished { call_id, ok, .. } => {
+            // The most recent step with this call id (tool ids are run-unique,
+            // so the first match would do too).
+            if let Some(pos) = activity.iter().rposition(|e| e.call_id == call_id) {
+                activity[pos].ok = Some(ok);
             }
         }
         AgentEvent::Notice(text) => {
-            blocks.push(PanelBlock::Notice(text));
-            trim_blocks(blocks);
+            notes.push(text);
         }
         AgentEvent::ApprovalRequested { .. } | AgentEvent::Finished { .. } => {}
     }
 }
 
-/// The last `max` lines of `output` (line order preserved; empty input is
-/// the empty string).
-fn output_tail_lines(output: &str, max: usize) -> String {
-    let lines: Vec<&str> = output.lines().collect();
-    let tail: Vec<&str> = lines.iter().rev().take(max).copied().collect();
-    tail.iter().rev().copied().collect::<Vec<_>>().join("\n")
+/// Build the transcript lines (text + visual role) for a turn, in display
+/// order: the reasoning marker (if any), one line per tool step, one line
+/// per notice, the answer lines, and — on a failed turn — a final
+/// `> error: …` line. `answer_lines` is the answer pre-split into display
+/// lines (logical lines for the commit, wrapped lines for the overlay).
+#[must_use]
+fn transcript(
+    reasoning: bool,
+    activity: &[ActivityEntry],
+    notes: &[String],
+    answer_lines: &[String],
+    error: Option<&str>,
+) -> Vec<TLine> {
+    let mut lines = Vec::new();
+    if reasoning {
+        lines.push(TLine {
+            text: "> Reasoning…".to_owned(),
+            kind: TKind::Reasoning,
+        });
+    }
+    for step in activity {
+        let (mark, kind) = match step.ok {
+            Some(true) => ("✓", TKind::ToolOk),
+            Some(false) => ("✗", TKind::ToolFail),
+            None => ("…", TKind::ToolRun),
+        };
+        lines.push(TLine {
+            text: format!("> {} {mark}", step.display),
+            kind,
+        });
+    }
+    for note in notes {
+        lines.push(TLine {
+            text: format!("· {note}"),
+            kind: TKind::Notice,
+        });
+    }
+    for line in answer_lines {
+        lines.push(TLine {
+            text: line.clone(),
+            kind: TKind::Answer,
+        });
+    }
+    if let Some(err) = error {
+        lines.push(TLine {
+            text: format!("> error: {err}"),
+            kind: TKind::Error,
+        });
+    }
+    lines
 }
 
-/// `42` → `42ms`, `400` → `0.4s`, `1500` → `1.5s`. Milliseconds below 100
-/// (where a second reading would be `0.0s`), seconds with one decimal
-/// from 100 ms up.
-fn format_duration(ms: u64) -> String {
-    if ms < 100 {
-        format!("{ms}ms")
-    } else {
-        format!("{:.1}s", ms as f64 / 1000.0)
+/// The plain-text transcript lines (the commit text), in display order. The
+/// answer is split into its logical lines (the VT wraps them visually).
+#[must_use]
+fn transcript_lines(
+    reasoning: bool,
+    activity: &[ActivityEntry],
+    notes: &[String],
+    answer: &str,
+    error: Option<&str>,
+) -> Vec<String> {
+    let answer_lines: Vec<String> = answer.lines().map(str::to_owned).collect();
+    transcript(reasoning, activity, notes, &answer_lines, error)
+        .into_iter()
+        .map(|line| line.text)
+        .collect()
+}
+
+/// The overlay style for a transcript line (theme colors, no background
+/// blocks).
+#[must_use]
+fn style_for(kind: TKind) -> Style {
+    match kind {
+        TKind::Reasoning => Style::default()
+            .fg(theme::ANSI[8])
+            .add_modifier(Modifier::DIM),
+        TKind::ToolOk => Style::default().fg(theme::ANSI[2]),
+        TKind::ToolFail => Style::default().fg(theme::ANSI[1]),
+        TKind::ToolRun => Style::default()
+            .fg(theme::ANSI[8])
+            .add_modifier(Modifier::DIM),
+        TKind::Notice => Style::default()
+            .fg(theme::ANSI[8])
+            .add_modifier(Modifier::DIM),
+        TKind::Answer => Style::default().fg(theme::ANSI[7]),
+        TKind::Error => Style::default().fg(theme::ANSI[1]),
+        TKind::Approval => Style::default()
+            .fg(theme::FG)
+            .add_modifier(Modifier::REVERSED),
     }
 }
 
-/// The collapsed one-line summary of the trace: `▸ trace (N steps)` for
-/// `N > 0` tool steps, plain `▸ trace` when there are none.
-fn collapsed_trace_line(steps: usize) -> String {
-    if steps > 0 {
-        format!("▸ trace ({steps} steps)")
-    } else {
-        "▸ trace".to_owned()
+/// Draw the inline transcript overlay (plain lines, no borders) into `f`,
+/// starting at the anchor row. The lines are already capped to fit, so they
+/// are rendered as-is (newest at the bottom).
+fn draw_overlay(f: &mut ratatui::Frame, overlay: &Overlay, term_area: Rect) {
+    if overlay.lines.is_empty() {
+        return;
     }
-}
-
-/// Render one panel block into lines (the expanded panel).
-///
-/// DEVIATION (documented): the card asks for *individually* collapsible
-/// blocks; the pragmatic version is a single panel-level toggle (Tab —
-/// collapsed vs expanded). In the expanded view: a thinking block shows
-/// its last [`REASONING_VISIBLE_LINES`] lines, every tool block shows
-/// display + duration + status, and only the most recent tool block
-/// additionally shows its output tail ([`OUTPUT_TAIL_LINES`] lines).
-fn render_block(block: &PanelBlock, show_output: bool) -> Vec<Line<'static>> {
-    match block {
-        PanelBlock::Reasoning(text) => {
-            let mut out = vec![Line::styled(
-                "  thinking…",
-                Style::default()
-                    .fg(theme::ANSI[8])
-                    .add_modifier(Modifier::ITALIC)
-                    .bg(theme::BG),
-            )];
-            let tail: Vec<&str> = text
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .rev()
-                .take(REASONING_VISIBLE_LINES)
-                .collect();
-            for line in tail.iter().rev() {
-                out.push(Line::styled(
-                    format!("  {line}"),
-                    Style::default()
-                        .fg(theme::ANSI[8])
-                        .add_modifier(Modifier::ITALIC)
-                        .bg(theme::BG),
-                ));
-            }
-            out
-        }
-        PanelBlock::Tool {
-            display,
-            ok,
-            duration_ms,
-            output_tail,
-            ..
-        } => {
-            let (mark, color) = match ok {
-                Some(true) => ("✓", theme::ANSI[2]),
-                Some(false) => ("✗", theme::ANSI[1]),
-                None => ("…", theme::ANSI[8]),
-            };
-            let mut text = format!("  {mark} {display}");
-            if let Some(ms) = duration_ms {
-                text.push_str(&format!(" ({})", format_duration(*ms)));
-            }
-            let mut out = vec![Line::styled(text, Style::default().fg(color).bg(theme::BG))];
-            if show_output {
-                if let Some(tail) = output_tail {
-                    for line in tail.lines() {
-                        out.push(Line::styled(
-                            format!("    {line}"),
-                            Style::default().fg(theme::ANSI[8]).bg(theme::BG),
-                        ));
-                    }
-                }
-            }
-            out
-        }
-        PanelBlock::Notice(text) => vec![Line::styled(
-            format!("· {text}"),
-            Style::default().fg(theme::ANSI[8]).bg(theme::BG),
-        )],
-    }
+    let start_row = term_area.y + overlay.anchor_row as u16;
+    let area = Rect::new(
+        term_area.x,
+        start_row,
+        term_area.width,
+        overlay.lines.len() as u16,
+    );
+    let lines: Vec<Line> = overlay
+        .lines
+        .iter()
+        .map(|line| Line::styled(line.text.as_str(), style_for(line.kind)))
+        .collect();
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 /// A running agent turn: the thread, its stop flag, and everything the
@@ -306,14 +322,15 @@ struct ActiveTurn {
     /// The conversation state (and sidecar info) come back on this channel
     /// when the turn ends.
     state_rx: Receiver<TurnOutcome>,
-    /// Accumulated visible answer text (ContentDeltas) — always visible,
-    /// collapsed or expanded.
+    /// Accumulated visible answer text (ContentDeltas).
     answer: String,
-    /// The structured trace (phase H), built in event order by
-    /// [`apply_event_to_blocks`], capped at [`MAX_BLOCKS`].
-    blocks: Vec<PanelBlock>,
-    /// The panel's collapsed/expanded mode (Tab toggles it).
-    expanded: bool,
+    /// Whether any reasoning delta was received (shows the `> Reasoning…`
+    /// marker line).
+    reasoning: bool,
+    /// The tool steps, in event order (capped at [`MAX_ACTIVITY`]).
+    activity: Vec<ActivityEntry>,
+    /// The inline loop notices, in event order (e.g. `(compressing: …)`).
+    notes: Vec<String>,
     /// An unanswered approval prompt: (id, command).
     approval_pending: Option<(u64, String)>,
     /// The terminal reason, once the `Finished` event arrives.
@@ -325,8 +342,6 @@ struct ActiveTurn {
     /// When the conversation started (UTC, RFC 3339) — stored back into
     /// the sticky session and persisted with it.
     started_at: String,
-    /// When the turn started (for the elapsed-seconds badge).
-    started: Instant,
 }
 
 /// The running application state.
@@ -335,6 +350,9 @@ struct App {
     pty: Pty,
     state: TerminalState,
     seam: CommandNotFoundDetector,
+    /// The PTY→VT output filter that hides the 127 line from the grid while
+    /// AI is enabled (DC-019). Disabled (byte pass-through) when AI is off.
+    filter: LineFilter,
     /// The startup config, kept for the `:settings` prefill fallback and for
     /// starting agent turns.
     config: Config,
@@ -416,6 +434,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     let writer = pty.writer();
     let state = TerminalState::new(rows as usize, cols as usize);
     let seam = CommandNotFoundDetector::new();
+    // The 127-line filter is enabled iff AI is enabled (DC-019); a disabled
+    // filter is a byte pass-through (pure terminal, errors visible).
+    let filter = LineFilter::new(AiAvailability::from_config(config).is_enabled());
 
     // Forward keys typed during the splash to the shell, as a real terminal
     // would keep type-ahead alive.
@@ -428,6 +449,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         pty,
         state,
         seam,
+        filter,
         config: config.clone(),
         watcher: builtins::LineWatcher::new(),
         notice: None,
@@ -444,13 +466,27 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     };
     loop {
         // Drain all pending PTY output into the state machine and the AI
-        // seam. Order matters (DC-012/DC-013): the seam sees the chunk
-        // before the state machine does.
+        // seam. Order matters (DC-012/DC-013): the seam sees the *raw* chunk
+        // before the state machine does, and the 127-line filter (DC-019)
+        // decides what the state machine (the grid) sees.
         while let Ok(chunk) = app.pty.receiver.try_recv() {
+            // The filter returns the display bytes (the 127 line, if any,
+            // removed). The seam keeps the raw chunk so detection still fires.
+            let display = app.filter.feed(&chunk);
             if let Some(command) = app.seam.feed(&chunk) {
                 app.on_command_not_found(&command);
             }
-            app.state.feed(&chunk);
+            if !display.is_empty() {
+                app.state.feed(&display);
+            }
+            app.dirty = true;
+        }
+        // Release any held-back partial line (the shell's fresh prompt never
+        // ends with a line break) so it renders before the next frame — and,
+        // when a turn just started, before the overlay anchors below it.
+        let flushed = app.filter.flush();
+        if !flushed.is_empty() {
+            app.state.feed(&flushed);
             app.dirty = true;
         }
 
@@ -628,10 +664,10 @@ fn terminal_area(width: u16, height: u16) -> (u16, u16) {
     (width, height.saturating_sub(1))
 }
 
-/// Apply one agent event to the running turn; returns `true` when the panel
-/// should be redrawn. The trace/answer updates go through the pure
-/// [`apply_event_to_blocks`]; only the approval prompt and the terminal
-/// reason live on the turn itself.
+/// Apply one agent event to the running turn; returns `true` when the view
+/// should be redrawn. The transcript/answer updates go through the pure
+/// [`apply_event_to_turn`]; only the approval prompt and the terminal reason
+/// live on the turn itself.
 fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
     let redraw = !matches!(event, AgentEvent::Finished { .. });
     match &event {
@@ -643,7 +679,13 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
         }
         _ => {}
     }
-    apply_event_to_blocks(&mut turn.blocks, &mut turn.answer, event);
+    apply_event_to_turn(
+        &mut turn.answer,
+        &mut turn.reasoning,
+        &mut turn.activity,
+        &mut turn.notes,
+        event,
+    );
     redraw
 }
 
@@ -897,14 +939,14 @@ impl App {
             stop,
             state_rx: outcome_receiver,
             answer: String::new(),
-            blocks: Vec::new(),
-            expanded: true,
+            reasoning: false,
+            activity: Vec::new(),
+            notes: Vec::new(),
             approval_pending: None,
             reason: None,
             read_only,
             policy,
             started_at,
-            started: Instant::now(),
         });
         self.gate_sender = Some(gate_sender);
         self.dirty = true;
@@ -914,9 +956,8 @@ impl App {
     ///
     /// With the approval prompt up, `y`/`Y` allows, `n`/`N`/Enter/Esc
     /// deny (Enter defaults to no), and Esc is *not* a stop — it only
-    /// denies the pending command. Without the prompt, Tab toggles the
-    /// panel's collapsed/expanded mode, Esc stops the run, and every other
-    /// key is ignored.
+    /// denies the pending command. Without the prompt, Esc stops the run,
+    /// and every other key is ignored.
     fn handle_turn_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
@@ -932,10 +973,6 @@ impl App {
                 }
                 _ => None,
             }
-        } else if key.code == KeyCode::Tab {
-            turn.expanded = !turn.expanded;
-            self.dirty = true;
-            None
         } else if key.code == KeyCode::Esc {
             turn.stop.store(true, Ordering::Relaxed);
             self.dirty = true;
@@ -974,15 +1011,19 @@ impl App {
         }
     }
 
-    /// End the running turn: drop the approval channel, reclaim the
-    /// conversation state (dropping the conversation on failure), and flash
-    /// the notice on an error finish.
+    /// End the running turn: commit the transcript into the grid (so it stays
+    /// in the scrollback, DC-019), drop the approval channel, and reclaim the
+    /// conversation state (dropping the conversation on failure).
     fn end_turn(&mut self) {
         let Some(turn) = self.turn.take() else {
             return;
         };
         // Drop the sender first: any in-flight gate now defaults to Deny.
         self.gate_sender = None;
+
+        // Commit the transcript before reclaiming: the injected text becomes
+        // real grid content, and the overlay is cleared with the turn.
+        self.commit_transcript(&turn);
 
         let (state, sidecar_info) = match turn.state_rx.recv_timeout(TURN_OUTCOME_TIMEOUT) {
             Ok(outcome) => (Some(outcome.state), outcome.sidecar_info),
@@ -1005,10 +1046,37 @@ impl App {
         // Persist the conversation (phase I): best-effort, never fatal.
         self.persist_conversation();
 
-        if let Some(FinishReason::Error(message)) = turn.reason {
-            self.notice = Some((format!("AI: {message}"), Instant::now()));
-        }
+        // A failed turn leaves a persistent `> error: …` line in the
+        // committed transcript (replacing the old one-line notice flash).
         self.dirty = true;
+    }
+
+    /// Commit a finished turn's transcript into the VT so it stays in the
+    /// scrollback (DC-019). The text is injected at the shell's cursor (the
+    /// end of bash's fresh prompt row, printed right after the suppressed 127
+    /// line), then one newline is sent to the shell so bash prints a fresh
+    /// prompt below the transcript — keeping readline in sync.
+    fn commit_transcript(&mut self, turn: &ActiveTurn) {
+        let error: Option<String> = turn.reason.as_ref().and_then(|reason| match reason {
+            FinishReason::Error(message) => Some(message.clone()),
+            _ => None,
+        });
+        let lines = transcript_lines(
+            turn.reasoning,
+            &turn.activity,
+            &turn.notes,
+            &turn.answer,
+            error.as_deref(),
+        );
+        // The leading `\r\n` drops below the prompt; each line follows.
+        if !lines.is_empty() {
+            let mut commit = String::from("\r\n");
+            commit.push_str(&lines.join("\r\n"));
+            self.state.feed(commit.as_bytes());
+        }
+        // bash executes the empty line and prints a fresh prompt below the
+        // transcript (validated: it writes sequentially at the real cursor).
+        let _ = self.pty.writer().write(b"\n");
     }
 
     /// Persist the current sticky conversation to the sessions directory
@@ -1037,8 +1105,9 @@ impl App {
     }
 
     /// Draw the terminal grid (below the HUD) plus the HUD row, and position
-    /// the hardware cursor at the shell's cursor. While a turn is running,
-    /// the AI panel replaces the terminal grid.
+    /// the hardware cursor at the shell's cursor. While a turn is running, the
+    /// AI transcript is drawn inline — plain lines directly below the shell's
+    /// cursor (DC-019) — in the same view.
     fn draw(&mut self) -> Result<(), AppError> {
         let full = self.terminal.size().map_err(AppError::Io)?;
         let full_rect = Rect::new(0, 0, full.width, full.height);
@@ -1047,21 +1116,10 @@ impl App {
         let hud_area: Rect = areas[0];
         let term_area: Rect = areas[1];
 
-        let ai_turn = self.turn.is_some();
-        // The panel content is composed *before* the draw call so the
-        // closure never borrows `self` (the terminal grid's `&mut` state
-        // borrow would conflict with it).
-        let panel = if ai_turn {
-            let width = term_area.width.saturating_sub(2).max(1) as usize;
-            Some(self.ai_panel_content(width))
-        } else {
-            None
-        };
-        let term = if ai_turn {
-            None
-        } else {
-            Some(self.state.term())
-        };
+        // The inline transcript overlay (a turn is running), composed *before*
+        // the draw call so the closure never borrows `self` (the grid's `&mut`
+        // state borrow would conflict with it).
+        let overlay = self.compose_overlay(term_area);
 
         self.terminal
             .draw(|f| {
@@ -1069,39 +1127,27 @@ impl App {
                 // not persist (we redraw the full grid every frame).
                 f.buffer_mut().reset();
 
-                if let Some((title, lines)) = &panel {
-                    // AI panel (a turn is running).
-                    f.buffer_mut()
-                        .set_style(term_area, Style::default().bg(theme::BG));
-                    let block = Block::default()
-                        .borders(Borders::ALL)
-                        .title(title.as_str())
-                        .style(Style::default().bg(theme::BG));
-                    let inner = block.inner(term_area);
-                    f.render_widget(block, term_area);
-                    // The trace grows at the bottom (newest last): scroll
-                    // the paragraph so the tail (answer + hint) stays
-                    // visible and the oldest lines are the ones hidden.
-                    let offset = lines.len().saturating_sub(inner.height as usize) as u16;
-                    f.render_widget(Paragraph::new(lines.as_slice()).scroll((offset, 0)), inner);
-                } else if let Some(term) = term {
-                    // Terminal grid.
-                    render::draw(f, term, term_area);
+                // The terminal grid (always rendered).
+                let term = self.state.term();
+                render::draw(f, term, term_area);
 
-                    // Position the hardware cursor at the shell's cursor,
-                    // if visible.
-                    let content = term.renderable_content();
-                    let offset = term.grid().display_offset();
-                    if content.cursor.shape != CursorShape::Hidden {
-                        if let Some(viewport) = alacritty_terminal::term::point_to_viewport(
-                            offset,
-                            content.cursor.point,
-                        ) {
-                            let x = term_area.x + viewport.column.0 as u16;
-                            let y = term_area.y + viewport.line as u16;
-                            f.set_cursor_position(ratatui::layout::Position { x, y });
-                        }
+                // Position the hardware cursor at the shell's cursor, if
+                // visible.
+                let content = term.renderable_content();
+                let offset = term.grid().display_offset();
+                if content.cursor.shape != CursorShape::Hidden {
+                    if let Some(viewport) =
+                        alacritty_terminal::term::point_to_viewport(offset, content.cursor.point)
+                    {
+                        let x = term_area.x + viewport.column.0 as u16;
+                        let y = term_area.y + viewport.line as u16;
+                        f.set_cursor_position(ratatui::layout::Position { x, y });
                     }
+                }
+
+                // The inline transcript overlay (plain lines below the cursor).
+                if let Some(ov) = &overlay {
+                    draw_overlay(f, ov, term_area);
                 }
 
                 // HUD row on top (with the context ring, when a
@@ -1134,109 +1180,59 @@ impl App {
         Ok(())
     }
 
-    /// The AI panel content shown while a turn is running (phase H): the
-    /// topbar (badge · read-only · context ring · elapsed), the structured
-    /// trace (collapsed to one line, or expanded into its blocks), the
-    /// always-visible answer tail, the approval prompt, and the hint line.
-    /// Returns the block title and the panel lines (all owned, so the draw
-    /// closure can outlive the borrow of `self`).
-    fn ai_panel_content(&self, width: usize) -> (String, Vec<Line<'static>>) {
-        let Some(turn) = &self.turn else {
-            return (String::new(), Vec::new());
-        };
-        let elapsed = turn.started.elapsed().as_secs();
+    /// Compose the inline transcript overlay for the running turn, or `None`
+    /// when no turn is active. The anchor is one screen row below the shell
+    /// cursor; the lines are the transcript's tail, capped to the space
+    /// between the anchor and the bottom of the terminal area.
+    fn compose_overlay(&mut self, term_area: Rect) -> Option<Overlay> {
+        let turn = self.turn.as_ref()?;
+        // The shell cursor's screen row (the same source the cursor-positioning
+        // code uses): the VT cursor point, mapped through the display offset.
+        let term = self.state.term();
+        let offset = term.grid().display_offset();
+        let cursor_point = term.renderable_content().cursor.point;
+        let cursor_row = alacritty_terminal::term::point_to_viewport(offset, cursor_point)
+            .map(|viewport| viewport.line)
+            .unwrap_or(0);
 
-        // The topbar: badge · read-only badge · context ring · elapsed.
-        // The ring reuses the HUD's gauge glyphs. It shows the
-        // conversation's *last known* usage (start/end refreshed) — while
-        // the turn runs the state (and its token counts) live on the agent
-        // thread, and a Notice/ToolFinished carries no token count, so it
-        // cannot be refreshed live (documented deviation).
-        let mut title = String::from("🤖 Basher AI");
-        if let Some(ro) = hud::badges::read_only_badge(turn.read_only) {
-            title.push_str(" · ");
-            title.push_str(ro);
-        }
-        if let Some((used, total)) = self.context_usage {
-            let (ring, _) = hud::ring::ring_parts(used, total);
-            title.push_str(" · ");
-            title.push_str(&ring);
-        }
-        title.push_str(&format!(" · {elapsed}s"));
-
-        let mut lines: Vec<Line> = Vec::new();
-
-        // The structured trace: one line when collapsed, the block list
-        // (newest last, tail-scrolled by the draw call) when expanded.
-        let steps = turn
-            .blocks
-            .iter()
-            .filter(|b| matches!(b, PanelBlock::Tool { .. }))
-            .count();
-        if turn.expanded {
-            // Only the most recent tool block shows its output tail.
-            let last_tool = turn
-                .blocks
-                .iter()
-                .rposition(|b| matches!(b, PanelBlock::Tool { .. }));
-            for (i, block) in turn.blocks.iter().enumerate() {
-                lines.extend(render_block(block, Some(i) == last_tool));
-            }
-        } else {
-            lines.push(Line::styled(
-                collapsed_trace_line(steps),
-                Style::default().fg(theme::ANSI[8]).bg(theme::BG),
-            ));
+        let anchor_row = cursor_row + 1;
+        // Rows available between the anchor and the bottom of the terminal area.
+        let capacity = term_area.height.saturating_sub(anchor_row as u16) as usize;
+        if capacity == 0 {
+            return Some(Overlay {
+                anchor_row,
+                lines: Vec::new(),
+            });
         }
 
-        // The answer (always visible, collapsed or expanded): a label plus
-        // the last wrapped lines.
-        if !turn.answer.trim().is_empty() {
-            lines.push(Line::styled(
-                "Answer:",
-                Style::default()
-                    .fg(theme::ANSI[6])
-                    .add_modifier(Modifier::BOLD)
-                    .bg(theme::BG),
-            ));
-            let mut answer_tail: Vec<String> = wrap_lines(&turn.answer, width)
-                .into_iter()
-                .rev()
-                .take(VISIBLE_ANSWER_LINES)
-                .collect();
-            answer_tail.reverse();
-            for line in answer_tail {
-                lines.push(Line::styled(
-                    line,
-                    Style::default().fg(theme::ANSI[7]).bg(theme::BG),
-                ));
-            }
-        }
-
-        // The approval prompt, when one is pending.
+        // The answer, wrapped to the terminal width (so it does not clip).
+        let width = term_area.width as usize;
+        let answer_lines = wrap_lines(&turn.answer, width);
+        let error: Option<String> = turn.reason.as_ref().and_then(|reason| match reason {
+            FinishReason::Error(message) => Some(message.clone()),
+            _ => None,
+        });
+        let mut lines = transcript(
+            turn.reasoning,
+            &turn.activity,
+            &turn.notes,
+            &answer_lines,
+            error.as_deref(),
+        );
+        // The inline approval prompt (always visible, at the bottom).
         if let Some((_, command)) = &turn.approval_pending {
-            lines.push(Line::default());
-            lines.push(Line::styled(
-                format!("allow? [y/N] {command}"),
-                Style::default().fg(theme::BG).bg(theme::ANSI[3]).bold(),
-            ));
+            lines.push(TLine {
+                text: format!("allow? [y/N] {command}"),
+                kind: TKind::Approval,
+            });
         }
-
-        // The hint line.
-        lines.push(Line::default());
-        let hint = if turn.approval_pending.is_some() {
-            "y — allow · n / Enter / Esc — deny"
-        } else if turn.expanded {
-            "Tab — collapse · Esc — stop"
-        } else {
-            "Tab — expand · Esc — stop"
-        };
-        lines.push(Line::styled(
-            hint,
-            Style::default().fg(theme::ANSI[8]).bg(theme::BG),
-        ));
-
-        (title, lines)
+        // Show the tail (newest at the bottom) when there are more lines than
+        // fit.
+        if lines.len() > capacity {
+            let skip = lines.len() - capacity;
+            lines = lines.split_off(skip);
+        }
+        Some(Overlay { anchor_row, lines })
     }
 
     /// Render the "shell exited" screen and wait for a key to quit.
@@ -1308,285 +1304,314 @@ impl App {
 mod tests {
     use super::*;
 
-    fn tool_finished(call_id: &str, output: &str, ok: bool) -> AgentEvent {
+    fn tool_started(call_id: &str, display: &str) -> AgentEvent {
+        AgentEvent::ToolStarted {
+            call_id: call_id.to_owned(),
+            name: "run_command".to_owned(),
+            display: display.to_owned(),
+        }
+    }
+
+    fn tool_finished(call_id: &str, ok: bool) -> AgentEvent {
         AgentEvent::ToolFinished {
             call_id: call_id.to_owned(),
             name: "run_command".to_owned(),
             ok,
-            output: output.to_owned(),
+            output: String::new(),
             duration_ms: 400,
         }
     }
 
     #[test]
-    fn reasoning_deltas_merge_into_one_block() {
-        let mut blocks: Vec<PanelBlock> = Vec::new();
+    fn reasoning_delta_marks_the_turn_as_reasoning() {
         let mut answer = String::new();
-        apply_event_to_blocks(
-            &mut blocks,
+        let mut reasoning = false;
+        let mut activity = Vec::new();
+        let mut notes = Vec::new();
+        apply_event_to_turn(
             &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
             AgentEvent::ReasoningDelta("a".into()),
         );
-        apply_event_to_blocks(
-            &mut blocks,
+        apply_event_to_turn(
             &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
             AgentEvent::ReasoningDelta("b".into()),
         );
-        assert_eq!(blocks, vec![PanelBlock::Reasoning("ab".into())]);
+        // The reasoning content is not stored — only the marker flag.
+        assert!(reasoning);
+        assert!(activity.is_empty());
+        assert!(notes.is_empty());
     }
 
     #[test]
-    fn a_new_reasoning_block_starts_after_a_non_reasoning_block() {
-        let mut blocks: Vec<PanelBlock> = Vec::new();
+    fn content_deltas_extend_the_answer_only() {
         let mut answer = String::new();
-        apply_event_to_blocks(
-            &mut blocks,
+        let mut reasoning = false;
+        let mut activity = Vec::new();
+        let mut notes = Vec::new();
+        apply_event_to_turn(
             &mut answer,
-            AgentEvent::ReasoningDelta("one".into()),
-        );
-        apply_event_to_blocks(
-            &mut blocks,
-            &mut answer,
-            AgentEvent::ToolStarted {
-                call_id: "c1".into(),
-                name: "run_command".into(),
-                display: "ran: ls".into(),
-            },
-        );
-        apply_event_to_blocks(
-            &mut blocks,
-            &mut answer,
-            AgentEvent::ReasoningDelta("two".into()),
-        );
-        assert_eq!(
-            blocks,
-            vec![
-                PanelBlock::Reasoning("one".into()),
-                PanelBlock::Tool {
-                    call_id: "c1".into(),
-                    display: "ran: ls".into(),
-                    ok: None,
-                    duration_ms: None,
-                    output_tail: None,
-                },
-                PanelBlock::Reasoning("two".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn tool_finish_completes_the_block_with_duration_and_output_tail() {
-        let mut blocks: Vec<PanelBlock> = Vec::new();
-        let mut answer = String::new();
-        apply_event_to_blocks(
-            &mut blocks,
-            &mut answer,
-            AgentEvent::ToolStarted {
-                call_id: "c1".into(),
-                name: "run_command".into(),
-                display: "ran: ls -la".into(),
-            },
-        );
-        apply_event_to_blocks(
-            &mut blocks,
-            &mut answer,
-            tool_finished("c1", "l1\nl2\nl3\nl4\nl5\nl6\nl7", true),
-        );
-        assert_eq!(
-            blocks,
-            vec![PanelBlock::Tool {
-                call_id: "c1".into(),
-                display: "ran: ls -la".into(),
-                ok: Some(true),
-                duration_ms: Some(400),
-                // The last six lines only.
-                output_tail: Some("l2\nl3\nl4\nl5\nl6\nl7".into()),
-            }]
-        );
-    }
-
-    #[test]
-    fn notices_are_inline_in_chronological_order() {
-        let mut blocks: Vec<PanelBlock> = Vec::new();
-        let mut answer = String::new();
-        apply_event_to_blocks(
-            &mut blocks,
-            &mut answer,
-            AgentEvent::Notice("starting the terminal service…".into()),
-        );
-        apply_event_to_blocks(
-            &mut blocks,
-            &mut answer,
-            AgentEvent::ToolStarted {
-                call_id: "c1".into(),
-                name: "run_command".into(),
-                display: "ran: ls".into(),
-            },
-        );
-        apply_event_to_blocks(
-            &mut blocks,
-            &mut answer,
-            AgentEvent::Notice("(compressing: 3 messages, ~120 tokens)".into()),
-        );
-        assert_eq!(
-            blocks,
-            vec![
-                PanelBlock::Notice("starting the terminal service…".into()),
-                PanelBlock::Tool {
-                    call_id: "c1".into(),
-                    display: "ran: ls".into(),
-                    ok: None,
-                    duration_ms: None,
-                    output_tail: None,
-                },
-                PanelBlock::Notice("(compressing: 3 messages, ~120 tokens)".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn content_deltas_extend_the_answer_not_the_blocks() {
-        let mut blocks: Vec<PanelBlock> = Vec::new();
-        let mut answer = String::new();
-        apply_event_to_blocks(
-            &mut blocks,
-            &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
             AgentEvent::ContentDelta("he".into()),
         );
-        apply_event_to_blocks(
-            &mut blocks,
+        apply_event_to_turn(
             &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
             AgentEvent::ContentDelta("llo".into()),
         );
-        assert!(blocks.is_empty());
         assert_eq!(answer, "hello");
+        assert!(!reasoning);
+        assert!(activity.is_empty());
+        assert!(notes.is_empty());
     }
 
     #[test]
-    fn the_block_list_is_capped() {
-        let mut blocks: Vec<PanelBlock> = Vec::new();
+    fn tool_start_pushes_a_step_and_finish_completes_it() {
         let mut answer = String::new();
-        for i in 0..(MAX_BLOCKS + 10) {
-            apply_event_to_blocks(
-                &mut blocks,
+        let mut reasoning = false;
+        let mut activity = Vec::new();
+        let mut notes = Vec::new();
+        apply_event_to_turn(
+            &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
+            tool_started("c1", "ran: ls -la"),
+        );
+        assert_eq!(
+            activity,
+            vec![ActivityEntry {
+                call_id: "c1".into(),
+                display: "ran: ls -la".into(),
+                ok: None,
+            }]
+        );
+        apply_event_to_turn(
+            &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
+            tool_finished("c1", true),
+        );
+        assert_eq!(activity[0].ok, Some(true));
+    }
+
+    #[test]
+    fn tool_finish_matches_by_call_id() {
+        let mut answer = String::new();
+        let mut reasoning = false;
+        let mut activity = Vec::new();
+        let mut notes = Vec::new();
+        apply_event_to_turn(
+            &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
+            tool_started("c1", "ran: ls"),
+        );
+        apply_event_to_turn(
+            &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
+            tool_started("c2", "reading src/main.rs"),
+        );
+        apply_event_to_turn(
+            &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
+            tool_finished("c2", false),
+        );
+        assert_eq!(activity[0].ok, None);
+        assert_eq!(activity[1].ok, Some(false));
+    }
+
+    #[test]
+    fn notices_are_appended_in_order() {
+        let mut answer = String::new();
+        let mut reasoning = false;
+        let mut activity = Vec::new();
+        let mut notes = Vec::new();
+        apply_event_to_turn(
+            &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
+            AgentEvent::Notice("starting the terminal service…".into()),
+        );
+        apply_event_to_turn(
+            &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
+            AgentEvent::Notice("(compressing: 3 messages)".into()),
+        );
+        assert_eq!(
+            notes,
+            vec![
+                "starting the terminal service…".to_owned(),
+                "(compressing: 3 messages)".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_activity_list_is_capped() {
+        let mut answer = String::new();
+        let mut reasoning = false;
+        let mut activity = Vec::new();
+        let mut notes = Vec::new();
+        for i in 0..(MAX_ACTIVITY + 10) {
+            apply_event_to_turn(
                 &mut answer,
-                AgentEvent::Notice(format!("note {i}")),
+                &mut reasoning,
+                &mut activity,
+                &mut notes,
+                tool_started(&format!("c{i}"), &format!("ran: cmd{i}")),
             );
         }
-        assert_eq!(blocks.len(), MAX_BLOCKS);
+        assert_eq!(activity.len(), MAX_ACTIVITY);
         // The oldest were dropped; the newest survive.
-        assert_eq!(blocks.last(), Some(&PanelBlock::Notice("note 209".into())));
-        assert!(!blocks.contains(&PanelBlock::Notice("note 0".into())));
+        assert_eq!(activity.last().map(|e| e.call_id.as_str()), Some("c209"));
+        assert!(activity.iter().all(|e| e.call_id != "c0"));
     }
 
     #[test]
-    fn approval_and_finished_events_do_not_touch_the_trace() {
-        let mut blocks: Vec<PanelBlock> = Vec::new();
+    fn approval_and_finished_events_do_not_touch_the_transcript() {
         let mut answer = String::new();
-        apply_event_to_blocks(
-            &mut blocks,
+        let mut reasoning = false;
+        let mut activity = Vec::new();
+        let mut notes = Vec::new();
+        apply_event_to_turn(
             &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
             AgentEvent::ApprovalRequested {
                 id: 1,
                 command: "rm -rf /".into(),
             },
         );
-        apply_event_to_blocks(
-            &mut blocks,
+        apply_event_to_turn(
             &mut answer,
+            &mut reasoning,
+            &mut activity,
+            &mut notes,
             AgentEvent::finished(FinishReason::Stopped),
         );
-        assert!(blocks.is_empty());
+        assert!(answer.is_empty());
+        assert!(!reasoning);
+        assert!(activity.is_empty());
+        assert!(notes.is_empty());
     }
 
-    #[test]
-    fn collapsed_trace_line_counts_the_tool_steps() {
-        assert_eq!(collapsed_trace_line(0), "▸ trace");
-        assert_eq!(collapsed_trace_line(1), "▸ trace (1 steps)");
-        assert_eq!(collapsed_trace_line(5), "▸ trace (5 steps)");
-    }
-
-    #[test]
-    fn output_tail_keeps_only_the_last_lines() {
-        assert_eq!(output_tail_lines("a\nb\nc", 2), "b\nc");
-        assert_eq!(output_tail_lines("short", 6), "short");
-        assert_eq!(output_tail_lines("", 6), "");
-    }
-
-    #[test]
-    fn duration_format_uses_ms_below_100ms_and_seconds_above() {
-        assert_eq!(format_duration(0), "0ms");
-        assert_eq!(format_duration(42), "42ms");
-        assert_eq!(format_duration(99), "99ms");
-        assert_eq!(format_duration(100), "0.1s");
-        assert_eq!(format_duration(400), "0.4s");
-        assert_eq!(format_duration(1500), "1.5s");
-        assert_eq!(format_duration(4000), "4.0s");
-    }
-
-    #[test]
-    fn render_block_tool_line_carries_status_display_and_duration() {
-        let block = PanelBlock::Tool {
-            call_id: "c1".into(),
-            display: "ran: ls -la".into(),
-            ok: Some(true),
-            duration_ms: Some(400),
-            output_tail: Some("line1\nline2".into()),
-        };
-        // Without the output tail: a single line.
-        let lines = render_block(&block, false);
-        assert_eq!(lines.len(), 1);
-        let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "  ✓ ran: ls -la (0.4s)");
-        // With it: the tail lines follow, indented.
-        let lines = render_block(&block, true);
-        assert_eq!(lines.len(), 3);
-        let tail: String = lines[1..]
+    /// Build activity entries from `(display, ok)` pairs (test helper).
+    fn activity(entries: &[(&str, Option<bool>)]) -> Vec<ActivityEntry> {
+        entries
             .iter()
-            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(tail, "    line1\n    line2");
+            .enumerate()
+            .map(|(i, (display, ok))| ActivityEntry {
+                call_id: format!("c{i}"),
+                display: (*display).to_owned(),
+                ok: *ok,
+            })
+            .collect()
     }
 
     #[test]
-    fn render_block_running_tool_has_no_duration() {
-        let block = PanelBlock::Tool {
-            call_id: "c1".into(),
-            display: "ran: ls".into(),
-            ok: None,
-            duration_ms: None,
-            output_tail: None,
-        };
-        let lines = render_block(&block, true);
-        assert_eq!(lines.len(), 1);
-        let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "  … ran: ls");
-    }
-
-    #[test]
-    fn render_block_reasoning_shows_label_and_at_most_four_lines() {
-        let text = "l1\nl2\nl3\nl4\nl5\nl6";
-        let lines = render_block(&PanelBlock::Reasoning(text.into()), false);
-        // The "thinking…" label + the last four lines.
-        assert_eq!(lines.len(), 5);
-        let joined: String = lines
-            .iter()
-            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(joined.starts_with("  thinking…\n  l3\n  l4\n  l5\n  l6"));
-    }
-
-    #[test]
-    fn render_block_notice_is_one_dim_line() {
-        let lines = render_block(
-            &PanelBlock::Notice("(compressing: 3 messages)".into()),
-            false,
+    fn empty_turn_gives_an_empty_transcript() {
+        assert_eq!(
+            transcript_lines(false, &[], &[], "", None),
+            Vec::<String>::new()
         );
-        assert_eq!(lines.len(), 1);
-        let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "· (compressing: 3 messages)");
+    }
+
+    #[test]
+    fn the_reasoning_marker_is_present_iff_reasoning() {
+        let lines = transcript_lines(true, &[], &[], "", None);
+        assert_eq!(lines, vec!["> Reasoning…".to_owned()]);
+        assert!(transcript_lines(false, &[], &[], "", None).is_empty());
+    }
+
+    #[test]
+    fn tool_lines_carry_their_status_marks() {
+        let steps = activity(&[
+            ("ran: ls -la", Some(true)),
+            ("reading src/main.rs", Some(false)),
+            ("ran: pwd", None),
+        ]);
+        let lines = transcript_lines(true, &steps, &[], "", None);
+        assert_eq!(
+            lines,
+            vec![
+                "> Reasoning…".to_owned(),
+                "> ran: ls -la ✓".to_owned(),
+                "> reading src/main.rs ✗".to_owned(),
+                "> ran: pwd …".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn notices_and_answer_lines_are_included() {
+        let notes = vec!["(compressing: 3 messages)".to_owned()];
+        let lines = transcript_lines(false, &[], &notes, "line one\nline two", None);
+        assert_eq!(
+            lines,
+            vec![
+                "· (compressing: 3 messages)".to_owned(),
+                "line one".to_owned(),
+                "line two".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_error_line_is_last_on_a_failed_turn() {
+        let steps = activity(&[("ran: ls", Some(true))]);
+        let notes = vec!["(compressing: 3 messages)".to_owned()];
+        let lines = transcript_lines(true, &steps, &notes, "the answer", Some("boom"));
+        assert_eq!(
+            lines,
+            vec![
+                "> Reasoning…".to_owned(),
+                "> ran: ls ✓".to_owned(),
+                "· (compressing: 3 messages)".to_owned(),
+                "the answer".to_owned(),
+                "> error: boom".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_commit_bytes_have_a_crlf_prefix_and_separators() {
+        // Mirrors `commit_transcript`'s byte assembly.
+        let lines = ["a".to_owned(), "b".to_owned()];
+        let mut commit = String::from("\r\n");
+        commit.push_str(&lines.join("\r\n"));
+        assert_eq!(commit, "\r\na\r\nb");
+    }
+
+    #[test]
+    fn style_for_maps_kinds_to_theme_colors() {
+        assert_eq!(style_for(TKind::ToolOk).fg, Some(theme::ANSI[2]));
+        assert_eq!(style_for(TKind::ToolFail).fg, Some(theme::ANSI[1]));
+        assert_eq!(style_for(TKind::Error).fg, Some(theme::ANSI[1]));
+        assert_eq!(style_for(TKind::Answer).fg, Some(theme::ANSI[7]));
+        assert_eq!(style_for(TKind::Reasoning).fg, Some(theme::ANSI[8]));
+        assert!(style_for(TKind::Approval)
+            .add_modifier
+            .contains(Modifier::REVERSED));
     }
 
     #[test]

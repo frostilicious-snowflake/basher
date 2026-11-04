@@ -185,6 +185,44 @@ collapsed trace line, persistence round-trip/list/load-latest/corrupt-skip,
 auto-title, command derivation). `cargo build` / `cargo clippy --all-targets`
 clean, `cargo fmt` clean.
 
+### Added
+
+- **DC-019 — Inline AI transcript (no panel) + 127-line filter + turn-end commit.**
+- `src/ai/filter.rs` — `LineFilter`: drops the shell's transient `command not
+  found` (exit-127) lines from the PTY→VT output path (AI-enabled only),
+  byte-exact otherwise; the seam detector still sees the raw stream.
+- Inline AI overlay: the agent's transcript renders as borderless plain lines
+  one row below the live shell cursor (reasoning marker, per-step ✓/✗/…,
+  notices, streaming answer, reverse-video approval line), tail-capped to the
+  space left on screen.
+
+### Changed
+
+- The full-screen bordered AI panel is gone (`ai_panel_content`, `PanelBlock`,
+  `collapsed_trace_line`, the `expanded` flag and the `Tab` key are removed).
+- At turn end the transcript is **committed into the terminal** (`\r\n`-joined
+  lines fed to the VT) and a blank line is sent to bash, so the conversation
+  stays in the scrollback with a fresh prompt below it. A failed turn leaves a
+  persistent `> error: …` line (replacing the old 1.5 s notice flash).
+
+### Session — 2026-11-05 (task 006, chunk A: inline AI transcript)
+
+Replaced the rejected full-screen panel with an inline transcript that reads
+like a conversation at the shell prompt. Three coupled pieces: the
+`LineFilter` (the 127 line never reaches the grid when the AI is on), the
+cursor-anchored borderless overlay (anchored via
+`renderable_content().cursor.point` + `point_to_viewport` display-offset math,
+same source as the existing cursor positioning), and the turn-end commit
+(rebuild the transcript, feed `"\r\n"`-joined lines to the VT, then send `"\n"`
+so bash prints a fresh prompt below it — preserving readline sync).
+`start_turn`, `end_turn` state reclaim + persistence, `drain_turn_events`, the
+approval channel, the context ring, `:ro`, the `LineWatcher` and `:settings`
+are all unchanged. The agent thread still performs no terminal I/O.
+
+329 tests pass (the panel-collapse tests were rewritten as transcript/commit
+tests; `LineFilter` and the transcript builder each carry their own suites).
+`cargo build` / `cargo clippy --all-targets` clean, `cargo fmt` clean.
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui
