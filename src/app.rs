@@ -11,6 +11,7 @@ use alacritty_terminal::vte::ansi::CursorShape;
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event};
 use crossterm::execute;
+use crossterm::style::{Attribute, ResetColor, SetAttribute};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -26,11 +27,37 @@ use crate::input::{self, InputAction};
 use crate::terminal::pty::Pty;
 use crate::terminal::render;
 use crate::terminal::state::{pty_size, TerminalState};
+use crate::theme;
 
 /// Crossterm poll timeout — approx. a 60fps cadence, but we never spin when idle.
 const POLL_TIMEOUT: Duration = Duration::from_millis(16);
 /// HUD refresh cadence.
 const HUD_TICK: Duration = Duration::from_millis(1000);
+
+/// Consume every crossterm event still queued (non-blocking).
+///
+/// Keystrokes typed while Basher owned the screen — during the splash, the
+/// "shell exited" box, or between frames — sit in the kernel's tty input queue.
+/// If they are not consumed before the terminal is restored, the parent shell
+/// executes them as type-ahead ("doom"). Must always be paired with
+/// [`flush_stdin`] before restoring the terminal.
+fn drain_pending_events() {
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        if event::read().is_err() {
+            break;
+        }
+    }
+}
+
+/// Discard unread terminal input: drain crossterm events, then flush the
+/// kernel tty queue (input that arrived but was not translated into events).
+fn flush_stdin() {
+    drain_pending_events();
+    #[cfg(unix)]
+    unsafe {
+        libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+    }
+}
 
 /// The running application state.
 struct App {
@@ -43,28 +70,37 @@ struct App {
 }
 
 /// Run the Basher terminal application until the user quits.
-pub fn run() -> Result<(), AppError> {
+///
+/// `typeahead` carries key bytes collected by the splash (keys typed while the
+/// splash was up); they are forwarded into the PTY shell on start.
+pub fn run(typeahead: &[u8]) -> Result<(), AppError> {
     let mut stdout = std::io::stdout();
     terminal::enable_raw_mode().map_err(AppError::Io)?;
-    execute!(
+    execute!(stdout, EnterAlternateScreen, Show).map_err(AppError::Io)?;
+
+    let result = run_inner(typeahead);
+
+    // Always restore the terminal, even on error, and never leak queued
+    // keystrokes into the parent shell as type-ahead: anything typed while
+    // Basher owned the screen (splash, "shell exited" box, quit keypress) is
+    // discarded here, not replayed into the user's real shell. Colors are also
+    // reset explicitly: Basher's dark SGR state must not become the parent
+    // shell's "default" (dark-on-dark typed text).
+    flush_stdin();
+    let _ = execute!(
         stdout,
-        EnterAlternateScreen,
-        Show
-    )
-    .map_err(AppError::Io)?;
-
-    let result = run_inner();
-
-    // Always restore the terminal, even on error: leave the alternate screen and
-    // raw mode so the user's real terminal is left intact.
-    let _ = execute!(stdout, Show, LeaveAlternateScreen);
+        Show,
+        ResetColor,
+        SetAttribute(Attribute::Reset),
+        LeaveAlternateScreen
+    );
     let _ = terminal::disable_raw_mode();
 
     result
 }
 
 /// The core loop (separated so the cleanup in [`run`] always runs).
-fn run_inner() -> Result<(), AppError> {
+fn run_inner(typeahead: &[u8]) -> Result<(), AppError> {
     let backend = CrosstermBackend::new(std::io::stdout());
     let terminal = Terminal::new(backend).map_err(|err| AppError::Term(err.to_string()))?;
 
@@ -77,6 +113,12 @@ fn run_inner() -> Result<(), AppError> {
     let state = TerminalState::new(rows as usize, cols as usize);
     let seam = CommandNotFoundDetector::new();
 
+    // Forward keys typed during the splash to the shell, as a real terminal
+    // would keep type-ahead alive.
+    if !typeahead.is_empty() {
+        writer.write(typeahead)?;
+    }
+
     let mut app = App {
         terminal,
         pty,
@@ -85,7 +127,6 @@ fn run_inner() -> Result<(), AppError> {
         dirty: true,
         last_hud: Instant::now(),
     };
-
     loop {
         // Drain all pending PTY output into the state machine and the AI seam.
         while let Ok(chunk) = app.pty.receiver.try_recv() {
@@ -118,32 +159,30 @@ fn run_inner() -> Result<(), AppError> {
                     let (pr, pc) = pty_size(rows as usize, cols as usize);
                     app.pty.resize(pr, pc)?;
                     app.dirty = true;
-                },
-                Event::Key(key) => {
-                    match input::from_key(key) {
-                        InputAction::Quit => {
-                            app.cleanup();
-                            return Ok(());
-                        },
-                        InputAction::Raw(bytes) => {
-                            writer.write(&bytes)?;
-                        },
-                        InputAction::ScrollUp(n) => app.scroll_up(n),
-                        InputAction::ScrollDown(n) => app.scroll_down(n),
-                        InputAction::None => {},
+                }
+                Event::Key(key) => match input::from_key(key) {
+                    InputAction::Quit => {
+                        app.cleanup();
+                        return Ok(());
                     }
+                    InputAction::Raw(bytes) => {
+                        writer.write(&bytes)?;
+                    }
+                    InputAction::ScrollUp(n) => app.scroll_up(n),
+                    InputAction::ScrollDown(n) => app.scroll_down(n),
+                    InputAction::None => {}
                 },
                 Event::Paste(text) => {
                     if let InputAction::Raw(bytes) = input::from_paste(&text) {
                         writer.write(&bytes)?;
                     }
-                },
+                }
                 Event::Mouse(mouse) => match input::from_mouse(mouse) {
                     InputAction::ScrollUp(n) => app.scroll_up(n),
                     InputAction::ScrollDown(n) => app.scroll_down(n),
-                    _ => {},
+                    _ => {}
                 },
-                _ => {},
+                _ => {}
             }
         }
 
@@ -174,9 +213,7 @@ impl App {
     fn scroll_up(&mut self, lines: usize) {
         self.state
             .term()
-            .scroll_display(alacritty_terminal::grid::Scroll::Delta(
-                lines as i32,
-            ));
+            .scroll_display(alacritty_terminal::grid::Scroll::Delta(lines as i32));
         self.dirty = true;
     }
 
@@ -184,23 +221,18 @@ impl App {
     fn scroll_down(&mut self, lines: usize) {
         self.state
             .term()
-            .scroll_display(alacritty_terminal::grid::Scroll::Delta(
-                -(lines as i32),
-            ));
+            .scroll_display(alacritty_terminal::grid::Scroll::Delta(-(lines as i32)));
         self.dirty = true;
     }
 
-    /// Whether the PTY reader has reached EOF (the shell has exited).
+    /// Whether the shell has exited (the PTY reader reached EOF).
     ///
-    /// The reader thread drops its sender only after reading EOF, so a
-    /// `Disconnected` channel means the shell is gone. An empty channel
-    /// (`Empty`) is the normal idle state and must not be treated as exit.
+    /// Delegates to [`Pty::exited`], which uses a dedicated one-shot signal
+    /// channel. This must never touch the output channel: receiving from it
+    /// consumes the chunk, and a liveness probe here used to eat the first
+    /// chunk of every output burst (the "missing prompt / missing MOTD" bug).
     fn shell_exited(&self) -> bool {
-        use std::sync::mpsc::TryRecvError;
-        matches!(
-            self.pty.receiver.try_recv(),
-            Err(TryRecvError::Disconnected)
-        )
+        self.pty.exited()
     }
 
     /// Draw the terminal grid (below the HUD) plus the HUD row, and position the
@@ -250,12 +282,18 @@ impl App {
         self.terminal
             .draw(|f| {
                 f.buffer_mut().reset();
+                // Dark background so the message is readable on any parent
+                // terminal profile (the old version could paint white-on-white).
                 let area = f.area();
+                f.buffer_mut()
+                    .set_style(area, Style::default().bg(theme::BG));
                 let msg = Line::styled(
                     "shell exited — press any key to quit",
-                    Style::default().fg(Color::Yellow).bold(),
+                    Style::default().fg(Color::Yellow).bg(theme::BG).bold(),
                 );
-                let block = Block::default().borders(Borders::ALL);
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .style(Style::default().bg(theme::BG));
                 let inner = block.inner(area);
                 f.render_widget(block, area);
                 f.render_widget(
@@ -267,6 +305,9 @@ impl App {
 
         let _ = event::poll(Duration::from_secs(3600));
         let _ = event::read();
+        // Discard anything queued behind that key so it cannot leak into the
+        // parent shell after the terminal is restored.
+        drain_pending_events();
         Ok(())
     }
 

@@ -5,33 +5,16 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use ratatui::layout::Rect;
-use ratatui::style::{Color as UiColor, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 
-/// Build a standard xterm 256-color palette (indices 0..255).
-fn xterm_palette() -> [UiColor; 256] {
-    let mut palette = [UiColor::Black; 256];
+use crate::theme;
 
-    let named = [
-        UiColor::Black,
-        UiColor::Red,
-        UiColor::Green,
-        UiColor::Yellow,
-        UiColor::Blue,
-        UiColor::Magenta,
-        UiColor::Cyan,
-        UiColor::White,
-        UiColor::Gray,
-        UiColor::DarkGray,
-        UiColor::Red,
-        UiColor::Green,
-        UiColor::Yellow,
-        UiColor::Blue,
-        UiColor::Magenta,
-        UiColor::Cyan,
-    ];
-    for (i, c) in named.iter().enumerate() {
-        palette[i] = *c;
-    }
+/// Build Basher's 256-color palette (indices 0..255): the themed 16-color ANSI
+/// ramp, then the standard xterm color cube and grayscale ramp. Indices 16..231
+/// and 232..255 are actual colors emitted by programs and must match xterm.
+fn xterm_palette() -> [ratatui::style::Color; 256] {
+    let mut palette = [ratatui::style::Color::Black; 256];
+    palette[..16].copy_from_slice(&theme::ANSI);
 
     // Color cube: 6x6x6.
     let steps: [u8; 6] = [0, 95, 135, 175, 215, 255];
@@ -43,7 +26,7 @@ fn xterm_palette() -> [UiColor; 256] {
                 let cr = steps[r as usize];
                 let cg = steps[g as usize];
                 let cb = steps[b as usize];
-                palette[idx] = UiColor::Rgb(cr, cg, cb);
+                palette[idx] = ratatui::style::Color::Rgb(cr, cg, cb);
             }
         }
     }
@@ -51,38 +34,79 @@ fn xterm_palette() -> [UiColor; 256] {
     // Grayscale ramp.
     for i in 0..24 {
         let v = (8 + i * 10) as u8;
-        palette[232 + i] = UiColor::Rgb(v, v, v);
+        palette[232 + i] = ratatui::style::Color::Rgb(v, v, v);
     }
 
     palette
 }
 
-static PALETTE: std::sync::OnceLock<[UiColor; 256]> = std::sync::OnceLock::new();
+static PALETTE: std::sync::OnceLock<[ratatui::style::Color; 256]> = std::sync::OnceLock::new();
 
-fn palette() -> &'static [UiColor; 256] {
+fn palette() -> &'static [ratatui::style::Color; 256] {
     PALETTE.get_or_init(xterm_palette)
 }
 
+/// Classically-ordered named colors (xterm indices 0..15), used by tests to
+/// prove the whole 16-color ramp is themed.
+#[cfg(test)]
+pub(super) fn index_to_named(index: u8) -> NamedColor {
+    const NAMED: [NamedColor; 16] = [
+        NamedColor::Black,
+        NamedColor::Red,
+        NamedColor::Green,
+        NamedColor::Yellow,
+        NamedColor::Blue,
+        NamedColor::Magenta,
+        NamedColor::Cyan,
+        NamedColor::White,
+        NamedColor::BrightBlack,
+        NamedColor::BrightRed,
+        NamedColor::BrightGreen,
+        NamedColor::BrightYellow,
+        NamedColor::BrightBlue,
+        NamedColor::BrightMagenta,
+        NamedColor::BrightCyan,
+        NamedColor::BrightWhite,
+    ];
+    NAMED[index.clamp(0, 15) as usize]
+}
+
 /// Convert an alacritty `Color` to a ratatui `Color`.
-fn to_ui_color(color: &Color) -> UiColor {
+///
+/// The terminal's *default* foreground/background are named colors in the xterm
+/// model and must be mapped to the theme's colors — never to plain white. The
+/// previous mapping (`Color::Named(_) => White`) painted white text onto white
+/// background, leaving the interface illegible.
+fn to_ui_color(color: &Color) -> ratatui::style::Color {
     match color {
-        Color::Spec(Rgb { r, g, b }) => UiColor::Rgb(*r, *g, *b),
+        Color::Spec(Rgb { r, g, b }) => ratatui::style::Color::Rgb(*r, *g, *b),
         Color::Indexed(index) => palette()[*index as usize],
-        Color::Named(NamedColor::Black) => UiColor::Black,
-        Color::Named(NamedColor::Red) => UiColor::Red,
-        Color::Named(NamedColor::Green) => UiColor::Green,
-        Color::Named(NamedColor::Yellow) => UiColor::Yellow,
-        Color::Named(NamedColor::Blue) => UiColor::Blue,
-        Color::Named(NamedColor::Magenta) => UiColor::Magenta,
-        Color::Named(NamedColor::Cyan) => UiColor::Cyan,
-        Color::Named(NamedColor::White) => UiColor::White,
-        // Foreground/background/default colors map to the terminal's base colors.
-        Color::Named(_) => UiColor::White,
+        Color::Named(NamedColor::Foreground) => theme::FG,
+        Color::Named(NamedColor::DimForeground) => theme::ANSI[8],
+        Color::Named(NamedColor::BrightForeground) => theme::ANSI[15],
+        Color::Named(NamedColor::Background) => theme::BG,
+        Color::Named(NamedColor::Cursor) => theme::FG,
+        Color::Named(NamedColor::Black | NamedColor::DimBlack) => theme::ANSI[0],
+        Color::Named(NamedColor::Red | NamedColor::DimRed) => theme::ANSI[1],
+        Color::Named(NamedColor::Green | NamedColor::DimGreen) => theme::ANSI[2],
+        Color::Named(NamedColor::Yellow | NamedColor::DimYellow) => theme::ANSI[3],
+        Color::Named(NamedColor::Blue | NamedColor::DimBlue) => theme::ANSI[4],
+        Color::Named(NamedColor::Magenta | NamedColor::DimMagenta) => theme::ANSI[5],
+        Color::Named(NamedColor::Cyan | NamedColor::DimCyan) => theme::ANSI[6],
+        Color::Named(NamedColor::White | NamedColor::DimWhite) => theme::ANSI[7],
+        Color::Named(NamedColor::BrightBlack) => theme::ANSI[8],
+        Color::Named(NamedColor::BrightRed) => theme::ANSI[9],
+        Color::Named(NamedColor::BrightGreen) => theme::ANSI[10],
+        Color::Named(NamedColor::BrightYellow) => theme::ANSI[11],
+        Color::Named(NamedColor::BrightBlue) => theme::ANSI[12],
+        Color::Named(NamedColor::BrightMagenta) => theme::ANSI[13],
+        Color::Named(NamedColor::BrightCyan) => theme::ANSI[14],
+        Color::Named(NamedColor::BrightWhite) => theme::ANSI[15],
     }
 }
 
 /// Convert a cell's flags into a ratatui `Style` (modifier + resolved colors).
-fn cell_style(cell: &Cell) -> (UiColor, UiColor, Style) {
+fn cell_style(cell: &Cell) -> (ratatui::style::Color, ratatui::style::Color, Style) {
     let mut fg = to_ui_color(&cell.fg);
     let mut bg = to_ui_color(&cell.bg);
 
@@ -134,8 +158,7 @@ pub fn draw(f: &mut ratatui::Frame, term: &Term<VoidListener>, area: Rect) {
         }
 
         // Convert the grid point to a viewport-relative point.
-        let Some(viewport) =
-            alacritty_terminal::term::point_to_viewport(display_offset, point)
+        let Some(viewport) = alacritty_terminal::term::point_to_viewport(display_offset, point)
         else {
             continue;
         };
@@ -153,5 +176,111 @@ pub fn draw(f: &mut ratatui::Frame, term: &Term<VoidListener>, area: Rect) {
             .set_fg(fg)
             .set_bg(bg)
             .set_style(style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alacritty_terminal::vte::ansi::NamedColor;
+
+    use super::*;
+
+    /// Regression: default-background cells must paint dark, not white.
+    /// (The old mapping rendered the whole interface white-on-white.)
+    #[test]
+    fn default_background_is_dark() {
+        let bg = to_ui_color(&Color::Named(NamedColor::Background));
+        assert_eq!(bg, theme::BG);
+    }
+
+    /// Regression: default-foreground text must be the theme's light color.
+    #[test]
+    fn default_foreground_is_theme_fg() {
+        let fg = to_ui_color(&Color::Named(NamedColor::Foreground));
+        assert_eq!(fg, theme::FG);
+    }
+
+    /// Every named color must map to the themed ANSI ramp, not a fixed value.
+    #[test]
+    fn named_colors_are_themed() {
+        for index in 0..16u8 {
+            let expected = theme::ANSI[index as usize];
+            let named = super::index_to_named(index);
+            assert_eq!(to_ui_color(&Color::Named(named)), expected);
+        }
+    }
+
+    /// Plain text and background must differ (legibility).
+    #[test]
+    fn fg_and_bg_differ() {
+        assert_ne!(theme::FG, theme::BG);
+    }
+
+    /// End-to-end: feed a real 80x24 MOTD byte stream (as observed from bash on
+    /// this machine) and assert the full text — including the final prompt — is
+    /// present in the rendered grid.
+    #[test]
+    fn motd_and_prompt_survive_the_grid() {
+        use crate::terminal::state::TerminalState;
+
+        let (cols, rows) = (80usize, 23usize);
+        let mut state = TerminalState::new(rows, cols);
+
+        let raw: String = concat!(
+            "Debian LXC Container\r\n",
+            "    \u{1f310}   Provided by: community-scripts ORG | GitHub: https://github.com/community-scripts/ProxmoxVE\r\n",
+            "    \u{1f5a5}\u{fe0f}  ESC[mESC[33m OS: ESC[1;92mDebian GNU/Linux - Version: 13ESC[m\r\n",
+            "    \u{1f3e0}  ESC[mESC[33m Hostname: ESC[1;92mdebianESC[m\r\n",
+            "    \u{1f4a1}  ESC[mESC[33m IP Address: ESC[1;92m192.0.2.56ESC[m\r\n",
+            "\r\n",
+            "SYSTEM SUMMARY\r\n",
+            "  ESC[0;36mCPU Load:ESC[0m  5.65 (1m), 5.38 (5m), 4.86 (15m)\r\n",
+            "  ESC[0;36mRAM Usage:ESC[0m ESC[0;32m2.2Gi / 11Gi (19%)ESC[0m\r\n",
+            "  ESC[0;36mRoot Disk:ESC[0m ESC[1;33m20G / 24G (81% filled)ESC[0m\r\n",
+            "\r\n",
+        )
+        .replace("ESC", "\x1b");
+
+        state.feed(raw.as_bytes());
+
+        let prompt = concat!(
+            "\x1b[?2004h",
+            "\x1b]0;user@host: ~\x07",
+            "\x1b[01;32muser@host\x1b[00m:\x1b[01;34m~ $\x1b[00m ",
+        );
+        state.feed(prompt.as_bytes());
+
+        // Dump the rendered cell grid (escaped) so the failure printout shows
+        // exactly what the grid holds.
+        let term = state.term();
+        let mut grid: Vec<Vec<char>> = vec![vec![' '; cols]; rows];
+        let offset = term.grid().display_offset();
+        for indexed in term.renderable_content().display_iter {
+            let Some(viewport) = alacritty_terminal::term::point_to_viewport(offset, indexed.point)
+            else {
+                continue;
+            };
+            if viewport.line < rows {
+                grid[viewport.line][viewport.column.0] = indexed.cell.c;
+            }
+        }
+        let rendered: String = grid
+            .iter()
+            .map(|row| row.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let all = rendered.replace('\r', "");
+        assert!(
+            all.contains("user@host:"),
+            "prompt missing from grid!\n{rendered}"
+        );
+        assert!(
+            all.contains("SYSTEM SUMMARY"),
+            "summary missing from grid!\n{rendered}"
+        );
+        assert!(
+            all.contains("Debian LXC Container"),
+            "banner missing from grid!\n{rendered}"
+        );
     }
 }

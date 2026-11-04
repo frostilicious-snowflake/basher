@@ -41,7 +41,7 @@ pub fn strip_ansi(bytes: &[u8]) -> String {
                     push_char(&mut out, b);
                 }
                 i += 1;
-            },
+            }
             State::Escape => {
                 match b {
                     b'[' => state = State::Csi,
@@ -51,21 +51,21 @@ pub fn strip_ansi(bytes: &[u8]) -> String {
                         // Two-byte mode set/reset; consume both.
                         state = State::Ground;
                         i += 1;
-                    },
+                    }
                     _ => {
                         // Unknown two-byte escape; drop it.
                         state = State::Ground;
-                    },
+                    }
                 }
                 i += 1;
-            },
+            }
             State::Csi => {
                 // Final byte of a CSI sequence is in the 0x40..=0x7e range.
                 if (0x40..=0x7e).contains(&b) {
                     state = State::Ground;
                 }
                 i += 1;
-            },
+            }
             State::Osc => {
                 // OSC ends with BEL or the string terminator (ESC \).
                 if b == 0x07 {
@@ -77,12 +77,12 @@ pub fn strip_ansi(bytes: &[u8]) -> String {
                 } else {
                     i += 1;
                 }
-            },
+            }
             State::Charset => {
                 // One designator byte follows the paren.
                 state = State::Ground;
                 i += 1;
-            },
+            }
         }
     }
 

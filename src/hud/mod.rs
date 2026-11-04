@@ -5,12 +5,14 @@ use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
+use crate::theme;
+
 pub mod badges;
 pub mod clock;
 pub mod ram;
 
-/// Accent color for the HUD.
-const ACCENT: Color = Color::Cyan;
+/// Accent color for the HUD (the theme's cyan so the ramp stays coherent).
+const ACCENT: Color = theme::ANSI[6];
 
 /// Compose the HUD text (badge, RAM, clock) as a single line of spans.
 #[must_use]
@@ -23,7 +25,7 @@ pub fn line() -> Line<'static> {
     );
     Line::from(ratatui::text::Span::styled(
         text,
-        Style::default().fg(ACCENT).bold(),
+        Style::default().fg(ACCENT).bg(theme::BG).bold(),
     ))
 }
 

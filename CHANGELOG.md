@@ -36,6 +36,73 @@ the prompt. No `.unwrap()`/`.expect()` in production paths. `vim` is not install
 the dev environment, so it was not smoke-tested (htop/less/top cover the full-screen
 case; `less` verified). The AI seam is a stub (logs only) per the card.
 
+### Added
+
+- **First-run triage (task 003)** — `basher.sh` one-command start script (toolchain PATH, build-if-stale, exec with args passthrough — `./basher.sh [--splash]`).
+- `src/theme.rs`: default dark theme (Tokyo Night-inspired: `#1a1b26` background, `#c0caf5` foreground, full themed 16-color ANSI ramp).
+- Dark-palette regression tests in `terminal/render.rs` (default fg/bg, named ramp, fg≠bg).
+
+### Fixed
+
+- **White-on-white interface**: all those unnamed colors (`Foreground`, `Background`, bright/dim variants) mapped to `UiColor::White` in `terminal/render.rs` — default fg *and* bg were both white, leaving typing invisible. They are now mapped to the themed palette; the whole cell grid is dark by default.
+- **Splash instakill**: skip consumed *any* input event on the first frame (typed text was swallowed and the splash died instantly). Now there is a 300 ms grace window that ignores all input, and only real key events skip. Keystrokes typed while the splash is up are **buffered and forwarded into the PTY shell that starts next** — nothing is eaten and nothing escapes to the parent shell.
+- **Permanent splash loss**: `mark_seen()` ran unconditionally in `main.rs`, so a single botched/skipped launch disabled the splash forever. The marker is written only when the splash completed.
+- **Type-ahead leak at exit ("doom")**: keystrokes queued while Basher owned the screen (splash, "shell exited" box) stayed in the kernel tty queue and were *executed by the parent shell* after restore. Before every terminal restore (`run`) and after the exit screen wait, Basher now drains pending crossterm events and flushes stdin (`libc::tcflush(TCIFLUSH)`), so nothing typed leaks out. `libc` added as a unix-only dependency.
+
+### Session — 2026-11-04 (task 003: first-run triage)
+
+Triaged and fixed the three owner-reported first-run defects after live
+reproduction (pyte VT parser harness + tmux panes). Added `basher.sh`
+(one-command start), the Tokyo Night default theme with unit-tested color
+mapping (`cargo test` — 17 tests), splash input hygiene (grace window,
+mark-on-success), and the exit path type-ahead drain + `tcflush` flush.
+`cargo fmt` clean, `cargo clippy --all-targets -D warnings` clean.
+Verified colors (`#c0caf5`/`#1a1b26`) and drain behavior via the PTY harness.
+
+### Added
+
+- **Second-run triage (task 004)** — dedicated PTY **exit-signal channel**
+  (`Pty::exited()`): shell liveness is now a one-shot sentinel from the reader
+  thread, fully decoupled from the output channel, with a regression unit test
+  that the exit check never consumes shell output.
+- `~/.local/state/basher/basher.log` — main-thread stderr is redirected to this
+  file for the app's lifetime (unix `dup2` guard, restored on exit), so
+  diagnostics can never garble the TUI screen.
+- The shell child now inherits the **full parent environment** (HOME, PATH,
+  USER, locale); `TERM=xterm-256color` is set last so it always wins.
+
+### Fixed
+
+- **Missing MOTD lines / no prompt / dead keys (intermittent)** — the
+  shell-exit check `try_recv`ed the *output* channel every loop iteration and
+  consumed any chunk that arrived in the poll window, eating the first chunk of
+  bursts (banner, prompt, key echo) before the VT state machine saw them. Liveness
+  now uses the separate exit-signal channel; no output chunk is ever eaten.
+- **Garbled text after a failed command** — the AI seam's `eprintln!` interleaved
+  byte-for-byte with ratatui frames on the real terminal. Stderr is now diverted
+  to `basher.log` while Basher owns the screen.
+- **Dark-on-dark typed text after exit** — SGR state (`ResetColor` +
+  `Attribute::Reset`) is now explicitly cleared on *every* terminal-restore path
+  (app quit, error, shell-exited screen, splash), so the parent shell keeps its
+  own colors.
+- **Crippled shell environment** — portable-pty clears the child env; the full
+  parent environment is now passed through, so `cd ~`, user tools, and locale
+  work in the embedded shell.
+
+### Session — 2026-11-04 (task 004: second-run triage)
+
+Triaged and fixed the three owner-reported defects from the second run
+(missing MOTD/prompt + dead keys at 80x24, garbled stderr text, dark-on-dark
+after exit) after reproducing them in tmux at the owner's real terminal size and
+proving the chunk-eating via instrumented reader/main-thread traces. Fixes:
+exit-signal channel decoupled from the output channel (with regression test),
+stderr → `basher.log` guard, SGR reset on all restore paths, full parent-env
+passthrough to the shell child. `cargo fmt` clean,
+`cargo clippy --all-targets -D warnings` clean, 19 release tests pass. Verified
+5/5 tmux runs at 80x24 (full MOTD + prompt, live echo, Enter output, clean
+parent shell) plus the splash path (grace window, skip, type-ahead forwarded to
+the shell).
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui
