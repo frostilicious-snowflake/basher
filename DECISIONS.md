@@ -116,3 +116,39 @@
 - **Decision**: (1) **Liveness is data-plane-free.** The PTY reader thread sends a one-shot `()` sentinel on a dedicated `mpsc` channel when it reaches EOF; `Pty::exited()` reads only that channel (`Ok(()) | Disconnected => true`), so no liveness check can ever consume shell output. A regression unit test asserts the exit check is side-effect-free with respect to the output channel. (2) **Main-thread stderr never touches the TUI screen.** A unix `dup2` guard in `main.rs` redirects fd 2 to `~/.local/state/basher/basher.log` for the app's lifetime and restores it on drop; best-effort (any failure leaves stderr untouched, never fatal). (3) **SGR state is reset on every restore path** — `ResetColor` + `SetAttribute(Attribute::Reset)` before `LeaveAlternateScreen` in the app (quit/error/shell-exited) and the splash — so the parent shell keeps its own colors. (4) **The shell child inherits the full parent environment** (`std::env::vars()` re-added after portable-pty's `env_clear`), with `TERM=xterm-256color` set last so it always wins.
 - **Alternatives**: (A) Poll the output channel for `Disconnected` with a non-consuming check — std `mpsc` has no peek; any receiver is a consumer. Rejected. (B) `waitpid`/process-status polling for liveness — portable-pty's `Child` has no non-blocking status; would need a third thread. Rejected. (C) Silence the seam's `eprintln!` (no redirection) — treats the symptom; any future main-thread stderr (library warnings, debug prints) would garble the screen again. Rejected. (D) Keep portable-pty's minimal child env — the embedded shell is crippled (`cd ~`, user tools, locale all break); rejected.
 - **Consequences**: Shell output is loss-free by construction (only the drain loop ever receives from the output channel); diagnostics are inspectable post-hoc in `basher.log`; the embedded shell behaves like a real login shell; exit is visually clean on any parent terminal. Cost: one extra mpsc channel, one file per run (append-only), and an env iteration at spawn — all negligible.
+
+## DC-014 — Open Terminal as a Basher-managed bare-metal sidecar
+
+- **Date**: 2026-11-04
+- **Status**: Decided
+- **Context**: The AI needs a shell to act in. Open Terminal (`open-webui/open-terminal`, MIT) is a self-hosted REST API giving an agent a shell + filesystem; it can run sandboxed (Docker) or bare-metal (host access).
+- **Decision**: Basher runs Open Terminal **bare-metal** on the host (the AI acts on the user's real files — "your terminal"). Basher **owns its full lifecycle**: on first run it installs `uv` into a Basher-private location (non-negotiable; never the system PATH) and uses it to run a **pinned** `open-terminal` version via `uvx open-terminal@<pin>`; it allocates a **free port** (bind port 0), binds to `127.0.0.1`, generates a random API key, health-checks `GET /health`, stores runtime state (`~/.config/basher/open-terminal.json`), and tears the process down on exit. uv also manages the Python runtime, so no system Python dependency is assumed.
+- **Alternatives**: Docker sandbox (isolates the AI from the user's real files — defeats Basher's "your terminal" identity); a system-wide `uv`/Python dependency (fragile, pollutes the user's environment); a fixed port 8000 (collides when busy). All rejected.
+- **Consequences**: Reproducible, self-contained, zero user setup; the AI works on real files. Because the AI has the user's permissions, **read-only mode + destructive-command approval (DC-017) are mandatory**. A pinned version + health-check keep it robust; a private `uv` avoids polluting the system.
+
+## DC-015 — Server-side native tool-calling agent loop
+
+- **Date**: 2026-11-04
+- **Status**: Decided
+- **Context**: Basher must feel as smooth as Open WebUI + Open Terminal.
+- **Decision**: Basher is the **control layer** running a **server-side, multi-round, native tool-calling loop**: model → `tool_call` → Basher executes (via Open Terminal / tools) → result appended → model → … → final answer, **streaming structured events** (reasoning / tool_call / tool_result / content). Native function calling is required (no prompt-based fallback). The loop's natural terminator is the model returning a final answer; a **high, configurable ceiling** only guards against runaway loops. `run_command` waits inline briefly, then continues in the **background** with Basher polling `/process/{id}` — so there is **no hard command-duration limit**. A `spawn_subagent` tool offloads a self-contained sub-task to a fresh-context run of the same model + tools, returning a summary.
+- **Alternatives**: A fixed low iteration cap (restricts real multi-step work — rejected); a per-command hard timeout (kills long builds/servers — rejected in favor of background + poll); prompt-based tool calling (unreliable — rejected).
+- **Consequences**: Matches the proven Open WebUI UX; streaming + structured events power the collapsible reasoning trace. Requires a tool-capable model; Basher implements the orchestration and a robust event stream.
+
+## DC-016 — Sticky AI conversation
+
+- **Date**: 2026-11-04
+- **Status**: Decided
+- **Context**: How AI turns and shell turns interleave, and when the AI's context lives/dies.
+- **Decision**: **Shell-first, always.** Each input is offered to the real shell first. A **real command** → shell turn, and it **exits AI mode and clears the AI context**. A **`command-not-found`** → AI turn that **continues** the current AI conversation (same context) or **starts** one. The AI conversation is therefore sticky: it persists across non-command inputs and ends the instant the user runs a real command.
+- **Alternatives**: A dedicated AI mode with an explicit in/out toggle (more friction, less natural); clearing context every AI turn (loses multi-turn continuity). Both rejected.
+- **Consequences**: A natural, intuitive boundary between shell and AI; a real command gives a large, free context release. Conversation text briefly passes through the shell, so the stray "command not found" line is suppressed while in AI mode.
+
+## DC-017 — Read-only mode + destructive-command approval
+
+- **Date**: 2026-11-04
+- **Status**: Decided
+- **Context**: The AI runs with the user's permissions (bare-metal Open Terminal). Safety controls are required.
+- **Decision**: A **read-only mode**, toggled mid-conversation and shown in the topbar. When on, the AI may inspect and read but must not modify — enforced two ways (the system prompt *and* Basher blocking mutating tool calls such as `write_file` and heuristically-mutating `run_command`). Separately, a **destructive-command approval** prompt (`allow? [y/N/edit]`) fires before a heuristically-risky command, with a configurable policy: confirm-risky-only (default) / confirm-all / auto-approve.
+- **Alternatives**: Relying on the model to be careful (not enforceable — rejected); a static denylist only (brittle — the heuristic + approval prompt are more robust).
+- **Consequences**: A clear, visible safety switch plus a confirmation gate for dangerous actions. Requires a heuristic for "mutating/destructive" commands and two-layer enforcement (prompt + runtime block).
