@@ -1,0 +1,272 @@
+//! Persistent configuration for Basher (`~/.config/basher/config.json`).
+//!
+//! The file is plain JSON (DC-006). Loading is tolerant: a missing file means
+//! first launch and yields defaults, and a partial/legacy file loads with
+//! every missing field filled in from its default. Only genuinely malformed
+//! JSON is an error.
+//!
+//! All read/write entry points take an explicit path (`load_from` / `save_to`)
+//! so unit tests never touch the real home directory; `load` / `save` are thin
+//! wrappers that resolve the real path.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppError;
+
+/// How the LLM backend is addressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmMode {
+    /// Any OpenAI-compatible HTTP endpoint (the default; the wizard writes this).
+    // Explicit rename: plain snake_case would emit "open_ai_compatible", but the
+    // documented config schema (task card 002) spells it "openai_compatible".
+    #[default]
+    #[serde(rename = "openai_compatible")]
+    OpenAiCompatible,
+    /// A native, non-HTTP backend (placeholder for the future).
+    Native,
+    /// AI features off: pure-terminal Basher (what the wizard's Skip writes).
+    Disabled,
+}
+
+/// When the splash screen plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplashMode {
+    /// Only on the very first launch (marker-file based).
+    #[default]
+    FirstLaunch,
+    /// Every launch.
+    Always,
+    /// Never.
+    Never,
+}
+
+/// LLM connection settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct LlmConfig {
+    pub mode: LlmMode,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// Model context size in tokens; `0` means "unset / auto-detect".
+    pub context_size: u64,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            mode: LlmMode::default(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: String::new(),
+            model: "gpt-4o".to_owned(),
+            context_size: 0,
+        }
+    }
+}
+
+/// Settings for a single tool.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct ToolConfig {
+    pub enabled: bool,
+    /// Only meaningful for tools that talk to a server (e.g. SearXNG).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+/// Per-tool toggles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct ToolsConfig {
+    pub open_terminal: ToolConfig,
+    pub searxng: ToolConfig,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            open_terminal: ToolConfig {
+                enabled: true,
+                base_url: None,
+            },
+            searxng: ToolConfig {
+                enabled: false,
+                base_url: Some("http://localhost:8888".to_owned()),
+            },
+        }
+    }
+}
+
+/// UI settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct UiConfig {
+    pub theme: String,
+    pub splash: SplashMode,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_owned(),
+            splash: SplashMode::default(),
+        }
+    }
+}
+
+/// The full Basher configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct Config {
+    pub llm: LlmConfig,
+    pub tools: ToolsConfig,
+    pub ui: UiConfig,
+}
+
+/// Path of the config file (`~/.config/basher/config.json`), if resolvable.
+#[must_use]
+pub fn config_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("basher").join("config.json"))
+}
+
+/// Whether this is the first launch (no config file exists yet).
+#[must_use]
+pub fn first_launch() -> bool {
+    !config_path().is_some_and(|path| path.is_file())
+}
+
+impl Config {
+    /// Load the config from the real path; defaults when the file is missing.
+    pub fn load() -> Result<Config, AppError> {
+        match config_path() {
+            Some(path) => Self::load_from(&path),
+            // No resolvable config dir (e.g. no HOME): run with defaults.
+            None => Ok(Config::default()),
+        }
+    }
+
+    /// Load the config from `path`. A missing file yields defaults (that is
+    /// also what "first launch" means); malformed JSON is an error.
+    pub fn load_from(path: &Path) -> Result<Config, AppError> {
+        if !path.is_file() {
+            return Ok(Config::default());
+        }
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).map_err(|err| {
+            AppError::Config(format!("malformed config file {}: {err}", path.display()))
+        })
+    }
+
+    /// Save the config to the real path, creating the parent directory if needed.
+    pub fn save(&self) -> Result<(), AppError> {
+        match config_path() {
+            Some(path) => self.save_to(&path),
+            None => Err(AppError::Config("no config directory available".to_owned())),
+        }
+    }
+
+    /// Save pretty JSON to `path`, creating the parent directory if needed.
+    pub fn save_to(&self, path: &Path) -> Result<(), AppError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|err| AppError::Config(format!("failed to serialize config: {err}")))?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unique temp path that never touches the real home directory.
+    fn temp_path(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("basher-test-{}-{nanos}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn round_trip_save_load() {
+        let mut config = Config::default();
+        config.llm.mode = LlmMode::Native;
+        config.llm.api_key = "sk-test".to_owned();
+        config.llm.context_size = 4096;
+        config.tools.searxng.enabled = true;
+        config.ui.theme = "light".to_owned();
+        config.ui.splash = SplashMode::Never;
+
+        let path = temp_path("round-trip.json");
+        config.save_to(&path).unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(config, loaded);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn missing_file_yields_defaults() {
+        let path = temp_path("missing.json");
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn partial_legacy_file_loads_with_defaults() {
+        let path = temp_path("partial.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"llm": {"model": "x"}}"#).unwrap();
+
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(config.llm.model, "x");
+        // Everything missing falls back to the schema defaults.
+        assert_eq!(config.llm.mode, LlmMode::OpenAiCompatible);
+        assert_eq!(config.llm.base_url, "https://api.openai.com/v1");
+        assert_eq!(config.llm.api_key, "");
+        assert_eq!(config.llm.context_size, 0);
+        assert!(config.tools.open_terminal.enabled);
+        assert!(!config.tools.searxng.enabled);
+        assert_eq!(config.ui.theme, "dark");
+        assert_eq!(config.ui.splash, SplashMode::FirstLaunch);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn malformed_json_is_an_error() {
+        let path = temp_path("malformed.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{not json").unwrap();
+
+        let err = Config::load_from(&path).unwrap_err();
+        assert!(matches!(err, AppError::Config(_)));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn llm_mode_serialization_matches_the_documented_schema() {
+        // Task card 002 pins the exact JSON spellings.
+        assert_eq!(
+            serde_json::to_string(&LlmMode::OpenAiCompatible).unwrap(),
+            r#""openai_compatible""#
+        );
+        assert_eq!(
+            serde_json::to_string(&LlmMode::Native).unwrap(),
+            r#""native""#
+        );
+        assert_eq!(
+            serde_json::to_string(&LlmMode::Disabled).unwrap(),
+            r#""disabled""#
+        );
+        assert_eq!(
+            serde_json::from_str::<LlmMode>(r#""openai_compatible""#).unwrap(),
+            LlmMode::OpenAiCompatible
+        );
+    }
+}

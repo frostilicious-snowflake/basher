@@ -6,12 +6,24 @@
 mod ai;
 mod app;
 mod cli;
+// Not wired into the app yet — introduced in task 002 chunk 1, consumed by
+// the onboarding wizard (chunk 2).
+#[allow(dead_code)]
+mod config;
 mod error;
 mod hud;
 mod input;
+// Not wired into the app yet — introduced in task 002 chunk 1, consumed by
+// the onboarding wizard (chunk 2).
+#[allow(dead_code)]
+mod llm;
 mod splash;
 mod terminal;
 mod theme;
+// Not wired into the app yet — introduced in task 002 chunk 1, consumed by
+// the onboarding wizard (chunk 2).
+#[allow(dead_code)]
+mod widgets;
 
 use clap::Parser;
 use cli::Cli;
