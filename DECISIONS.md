@@ -89,3 +89,12 @@
 - **Decision**: Basher is a **real terminal emulator**, not a command runner. It spawns the user's shell as an **interactive login shell** (`bash -il`) inside a **PTY** (via `portable-pty`), forwards keystrokes into the PTY, feeds the PTY's byte stream into `alacritty_terminal::Term` (the VT100/xterm state machine), and renders the resulting cell grid with ratatui. The shell draws its own `user@device:path$` prompt and reads the user's real `~/.bashrc` (aliases, functions, colors) automatically. Basher layers its chrome (animated splash, top-right HUD) and its AI overlay on top without interfering with the shell.
 - **Alternatives**: (A) `bash -c` per-command runner (plan task 004) — fast to build, but no TTY; breaks all interactivity and `sudo`. Rejected. (B) `wezterm-term` as the state machine — viable, but less mature than Alacritty's. Chose `alacritty_terminal`. (C) Embed an external terminal (`tmux`/`xterm`) — loses control over rendering and the overlay. Rejected.
 - **Consequences**: The app is a terminal emulator at its core — more work than a command runner, but the hard part (VT parsing, PTY) is provided by mature crates. The AI fallback becomes a *rescue* triggered by the shell's `command not found` (exit 127) signature, not an interceptor (refines DC-003). **Supersedes** the plan's task 004 (`bash -c` dispatch). Adds dependencies: `portable-pty`, `alacritty_terminal`, `vte`. Rendering must be event-driven (redraw on output/keystroke/1s tick), not a fixed-FPS loop.
+
+## DC-011 — Basher built-in `:`-commands
+
+- **Date**: 2026-11-04
+- **Status**: Decided
+- **Context**: Basher needs its own commands (e.g. `:settings` to re-open the onboarding wizard) that must not be forwarded to the shell — the shell would report "command not found" and the AI-fallback seam would fire.
+- **Decision**: Input lines beginning with `:` are intercepted by Basher as **built-in commands** *before* being forwarded to the PTY shell, and are excluded from the AI-fallback seam. The first built-in command is `:settings` (re-open the onboarding wizard, pre-filled from the existing config). The set of built-in commands is extensible.
+- **Alternatives**: Forward to the shell and catch the failure (flickers, wrongly triggers the AI seam); a dedicated keybinding (less discoverable than a typed command).
+- **Consequences**: A small pre-dispatch check in the input path. Built-in `:`-commands are Basher's own extension surface and never reach the shell.
