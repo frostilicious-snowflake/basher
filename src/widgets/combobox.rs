@@ -95,10 +95,15 @@ impl Combobox {
 
     /// The entries matching the query, in item order.
     pub fn filtered_items(&self) -> impl Iterator<Item = &str> + '_ {
-        self.filtered.iter().map(|&index| self.items[index].as_str())
+        self.filtered
+            .iter()
+            .map(|&index| self.items[index].as_str())
     }
 
     /// The entry the highlight is on, if any.
+    // Part of the widget's keyboard-navigation API; not consumed by the
+    // wizard's screens yet.
+    #[allow(dead_code)]
     #[must_use]
     pub fn highlighted_item(&self) -> Option<&str> {
         self.filtered
@@ -107,6 +112,9 @@ impl Combobox {
     }
 
     /// The committed selection, if any.
+    // Part of the widget's keyboard-navigation API; not consumed by the
+    // wizard's screens yet.
+    #[allow(dead_code)]
     #[must_use]
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
@@ -126,6 +134,9 @@ impl Combobox {
         self.open = false;
     }
 
+    // Part of the widget's keyboard-navigation API; not consumed by the
+    // wizard's screens yet.
+    #[allow(dead_code)]
     pub fn toggle(&mut self) {
         self.open = !self.open;
     }

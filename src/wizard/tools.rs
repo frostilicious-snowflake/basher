@@ -7,7 +7,7 @@ use ratatui::Frame;
 
 use crate::theme;
 
-use super::{Flow, WizardShared, dim_style, draw, field_row, focused_style, plain_style};
+use super::{dim_style, draw, field_row, focused_style, plain_style, Flow, WizardShared};
 
 /// Default SearXNG base URL (matches the config schema default).
 const DEFAULT_SEARXNG: &str = "http://localhost:8888";
@@ -113,7 +113,11 @@ impl Tools {
 
         // Open Terminal: required, always on (not toggleable).
         let marker = if self.focus == 0 { ">" } else { " " };
-        let style = if self.focus == 0 { focused_style() } else { plain_style() };
+        let style = if self.focus == 0 {
+            focused_style()
+        } else {
+            plain_style()
+        };
         draw(
             f,
             2,
@@ -171,7 +175,10 @@ mod tests {
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
         assert_eq!(screen.focus, 1);
-        assert_eq!(screen.handle_key(press(KeyCode::Enter), &mut shared), Flow::Stay);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
         assert!(shared.config.tools.searxng.enabled);
     }
 
@@ -179,7 +186,10 @@ mod tests {
     fn left_right_toggles_searxng() {
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
-        assert_eq!(screen.handle_key(press(KeyCode::Left), &mut shared), Flow::Stay);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Left), &mut shared),
+            Flow::Stay
+        );
         assert!(shared.config.tools.searxng.enabled);
     }
 
@@ -188,14 +198,20 @@ mod tests {
         let mut screen = Tools::new();
         screen.focus = 0;
         let mut shared = shared_searxng(false);
-        assert_eq!(screen.handle_key(press(KeyCode::Enter), &mut shared), Flow::Next);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Next
+        );
     }
 
     #[test]
     fn esc_goes_back() {
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
-        assert_eq!(screen.handle_key(press(KeyCode::Esc), &mut shared), Flow::Back);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Esc), &mut shared),
+            Flow::Back
+        );
     }
 
     #[test]

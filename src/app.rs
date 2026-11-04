@@ -15,24 +15,31 @@ use crossterm::style::{Attribute, ResetColor, SetAttribute};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders};
 use ratatui::Terminal;
 
 use crate::ai::seam::CommandNotFoundDetector;
+use crate::config::Config;
 use crate::error::AppError;
 use crate::hud;
-use crate::input::{self, InputAction};
+use crate::input::{self, builtins, InputAction};
 use crate::terminal::pty::Pty;
 use crate::terminal::render;
 use crate::terminal::state::{pty_size, TerminalState};
 use crate::theme;
+use crate::wizard::{self, WizardOutcome};
 
 /// Crossterm poll timeout — approx. a 60fps cadence, but we never spin when idle.
 const POLL_TIMEOUT: Duration = Duration::from_millis(16);
 /// HUD refresh cadence.
 const HUD_TICK: Duration = Duration::from_millis(1000);
+/// How long a one-line notice (e.g. an unknown `:`-command) stays visible.
+const NOTICE_DURATION: Duration = Duration::from_millis(1500);
+/// The readline kill-line byte (Ctrl+U): erases the half-typed built-in
+/// command from the shell's line editor after Basher swallows the Enter.
+const KILL_LINE: &[u8] = &[0x15];
 
 /// Consume every crossterm event still queued (non-blocking).
 ///
@@ -65,6 +72,12 @@ struct App {
     pty: Pty,
     state: TerminalState,
     seam: CommandNotFoundDetector,
+    /// The startup config, kept for the `:settings` prefill fallback.
+    config: Config,
+    /// Mirrors the shell's current line to intercept built-in `:`-commands.
+    watcher: builtins::LineWatcher,
+    /// A short-lived one-line notice (text + when it was set).
+    notice: Option<(String, Instant)>,
     dirty: bool,
     last_hud: Instant,
 }
@@ -72,13 +85,14 @@ struct App {
 /// Run the Basher terminal application until the user quits.
 ///
 /// `typeahead` carries key bytes collected by the splash (keys typed while the
-/// splash was up); they are forwarded into the PTY shell on start.
-pub fn run(typeahead: &[u8]) -> Result<(), AppError> {
+/// splash was up); they are forwarded into the PTY shell on start. `config`
+/// is the loaded config, used only as the `:settings` prefill fallback.
+pub fn run(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     let mut stdout = std::io::stdout();
     terminal::enable_raw_mode().map_err(AppError::Io)?;
     execute!(stdout, EnterAlternateScreen, Show).map_err(AppError::Io)?;
 
-    let result = run_inner(typeahead);
+    let result = run_inner(typeahead, config);
 
     // Always restore the terminal, even on error, and never leak queued
     // keystrokes into the parent shell as type-ahead: anything typed while
@@ -100,7 +114,7 @@ pub fn run(typeahead: &[u8]) -> Result<(), AppError> {
 }
 
 /// The core loop (separated so the cleanup in [`run`] always runs).
-fn run_inner(typeahead: &[u8]) -> Result<(), AppError> {
+fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     let backend = CrosstermBackend::new(std::io::stdout());
     let terminal = Terminal::new(backend).map_err(|err| AppError::Term(err.to_string()))?;
 
@@ -124,6 +138,9 @@ fn run_inner(typeahead: &[u8]) -> Result<(), AppError> {
         pty,
         state,
         seam,
+        config: config.clone(),
+        watcher: builtins::LineWatcher::new(),
+        notice: None,
         dirty: true,
         last_hud: Instant::now(),
     };
@@ -139,6 +156,16 @@ fn run_inner(typeahead: &[u8]) -> Result<(), AppError> {
         if app.last_hud.elapsed() >= HUD_TICK {
             app.last_hud = Instant::now();
             app.dirty = true;
+        }
+
+        // A one-line notice stays up for a short while: keep redrawing while
+        // it is visible so it disappears on time, and clear it when expired.
+        match &app.notice {
+            Some((_, set_at)) if set_at.elapsed() < NOTICE_DURATION => {
+                app.dirty = true;
+            }
+            Some(_) => app.notice = None,
+            None => {}
         }
 
         // Block briefly for an input/resize event.
@@ -160,18 +187,67 @@ fn run_inner(typeahead: &[u8]) -> Result<(), AppError> {
                     app.pty.resize(pr, pc)?;
                     app.dirty = true;
                 }
-                Event::Key(key) => match input::from_key(key) {
-                    InputAction::Quit => {
-                        app.cleanup();
-                        return Ok(());
+                Event::Key(key) => {
+                    // Built-in `:`-commands (DC-011): the watcher sees every
+                    // key before the action is forwarded to the PTY.
+                    if let Some(builtin) = app.watcher.observe(&key) {
+                        // Swallow the Enter (it must not reach the shell) and
+                        // erase the half-typed command with readline's
+                        // kill-line, so the prompt stays clean.
+                        writer.write(KILL_LINE)?;
+                        match builtin {
+                            builtins::Builtin::Settings => {
+                                // Re-open the wizard on the app's own
+                                // terminal (no terminal setup/teardown):
+                                // prefill from a fresh config load, falling
+                                // back to the startup config on error.
+                                let prefill = match Config::load() {
+                                    Ok(loaded) => loaded,
+                                    Err(err) => {
+                                        eprintln!(
+                                            "warning: could not reload config for the settings wizard: {err}"
+                                        );
+                                        app.config.clone()
+                                    }
+                                };
+                                match wizard::run_modal(&mut app.terminal, &prefill, false) {
+                                    Ok(WizardOutcome::Saved(saved)) => {
+                                        if let Err(err) = saved.save() {
+                                            eprintln!(
+                                                "warning: failed to save config after the settings wizard: {err}"
+                                            );
+                                        }
+                                    }
+                                    Ok(WizardOutcome::Aborted) => {}
+                                    Err(err) => {
+                                        eprintln!("warning: settings wizard failed: {err}");
+                                    }
+                                }
+                                app.dirty = true;
+                            }
+                            builtins::Builtin::Unknown(name) => {
+                                app.notice = Some((
+                                    format!("unknown built-in command '{name}' — try :settings"),
+                                    Instant::now(),
+                                ));
+                                app.dirty = true;
+                            }
+                        }
+                    } else {
+                        match input::from_key(key) {
+                            InputAction::Quit => {
+                                app.cleanup();
+                                return Ok(());
+                            }
+                            InputAction::Raw(bytes) => {
+                                writer.write(&bytes)?;
+                            }
+                            InputAction::ScrollUp(n) => app.scroll_up(n),
+                            InputAction::ScrollDown(n) => app.scroll_down(n),
+                            InputAction::None => {}
+                        }
                     }
-                    InputAction::Raw(bytes) => {
-                        writer.write(&bytes)?;
-                    }
-                    InputAction::ScrollUp(n) => app.scroll_up(n),
-                    InputAction::ScrollDown(n) => app.scroll_down(n),
-                    InputAction::None => {}
-                },
+                }
                 Event::Paste(text) => {
                     if let InputAction::Raw(bytes) = input::from_paste(&text) {
                         writer.write(&bytes)?;
@@ -271,6 +347,27 @@ impl App {
 
                 // HUD row on top.
                 hud::draw(f, hud_area);
+
+                // Short-lived one-line notice, bottom-left (e.g. an unknown
+                // built-in `:`-command).
+                if let Some((msg, _)) = &self.notice {
+                    let text_width = msg.chars().count() as u16;
+                    let width = (text_width + 2).min(term_area.width);
+                    let y = term_area.y + term_area.height.saturating_sub(1);
+                    let area = Rect::new(term_area.x, y, width, 1);
+                    let style = Style::default()
+                        .fg(theme::ANSI[1])
+                        .bg(theme::BG)
+                        .add_modifier(Modifier::DIM);
+                    // Left/right borders only: a one-row box has no room for
+                    // top/bottom borders.
+                    let block = Block::default()
+                        .borders(Borders::LEFT | Borders::RIGHT)
+                        .style(style);
+                    let inner = block.inner(area);
+                    f.render_widget(block, area);
+                    f.render_widget(ratatui::widgets::Paragraph::new(msg.as_str()), inner);
+                }
             })
             .map_err(AppError::Io)?;
 

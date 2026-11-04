@@ -8,9 +8,11 @@ use crate::config::{config_path, LlmMode};
 use crate::theme;
 
 use super::{
-    WizardShared, Flow, dim_style, draw, plain_style,
+    dim_style, draw,
     llm::{context_text_to_u64, resolve_api_key},
+    plain_style,
     prefs::splash_label,
+    Flow, WizardShared,
 };
 
 /// The Review screen (stateless: everything is derived from the draft).
@@ -46,7 +48,13 @@ impl Review {
         }
 
         let bottom = area.height.saturating_sub(2);
-        draw(f, 2, bottom, "Enter — Save & launch · Esc — Back", dim_style());
+        draw(
+            f,
+            2,
+            bottom,
+            "Enter — Save & launch · Esc — Back",
+            dim_style(),
+        );
     }
 }
 
@@ -64,7 +72,11 @@ pub fn summary_lines(shared: &WizardShared, saved_to: &str) -> Vec<String> {
     let url = if native { "—" } else { llm.base_url.as_str() };
     let key_set = !resolve_api_key(&llm.api_key, shared.env_api_key.as_deref()).is_empty();
     let context = if context_text_to_u64(&shared.context_text) > 0 {
-        let auto = if shared.context_auto { " (auto-detected)" } else { "" };
+        let auto = if shared.context_auto {
+            " (auto-detected)"
+        } else {
+            ""
+        };
         format!("{} tokens{auto}", shared.context_text)
     } else {
         "unset".to_owned()
@@ -179,7 +191,13 @@ mod tests {
     fn enter_advances_and_esc_goes_back() {
         let mut screen = Review;
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        assert_eq!(screen.handle_key(press(KeyCode::Enter), &mut shared), Flow::Next);
-        assert_eq!(screen.handle_key(press(KeyCode::Esc), &mut shared), Flow::Back);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Next
+        );
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Esc), &mut shared),
+            Flow::Back
+        );
     }
 }

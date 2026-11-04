@@ -96,33 +96,42 @@ Basher uses an MCP-style tool system. The LLM agent has access to:
 
 ## Configuration
 
-Basher uses a JSON configuration file stored in `~/.config/basher/config.json`. The config directory also serves as the base for future features like the skills subfolder.
+Basher uses a JSON configuration file stored in `~/.config/basher/config.json`.
+On first launch the file does not exist, Basher starts with built-in defaults,
+and the onboarding wizard writes the file when you finish (or skip). The
+config directory also serves as the base for future features like the skills
+subfolder.
 
 ```json
 {
   "llm": {
-    "provider": "openai",
-    "api_key": "...",
-    "model": "gpt-4o"
+    "mode": "openai_compatible",
+    "base_url": "https://api.openai.com/v1",
+    "api_key": "",
+    "model": "gpt-4o",
+    "context_size": 0
   },
   "tools": {
     "open_terminal": {
       "enabled": true,
-      "mode": "embedded",
-      "host": "http://localhost:8000",
-      "api_key": ""
+      "base_url": null
     },
     "searxng": {
       "enabled": false,
       "base_url": "http://localhost:8888"
-    },
-    "crawl4ai": {
-      "enabled": false,
-      "base_url": "http://localhost:11619"
     }
+  },
+  "ui": {
+    "theme": "dark",
+    "splash": "first_launch"
   }
 }
 ```
+
+- `llm.mode` — `openai_compatible` (any OpenAI-compatible endpoint), `native`,
+  or `disabled` (no AI).
+- `ui.splash` — `first_launch`, `always`, or `never`; controls when the
+  animated splash plays (`--splash` always forces it).
 
 ## Getting Started
 
@@ -130,7 +139,7 @@ Basher uses a JSON configuration file stored in `~/.config/basher/config.json`. 
 
 - Rust toolchain (latest stable)
 - A working shell (`bash`, `zsh`, etc.)
-- An OpenAI API key (or compatible endpoint)
+- An OpenAI API key (or compatible endpoint) — optional, AI can be disabled
 
 ### Building
 
@@ -148,6 +157,7 @@ stale, and passes all arguments through:
 ```bash
 ./basher.sh            # build-if-stale, then start Basher
 ./basher.sh --splash   # replay the splash screen
+./basher.sh --wizard   # open the onboarding wizard (pre-filled)
 ```
 
 Or run via cargo directly:
@@ -158,14 +168,23 @@ cargo run --release
 
 ### First Launch
 
-On first launch, Basher will guide you through an onboarding wizard:
+On first launch (no config file yet), Basher runs an onboarding wizard with
+five steps:
 
-1. Enter your LLM API key
-2. Choose your model (default: `gpt-4o`)
-3. Configure tool access (Open Terminal is enabled by default)
-4. Review and confirm settings
+1. Welcome
+2. LLM — mode, endpoint, API key, model, context size
+3. Tools — Open Terminal and SearXNG
+4. Preferences — theme and splash behaviour
+5. Review — confirm, which saves `~/.config/basher/config.json`
 
-The configuration file is saved automatically. You can always revisit settings with the built-in settings page (`:settings`).
+Pressing **Skip** on the Welcome screen finishes with AI disabled (all other
+settings keep their defaults) and saves the config, so the wizard does not run
+again. Aborting (Esc / Ctrl+C / Ctrl+Q) saves nothing, and the next launch
+re-runs the wizard.
+
+You can reopen the wizard any time with `./basher.sh --wizard`, or from inside
+the shell by typing `:settings` at the prompt — it reopens pre-filled with
+your current config, and saving overwrites the config file.
 
 ## Roadmap
 

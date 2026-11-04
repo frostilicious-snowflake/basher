@@ -1,5 +1,7 @@
 //! Input: translate crossterm events into PTY bytes or application commands.
 
+pub mod builtins;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
 /// An action produced by translating a crossterm event.

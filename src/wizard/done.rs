@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use crate::theme;
 
-use super::{Flow, WizardShared, dim_style, draw_centered};
+use super::{dim_style, draw_centered, Flow, WizardShared};
 
 /// The Done screen (stateless).
 #[derive(Debug, Clone, Copy, Default)]
@@ -42,8 +42,17 @@ mod tests {
     fn any_key_finishes() {
         let mut screen = Done;
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        assert_eq!(screen.handle_key(press(KeyCode::Enter), &mut shared), Flow::Finish);
-        assert_eq!(screen.handle_key(press(KeyCode::Char('x')), &mut shared), Flow::Finish);
-        assert_eq!(screen.handle_key(press(KeyCode::Esc), &mut shared), Flow::Finish);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Finish
+        );
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Char('x')), &mut shared),
+            Flow::Finish
+        );
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Esc), &mut shared),
+            Flow::Finish
+        );
     }
 }

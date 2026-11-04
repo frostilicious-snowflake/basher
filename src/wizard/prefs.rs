@@ -8,7 +8,7 @@ use ratatui::Frame;
 use crate::config::SplashMode;
 use crate::theme;
 
-use super::{Flow, WizardShared, dim_style, draw, focused_style, plain_style};
+use super::{dim_style, draw, focused_style, plain_style, Flow, WizardShared};
 
 /// The theme options, in cycle order (placeholder: stored but no effect yet).
 const THEMES: [&str; 3] = ["light", "dark", "auto"];
@@ -109,7 +109,11 @@ impl Prefs {
         draw(f, 2, 0, "Preferences", title);
 
         let marker = if self.focus == 0 { ">" } else { " " };
-        let style = if self.focus == 0 { focused_style() } else { plain_style() };
+        let style = if self.focus == 0 {
+            focused_style()
+        } else {
+            plain_style()
+        };
         draw(
             f,
             2,
@@ -122,12 +126,19 @@ impl Prefs {
         );
 
         let marker = if self.focus == 1 { ">" } else { " " };
-        let style = if self.focus == 1 { focused_style() } else { plain_style() };
+        let style = if self.focus == 1 {
+            focused_style()
+        } else {
+            plain_style()
+        };
         draw(
             f,
             2,
             3,
-            &format!("{marker} Splash intro: {}", splash_label(shared.config.ui.splash)),
+            &format!(
+                "{marker} Splash intro: {}",
+                splash_label(shared.config.ui.splash)
+            ),
             style,
         );
 
@@ -187,8 +198,14 @@ mod tests {
     fn enter_advances_and_esc_goes_back() {
         let mut screen = Prefs::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        assert_eq!(screen.handle_key(press(KeyCode::Enter), &mut shared), Flow::Next);
-        assert_eq!(screen.handle_key(press(KeyCode::Esc), &mut shared), Flow::Back);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Next
+        );
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Esc), &mut shared),
+            Flow::Back
+        );
     }
 
     #[test]

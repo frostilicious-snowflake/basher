@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use crate::theme;
 
-use super::{Flow, WizardShared, dim_style, draw_centered, plain_style};
+use super::{dim_style, draw_centered, plain_style, Flow, WizardShared};
 
 /// The Welcome screen (stateless: all data lives in [`WizardShared`]).
 #[derive(Debug, Clone, Default)]
@@ -79,28 +79,43 @@ mod tests {
     fn enter_starts() {
         let mut screen = Welcome;
         let mut shared = WizardShared::from_prefill(&crate::config::Config::default(), true);
-        assert_eq!(screen.handle_key(press(KeyCode::Enter), &mut shared), Flow::Next);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Next
+        );
     }
 
     #[test]
     fn s_and_capital_s_skip() {
         let mut screen = Welcome;
         let mut shared = WizardShared::from_prefill(&crate::config::Config::default(), true);
-        assert_eq!(screen.handle_key(press(KeyCode::Char('s')), &mut shared), Flow::Skip);
-        assert_eq!(screen.handle_key(press(KeyCode::Char('S')), &mut shared), Flow::Skip);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Char('s')), &mut shared),
+            Flow::Skip
+        );
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Char('S')), &mut shared),
+            Flow::Skip
+        );
     }
 
     #[test]
     fn esc_aborts() {
         let mut screen = Welcome;
         let mut shared = WizardShared::from_prefill(&crate::config::Config::default(), true);
-        assert_eq!(screen.handle_key(press(KeyCode::Esc), &mut shared), Flow::Abort);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Esc), &mut shared),
+            Flow::Abort
+        );
     }
 
     #[test]
     fn other_keys_stay() {
         let mut screen = Welcome;
         let mut shared = WizardShared::from_prefill(&crate::config::Config::default(), true);
-        assert_eq!(screen.handle_key(press(KeyCode::Char('x')), &mut shared), Flow::Stay);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Char('x')), &mut shared),
+            Flow::Stay
+        );
     }
 }

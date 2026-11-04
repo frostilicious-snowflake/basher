@@ -5,7 +5,9 @@
 //! [`run`] takes over the terminal exactly like [`crate::splash::run`] does
 //! (raw mode + alternate screen), restores it on every exit path, and returns
 //! a [`WizardOutcome`] that the caller persists (or discards, on abort). The
-//! wizard is modal and never touches the PTY.
+//! wizard is modal and never touches the PTY. When re-opened from the
+//! in-shell `:settings` command (DC-011), the app instead calls [`run_modal`]
+//! on its own terminal, which skips all terminal setup/teardown.
 //!
 //! All flow logic is pure and unit-testable: each screen translates a
 //! [`KeyEvent`] into a [`Flow`], and [`Wizard::apply_flow`] maps flows to
@@ -59,6 +61,8 @@ pub enum WizardOutcome {
 
 impl WizardOutcome {
     /// The saved config, if the wizard did not abort.
+    // Callers match on the enum directly; the unit tests use this helper.
+    #[allow(dead_code)]
     #[must_use]
     pub fn saved(self) -> Option<Config> {
         match self {
@@ -322,7 +326,9 @@ pub fn run(prefill: &Config, first_launch: bool) -> Result<WizardOutcome, AppErr
     terminal::enable_raw_mode().map_err(AppError::Io)?;
     execute!(stdout, EnterAlternateScreen, Hide).map_err(AppError::Io)?;
 
-    let result = event_loop(prefill, first_launch);
+    let backend = CrosstermBackend::new(std::io::stdout());
+    let mut terminal = Terminal::new(backend).map_err(|err| AppError::Term(err.to_string()))?;
+    let result = run_modal(&mut terminal, prefill, first_launch);
 
     // Drain the events queued while the wizard owned the screen so they cannot
     // leak into the parent shell as type-ahead, then restore the terminal
@@ -345,18 +351,25 @@ pub fn run(prefill: &Config, first_launch: bool) -> Result<WizardOutcome, AppErr
     result
 }
 
-/// The modal event loop. Blocks until the wizard produces an outcome.
-fn event_loop(prefill: &Config, first_launch: bool) -> Result<WizardOutcome, AppError> {
-    let backend = CrosstermBackend::new(std::io::stdout());
-    let mut terminal =
-        Terminal::new(backend).map_err(|err| AppError::Term(err.to_string()))?;
+/// Run the wizard's modal event loop on a terminal the caller already owns.
+///
+/// Unlike [`run`], this does **no** terminal setup or teardown: no raw-mode
+/// changes, no alternate-screen enter/leave. The caller (the app's main loop,
+/// via the in-shell `:settings` command) owns those, and its next frame
+/// repaints over the wizard's last frame automatically.
+pub fn run_modal(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    prefill: &Config,
+    first_launch: bool,
+) -> Result<WizardOutcome, AppError> {
     let mut wizard = Wizard::new(prefill, first_launch);
 
     // Seed the API key from the environment (the pure logic never reads the
     // environment itself): a pre-filled field keeps its value; an empty field
     // is seeded so the user can see that a key is in play.
-    wizard.shared.env_api_key =
-        std::env::var("BASHER_LLM_API_KEY").ok().filter(|value| !value.is_empty());
+    wizard.shared.env_api_key = std::env::var("BASHER_LLM_API_KEY")
+        .ok()
+        .filter(|value| !value.is_empty());
     if wizard.shared.config.llm.api_key.is_empty() {
         if let Some(key) = &wizard.shared.env_api_key {
             wizard.shared.config.llm.api_key = key.clone();
@@ -435,7 +448,11 @@ fn error_style() -> Style {
 
 /// A field row: `> label: value` when focused, `  label: value` otherwise.
 fn field_row(f: &mut ratatui::Frame, y: u16, label: &str, value: &str, focused: bool) {
-    let style = if focused { focused_style() } else { plain_style() };
+    let style = if focused {
+        focused_style()
+    } else {
+        plain_style()
+    };
     let marker = if focused { ">" } else { " " };
     draw(f, 2, y, &format!("{marker} {label}: {value}"), style);
 }
