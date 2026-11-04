@@ -1,8 +1,8 @@
 //! AI-fallback seam: detect the shell's `command not found` (exit 127) message in
-//! the ANSI-stripped PTY output and hand it to a stub hook.
+//! the ANSI-stripped PTY output and report it to the caller.
 //!
-//! **No LLM, tools, or config in this phase** — the hook only logs. The detection
-//! and hook signature are the stable seam that later phases build on.
+//! The detector is pure buffering logic; the app decides what a detection
+//! means (start an AI turn when AI is enabled — DC-016).
 
 /// Maximum retained characters of stripped output used for detection.
 const BUFFER_CAP: usize = 4096;
@@ -113,9 +113,11 @@ impl CommandNotFoundDetector {
         }
     }
 
-    /// Feed a raw PTY chunk: strip ANSI, buffer it, and fire the hook if the
-    /// signature phrase appears.
-    pub fn feed(&mut self, raw: &[u8]) {
+    /// Feed a raw PTY chunk: strip ANSI and buffer it. Returns the
+    /// offending command name when the signature phrase appears (and
+    /// resets the buffer so the same message is not reported again);
+    /// `None` otherwise.
+    pub fn feed(&mut self, raw: &[u8]) -> Option<String> {
         self.buffer.push_str(&strip_ansi(raw));
         if self.buffer.len() > BUFFER_CAP {
             // Keep the most recent characters (the newest prompt/output matters).
@@ -124,9 +126,10 @@ impl CommandNotFoundDetector {
         }
 
         if let Some(command) = detect_command_not_found(&self.buffer) {
-            on_command_not_found(&command);
-            // Reset so the same message is not reported again.
             self.buffer.clear();
+            Some(command)
+        } else {
+            None
         }
     }
 }
@@ -150,15 +153,6 @@ pub fn detect_command_not_found(text: &str) -> Option<String> {
         Some(n) if !n.is_empty() => Some(n.to_owned()),
         _ => None,
     }
-}
-
-/// Stub hook invoked when the shell reports an unknown command.
-///
-/// This is the stable seam for the AI fallback. In this phase it only logs;
-/// later phases will route the command to the LLM agent.
-pub fn on_command_not_found(command: &str) {
-    // Intentional no-op beyond logging — no LLM call in this phase.
-    eprintln!("[basher:ai-seam] command not found: {command:?} (no LLM in this phase)");
 }
 
 #[cfg(test)]
@@ -215,8 +209,13 @@ mod tests {
     #[test]
     fn detector_fires_and_resets() {
         let mut d = CommandNotFoundDetector::new();
-        d.feed(b"bash: nope: command not found\n");
-        // After firing, the buffer is cleared, so the same text won't refire.
+        assert_eq!(
+            d.feed(b"bash: nope: command not found\n"),
+            Some("nope".to_owned())
+        );
+        // After firing, the buffer is cleared, so later chunks are judged
+        // on their own.
         assert!(d.buffer.is_empty());
+        assert_eq!(d.feed(b"all good\n"), None);
     }
 }

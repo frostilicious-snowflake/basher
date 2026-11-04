@@ -5,25 +5,21 @@
 //! wizard on first launch or with `--wizard`, then runs the terminal
 //! application (a real PTY-backed terminal emulator).
 
-mod ai;
-// The agent loop engine (task 005, phase D) is not wired into the app yet;
-// the integration chunk connects it.
-#[allow(dead_code)]
 mod agent;
+mod ai;
 mod app;
 mod cli;
 mod config;
 mod error;
 mod hud;
 mod input;
-// Agent-edition additions (streaming chat, tool calling) are wired in a later chunk.
+// `llm`, `sidecar` and `tools` expose public API surface (and test helpers)
+// that later chunks consume; the binary does not use all of it yet.
 #[allow(dead_code)]
 mod llm;
-mod splash;
-// The Open Terminal sidecar and the MCP-style tool system are wired into the
-// app in a later chunk (the agent loop).
 #[allow(dead_code)]
 mod sidecar;
+mod splash;
 mod terminal;
 mod theme;
 #[allow(dead_code)]

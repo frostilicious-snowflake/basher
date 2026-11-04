@@ -5,6 +5,7 @@
 //! for the real [`LlmTransport`] (which adapts [`crate::llm::LlmClient`]'s
 //! streaming `ChatStream` to an [`EventSource`]).
 
+#[cfg(test)]
 use std::collections::VecDeque;
 
 use crate::error::AppError;
@@ -69,6 +70,8 @@ impl ChatTransport for LlmTransport {
     }
 }
 
+// Test-only mock transport (used by the agent's unit tests).
+#[cfg(test)]
 /// A snapshot of one request the mock received (for assertions).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MockRequest {
@@ -83,12 +86,14 @@ pub struct MockRequest {
 /// [`StreamEvent`]s, usually ending in `Done`) and records a snapshot of the
 /// request it received. A call beyond the script is an error ("mock
 /// exhausted") so an unexpected extra round fails loudly.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct MockTransport {
     rounds: VecDeque<Vec<StreamEvent>>,
     requests: Vec<MockRequest>,
 }
 
+#[cfg(test)]
 impl MockTransport {
     /// A mock whose `stream` calls return `rounds` in order.
     #[must_use]
@@ -118,16 +123,19 @@ impl MockTransport {
 }
 
 /// An [`EventSource`] that replays a fixed vector of events.
+#[cfg(test)]
 struct ScriptedSource {
     events: std::vec::IntoIter<StreamEvent>,
 }
 
+#[cfg(test)]
 impl EventSource for ScriptedSource {
     fn next_event(&mut self) -> Option<StreamEvent> {
         self.events.next()
     }
 }
 
+#[cfg(test)]
 impl ChatTransport for MockTransport {
     fn stream(
         &mut self,

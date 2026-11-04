@@ -8,3 +8,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn version_badge() -> String {
     format!("basher v{VERSION}")
 }
+
+/// The read-only badge text shown in the HUD when read-only mode is on
+/// (DC-017); `None` when the mode is off.
+#[must_use]
+pub fn read_only_badge(on: bool) -> Option<&'static str> {
+    on.then_some("RO")
+}
