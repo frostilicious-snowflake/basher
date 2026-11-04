@@ -26,7 +26,7 @@ Design goals: fast (~1 minute), skippable, honest about what is a placeholder, n
   - **Base URL** (text; e.g. `https://api.openai.com/v1`, `http://localhost:11434/v1`).
   - **API key** — **optional**; also honored from `$BASHER_LLM_API_KEY`.
   - **Model** — a **filtering combobox**: on focus (after Base URL is set) it fetches `GET {base_url}/models` and lists them; typing filters live (substring match — typing `qwe` shows the qwen models); Enter selects. If the fetch fails (offline / no key), it degrades to a free-text model field.
-  - **Context size (tokens)** — auto-detected from the `/models` response when the provider supplies it (e.g. a `context_length` / `max_context_tokens` field); otherwise a manual field (pre-filled with `128000`). Needed later by the context compressor.
+  - **Context size (tokens)** — auto-detected from the `/models` response when the provider supplies it (e.g. a `context_length` / `max_context_tokens` field). If it **cannot** be detected, the user **must enter it explicitly** — there is no assumed default, because the context compressor depends on an accurate value. The field is **required** before you can proceed.
   - **Test connection** — a live check against the endpoint showing `✓ connected · N models · Xms` or `✗ <human reason>`.
 - **Native** mode: shows an **info bar** — "Basher runs its own embedded llama.cpp + model. This significantly increases RAM usage and downloads a model on first run. (placeholder.)" No functional fields in v1; saving with Native stores `mode: "native"` and Basher runs without an LLM.
 
@@ -81,7 +81,7 @@ widgets/
 2. `basher --wizard` and in-shell `:settings` re-open the wizard pre-filled from the existing config.
 3. LLM step: mode selector (OpenAI-compatible / Native-placeholder). OpenAI-compatible exposes Base URL, optional API key, model combobox, context size, and test connection.
 4. The model combobox fetches `GET {base_url}/models` and filters live as the user types; degrades to a free-text field if the fetch fails.
-5. Context size is auto-detected when the provider supplies it, else a manual field (pre-filled with `128000`).
+5. Context size is auto-detected when the provider supplies it; if not, the user must enter it explicitly (no assumed default — the field is required to proceed).
 6. API key is optional (local providers need none); also honored from `$BASHER_LLM_API_KEY`.
 7. Test connection shows a live ✓/✗ with a human-readable reason.
 8. Native mode shows the info bar + RAM warning; non-functional in v1.
@@ -132,7 +132,7 @@ Each step is independently verifiable.
 
 ## Open questions
 
-- **Context-size auto-detect reliability**: many OpenAI-compatible `/models` responses (notably OpenAI's) omit context size — the manual-field fallback (with a `128000` pre-fill) is the default; optionally add a small built-in lookup table for common models as a second fallback.
+- **Context-size auto-detect reliability**: many OpenAI-compatible `/models` responses (notably OpenAI's) omit context size. When it cannot be detected the user enters it explicitly (no assumed default). Optionally add a small built-in lookup table for common models to *suggest* a value, but never assume one.
 - **Model-fetch failure**: degrade to a free-text model field — confirm.
 - **`:settings`**: v1 re-opens the wizard (pre-filled); a dedicated in-TUI settings editor is later — confirm.
 - **Skip semantics**: "Skip" → LLM disabled (pure terminal). Confirm the exact representation (e.g. `llm.mode: "disabled"` vs an `llm.enabled: false` flag).
