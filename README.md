@@ -164,13 +164,13 @@ The configuration file is saved automatically. You can always revisit settings w
 ## Roadmap
 
 ### Phase 1 — Core
-- [x] TUI shell-like interface
-- [x] Shell-first command execution
-- [x] LLM fallback for unrecognized input
-- [x] OpenAI endpoint support
-- [x] Onboarding wizard
-- [x] Settings page
-- [x] JSON config file
+- [ ] TUI shell-like interface
+- [ ] Shell-first command execution
+- [ ] LLM fallback for unrecognized input
+- [ ] OpenAI endpoint support
+- [ ] Onboarding wizard
+- [ ] Settings page
+- [ ] JSON config file
 
 ### Phase 2 — Tooling
 - [ ] Open Terminal integration (embedded)

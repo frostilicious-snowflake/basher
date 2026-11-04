@@ -5,26 +5,26 @@
 
 # NNN — Short description
 
-- **Typ**: feature / bugfix / refactor / chore / research
-- **Fas**: Phase 1 / Phase 2 / Phase 3 / Phase 4
+- **Type**: feature / bugfix / refactor / chore / research
+- **Phase**: Phase 1 / Phase 2 / Phase 3 / Phase 4
 - **MODEL**: (optional) specific model for delegation, e.g. `glm-cloud`, `general`
-- **Ursprung**: where this came from (owner request, bug report, roadmap item)
+- **Origin**: where this came from (owner request, bug report, roadmap item)
 
-## Beskrivning
+## Description
 
 What needs to be done. Be specific. Include acceptance criteria.
 
-## Arkitektur
+## Architecture
 
 Relevant files, existing code to read, patterns to follow. Link to DECISIONS.md DC-xxx if applicable.
 
-## Krav
+## Requirements
 
 1. Requirement 1
 2. Requirement 2
 3. ...
 
-## Genomförandeplan
+## Implementation plan
 
 Step-by-step implementation plan. Each step should be small enough to verify independently.
 
@@ -32,11 +32,11 @@ Step-by-step implementation plan. Each step should be small enough to verify ind
 2. Step 2
 3. ...
 
-## Öppna frågor
+## Open questions
 
 - Any questions that need owner input before starting.
 
-## Klart betyder
+## Definition of done
 
 - [ ] Code written and run (smoke test verified)
 - [ ] All affected tests pass
@@ -45,6 +45,6 @@ Step-by-step implementation plan. Each step should be small enough to verify ind
 - [ ] ADR written if a decision was made or changed
 - [ ] Task card moved to `tasks/done/`
 
-## Referenser
+## References
 
 - Links to relevant DECISIONS.md entries, README sections, other task cards.

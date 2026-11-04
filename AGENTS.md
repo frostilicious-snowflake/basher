@@ -1,6 +1,6 @@
 # Basher — AI Agent Entry Point
 
-> **Gäller från 2026-11-04.** This is the entry point for AI agents working on this project. It lists what to read and where key files live. For full process rules, see `CONVENTIONS.md`. For architectural decisions, see `DECISIONS.md`.
+> **Effective 2026-11-04.** This is the entry point for AI agents working on this project. It lists what to read and where key files live. For full process rules, see `CONVENTIONS.md`. For architectural decisions, see `DECISIONS.md`.
 
 ## Reading Order
 

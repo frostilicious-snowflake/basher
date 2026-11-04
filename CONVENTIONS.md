@@ -1,6 +1,6 @@
 # Basher — Working Conventions
 
-> **Gäller från 2026-11-04.** This file contains *how we work*. Decision history and rationale live in `DECISIONS.md`. The CHANGELOG tracks user-facing changes. At conflict, this file wins for process questions; DECISIONS.md wins for architectural decisions.
+> **Effective 2026-11-04.** This file contains *how we work*. Decision history and rationale live in `DECISIONS.md`. The CHANGELOG tracks user-facing changes. At conflict, this file wins for process questions; DECISIONS.md wins for architectural decisions.
 
 ## Reading Order (Always, Every Session)
 
@@ -95,15 +95,15 @@ python3 scripts/tokens.py --from 2026-11-01
   "project": "basher",
   "path": "/home/user/dev/basher",
   "updated_at": "2026-11-04T12:30:00+01:00",
-  "från": "2026-11-04",
+  "from": "2026-11-04",
   "total": {
     "tokens": 125000,
-    "lokalt": 80000,
-    "moln": 45000,
-    "anrop": 15
+    "local": 80000,
+    "cloud": 45000,
+    "calls": 15
   },
   "per_model": { ... },
-  "per_dag": { ... }
+  "per_day": { ... }
 }
 ```
 
