@@ -1,0 +1,503 @@
+//! The Open Terminal sidecar lifecycle (DC-014).
+//!
+//! Basher owns the full lifecycle of a local, bare-metal Open Terminal
+//! service: a private `uv` install, a pinned `open-terminal` version run via
+//! `uvx`, a dynamically allocated port on `127.0.0.1`, a random API key, a
+//! health-check loop, a runtime state file, and SIGTERM teardown.
+//!
+//! The manager takes explicit paths (`Sidecar::with_paths`) so unit tests
+//! never touch the real home directory; `Sidecar::new` resolves the real
+//! ones (mirroring the config module's `load`/`load_from` split).
+
+pub mod client;
+pub mod uv;
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppError;
+
+/// The pinned Open Terminal version Basher runs (single source of truth).
+pub const OPEN_TERMINAL_PIN: &str = "0.16.1";
+
+/// How long `ensure_running` waits for a fresh instance to become healthy.
+/// The first start may download the pinned package via `uvx`, so this is
+/// generous.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Interval between health probes while waiting for a fresh instance.
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Per-probe budget for the startup health-check loop.
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Budget for the "is the saved instance still alive?" probe on relaunch.
+const REUSE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Number of random bytes in an API key (hex-encoded to 64 chars).
+const API_KEY_BYTES: usize = 32;
+
+/// The paths a sidecar manager works with.
+#[derive(Debug, Clone)]
+pub struct SidecarPaths {
+    /// Basher-private `uv` installation directory.
+    pub uv_dir: PathBuf,
+    /// Runtime state file (`open-terminal.json`).
+    pub state_file: PathBuf,
+    /// Log file for the sidecar process's stdout/stderr.
+    pub log_file: PathBuf,
+}
+
+impl SidecarPaths {
+    /// The real paths: `uv` in `~/.local/share/basher/uv/`, state in
+    /// `~/.config/basher/open-terminal.json`, logs in
+    /// `~/.local/state/basher/open-terminal.log`.
+    #[must_use]
+    pub fn default_dirs() -> Option<Self> {
+        Some(Self {
+            uv_dir: dirs::data_dir()?.join("basher").join("uv"),
+            state_file: dirs::config_dir()?
+                .join("basher")
+                .join("open-terminal.json"),
+            log_file: dirs::state_dir()?.join("basher").join("open-terminal.log"),
+        })
+    }
+
+    /// Explicit paths (used by tests with temp directories).
+    #[must_use]
+    pub fn for_dirs(uv_dir: PathBuf, state_file: PathBuf, log_file: PathBuf) -> Self {
+        Self {
+            uv_dir,
+            state_file,
+            log_file,
+        }
+    }
+}
+
+/// Information about a running (or freshly started) sidecar instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarInfo {
+    pub pid: u32,
+    pub port: u16,
+    pub api_key: String,
+    pub version: String,
+}
+
+/// The runtime state persisted to `open-terminal.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarState {
+    pub pid: u32,
+    pub port: u16,
+    pub api_key: String,
+    pub version: String,
+    pub started_at: String,
+}
+
+/// Manages the Open Terminal sidecar lifecycle.
+#[derive(Debug, Clone)]
+pub struct Sidecar {
+    paths: SidecarPaths,
+}
+
+impl Sidecar {
+    /// A manager with the real paths; `None` when a home directory is not
+    /// resolvable.
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        Some(Self {
+            paths: SidecarPaths::default_dirs()?,
+        })
+    }
+
+    /// A manager with explicit paths (tests use temp directories).
+    #[must_use]
+    pub fn with_paths(paths: SidecarPaths) -> Self {
+        Self { paths }
+    }
+
+    /// The paths this manager works with.
+    #[must_use]
+    pub fn paths(&self) -> &SidecarPaths {
+        &self.paths
+    }
+
+    /// Ensure a sidecar instance is running: reuse a healthy saved instance
+    /// of the pinned version, otherwise start a fresh one.
+    pub fn ensure_running(&self) -> Result<SidecarInfo, AppError> {
+        if let Some(state) = load_state(&self.paths.state_file) {
+            let healthy = health_check(state.port, REUSE_PROBE_TIMEOUT);
+            if should_reuse(healthy, &state.version) {
+                return Ok(SidecarInfo {
+                    pid: state.pid,
+                    port: state.port,
+                    api_key: state.api_key,
+                    version: state.version,
+                });
+            }
+            // Stale state: stop the old process (if alive) and clear the file.
+            if let Err(err) = terminate_pid(state.pid) {
+                eprintln!(
+                    "[basher:sidecar] failed to stop stale instance (pid {}): {err}",
+                    state.pid
+                );
+            }
+            let _ = std::fs::remove_file(&self.paths.state_file);
+        }
+        self.start_fresh()
+    }
+
+    /// Stop the saved instance (SIGTERM) and remove the state file.
+    /// Best-effort: failures are logged, never fatal.
+    pub fn terminate(&self) {
+        if let Some(state) = load_state(&self.paths.state_file) {
+            if let Err(err) = terminate_pid(state.pid) {
+                eprintln!(
+                    "[basher:sidecar] failed to terminate pid {}: {err}",
+                    state.pid
+                );
+            }
+        }
+        if let Err(err) = std::fs::remove_file(&self.paths.state_file) {
+            eprintln!("[basher:sidecar] failed to remove state file: {err}");
+        }
+    }
+
+    /// Start a fresh instance: ensure `uv`, pick a port and API key, spawn
+    /// the pinned `open-terminal`, wait for it to become healthy, and record
+    /// the state.
+    fn start_fresh(&self) -> Result<SidecarInfo, AppError> {
+        uv::ensure_uv(&self.paths.uv_dir)?;
+        let port = free_port()?;
+        let api_key = generate_api_key_random()?;
+
+        let (stdout, stderr) = match open_log_file(&self.paths.log_file) {
+            Some(file) => (
+                std::process::Stdio::from(file.try_clone().map_err(AppError::Io)?),
+                std::process::Stdio::from(file),
+            ),
+            None => (std::process::Stdio::null(), std::process::Stdio::null()),
+        };
+        let uvx = uv::uvx_binary(&self.paths.uv_dir);
+        let mut command = std::process::Command::new(uvx);
+        let command = command
+            .arg(format!("open-terminal@{OPEN_TERMINAL_PIN}"))
+            .arg("run")
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--api-key")
+            .arg(&api_key)
+            .stdout(stdout)
+            .stderr(stderr);
+        let child = command.spawn().map_err(|err| {
+            AppError::Sidecar(format!("failed to spawn open terminal via uvx: {err}"))
+        })?;
+        let pid = child.id();
+        // Dropping the `Child` handle does not kill the process: the instance
+        // is intentionally detached and lives as long as Basher wants it.
+
+        // Health-check loop: probe until healthy, the process dies, or the
+        // startup budget runs out.
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            if health_check(port, HEALTH_PROBE_TIMEOUT) {
+                break;
+            }
+            if !pid_alive(pid) {
+                return Err(AppError::Sidecar(format!(
+                    "open terminal exited during startup (see {})",
+                    self.paths.log_file.display()
+                )));
+            }
+            if Instant::now() >= deadline {
+                let _ = terminate_pid(pid);
+                return Err(AppError::Sidecar(format!(
+                    "open terminal did not become healthy within {}s (first start may download the \
+                     package; see {})",
+                    STARTUP_TIMEOUT.as_secs(),
+                    self.paths.log_file.display()
+                )));
+            }
+            std::thread::sleep(HEALTH_POLL_INTERVAL);
+        }
+
+        let info = SidecarInfo {
+            pid,
+            port,
+            api_key: api_key.clone(),
+            version: OPEN_TERMINAL_PIN.to_owned(),
+        };
+        save_state(
+            &self.paths.state_file,
+            &SidecarState {
+                started_at: chrono::Utc::now().to_rfc3339(),
+                ..state_from_info(&info)
+            },
+        )?;
+        Ok(info)
+    }
+}
+
+fn state_from_info(info: &SidecarInfo) -> SidecarState {
+    SidecarState {
+        pid: info.pid,
+        port: info.port,
+        api_key: info.api_key.clone(),
+        version: info.version.clone(),
+        started_at: String::new(),
+    }
+}
+
+/// Open (and create) the sidecar log file in append mode; `None` when it
+/// cannot be created (the process then logs to null).
+fn open_log_file(path: &Path) -> Option<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
+/// Allocate a free TCP port on `127.0.0.1` by binding port 0 and reading the
+/// assigned port.
+pub fn free_port() -> Result<u16, AppError> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    Ok(port)
+}
+
+/// Generate a hex-encoded API key from 32 random bytes read from `reader`.
+/// Pure with respect to the source: a fixed byte source gives a fixed key.
+#[must_use]
+pub fn generate_api_key(mut reader: impl Read) -> String {
+    let mut buffer = [0u8; API_KEY_BYTES];
+    let mut filled = 0;
+    while filled < API_KEY_BYTES {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => break,
+        }
+    }
+    buffer
+        .iter()
+        .take(filled)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Generate a random API key from `/dev/urandom` (unix).
+pub fn generate_api_key_random() -> Result<String, AppError> {
+    let source = std::fs::File::open("/dev/urandom")?;
+    Ok(generate_api_key(source))
+}
+
+/// Pure reuse decision: reuse the saved instance only when it is healthy
+/// *and* runs the pinned version.
+#[must_use]
+pub fn should_reuse(healthy: bool, saved_version: &str) -> bool {
+    healthy && saved_version == OPEN_TERMINAL_PIN
+}
+
+/// Whether a process with `pid` exists (unix `kill(pid, 0)`).
+#[must_use]
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::kill(pid as libc::c_int, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Send SIGTERM to `pid`. A pid that no longer exists is not an error.
+#[cfg(unix)]
+pub fn terminate_pid(pid: u32) -> Result<(), AppError> {
+    let result = unsafe { libc::kill(pid as libc::c_int, libc::SIGTERM) };
+    if result == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return Ok(());
+    }
+    Err(AppError::Sidecar(format!(
+        "failed to send SIGTERM to pid {pid}: {err}"
+    )))
+}
+
+#[cfg(not(unix))]
+pub fn terminate_pid(pid: u32) -> Result<(), AppError> {
+    let _ = pid;
+    Err(AppError::Sidecar(
+        "sidecar teardown is only supported on unix".to_owned(),
+    ))
+}
+
+/// Probe the sidecar's public `GET /health` endpoint.
+fn health_check(port: u16, timeout: Duration) -> bool {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_millis(500))
+        .build()
+        .unwrap_or_default();
+    let url = format!("http://127.0.0.1:{port}/health");
+    client
+        .get(url)
+        .send()
+        .is_ok_and(|response| response.status().is_success())
+}
+
+/// Load the state file; `None` when it is missing or unreadable/malformed
+/// (a corrupt state file is treated as "no instance", never fatal).
+#[must_use]
+pub fn load_state(path: &Path) -> Option<SidecarState> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Save the state file as pretty JSON, creating the parent directory.
+pub fn save_state(path: &Path, state: &SidecarState) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|err| AppError::Sidecar(format!("failed to serialize sidecar state: {err}")))?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unique temp directory that never touches the real home directory.
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("basher-test-{}-{nanos}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn test_sidecar(name: &str) -> (Sidecar, PathBuf) {
+        let dir = temp_dir(name);
+        let paths = SidecarPaths::for_dirs(
+            dir.join("uv"),
+            dir.join("open-terminal.json"),
+            dir.join("open-terminal.log"),
+        );
+        (Sidecar::with_paths(paths), dir)
+    }
+
+    #[test]
+    fn state_file_round_trip() {
+        let (sidecar, dir) = test_sidecar("state-round-trip");
+        let path = sidecar.paths().state_file.clone();
+        let state = SidecarState {
+            pid: 4242,
+            port: 8123,
+            api_key: "abc123".to_owned(),
+            version: OPEN_TERMINAL_PIN.to_owned(),
+            started_at: "2026-11-04T12:00:00+00:00".to_owned(),
+        };
+
+        save_state(&path, &state).expect("save");
+        let loaded = load_state(&path).expect("load");
+        assert_eq!(loaded, state);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_file_missing_is_none() {
+        let (sidecar, dir) = test_sidecar("state-missing");
+        assert!(load_state(&sidecar.paths().state_file).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_file_malformed_is_none() {
+        let (sidecar, dir) = test_sidecar("state-malformed");
+        std::fs::write(&sidecar.paths().state_file, "{not json").expect("write");
+        assert!(load_state(&sidecar.paths().state_file).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_key_from_fixed_source_is_deterministic() {
+        let bytes: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let key = generate_api_key(&bytes[..]);
+        assert_eq!(
+            key,
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        );
+        assert_eq!(key.len(), 64);
+    }
+
+    #[test]
+    fn api_key_is_64_hex_chars_from_random_source() {
+        let key = generate_api_key_random().expect("random key");
+        assert_eq!(key.len(), 64);
+        assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn free_port_returns_a_bindable_port() {
+        let port = free_port().expect("free port");
+        assert!(port != 0);
+        // The port should still be bindable right after allocation.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port));
+        assert!(listener.is_ok(), "port {port} should be bindable");
+    }
+
+    #[test]
+    fn free_port_allocates_distinct_ports() {
+        let a = free_port().expect("port a");
+        let b = free_port().expect("port b");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn should_reuse_only_when_healthy_and_pinned() {
+        assert!(should_reuse(true, OPEN_TERMINAL_PIN));
+        assert!(!should_reuse(false, OPEN_TERMINAL_PIN));
+        assert!(!should_reuse(true, "0.0.1"));
+        assert!(!should_reuse(false, "0.0.1"));
+    }
+
+    #[test]
+    fn terminate_removes_the_state_file() {
+        let (sidecar, dir) = test_sidecar("terminate");
+        // A pid that does not exist: `terminate_pid` treats "no such process"
+        // as success, so the test process must not signal itself.
+        let state = SidecarState {
+            pid: i32::MAX as u32,
+            port: 1,
+            api_key: "k".to_owned(),
+            version: OPEN_TERMINAL_PIN.to_owned(),
+            started_at: "now".to_owned(),
+        };
+        save_state(&sidecar.paths().state_file, &state).expect("save");
+
+        sidecar.terminate();
+        assert!(!sidecar.paths().state_file.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pid_alive_reports_the_current_process() {
+        assert!(pid_alive(std::process::id()));
+    }
+}

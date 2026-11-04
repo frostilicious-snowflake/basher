@@ -12,10 +12,18 @@ mod config;
 mod error;
 mod hud;
 mod input;
+// Agent-edition additions (streaming chat, tool calling) are wired in a later chunk.
+#[allow(dead_code)]
 mod llm;
 mod splash;
+// The Open Terminal sidecar and the MCP-style tool system are wired into the
+// app in a later chunk (the agent loop).
+#[allow(dead_code)]
+mod sidecar;
 mod terminal;
 mod theme;
+#[allow(dead_code)]
+mod tools;
 mod widgets;
 mod wizard;
 

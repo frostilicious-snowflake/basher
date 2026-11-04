@@ -1,0 +1,378 @@
+//! The MCP-style tool system (DC-005).
+//!
+//! A [`Tool`] is a named capability the model can invoke: a description, a
+//! JSON-schema parameter object, and an executor. A [`ToolRegistry`] holds
+//! the enabled tools, builds the `tools[]` array for the LLM request, and
+//! dispatches calls by name. Unknown tools are not errors — they come back
+//! as a failed [`ToolResult`] the agent loop can feed straight back to the
+//! model.
+//!
+//! Tool implementations live in sibling modules: `open_terminal` (shell +
+//! filesystem via the sidecar), `web_search` (SearXNG), `subagent`
+//! (offloading a sub-task; the real runner arrives with the agent loop).
+
+pub mod open_terminal;
+pub mod subagent;
+pub mod web_search;
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::config::Config;
+use crate::error::AppError;
+use crate::llm::ToolSpec;
+use crate::sidecar::SidecarInfo;
+
+use open_terminal::OpenTerminalClient;
+use web_search::WebSearchTool;
+
+/// A capability the model can invoke.
+pub trait Tool {
+    /// The name the model uses to call this tool.
+    fn name(&self) -> &str;
+
+    /// A one-paragraph description shown to the model.
+    fn description(&self) -> &str;
+
+    /// JSON schema object describing the parameters.
+    fn parameters(&self) -> Value;
+
+    /// Execute the tool with the model-provided `args`.
+    fn execute(&mut self, args: &Value, ctx: &ToolContext) -> Result<ToolResult, AppError>;
+}
+
+/// Everything a tool needs to know about the conversation it is acting in.
+///
+/// Designed for extension: later phases (approval, budgets, sub-agent
+/// context) add fields here.
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    /// The conversation/session id; sent as `X-Session-Id` to Open Terminal
+    /// so it can keep a per-session working directory.
+    pub session_id: String,
+    /// A snapshot of the config at the start of the conversation.
+    pub config: Config,
+    /// Read-only mode (DC-017): when set, mutating tools must refuse.
+    pub read_only: bool,
+    /// Extension bag for later phases (opaque to tools that do not need it).
+    pub extra: HashMap<String, Value>,
+}
+
+impl ToolContext {
+    /// A context for `session_id` with the given config snapshot and
+    /// read-only mode off.
+    #[must_use]
+    pub fn new(session_id: impl Into<String>, config: Config) -> Self {
+        Self {
+            session_id: session_id.into(),
+            config,
+            read_only: false,
+            extra: HashMap::new(),
+        }
+    }
+}
+
+/// The outcome of a tool execution, ready to be fed back to the model as a
+/// tool-result message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResult {
+    /// Whether the tool succeeded. A `false` result is *data* for the model
+    /// (it can retry or adapt), not a process failure.
+    pub ok: bool,
+    /// The text the model sees.
+    pub output: String,
+}
+
+impl ToolResult {
+    /// A successful result.
+    #[must_use]
+    pub fn ok(output: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            output: output.into(),
+        }
+    }
+
+    /// A failed result (still fed to the model, which can react to it).
+    #[must_use]
+    pub fn fail(output: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            output: output.into(),
+        }
+    }
+}
+
+/// The set of tools available to the agent, in registration order.
+#[derive(Default)]
+pub struct ToolRegistry {
+    tools: Vec<Box<dyn Tool>>,
+}
+
+impl ToolRegistry {
+    /// An empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a tool.
+    pub fn register(&mut self, tool: Box<dyn Tool>) {
+        self.tools.push(tool);
+    }
+
+    /// The number of registered tools.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    /// Whether no tools are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// Build the `tools[]` array for the LLM request.
+    #[must_use]
+    pub fn build_tools_spec(&self) -> Vec<ToolSpec> {
+        self.tools
+            .iter()
+            .map(|tool| ToolSpec::function(tool.name(), tool.description(), tool.parameters()))
+            .collect()
+    }
+
+    /// Dispatch a tool call by name. An unknown name is not an `Err` — it
+    /// yields a failed [`ToolResult`] the agent loop can feed back to the
+    /// model so it can correct itself.
+    pub fn dispatch(
+        &mut self,
+        name: &str,
+        args: &Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolResult, AppError> {
+        match self.tools.iter_mut().find(|tool| tool.name() == name) {
+            Some(tool) => tool.execute(args, ctx),
+            None => Ok(ToolResult::fail(format!(
+                "unknown tool '{name}' — available tools: {}",
+                self.tool_names().join(", ")
+            ))),
+        }
+    }
+
+    fn tool_names(&self) -> Vec<String> {
+        self.tools
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect()
+    }
+}
+
+/// Register the default tool set for a config: the Open Terminal tools when
+/// the sidecar is available and the tool is enabled, `web_search` when a
+/// SearXNG endpoint is configured and enabled. `spawn_subagent` is left to
+/// the caller (it needs the agent loop's runner, which arrives in a later
+/// chunk).
+#[must_use]
+pub fn build_default_registry(cfg: &Config, sidecar: Option<&SidecarInfo>) -> ToolRegistry {
+    let mut registry = ToolRegistry::new();
+
+    if cfg.tools.open_terminal.enabled {
+        if let Some(info) = sidecar {
+            let base_url = format!("http://127.0.0.1:{}", info.port);
+            let client = || {
+                Box::new(OpenTerminalClient::new(
+                    base_url.clone(),
+                    info.api_key.clone(),
+                )) as Box<dyn open_terminal::OpenTerminalApi>
+            };
+            registry.register(Box::new(open_terminal::RunCommandTool::new(client())));
+            registry.register(Box::new(open_terminal::ReadFileTool::new(client())));
+            registry.register(Box::new(open_terminal::WriteFileTool::new(client())));
+            registry.register(Box::new(open_terminal::ListDirTool::new(client())));
+            registry.register(Box::new(open_terminal::SearchTool::new(client())));
+        }
+    }
+
+    if cfg.tools.searxng.enabled {
+        if let Some(base_url) = &cfg.tools.searxng.base_url {
+            registry.register(Box::new(WebSearchTool::new(base_url)));
+        }
+    }
+
+    registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sidecar::OPEN_TERMINAL_PIN;
+
+    /// A fake tool for registry tests.
+    struct FakeTool {
+        name: String,
+        result: ToolResult,
+    }
+
+    impl Tool for FakeTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn description(&self) -> &str {
+            "a fake tool"
+        }
+        fn parameters(&self) -> Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn execute(&mut self, _args: &Value, _ctx: &ToolContext) -> Result<ToolResult, AppError> {
+            Ok(self.result.clone())
+        }
+    }
+
+    fn fake(name: &str) -> Box<dyn Tool> {
+        Box::new(FakeTool {
+            name: name.to_owned(),
+            result: ToolResult::ok(format!("{name} ran")),
+        })
+    }
+
+    #[test]
+    fn tool_result_constructors() {
+        assert_eq!(
+            ToolResult::ok("good"),
+            ToolResult {
+                ok: true,
+                output: "good".to_owned()
+            }
+        );
+        assert_eq!(
+            ToolResult::fail("bad"),
+            ToolResult {
+                ok: false,
+                output: "bad".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn registry_builds_tools_spec_in_order() {
+        let mut registry = ToolRegistry::new();
+        registry.register(fake("alpha"));
+        registry.register(fake("beta"));
+
+        let specs = registry.build_tools_spec();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].function.name, "alpha");
+        assert_eq!(specs[1].function.name, "beta");
+        assert_eq!(specs[0].kind, "function");
+        assert_eq!(specs[0].function.description, "a fake tool");
+    }
+
+    #[test]
+    fn registry_dispatches_known_tool() {
+        let mut registry = ToolRegistry::new();
+        registry.register(fake("alpha"));
+        let ctx = ToolContext::new("conv-1", Config::default());
+
+        let result = registry
+            .dispatch("alpha", &serde_json::json!({}), &ctx)
+            .expect("dispatch");
+        assert!(result.ok);
+        assert_eq!(result.output, "alpha ran");
+    }
+
+    #[test]
+    fn registry_dispatch_unknown_tool_yields_failed_result() {
+        let mut registry = ToolRegistry::new();
+        registry.register(fake("alpha"));
+        let ctx = ToolContext::new("conv-1", Config::default());
+
+        let result = registry
+            .dispatch("nope", &serde_json::json!({}), &ctx)
+            .expect("unknown tool is data, not an error");
+        assert!(!result.ok);
+        assert!(result.output.contains("unknown tool 'nope'"));
+        assert!(result.output.contains("alpha"));
+    }
+
+    #[test]
+    fn empty_registry_dispatch_yields_failed_result() {
+        let mut registry = ToolRegistry::new();
+        let ctx = ToolContext::new("conv-1", Config::default());
+        let result = registry
+            .dispatch("anything", &serde_json::json!({}), &ctx)
+            .expect("no tools");
+        assert!(!result.ok);
+    }
+
+    #[test]
+    fn build_default_registry_without_sidecar_registers_nothing() {
+        let cfg = Config::default();
+        let registry = build_default_registry(&cfg, None);
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn build_default_registry_with_sidecar_registers_ot_tools() {
+        let cfg = Config::default();
+        let info = SidecarInfo {
+            pid: 1,
+            port: 8123,
+            api_key: "key".to_owned(),
+            version: OPEN_TERMINAL_PIN.to_owned(),
+        };
+        let registry = build_default_registry(&cfg, Some(&info));
+        let names: Vec<String> = registry
+            .build_tools_spec()
+            .iter()
+            .map(|s| s.function.name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "run_command",
+                "read_file",
+                "write_file",
+                "list_dir",
+                "search"
+            ]
+        );
+    }
+
+    #[test]
+    fn build_default_registry_respects_ot_toggle() {
+        let mut cfg = Config::default();
+        cfg.tools.open_terminal.enabled = false;
+        let info = SidecarInfo {
+            pid: 1,
+            port: 8123,
+            api_key: "key".to_owned(),
+            version: OPEN_TERMINAL_PIN.to_owned(),
+        };
+        let registry = build_default_registry(&cfg, Some(&info));
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn build_default_registry_registers_web_search_when_enabled() {
+        let mut cfg = Config::default();
+        cfg.tools.searxng.enabled = true;
+        let registry = build_default_registry(&cfg, None);
+        let names: Vec<String> = registry
+            .build_tools_spec()
+            .iter()
+            .map(|s| s.function.name.clone())
+            .collect();
+        assert_eq!(names, vec!["web_search"]);
+    }
+
+    #[test]
+    fn build_default_registry_web_search_needs_a_base_url() {
+        let mut cfg = Config::default();
+        cfg.tools.searxng.enabled = true;
+        cfg.tools.searxng.base_url = None;
+        let registry = build_default_registry(&cfg, None);
+        assert!(registry.is_empty());
+    }
+}
