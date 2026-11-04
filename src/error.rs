@@ -22,4 +22,10 @@ pub enum AppError {
 
     #[error("terminal backend error: {0}")]
     Term(String),
+
+    #[error("config file error: {0}")]
+    Config(String),
+
+    #[error("llm client error: {0}")]
+    Llm(String),
 }
