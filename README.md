@@ -142,12 +142,18 @@ cargo build --release
 
 ### Running
 
-```bash
-# With default config
-cargo run --release
+One command — `basher.sh` handles the toolchain PATH, builds if the binary is
+stale, and passes all arguments through:
 
-# Or after installing
-basher
+```bash
+./basher.sh            # build-if-stale, then start Basher
+./basher.sh --splash   # replay the splash screen
+```
+
+Or run via cargo directly:
+
+```bash
+cargo run --release
 ```
 
 ### First Launch

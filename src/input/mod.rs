@@ -1,6 +1,6 @@
 //! Input: translate crossterm events into PTY bytes or application commands.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, KeyEventKind, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
 /// An action produced by translating a crossterm event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +132,7 @@ fn f_key(n: u8) -> Vec<u8> {
             // F5..F12 -> ESC [ 1 n ~ where n = (Fkey - 4).
             let n = n - 4;
             vec![0x1b, b'[', b'1', n, b'~']
-        },
+        }
         _ => vec![],
     }
 }

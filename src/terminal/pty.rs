@@ -24,7 +24,14 @@ pub struct Pty {
     /// Shared, lockable writer for sending keystrokes into the PTY.
     writer: Arc<Mutex<dyn Write + Send>>,
     /// Receiver for output chunks produced by the reader thread.
+    ///
+    /// **Only the app's drain loop may receive from this channel.** Any other
+    /// `try_recv` would silently eat shell output (this was the "missing
+    /// prompt / missing MOTD lines" bug: the shell-exit check consumed the
+    /// first chunk of every burst).
     pub receiver: Receiver<Vec<u8>>,
+    /// Signaled exactly once when the reader thread finishes (shell gone).
+    exit_rx: Receiver<()>,
 }
 
 /// Handle for writing input into the PTY. Cheap to clone (shares the writer).
@@ -36,9 +43,10 @@ pub struct PtyWriter {
 impl PtyWriter {
     /// Write raw bytes into the PTY.
     pub fn write(&self, bytes: &[u8]) -> Result<(), AppError> {
-        let mut guard = self.inner.lock().map_err(|err| {
-            AppError::Spawn(format!("PTY writer lock poisoned: {err}"))
-        })?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|err| AppError::Spawn(format!("PTY writer lock poisoned: {err}")))?;
         guard
             .write_all(bytes)
             .and_then(|()| guard.flush())
@@ -57,14 +65,23 @@ impl Pty {
             pixel_width: 0,
             pixel_height: 0,
         };
-        let pair =
-            pty_system.openpty(size).map_err(|err| AppError::Pty(err.to_string()))?;
+        let pair = pty_system
+            .openpty(size)
+            .map_err(|err| AppError::Pty(err.to_string()))?;
 
         let shell = std::env::var("SHELL").unwrap_or_else(|_| DEFAULT_SHELL.to_owned());
         let mut cmd = CommandBuilder::new(&shell);
         cmd.args(["-i", "-l"]);
+        // portable-pty clears the child's environment before applying the
+        // explicitly set variables, so we re-add the full parent environment:
+        // without HOME/PATH/USER the login shell is crippled (no `cd ~`, no
+        // user tools, no locale).
+        for (key, value) in std::env::vars() {
+            cmd.env(&key, value);
+        }
         // Advertise a modern terminal so bash and apps emit full color / xterm
-        // sequences that our alacritty state machine understands.
+        // sequences that our alacritty state machine understands. Set after
+        // the env passthrough so it always wins over the parent's TERM.
         cmd.env("TERM", "xterm-256color");
 
         let child = pair
@@ -82,14 +99,34 @@ impl Pty {
             .map_err(|err| AppError::Spawn(format!("take_writer failed: {err}")))?;
 
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        spawn_reader_thread(reader, tx);
+        let (exit_tx, exit_rx) = mpsc::channel::<()>();
+        spawn_reader_thread(reader, tx, exit_tx);
 
         Ok(Self {
             child,
             master: pair.master,
             writer: Arc::new(Mutex::new(writer)),
             receiver: rx,
+            exit_rx,
         })
+    }
+
+    /// Whether the shell has exited (the PTY reader reached EOF).
+    ///
+    /// Uses a dedicated one-shot signal channel so liveness checks never touch
+    /// the output channel — receiving from `receiver` consumes the chunk, and
+    /// probing it from anywhere but the drain loop would silently eat shell
+    /// output (the root cause of the "missing prompt / missing MOTD" bug).
+    #[must_use]
+    pub fn exited(&self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        match self.exit_rx.try_recv() {
+            // Sentinel received, or the reader thread has dropped its sender:
+            // either way the shell is gone. Both states are stable.
+            Ok(()) | Err(TryRecvError::Disconnected) => true,
+            // Reader still alive and no sentinel yet: normal idle state.
+            Err(TryRecvError::Empty) => false,
+        }
     }
 
     /// A cloneable handle for writing keystrokes into the PTY.
@@ -120,31 +157,66 @@ impl Pty {
     }
 }
 
-/// Start a background thread that reads the PTY master until EOF and forwards
-/// each chunk to the channel.
-fn spawn_reader_thread(
-    mut reader: Box<dyn Read + Send>,
-    tx: Sender<Vec<u8>>,
-) {
+/// Start a background thread that reads the PTY master until EOF, forwards
+/// each chunk to `tx`, and sends a one-shot sentinel on `exit_tx` when it
+/// finishes.
+fn spawn_reader_thread(mut reader: Box<dyn Read + Send>, tx: Sender<Vec<u8>>, exit_tx: Sender<()>) {
     let result = std::thread::Builder::new()
         .name("pty-reader".to_owned())
         .spawn(move || {
             let mut buf = [0u8; 16 * 1024];
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) => break, // EOF: the shell closed.
+                    Ok(0) => break,
                     Ok(n) => {
                         if tx.send(buf[..n].to_vec()).is_err() {
-                            break; // Receiver dropped; stop reading.
+                            break;
                         }
-                    },
-                    Err(_) => break, // Read error; stop reading.
+                    }
+                    Err(_) => break,
                 }
             }
+            // Signal shell exit out-of-band so the app never has to probe the
+            // output channel for liveness.
+            let _ = exit_tx.send(());
         });
     // A failed thread spawn is non-fatal: the channel simply stays empty and the
     // app degrades to a static screen rather than panicking.
     if result.is_err() {
         eprintln!("warning: failed to spawn the PTY reader thread");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Regression test for the "missing prompt / missing MOTD lines" bug:
+    /// liveness checks used to `try_recv` the *output* channel, which consumed
+    /// the first chunk of every burst. The exit check must be side-effect-free
+    /// with respect to shell output.
+    #[test]
+    fn exit_check_does_not_eat_output() {
+        let pty = Pty::spawn(24, 80).expect("spawn PTY in test");
+
+        // While the shell is alive, repeated exit checks must keep reporting
+        // false and must not drain the output channel.
+        for _ in 0..50 {
+            assert!(!pty.exited());
+        }
+
+        // An interactive login shell prints its prompt (and MOTD) on a fresh
+        // PTY; wait briefly for the reader thread to deliver it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut collected = 0usize;
+        while collected == 0 && Instant::now() < deadline {
+            if let Ok(chunk) = pty.receiver.try_recv() {
+                collected += chunk.len();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(collected > 0, "expected shell output, got none");
     }
 }

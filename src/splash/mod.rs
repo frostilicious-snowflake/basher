@@ -1,22 +1,30 @@
 //! Animated splash screen: flying ASCII particles + the word `basher` typed on.
 //!
 //! Shown on first launch (no marker file) or when forced with `--splash`. Skippable
-//! by any key. The marker file `~/.config/basher/.seen-splash` prevents re-showing.
+//! by any key after a short grace window. The marker file `~/.config/basher/.seen-splash`
+//! is written only when the splash actually ran, so a botched launch retries it.
 
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, Show};
-use crossterm::event;
+use crossterm::event::{self, Event};
 use crossterm::execute;
+use crossterm::style::{Attribute, ResetColor, SetAttribute};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::style::{Color, Style};
 use ratatui::Terminal;
 
 use crate::error::AppError;
+use crate::input::{self, InputAction};
+use crate::theme;
 
 /// How long the splash plays at most (skippable earlier by any key).
 const SPLASH_DURATION: Duration = Duration::from_millis(3500);
+/// For this long after launch, key presses do not skip the splash. This guards
+/// against type-ahead typed during startup (or leftover terminal events) from
+/// making the splash vanish in its first frame — the "splash never shows" bug.
+const SKIP_GRACE: Duration = Duration::from_millis(300);
 /// Per-frame cadence.
 const FRAME: Duration = Duration::from_millis(16);
 /// Number of flying particles.
@@ -90,23 +98,68 @@ pub fn mark_seen() {
     }
 }
 
-/// Run the animated splash. Blocks until it finishes or a key is pressed.
-pub fn run() -> Result<(), AppError> {
+/// Run the animated splash. Blocks until it finishes or a key is pressed
+/// (after the skip grace window).
+///
+/// Keystrokes typed while the splash is up are **buffered and returned** so they
+/// can be handed to the PTY shell that starts next: they are not eaten and they
+/// cannot leak into the parent shell that launched Basher.
+pub fn run() -> Result<Vec<u8>, AppError> {
     let mut stdout = std::io::stdout();
     terminal::enable_raw_mode().map_err(AppError::Io)?;
     execute!(stdout, EnterAlternateScreen, Hide).map_err(AppError::Io)?;
 
-    let result = animation_loop();
+    let animation_result = animation_loop();
+
+    // Collect anything still queued when the animation stopped: key bytes join
+    // the type-ahead buffer, other events are consumed and ignored.
+    let mut typeahead = match &animation_result {
+        Ok(bytes) => bytes.clone(),
+        Err(_) => Vec::new(),
+    };
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        match event::read() {
+            Ok(evt) => collect_event(evt, &mut typeahead),
+            Err(_) => break,
+        }
+    }
 
     // Always restore the terminal, even if the animation failed partway.
-    let _ = execute!(stdout, Show, LeaveAlternateScreen);
+    // SGR state is reset explicitly: the splash's dark theme must not become
+    // the parent shell's default styling (dark-on-dark typed text).
+    let _ = execute!(
+        stdout,
+        Show,
+        ResetColor,
+        SetAttribute(Attribute::Reset),
+        LeaveAlternateScreen
+    );
     let _ = terminal::disable_raw_mode();
 
-    result
+    animation_result.map(|_| typeahead)
 }
 
-/// The frame-by-frame animation.
-fn animation_loop() -> Result<(), AppError> {
+/// Translate a crossterm event into shell type-ahead bytes, if it is one.
+fn collect_event(evt: Event, out: &mut Vec<u8>) {
+    match evt {
+        Event::Key(key) => {
+            if let InputAction::Raw(bytes) = input::from_key(key) {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        Event::Paste(text) => {
+            if let InputAction::Raw(bytes) = input::from_paste(&text) {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        // Resize / mouse events are consumed and ignored.
+        _ => {}
+    }
+}
+
+/// The frame-by-frame animation. Returns the shell type-ahead collected from
+/// input typed while the splash was up.
+fn animation_loop() -> Result<Vec<u8>, AppError> {
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend).map_err(|err| AppError::Term(err.to_string()))?;
 
@@ -115,6 +168,8 @@ fn animation_loop() -> Result<(), AppError> {
 
     let start = Instant::now();
     let mut frame: u64 = 0;
+    let mut typeahead: Vec<u8> = Vec::new();
+    let mut grace_collected = false;
 
     loop {
         let size = terminal.size().map_err(AppError::Io)?;
@@ -123,23 +178,72 @@ fn animation_loop() -> Result<(), AppError> {
         terminal
             .draw(|f| {
                 f.buffer_mut().reset();
+                // Paint the theme background so the splash is dark on every
+                // terminal profile (light profiles would show a white screen).
+                let area = f.area();
+                f.buffer_mut()
+                    .set_style(area, Style::default().bg(theme::BG));
                 render_frame(f, &mut particles, &mut rng, width, height, frame);
             })
             .map_err(AppError::Io)?;
 
-        // Stop on timeout or any key.
+        // Stop on timeout.
         if start.elapsed() >= SPLASH_DURATION {
             break;
         }
+
+        // During the grace window, do not even listen: key type-ahead and
+        // startup events (e.g. an early resize) must not skip the splash.
+        if start.elapsed() < SKIP_GRACE {
+            std::thread::sleep(FRAME);
+            frame += 1;
+            continue;
+        }
+
+        // Once, right when the grace window ends: everything queued *at that
+        // moment* was typed during/around startup, so it is collected as
+        // type-ahead and must not skip the splash.
+        if !grace_collected {
+            grace_collected = true;
+            while event::poll(Duration::ZERO).unwrap_or(false) {
+                match event::read() {
+                    Ok(evt) => collect_event(evt, &mut typeahead),
+                    Err(err) => return Err(AppError::Io(err)),
+                }
+            }
+            continue;
+        }
+
         if event::poll(FRAME).map_err(AppError::Io)? {
-            let _ = event::read(); // Consume the key; it is the "skip" signal.
-            break;
+            let evt = event::read().map_err(AppError::Io)?;
+
+            // A deliberate key press (typed after the grace window) skips the
+            // splash; its bytes — and everything queued behind it — still go to
+            // the shell, nothing is eaten.
+            let mut skip = false;
+            match evt {
+                Event::Key(key) => {
+                    skip = true;
+                    if let InputAction::Raw(bytes) = input::from_key(key) {
+                        typeahead.extend_from_slice(&bytes);
+                    }
+                }
+                Event::Paste(text) => {
+                    if let InputAction::Raw(bytes) = input::from_paste(&text) {
+                        typeahead.extend_from_slice(&bytes);
+                    }
+                }
+                _ => {}
+            }
+            if skip {
+                break;
+            }
         }
 
         frame += 1;
     }
 
-    Ok(())
+    Ok(typeahead)
 }
 
 /// Create the initial set of particles at random positions and velocities.
@@ -203,7 +307,9 @@ fn render_frame(
         let y = height.saturating_div(2);
         let style = Style::default().fg(Color::Green).bold();
         for (i, ch) in shown.chars().enumerate() {
-            f.buffer_mut()[(x + i as u16, y)].set_char(ch).set_style(style);
+            f.buffer_mut()[(x + i as u16, y)]
+                .set_char(ch)
+                .set_style(style);
         }
     }
 }
