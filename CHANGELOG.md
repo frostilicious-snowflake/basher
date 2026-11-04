@@ -17,6 +17,8 @@ and this project adheres to semantic versioning.
 - DC-010 — PTY-based terminal emulation (Basher is a real terminal emulator, not a command runner)
 - `tasks/001-terminal-backbone.md` — Phase 1 backbone card (PTY terminal + HUD + splash + AI seam)
 - All process docs and templates normalized to English
+- DC-011 — Basher built-in `:`-commands (intercepted before the shell)
+- `tasks/002-onboarding-wizard.md` — Phase 2 onboarding wizard card (5-screen first-run setup)
 - **Terminal backbone (task 001)**: full-screen ratatui TUI that is a real terminal — spawns `bash -il` in a PTY (`portable-pty`), feeds the byte stream into `alacritty_terminal::Term`, and renders the live cell grid. Forwards keys, handles resize (ratatui + PTY/SIGWINCH) and scrollback (10k-line grid buffer, wheel + Ctrl+Alt+arrows).
 - Top HUD row: `basher v0.1.0` badge, live RAM (`VmRSS`), and a 1s-ticking `HH:MM:SS` clock.
 - Animated skippable splash (ASCII particles + typewriter `basher`) with a first-launch marker file (`~/.config/basher/.seen-splash`) and `--splash` to replay.
