@@ -69,6 +69,8 @@ impl LoopRunner {
 
     /// The same runner at a given nesting depth (subagent runs register
     /// their tools with `at_depth(depth + 1)`).
+    // Part of the nesting API; exercised by the subagent tests.
+    #[allow(dead_code)]
     #[must_use]
     pub fn at_depth(mut self, depth: usize) -> Self {
         self.depth = depth;
@@ -76,6 +78,7 @@ impl LoopRunner {
     }
 
     /// The nesting depth of this runner.
+    #[allow(dead_code)]
     #[must_use]
     pub fn depth(&self) -> usize {
         self.depth

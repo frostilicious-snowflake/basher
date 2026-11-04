@@ -48,6 +48,8 @@ impl AgentThread {
     }
 
     /// The next event, waiting up to `timeout`.
+    // Kept for callers that want a bounded wait; the app uses `try_recv`.
+    #[allow(dead_code)]
     pub fn recv_timeout(&self, timeout: Duration) -> Result<AgentEvent, RecvTimeoutError> {
         self.receiver.recv_timeout(timeout)
     }

@@ -21,6 +21,8 @@
 //!   the context-management chunk (phase G) refines it in one place.
 
 pub mod events;
+pub mod gate;
+pub mod prompt;
 pub mod subagent;
 pub mod thread;
 pub mod transport;
@@ -35,12 +37,16 @@ use crate::error::AppError;
 use crate::llm::{ChatMessage, StreamEvent, ToolCallRecord};
 use crate::tools::{ToolContext, ToolRegistry, ToolResult};
 
+pub use gate::ChannelGate;
+pub use thread::AgentThread;
 pub use transport::ChatTransport;
 
-// Re-exported for the integration chunk (and the tests); the module is
-// dead code until it is wired into the app.
-#[allow(unused_imports)]
-pub use transport::{EventSource, LlmTransport, MockTransport};
+// Re-exported for the app wiring and the tests.
+pub use transport::{EventSource, LlmTransport};
+// Test-only re-export (no production use).
+// Test-only: re-exported so the agent's unit tests can build mocks.
+#[cfg(test)]
+pub use transport::MockTransport;
 
 pub use events::{display_for_tool, AgentEvent, FinishReason};
 
@@ -87,6 +93,9 @@ pub trait ApprovalGate {
 }
 
 /// When `run_command` calls require user approval (DC-017).
+// The non-default variants are exercised by tests and reserved for the
+// settings UI (not yet wired in the binary).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApprovalPolicy {
     /// Ask only for commands [`is_destructive`] flags.
@@ -328,12 +337,15 @@ impl Agent {
     }
 
     /// The approval policy in effect.
+    // Accessors for tests and future UI; the binary reads the fields directly.
+    #[allow(dead_code)]
     #[must_use]
     pub fn policy(&self) -> ApprovalPolicy {
         self.policy
     }
 
     /// Whether read-only mode is on.
+    #[allow(dead_code)]
     #[must_use]
     pub fn read_only(&self) -> bool {
         self.read_only
@@ -978,7 +990,8 @@ mod tests {
     }
 
     #[test]
-    fn stop_flag_between_rounds_stops_before_next_stream() {        // A tool that trips the stop flag while executing: the loop must
+    fn stop_flag_between_rounds_stops_before_next_stream() {
+        // A tool that trips the stop flag while executing: the loop must
         // notice it before starting the next round.
         struct StopperTool {
             stop: Arc<AtomicBool>,
@@ -1111,7 +1124,10 @@ mod tests {
             .filter(|m| m.role == crate::llm::ChatRole::Tool)
             .map(|m| m.tool_call_id.as_ref())
             .collect();
-        assert_eq!(tool_ids, vec![Some(&"c1".to_owned()), Some(&"c2".to_owned())]);
+        assert_eq!(
+            tool_ids,
+            vec![Some(&"c1".to_owned()), Some(&"c2".to_owned())]
+        );
     }
 
     #[test]

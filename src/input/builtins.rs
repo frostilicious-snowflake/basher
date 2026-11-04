@@ -19,6 +19,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 pub enum Builtin {
     /// `:settings` — re-open the onboarding wizard (pre-filled).
     Settings,
+    /// `:ro` (alias `:readonly`) — toggle read-only mode (DC-017).
+    ReadOnly,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -32,6 +34,9 @@ pub struct LineWatcher {
     line: String,
     /// Whether the mirror is in sync with the shell's line editor.
     armed: bool,
+    /// The line completed by the most recent Enter that reached the shell
+    /// (a built-in's Enter is swallowed and never recorded here).
+    submitted: Option<String>,
 }
 
 impl Default for LineWatcher {
@@ -40,6 +45,7 @@ impl Default for LineWatcher {
         Self {
             line: String::new(),
             armed: true,
+            submitted: None,
         }
     }
 }
@@ -87,11 +93,22 @@ impl LineWatcher {
                 let was_armed = self.armed;
                 self.line.clear();
                 self.armed = true;
+                // Record the completed line (it is about to reach the shell)
+                // so the app can do its sticky-conversation bookkeeping.
+                if was_armed && !candidate.is_empty() {
+                    self.submitted = Some(candidate.clone());
+                }
                 if was_armed {
                     if let Some(rest) = candidate.strip_prefix(':') {
+                        // A built-in's Enter is swallowed: the line never
+                        // reaches the shell, so it is not a submission.
+                        self.submitted = None;
                         return if rest == "settings" {
                             // Case-sensitive match.
                             Some(Builtin::Settings)
+                        } else if rest == "ro" || rest == "readonly" {
+                            // `:ro` is canonical; `:readonly` is an alias.
+                            Some(Builtin::ReadOnly)
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -108,6 +125,14 @@ impl LineWatcher {
                 None
             }
         }
+    }
+
+    /// The line completed by the most recent Enter that reached the shell,
+    /// consumed (returns `None` the second time, and `None` when the last
+    /// Enter was on an empty line or on a swallowed built-in).
+    #[must_use]
+    pub fn take_submitted_line(&mut self) -> Option<String> {
+        self.submitted.take()
     }
 }
 
@@ -256,6 +281,64 @@ mod tests {
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Settings)
         );
+    }
+
+    #[test]
+    fn ro_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":ro");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn readonly_alias_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":readonly");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn ro_match_is_case_sensitive() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":RO");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("RO".to_owned()))
+        );
+    }
+
+    #[test]
+    fn ordinary_line_is_reported_as_submitted_on_enter() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "ls -la");
+        assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
+        assert_eq!(watcher.take_submitted_line(), Some("ls -la".to_owned()));
+        // Consumed: the second take is empty.
+        assert_eq!(watcher.take_submitted_line(), None);
+    }
+
+    #[test]
+    fn builtin_enter_does_not_report_a_submitted_line() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":settings");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Settings)
+        );
+        assert_eq!(watcher.take_submitted_line(), None);
+    }
+
+    #[test]
+    fn enter_on_empty_line_reports_no_submitted_line() {
+        let mut watcher = LineWatcher::new();
+        assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
+        assert_eq!(watcher.take_submitted_line(), None);
     }
 
     #[test]
