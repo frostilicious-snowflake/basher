@@ -1,0 +1,577 @@
+//! Onboarding wizard: a full-screen, six-step setup flow.
+//!
+//! Welcome → LLM → Tools → Prefs → Review → Done.
+//!
+//! [`run`] takes over the terminal exactly like [`crate::splash::run`] does
+//! (raw mode + alternate screen), restores it on every exit path, and returns
+//! a [`WizardOutcome`] that the caller persists (or discards, on abort). The
+//! wizard is modal and never touches the PTY.
+//!
+//! All flow logic is pure and unit-testable: each screen translates a
+//! [`KeyEvent`] into a [`Flow`], and [`Wizard::apply_flow`] maps flows to
+//! screen transitions and outcomes. Rendering is a thin wrapper over that
+//! state.
+//!
+//! Key bindings:
+//! - Up/Down or Tab/Shift+Tab: move field focus (per screen).
+//! - Enter: activate the focused item / advance.
+//! - Esc: back one screen (closes an open dropdown first on the LLM screen).
+//! - Printable chars / Backspace: edit the focused text field.
+//! - `s`/`S` on Welcome: skip. Esc/Ctrl+C/Ctrl+Q on Welcome (or Ctrl+C/Ctrl+Q
+//!   anywhere): abort.
+
+use std::time::Duration;
+
+use crossterm::cursor::{Hide, Show};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::style::{Attribute, ResetColor, SetAttribute};
+use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use ratatui::backend::CrosstermBackend;
+use ratatui::style::{Modifier, Style};
+use ratatui::Terminal;
+
+use crate::config::{Config, LlmMode};
+use crate::error::AppError;
+use crate::llm::Model;
+use crate::theme;
+
+mod done;
+mod llm;
+mod prefs;
+mod review;
+mod tools;
+mod welcome;
+
+use self::llm::{context_text_to_u64, resolve_api_key};
+
+/// Crossterm poll timeout — approx. a 60fps cadence; never spins when idle.
+const POLL_TIMEOUT: Duration = Duration::from_millis(16);
+
+/// The outcome of the wizard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WizardOutcome {
+    /// Completed or skipped; the caller persists this config.
+    Saved(Box<Config>),
+    /// Aborted (Esc on the welcome screen / Ctrl+C / Ctrl+Q): no changes.
+    Aborted,
+}
+
+impl WizardOutcome {
+    /// The saved config, if the wizard did not abort.
+    #[must_use]
+    pub fn saved(self) -> Option<Config> {
+        match self {
+            Self::Saved(config) => Some(*config),
+            Self::Aborted => None,
+        }
+    }
+}
+
+/// The wizard's screens, in flow order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Welcome,
+    Llm,
+    Tools,
+    Prefs,
+    Review,
+    Done,
+}
+
+impl Screen {
+    /// The next screen in the flow (`None` after [`Screen::Done`]).
+    #[must_use]
+    pub fn next(self) -> Option<Self> {
+        match self {
+            Screen::Welcome => Some(Screen::Llm),
+            Screen::Llm => Some(Screen::Tools),
+            Screen::Tools => Some(Screen::Prefs),
+            Screen::Prefs => Some(Screen::Review),
+            Screen::Review => Some(Screen::Done),
+            Screen::Done => None,
+        }
+    }
+
+    /// The previous screen (`None` at [`Screen::Welcome`]).
+    #[must_use]
+    pub fn previous(self) -> Option<Self> {
+        match self {
+            Screen::Welcome => None,
+            Screen::Llm => Some(Screen::Welcome),
+            Screen::Tools => Some(Screen::Llm),
+            Screen::Prefs => Some(Screen::Tools),
+            Screen::Review => Some(Screen::Prefs),
+            Screen::Done => Some(Screen::Review),
+        }
+    }
+}
+
+/// What a screen wants the dispatcher to do after a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    /// Redraw; the screen stayed put.
+    Stay,
+    /// Advance to the next screen.
+    Next,
+    /// Go back one screen (aborts at the first screen).
+    Back,
+    /// Skip the wizard (first launch: save a default config with AI off and
+    /// show the Done screen; on re-open: same as abort).
+    Skip,
+    /// The Done screen was acknowledged: return the saved config.
+    Finish,
+    /// Abort the wizard: no changes.
+    Abort,
+}
+
+/// The wizard's editable draft plus derived state, shared by all screens.
+///
+/// The draft is a clone of the prefilled [`Config`] (re-entrancy per DC-011:
+/// re-opening the wizard edits the existing config, not the defaults). Text
+/// fields that the config stores in another form (the context size, a `u64`)
+/// keep a string draft here.
+#[derive(Debug, Clone)]
+pub struct WizardShared {
+    /// The editable draft config.
+    pub config: Config,
+    /// Whether this is the first launch (skipping writes a disabled default).
+    pub first_launch: bool,
+    /// `BASHER_LLM_API_KEY` as read when the wizard started. The pure logic
+    /// never reads the environment; [`run`] injects this.
+    pub env_api_key: Option<String>,
+    /// Draft text of the context-size field.
+    pub context_text: String,
+    /// The base URL the fetched model list refers to (`None` = no fetch yet,
+    /// or the URL changed after the fetch).
+    pub fetched_for: Option<String>,
+    /// Models from the last successful fetch (empty when the fetch failed).
+    pub models: Vec<Model>,
+    /// Human-readable model-fetch failure (also "set the base URL first").
+    pub fetch_error: Option<String>,
+    /// True when the context size came from the endpoint, not the user.
+    pub context_auto: bool,
+    /// The result of the last connection test, if any.
+    pub last_test: Option<llm::TestLine>,
+}
+
+impl WizardShared {
+    /// Build a draft from a prefilled config. Pure: no environment access.
+    #[must_use]
+    pub fn from_prefill(config: &Config, first_launch: bool) -> Self {
+        let context_text = if config.llm.context_size == 0 {
+            String::new()
+        } else {
+            config.llm.context_size.to_string()
+        };
+        Self {
+            config: config.clone(),
+            first_launch,
+            env_api_key: None,
+            context_text,
+            fetched_for: None,
+            models: Vec::new(),
+            fetch_error: None,
+            context_auto: false,
+            last_test: None,
+        }
+    }
+
+    /// The state of the model fetch relative to the current base URL.
+    #[must_use]
+    pub fn fetch_state(&self) -> llm::FetchState {
+        match self.fetched_for.as_deref() {
+            Some(url) if url == self.config.llm.base_url.trim() => {
+                if self.fetch_error.is_some() {
+                    llm::FetchState::Failed
+                } else {
+                    llm::FetchState::Ready
+                }
+            }
+            _ => llm::FetchState::Pending,
+        }
+    }
+}
+
+/// The config a first-launch "Skip" writes: all defaults with the AI off.
+#[must_use]
+pub fn skip_config() -> Config {
+    let mut config = Config::default();
+    config.llm.mode = LlmMode::Disabled;
+    config
+}
+
+/// The wizard: shared draft state, one screen struct each, and the current
+/// screen.
+pub struct Wizard {
+    /// The shared draft and derived state.
+    pub shared: WizardShared,
+    /// The screen currently shown.
+    pub screen: Screen,
+    welcome: welcome::Welcome,
+    llm: llm::LlmScreen,
+    tools: tools::Tools,
+    prefs: prefs::Prefs,
+    review: review::Review,
+    done: done::Done,
+}
+
+impl Wizard {
+    /// A new wizard at the Welcome screen, with the draft prefilled.
+    #[must_use]
+    pub fn new(prefill: &Config, first_launch: bool) -> Self {
+        Self {
+            shared: WizardShared::from_prefill(prefill, first_launch),
+            screen: Screen::Welcome,
+            welcome: welcome::Welcome,
+            llm: llm::LlmScreen::new(),
+            tools: tools::Tools::new(),
+            prefs: prefs::Prefs::new(),
+            review: review::Review,
+            done: done::Done,
+        }
+    }
+
+    /// Translate a key press. `Some(outcome)` means the wizard is over.
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<WizardOutcome> {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        // Ctrl+C / Ctrl+Q abort from any screen.
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
+            return Some(WizardOutcome::Aborted);
+        }
+
+        let flow = match self.screen {
+            Screen::Welcome => self.welcome.handle_key(key, &mut self.shared),
+            Screen::Llm => self.llm.handle_key(key, &mut self.shared),
+            Screen::Tools => self.tools.handle_key(key, &mut self.shared),
+            Screen::Prefs => self.prefs.handle_key(key, &mut self.shared),
+            Screen::Review => self.review.handle_key(key, &mut self.shared),
+            Screen::Done => self.done.handle_key(key, &mut self.shared),
+        };
+        self.apply_flow(flow)
+    }
+
+    /// Paint the current screen.
+    pub fn render(&self, f: &mut ratatui::Frame) {
+        paint_background(f);
+        match self.screen {
+            Screen::Welcome => self.welcome.render(f),
+            Screen::Llm => self.llm.render(f, &self.shared),
+            Screen::Tools => self.tools.render(f, &self.shared),
+            Screen::Prefs => self.prefs.render(f, &self.shared),
+            Screen::Review => self.review.render(f, &self.shared),
+            Screen::Done => self.done.render(f),
+        }
+    }
+
+    /// Map a screen's [`Flow`] to a transition or a terminal outcome.
+    fn apply_flow(&mut self, flow: Flow) -> Option<WizardOutcome> {
+        match flow {
+            Flow::Stay => None,
+            Flow::Next => {
+                self.screen = self.screen.next().unwrap_or(Screen::Done);
+                None
+            }
+            Flow::Back => match self.screen.previous() {
+                Some(prev) => {
+                    self.screen = prev;
+                    None
+                }
+                None => Some(WizardOutcome::Aborted),
+            },
+            Flow::Skip => {
+                if self.shared.first_launch {
+                    self.shared.config = skip_config();
+                    self.screen = Screen::Done;
+                    None
+                } else {
+                    Some(WizardOutcome::Aborted)
+                }
+            }
+            Flow::Finish => Some(WizardOutcome::Saved(Box::new(self.final_config()))),
+            Flow::Abort => Some(WizardOutcome::Aborted),
+        }
+    }
+
+    /// The config handed back on [`Flow::Finish`]: the draft with the API key
+    /// resolved (field, then env var) and the context size parsed. A skipped
+    /// (Disabled) config is returned as-is — a clean default with the AI off,
+    /// never carrying an env key or a stale context-size draft.
+    #[must_use]
+    pub fn final_config(&self) -> Config {
+        let mut config = self.shared.config.clone();
+        if config.llm.mode == LlmMode::Disabled {
+            return config;
+        }
+        config.llm.api_key =
+            resolve_api_key(&config.llm.api_key, self.shared.env_api_key.as_deref());
+        config.llm.context_size = context_text_to_u64(&self.shared.context_text);
+        config
+    }
+}
+
+/// Run the onboarding wizard. Takes over the terminal exactly like
+/// [`crate::splash::run`] (raw mode + alternate screen), restores it on every
+/// exit path, and returns the outcome. The wizard is modal and never touches
+/// the PTY.
+pub fn run(prefill: &Config, first_launch: bool) -> Result<WizardOutcome, AppError> {
+    let mut stdout = std::io::stdout();
+    terminal::enable_raw_mode().map_err(AppError::Io)?;
+    execute!(stdout, EnterAlternateScreen, Hide).map_err(AppError::Io)?;
+
+    let result = event_loop(prefill, first_launch);
+
+    // Drain the events queued while the wizard owned the screen so they cannot
+    // leak into the parent shell as type-ahead, then restore the terminal
+    // even on error (mirrors splash::run; SGR state is reset explicitly so
+    // the wizard's dark theme is not the parent shell's default styling).
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        if event::read().is_err() {
+            break;
+        }
+    }
+    let _ = execute!(
+        stdout,
+        Show,
+        ResetColor,
+        SetAttribute(Attribute::Reset),
+        LeaveAlternateScreen
+    );
+    let _ = terminal::disable_raw_mode();
+
+    result
+}
+
+/// The modal event loop. Blocks until the wizard produces an outcome.
+fn event_loop(prefill: &Config, first_launch: bool) -> Result<WizardOutcome, AppError> {
+    let backend = CrosstermBackend::new(std::io::stdout());
+    let mut terminal =
+        Terminal::new(backend).map_err(|err| AppError::Term(err.to_string()))?;
+    let mut wizard = Wizard::new(prefill, first_launch);
+
+    // Seed the API key from the environment (the pure logic never reads the
+    // environment itself): a pre-filled field keeps its value; an empty field
+    // is seeded so the user can see that a key is in play.
+    wizard.shared.env_api_key =
+        std::env::var("BASHER_LLM_API_KEY").ok().filter(|value| !value.is_empty());
+    if wizard.shared.config.llm.api_key.is_empty() {
+        if let Some(key) = &wizard.shared.env_api_key {
+            wizard.shared.config.llm.api_key = key.clone();
+        }
+    }
+
+    // Initial paint; after that the screen only repaints when an event was
+    // handled (event-driven redraw, per the DC-002 rule — no fixed-FPS loop).
+    terminal.draw(|f| wizard.render(f)).map_err(AppError::Io)?;
+
+    loop {
+        if !event::poll(POLL_TIMEOUT).map_err(AppError::Io)? {
+            continue;
+        }
+        let event = event::read().map_err(AppError::Io)?;
+        match event {
+            Event::Resize(w, h) => {
+                terminal
+                    .resize(ratatui::layout::Rect::new(0, 0, w, h))
+                    .map_err(AppError::Io)?;
+            }
+            Event::Key(key) => {
+                if let Some(outcome) = wizard.handle_key(key) {
+                    return Ok(outcome);
+                }
+            }
+            _ => {}
+        }
+        terminal.draw(|f| wizard.render(f)).map_err(AppError::Io)?;
+    }
+}
+
+/// Paint the screen background (the theme's dark base everywhere).
+fn paint_background(f: &mut ratatui::Frame) {
+    let area = f.area();
+    f.buffer_mut()
+        .set_style(area, Style::default().bg(theme::BG));
+}
+
+/// Draw `text` at (x, y); ratatui clips at the frame edges.
+fn draw(f: &mut ratatui::Frame, x: u16, y: u16, text: &str, style: Style) {
+    f.buffer_mut().set_string(x, y, text, style);
+}
+
+/// Draw `text` horizontally centered on row `y`.
+fn draw_centered(f: &mut ratatui::Frame, y: u16, text: &str, style: Style) {
+    let x = f.area().width.saturating_sub(text.chars().count() as u16) / 2;
+    draw(f, x, y, text, style);
+}
+
+/// Style of a focused row (reversed; bright text stays legible both ways).
+#[must_use]
+fn focused_style() -> Style {
+    Style::default()
+        .fg(theme::ANSI[15])
+        .add_modifier(Modifier::REVERSED)
+}
+
+/// Style of an unfocused row.
+#[must_use]
+fn plain_style() -> Style {
+    Style::default().fg(theme::FG)
+}
+
+/// Style for hints and secondary text.
+#[must_use]
+fn dim_style() -> Style {
+    Style::default().fg(theme::ANSI[8])
+}
+
+/// Style for errors.
+#[must_use]
+fn error_style() -> Style {
+    Style::default().fg(theme::ANSI[1])
+}
+
+/// A field row: `> label: value` when focused, `  label: value` otherwise.
+fn field_row(f: &mut ratatui::Frame, y: u16, label: &str, value: &str, focused: bool) {
+    let style = if focused { focused_style() } else { plain_style() };
+    let marker = if focused { ">" } else { " " };
+    draw(f, 2, y, &format!("{marker} {label}: {value}"), style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    fn wizard(first_launch: bool) -> Wizard {
+        Wizard::new(&Config::default(), first_launch)
+    }
+
+    #[test]
+    fn skip_config_is_default_with_llm_disabled() {
+        let config = skip_config();
+        assert_eq!(config.llm.mode, LlmMode::Disabled);
+        let mut default = Config::default();
+        default.llm.mode = LlmMode::Disabled;
+        assert_eq!(config, default);
+    }
+
+    #[test]
+    fn screen_next_walks_the_whole_flow() {
+        assert_eq!(Screen::Welcome.next(), Some(Screen::Llm));
+        assert_eq!(Screen::Llm.next(), Some(Screen::Tools));
+        assert_eq!(Screen::Tools.next(), Some(Screen::Prefs));
+        assert_eq!(Screen::Prefs.next(), Some(Screen::Review));
+        assert_eq!(Screen::Review.next(), Some(Screen::Done));
+        assert_eq!(Screen::Done.next(), None);
+    }
+
+    #[test]
+    fn screen_previous_walks_back_to_welcome() {
+        assert_eq!(Screen::Llm.previous(), Some(Screen::Welcome));
+        assert_eq!(Screen::Tools.previous(), Some(Screen::Llm));
+        assert_eq!(Screen::Prefs.previous(), Some(Screen::Tools));
+        assert_eq!(Screen::Review.previous(), Some(Screen::Prefs));
+        assert_eq!(Screen::Done.previous(), Some(Screen::Review));
+        assert_eq!(Screen::Welcome.previous(), None);
+    }
+
+    #[test]
+    fn enter_on_welcome_advances_and_esc_goes_back() {
+        let mut wizard = wizard(true);
+        assert!(wizard.handle_key(press(KeyCode::Enter)).is_none());
+        assert_eq!(wizard.screen, Screen::Llm);
+        assert!(wizard.handle_key(press(KeyCode::Esc)).is_none());
+        assert_eq!(wizard.screen, Screen::Welcome);
+    }
+
+    #[test]
+    fn ctrl_c_aborts_anywhere() {
+        let mut wizard = wizard(true);
+        assert!(wizard.handle_key(press(KeyCode::Enter)).is_none());
+        assert_eq!(
+            wizard.handle_key(ctrl(KeyCode::Char('c'))),
+            Some(WizardOutcome::Aborted)
+        );
+    }
+
+    #[test]
+    fn ctrl_q_aborts_anywhere() {
+        let mut wizard = wizard(true);
+        assert_eq!(
+            wizard.handle_key(ctrl(KeyCode::Char('q'))),
+            Some(WizardOutcome::Aborted)
+        );
+    }
+
+    #[test]
+    fn skip_on_first_launch_saves_disabled_config_after_done() {
+        let mut wizard = wizard(true);
+        assert!(wizard.handle_key(press(KeyCode::Char('s'))).is_none());
+        assert_eq!(wizard.screen, Screen::Done);
+        assert_eq!(wizard.shared.config.llm.mode, LlmMode::Disabled);
+
+        let outcome = wizard.handle_key(press(KeyCode::Enter));
+        let config = match outcome {
+            Some(WizardOutcome::Saved(config)) => *config,
+            other => panic!("expected Saved, got {other:?}"),
+        };
+        assert_eq!(config.llm.mode, LlmMode::Disabled);
+    }
+
+    #[test]
+    fn skip_on_reopen_aborts() {
+        let mut wizard = wizard(false);
+        assert_eq!(
+            wizard.handle_key(press(KeyCode::Char('S'))),
+            Some(WizardOutcome::Aborted)
+        );
+    }
+
+    #[test]
+    fn final_config_applies_env_key_and_parses_context() {
+        let mut wizard = wizard(true);
+        wizard.shared.env_api_key = Some("sk-env".to_owned());
+        wizard.shared.config.llm.api_key.clear();
+        wizard.shared.context_text = "1234".to_owned();
+        let config = wizard.final_config();
+        assert_eq!(config.llm.api_key, "sk-env");
+        assert_eq!(config.llm.context_size, 1234);
+    }
+
+    #[test]
+    fn final_config_keeps_an_explicit_key() {
+        let mut wizard = wizard(true);
+        wizard.shared.env_api_key = Some("sk-env".to_owned());
+        wizard.shared.config.llm.api_key = "sk-field".to_owned();
+        assert_eq!(wizard.final_config().llm.api_key, "sk-field");
+    }
+
+    #[test]
+    fn skipped_config_stays_clean_despite_stale_drafts() {
+        // A user who typed into the LLM screen and then went back and skipped
+        // must still get a pristine AI-off config.
+        let mut wizard = wizard(true);
+        wizard.shared.env_api_key = Some("sk-env".to_owned());
+        wizard.shared.context_text = "999999".to_owned();
+        wizard.shared.config.llm.api_key = "sk-typed".to_owned();
+        wizard.shared.config.llm.base_url = "http://stale".to_owned();
+        assert!(wizard.handle_key(press(KeyCode::Char('s'))).is_none()); // skip
+        let outcome = wizard.handle_key(press(KeyCode::Enter)); // done
+        let config = outcome
+            .and_then(WizardOutcome::saved)
+            .unwrap_or_else(|| panic!("expected Saved"));
+        assert_eq!(config.llm.mode, LlmMode::Disabled);
+        assert_eq!(config.llm.context_size, 0);
+        assert_eq!(config.llm.api_key, "");
+    }
+}
