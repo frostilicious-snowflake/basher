@@ -28,4 +28,10 @@ pub enum AppError {
 
     #[error("llm client error: {0}")]
     Llm(String),
+
+    #[error("open terminal sidecar error: {0}")]
+    Sidecar(String),
+
+    #[error("tool execution error: {0}")]
+    Tool(String),
 }

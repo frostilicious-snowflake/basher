@@ -8,7 +8,10 @@
 //! pure functions (`parse_models` and friends) so it is unit-testable without
 //! any network access.
 
+use std::io::BufRead;
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
@@ -16,6 +19,12 @@ use crate::error::AppError;
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Connect-phase budget (a dead endpoint must not eat the whole total).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Total budget for a streaming chat request. Long streams (multi-round
+/// agent turns, slow reasoning models) need minutes, not seconds; the
+/// connect phase keeps the short budget so a dead endpoint fails fast.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(600);
+/// How many characters of an error body to keep in the surfaced message.
+const ERROR_SNIPPET_LEN: usize = 300;
 
 /// Field names (in order of preference) under which an OpenAI-compatible
 /// provider may advertise a model's context size. Explicit context fields win
@@ -46,12 +55,432 @@ pub struct TestReport {
     pub message: String,
 }
 
+/// A message role in the OpenAI chat wire format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// A tool call as it appears on the wire (an assistant message echoes the
+/// model's calls so history stays valid; a tool message references one via
+/// `tool_call_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallRecord {
+    pub id: String,
+    /// Always `"function"` in the OpenAI wire format.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ToolCallFunction,
+}
+
+impl ToolCallRecord {
+    /// Build a function tool call record.
+    #[must_use]
+    pub fn function(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: "function".to_owned(),
+            function: ToolCallFunction {
+                name: name.into(),
+                arguments: arguments.into(),
+            },
+        }
+    }
+}
+
+/// The `function` payload of a tool call: the name and the arguments as a
+/// raw JSON string (exactly as the model produced them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// One message in a chat, serialized to the OpenAI wire format exactly.
+/// `tool_call_id` and `tool_calls` are omitted when `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+    /// Set on `tool` messages: the id of the tool call this answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Set on `assistant` messages that carry the model's tool calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallRecord>>,
+}
+
+impl ChatMessage {
+    /// A `system` message.
+    #[must_use]
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::System,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    }
+
+    /// A `user` message.
+    #[must_use]
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::User,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    }
+
+    /// An `assistant` message with plain content.
+    #[must_use]
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Assistant,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    }
+
+    /// An `assistant` message echoing the model's tool calls (for history).
+    #[must_use]
+    pub fn assistant_with_tool_calls(
+        content: impl Into<String>,
+        tool_calls: Vec<ToolCallRecord>,
+    ) -> Self {
+        Self {
+            role: ChatRole::Assistant,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: Some(tool_calls),
+        }
+    }
+
+    /// A `tool` message answering the call `tool_call_id`.
+    #[must_use]
+    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Tool,
+            content: content.into(),
+            tool_call_id: Some(tool_call_id.into()),
+            tool_calls: None,
+        }
+    }
+}
+
+/// One entry of the `tools[]` request array: a function the model may call.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ToolSpec {
+    /// Always `"function"` in the OpenAI wire format.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ToolFunctionSpec,
+}
+
+/// The `function` payload of a [`ToolSpec`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ToolFunctionSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON schema object describing the parameters.
+    pub parameters: serde_json::Value,
+}
+
+impl ToolSpec {
+    /// Build a function tool spec.
+    #[must_use]
+    pub fn function(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+    ) -> Self {
+        Self {
+            kind: "function".to_owned(),
+            function: ToolFunctionSpec {
+                name: name.into(),
+                description: description.into(),
+                parameters,
+            },
+        }
+    }
+}
+
+/// A structured event from a streaming chat completion (DC-015).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// A fragment of the model's visible answer.
+    ContentDelta(String),
+    /// A fragment of the model's reasoning (providers that expose it).
+    Reasoning(String),
+    /// A complete tool call: the model wants `name` invoked with `args`
+    /// (a JSON string). `id` pairs the result back to this call.
+    ToolCall {
+        id: String,
+        name: String,
+        args: String,
+    },
+    /// The stream ended.
+    Done { finish_reason: String },
+}
+
+/// The classification of one SSE line (see [`parse_sse_line`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseLine {
+    /// An empty line or an SSE comment (`: ...`) — no payload.
+    Ignorable,
+    /// The `data: [DONE]` stream terminator.
+    Done,
+    /// A `data:` line carrying a JSON payload.
+    Data(String),
+    /// Any other SSE field line (`event:`, `id:`, `retry:`) — unused here.
+    Other,
+}
+
+/// Classify one SSE line. Pure and total: every line maps to a variant.
+#[must_use]
+pub fn parse_sse_line(line: &str) -> SseLine {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return SseLine::Ignorable;
+    }
+    let Some(payload) = trimmed.strip_prefix("data:") else {
+        return SseLine::Other;
+    };
+    let payload = payload.trim();
+    if payload == "[DONE]" {
+        SseLine::Done
+    } else {
+        SseLine::Data(payload.to_owned())
+    }
+}
+
+/// Incremental parser for an OpenAI-compatible SSE chat stream.
+///
+/// Feed lines (without their newlines) via [`ChatStreamParser::feed_line`];
+/// it returns the events that line produced. Tool-call arguments are
+/// accumulated per index because models stream them in fragments; the
+/// complete calls are emitted when `finish_reason` is `"tool_calls"` (or at
+/// the `[DONE]` marker, for providers that omit the finish reason).
+/// Malformed data lines are skipped but counted; [`ChatStreamParser::into_result`]
+/// turns "nothing was parseable" into an error.
+#[derive(Debug, Default)]
+pub struct ChatStreamParser {
+    /// index → (id, name, accumulated argument fragments)
+    pending_tool_calls: std::collections::BTreeMap<usize, (String, String, String)>,
+    data_lines_seen: usize,
+    data_lines_parsed: usize,
+    last_finish_reason: Option<String>,
+}
+
+impl ChatStreamParser {
+    /// Create an empty parser.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The number of `data:` lines that could not be parsed.
+    #[must_use]
+    pub fn skipped_line_count(&self) -> usize {
+        self.data_lines_seen - self.data_lines_parsed
+    }
+
+    /// Feed one SSE line and return the events it produced.
+    pub fn feed_line(&mut self, line: &str) -> Vec<StreamEvent> {
+        match parse_sse_line(line) {
+            SseLine::Ignorable | SseLine::Other => Vec::new(),
+            SseLine::Done => self.on_done(),
+            SseLine::Data(payload) => self.on_data(&payload),
+        }
+    }
+
+    /// Consume the parser, erroring when data lines were seen but none could
+    /// be parsed (the stream was not a chat stream at all).
+    pub fn into_result(self) -> Result<(), AppError> {
+        if self.data_lines_seen > 0 && self.data_lines_parsed == 0 {
+            return Err(AppError::Llm(format!(
+                "the model stream contained {} data line(s) but none could be parsed",
+                self.data_lines_seen
+            )));
+        }
+        Ok(())
+    }
+
+    fn on_data(&mut self, payload: &str) -> Vec<StreamEvent> {
+        self.data_lines_seen += 1;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+            return Vec::new();
+        };
+        self.data_lines_parsed += 1;
+
+        let mut events = Vec::new();
+        let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) else {
+            return events;
+        };
+        for choice in choices {
+            let delta = choice.get("delta");
+
+            if let Some(content) = delta
+                .and_then(|d| d.get("content"))
+                .and_then(serde_json::Value::as_str)
+            {
+                if !content.is_empty() {
+                    events.push(StreamEvent::ContentDelta(content.to_owned()));
+                }
+            }
+
+            let reasoning = delta
+                .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
+                .and_then(serde_json::Value::as_str);
+            if let Some(fragment) = reasoning {
+                if !fragment.is_empty() {
+                    events.push(StreamEvent::Reasoning(fragment.to_owned()));
+                }
+            }
+
+            if let Some(calls) = delta
+                .and_then(|d| d.get("tool_calls"))
+                .and_then(serde_json::Value::as_array)
+            {
+                for call in calls {
+                    self.accumulate_tool_call(call);
+                }
+            }
+
+            if let Some(reason) = choice
+                .get("finish_reason")
+                .and_then(serde_json::Value::as_str)
+            {
+                self.last_finish_reason = Some(reason.to_owned());
+                if reason == "tool_calls" {
+                    events.extend(self.emit_tool_calls());
+                }
+            }
+        }
+        events
+    }
+
+    fn on_done(&mut self) -> Vec<StreamEvent> {
+        // Flush tool calls a provider may have sent without a
+        // `finish_reason: "tool_calls"`.
+        let mut events = self.emit_tool_calls();
+        let finish_reason = self
+            .last_finish_reason
+            .clone()
+            .unwrap_or_else(|| "stop".to_owned());
+        events.push(StreamEvent::Done { finish_reason });
+        events
+    }
+
+    fn accumulate_tool_call(&mut self, call: &serde_json::Value) {
+        let index = call
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let entry = self.pending_tool_calls.entry(index).or_default();
+        if let Some(id) = call.get("id").and_then(serde_json::Value::as_str) {
+            entry.0 = id.to_owned();
+        }
+        if let Some(name) = call
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(serde_json::Value::as_str)
+        {
+            entry.1 = name.to_owned();
+        }
+        if let Some(fragment) = call
+            .get("function")
+            .and_then(|f| f.get("arguments"))
+            .and_then(serde_json::Value::as_str)
+        {
+            entry.2.push_str(fragment);
+        }
+    }
+
+    /// Emit and clear all accumulated tool calls (in index order).
+    fn emit_tool_calls(&mut self) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        let pending = std::mem::take(&mut self.pending_tool_calls);
+        for (_, (id, name, args)) in pending {
+            events.push(StreamEvent::ToolCall { id, name, args });
+        }
+        events
+    }
+}
+
+/// A live streaming chat completion: an iterator of [`StreamEvent`]s fed by
+/// the SSE response body.
+///
+/// Iterate to consume events one by one, or call [`ChatStream::drain`] to
+/// collect everything and validate that the stream was parseable.
+pub struct ChatStream {
+    lines: std::io::Lines<std::io::BufReader<reqwest::blocking::Response>>,
+    parser: ChatStreamParser,
+    pending: std::collections::VecDeque<StreamEvent>,
+    read_error: Option<AppError>,
+}
+
+impl ChatStream {
+    /// Consume the rest of the stream, returning all remaining events.
+    /// Errors when the body could not be read or nothing was parseable.
+    pub fn drain(self) -> Result<Vec<StreamEvent>, AppError> {
+        let mut stream = self;
+        let events: Vec<StreamEvent> = stream.by_ref().collect();
+        let parser = stream.parser;
+        if let Some(err) = stream.read_error {
+            return Err(err);
+        }
+        parser.into_result()?;
+        Ok(events)
+    }
+}
+
+impl Iterator for ChatStream {
+    type Item = StreamEvent;
+
+    fn next(&mut self) -> Option<StreamEvent> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Some(event);
+            }
+            match self.lines.next() {
+                Some(Ok(line)) => {
+                    self.pending.extend(self.parser.feed_line(&line));
+                }
+                Some(Err(err)) => {
+                    self.read_error = Some(AppError::Llm(format!(
+                        "the model stream ended mid-response: {err}"
+                    )));
+                    return None;
+                }
+                None => return None,
+            }
+        }
+    }
+}
+
 /// A client for one OpenAI-compatible endpoint.
 #[derive(Debug, Clone)]
 pub struct LlmClient {
     base_url: String,
     api_key: Option<String>,
+    /// The model to chat with; set via [`LlmClient::with_model`]. Empty until
+    /// set — `list_models`/`test` do not need one.
+    model: String,
     http: reqwest::blocking::Client,
+    /// Separate client for streaming chat: same connect budget, a long total
+    /// budget (see [`STREAM_TIMEOUT`]).
+    stream_http: reqwest::blocking::Client,
 }
 
 impl LlmClient {
@@ -66,11 +495,25 @@ impl LlmClient {
             .timeout(TOTAL_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let stream_http = reqwest::blocking::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(STREAM_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
         Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key,
+            model: String::new(),
             http,
+            stream_http,
         }
+    }
+
+    /// Set the model used by [`LlmClient::chat_stream`].
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
     }
 
     /// Fetch the endpoint's model list.
@@ -99,6 +542,65 @@ impl LlmClient {
             model_count: models.len(),
             latency_ms,
             message,
+        })
+    }
+
+    /// Open a streaming chat completion (DC-015): `POST
+    /// {base_url}/chat/completions` with `stream: true` and return a
+    /// [`ChatStream`] that yields [`StreamEvent`]s as the SSE stream
+    /// arrives.
+    ///
+    /// `tools` (the `tools[]` array) is sent only when non-empty;
+    /// `tool_choice` is sent only when `Some`. A bearer `api_key` is sent
+    /// when one was set. The caller must consume the stream and then validate
+    /// it with [`ChatStream::drain`] (or iterate to exhaustion).
+    pub fn chat_stream(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        tool_choice: Option<String>,
+    ) -> Result<ChatStream, AppError> {
+        if self.model.is_empty() {
+            return Err(AppError::Llm(
+                "no model configured for this client (call with_model first)".to_owned(),
+            ));
+        }
+
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "messages": messages,
+            "stream": true,
+        });
+        if !tools.is_empty() {
+            body["tools"] = serde_json::to_value(tools)
+                .map_err(|err| AppError::Llm(format!("failed to serialize tools: {err}")))?;
+        }
+        if let Some(choice) = tool_choice {
+            body["tool_choice"] = serde_json::Value::String(choice);
+        }
+
+        let url = format!("{}/chat/completions", self.base_url);
+        let mut request = self.stream_http.post(&url).json(&body);
+        if let Some(key) = &self.api_key {
+            request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+
+        let response = request.send().map_err(map_transport_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().unwrap_or_default();
+            let snippet: String = text.chars().take(ERROR_SNIPPET_LEN).collect();
+            return Err(http_status_error_with_body(status, &snippet));
+        }
+
+        // The blocking `Response` implements `Read` over the body stream,
+        // so the SSE lines can be consumed incrementally.
+        let lines = std::io::BufReader::new(response).lines();
+        Ok(ChatStream {
+            lines,
+            parser: ChatStreamParser::new(),
+            pending: std::collections::VecDeque::new(),
+            read_error: None,
         })
     }
 
@@ -139,6 +641,17 @@ fn http_status_error(status: reqwest::StatusCode) -> AppError {
         _ => "",
     };
     AppError::Llm(format!("endpoint returned {status}{hint}"))
+}
+
+/// Like [`http_status_error`] but with a snippet of the response body (the
+/// provider's own error message, which is usually the useful part).
+fn http_status_error_with_body(status: reqwest::StatusCode, body_snippet: &str) -> AppError {
+    let base = http_status_error(status);
+    if body_snippet.trim().is_empty() {
+        base
+    } else {
+        AppError::Llm(format!("{base}: {body_snippet}"))
+    }
 }
 
 /// Parse a model list from JSON. Accepts the OpenAI shape
@@ -298,5 +811,349 @@ mod tests {
     fn trailing_slash_is_trimmed() {
         let client = LlmClient::new("https://api.openai.com/v1/", None);
         assert_eq!(client.base_url, "https://api.openai.com/v1");
+    }
+
+    // --- agent edition: wire format ---
+
+    #[test]
+    fn chat_message_system_wire_format() {
+        let message = ChatMessage::system("You are Basher.");
+        let json = serde_json::to_value(&message).expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "role": "system",
+                "content": "You are Basher."
+            })
+        );
+    }
+
+    #[test]
+    fn chat_message_tool_message_carries_tool_call_id() {
+        let message = ChatMessage::tool("call_1", "file contents");
+        let json = serde_json::to_value(&message).expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "role": "tool",
+                "content": "file contents",
+                "tool_call_id": "call_1"
+            })
+        );
+    }
+
+    #[test]
+    fn chat_message_assistant_echoes_tool_calls() {
+        let message = ChatMessage::assistant_with_tool_calls(
+            "",
+            vec![ToolCallRecord::function(
+                "call_9",
+                "read_file",
+                r#"{"path":"a.txt"}"#,
+            )],
+        );
+        let json = serde_json::to_value(&message).expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_9",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": "{\"path\":\"a.txt\"}"
+                    }
+                }]
+            })
+        );
+    }
+
+    #[test]
+    fn chat_message_round_trips_through_json() {
+        let message = ChatMessage::assistant_with_tool_calls(
+            "let me check",
+            vec![ToolCallRecord::function("c1", "f", "{}")],
+        );
+        let json = serde_json::to_string(&message).expect("serialize");
+        let back: ChatMessage = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(message, back);
+    }
+
+    #[test]
+    fn tool_spec_wire_format() {
+        let spec = ToolSpec::function(
+            "read_file",
+            "Read a file.",
+            serde_json::json!({"type": "object", "properties": {}}),
+        );
+        let json = serde_json::to_value(&spec).expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file.",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            })
+        );
+    }
+
+    // --- agent edition: SSE parsing (pure, no HTTP) ---
+
+    fn feed(parser: &mut ChatStreamParser, lines: &[&str]) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        for line in lines {
+            events.extend(parser.feed_line(line));
+        }
+        events
+    }
+
+    #[test]
+    fn sse_content_deltas() {
+        let mut parser = ChatStreamParser::new();
+        let events = feed(
+            &mut parser,
+            &[
+                r#"data: {"choices":[{"delta":{"content":"Hel"},"finish_reason":null}]}"#,
+                r#"data: {"choices":[{"delta":{"content":"lo"},"finish_reason":null}]}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ContentDelta("Hel".to_owned()),
+                StreamEvent::ContentDelta("lo".to_owned()),
+                StreamEvent::Done {
+                    finish_reason: "stop".to_owned()
+                },
+            ]
+        );
+        parser.into_result().expect("parseable");
+    }
+
+    #[test]
+    fn sse_reasoning_deltas() {
+        let mut parser = ChatStreamParser::new();
+        let events = feed(
+            &mut parser,
+            &[
+                r#"data: {"choices":[{"delta":{"reasoning_content":"hmm "},"finish_reason":null}]}"#,
+                r#"data: {"choices":[{"delta":{"reasoning":"more"},"finish_reason":null}]}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Reasoning("hmm ".to_owned()),
+                StreamEvent::Reasoning("more".to_owned()),
+                StreamEvent::Done {
+                    finish_reason: "stop".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sse_tool_call_arguments_accumulate_across_fragments() {
+        let mut parser = ChatStreamParser::new();
+        let events = feed(
+            &mut parser,
+            &[
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"pa"}}]},"finish_reason":null}]}"#,
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"/"}}]},"finish_reason":null}]}"#,
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"a.txt\"}"}}]},"finish_reason":null}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+        );
+        assert_eq!(
+            events,
+            vec![StreamEvent::ToolCall {
+                id: "call_1".to_owned(),
+                name: "read_file".to_owned(),
+                args: r#"{"path":"/a.txt"}"#.to_owned(),
+            }]
+        );
+        parser.into_result().expect("parseable");
+    }
+
+    #[test]
+    fn sse_done_marker_emits_done() {
+        let mut parser = ChatStreamParser::new();
+        let events = feed(
+            &mut parser,
+            &[
+                r#"data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert_eq!(
+            events.last(),
+            Some(&StreamEvent::Done {
+                finish_reason: "stop".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn sse_malformed_lines_are_skipped_but_counted() {
+        let mut parser = ChatStreamParser::new();
+        let events = feed(
+            &mut parser,
+            &[
+                "data: {not json",
+                r#"data: {"choices":[{"delta":{"content":"ok"},"finish_reason":null}]}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert_eq!(parser.skipped_line_count(), 1);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ContentDelta("ok".to_owned()),
+                StreamEvent::Done {
+                    finish_reason: "stop".to_owned()
+                },
+            ]
+        );
+        parser.into_result().expect("partially parseable is fine");
+    }
+
+    #[test]
+    fn sse_comments_and_empty_lines_are_ignored() {
+        let mut parser = ChatStreamParser::new();
+        let events = feed(&mut parser, &["", ": keep-alive", "event: x", "id: 7"]);
+        assert!(events.is_empty());
+        assert_eq!(parser.skipped_line_count(), 0);
+        parser.into_result().expect("no data lines at all is fine");
+    }
+
+    #[test]
+    fn sse_two_tool_calls_in_one_response() {
+        let mut parser = ChatStreamParser::new();
+        let events = feed(
+            &mut parser,
+            &[
+                r#"data: {"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"a","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}},
+                    {"index":1,"id":"b","function":{"name":"search","arguments":"{\"q\":\"y\"}"}}
+                ]},"finish_reason":null}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+        );
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ToolCall {
+                    id: "a".to_owned(),
+                    name: "read_file".to_owned(),
+                    args: r#"{"path":"x"}"#.to_owned(),
+                },
+                StreamEvent::ToolCall {
+                    id: "b".to_owned(),
+                    name: "search".to_owned(),
+                    args: r#"{"q":"y"}"#.to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sse_finish_reason_tool_calls_resets_accumulation() {
+        let mut parser = ChatStreamParser::new();
+        let first = feed(
+            &mut parser,
+            &[
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+            ],
+        );
+        assert_eq!(first.len(), 1);
+        // A second round of tool calls must not be mixed into the first.
+        let second = feed(
+            &mut parser,
+            &[
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"g","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+            ],
+        );
+        assert_eq!(
+            second,
+            vec![StreamEvent::ToolCall {
+                id: "b".to_owned(),
+                name: "g".to_owned(),
+                args: "{}".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn sse_done_flushes_tool_calls_without_finish_reason() {
+        // Some providers send complete tool calls and then [DONE] without a
+        // `finish_reason: "tool_calls"` chunk.
+        let mut parser = ChatStreamParser::new();
+        let events = feed(
+            &mut parser,
+            &[
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"z","function":{"name":"h","arguments":"{}"}}]},"finish_reason":null}]}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ToolCall {
+                    id: "z".to_owned(),
+                    name: "h".to_owned(),
+                    args: "{}".to_owned(),
+                },
+                StreamEvent::Done {
+                    finish_reason: "stop".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sse_finish_reason_mapping() {
+        let mut parser = ChatStreamParser::new();
+        let events = feed(
+            &mut parser,
+            &[
+                r#"data: {"choices":[{"delta":{"content":"x"},"finish_reason":"length"}]}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert_eq!(
+            events.last(),
+            Some(&StreamEvent::Done {
+                finish_reason: "length".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn parser_into_result_errors_when_nothing_parseable() {
+        let mut parser = ChatStreamParser::new();
+        feed(&mut parser, &["data: {broken", "data: also broken"]);
+        assert!(parser.into_result().is_err());
+    }
+
+    #[test]
+    fn parse_sse_line_variants() {
+        assert_eq!(parse_sse_line(""), SseLine::Ignorable);
+        assert_eq!(parse_sse_line("   "), SseLine::Ignorable);
+        assert_eq!(parse_sse_line(": ping"), SseLine::Ignorable);
+        assert_eq!(parse_sse_line("data: [DONE]"), SseLine::Done);
+        assert_eq!(parse_sse_line("data:[DONE]"), SseLine::Done);
+        assert_eq!(
+            parse_sse_line(r#"data: {"a":1}"#),
+            SseLine::Data(r#"{"a":1}"#.to_owned())
+        );
+        assert_eq!(parse_sse_line("event: message"), SseLine::Other);
+        assert_eq!(parse_sse_line("id: 42"), SseLine::Other);
     }
 }
