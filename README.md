@@ -67,10 +67,26 @@ Basher uses an MCP-style tool system. The LLM agent has access to:
 
 | Tool | Description |
 |------|-------------|
-| **Open Terminal** | Remote shell execution for the AI agent (embeddable via Docker or bare metal, optional external deployment) |
-| **SearXNG** | Local web search integration (optional, external or embedded) |
-| **Crawl4AI** | Local web fetching and content extraction (optional, external or embedded) |
-| **Basher** | Self-management tools — reload config, manage settings, etc. |
+| **Open Terminal** | Shell + filesystem tools (`run_command`, `read_file`, `write_file`, `list_dir`, `search`) — a Basher-managed bare-metal sidecar, installed and pinned automatically |
+| **SearXNG** | Web search (`web_search`), optional, only when enabled |
+| **spawn_subagent** | Offloads a self-contained sub-task to a fresh-context agent run and returns a summary |
+
+## AI agent
+
+When you type something the shell does not recognize (exit 127), Basher hands
+it to the AI agent, which works in a live **trace panel**: a `thinking…`
+block, one block per tool step (command + duration + ✓/✗), and the streaming
+answer. `Tab` collapses the trace to one line, `Esc` stops the run. A
+conversation is **sticky** — further unrecognized inputs continue it, and the
+first real command you run ends it and clears the context.
+
+Safety: `:ro` toggles **read-only mode** (inspect only, mutating calls are
+blocked; an `RO` badge appears in the HUD), and heuristically destructive
+commands ask `allow? [y/N]` before running. The agent's shell — the
+**Open Terminal** service — is installed and managed automatically by Basher
+(pinned version, Basher-private `uv`, random API key on a local port,
+terminated on exit). Each conversation is saved to
+`~/.config/basher/sessions/` for later review.
 
 ## Features
 
@@ -80,7 +96,9 @@ Basher uses an MCP-style tool system. The LLM agent has access to:
 - **🔧 MCP-style tools** — Extensible tool system for shell access, web search, content fetching, and more
 - **⚙️ Onboarding wizard** — Guided setup for first-time users
 - **📝 Settings page** — Full configuration directly in the TUI
-- **🐍 Embeddable services** — Open Terminal, SearXNG, and Crawl4AI can be bundled or used as external services
+- **🛡️ Safety controls** — read-only mode (`:ro`) and destructive-command approval
+- **💾 Conversation persistence** — every AI conversation is saved to `~/.config/basher/sessions/`
+- **🐍 Basher-managed services** — the Open Terminal sidecar is installed, pinned, and torn down automatically (SearXNG is optional)
 - **🌍 Cross-platform** — Linux (first), Windows and macOS planned
 
 ## Tech Stack
@@ -92,7 +110,7 @@ Basher uses an MCP-style tool system. The LLM agent has access to:
 | Terminal I/O | crossterm |
 | LLM Integration | OpenAI API (other providers planned) |
 | Config Format | JSON |
-| Shell Execution | std::process::Command |
+| Shell Execution | Embedded `bash` in a PTY (`portable-pty` + `alacritty_terminal` state machine) |
 
 ## Configuration
 
@@ -189,22 +207,22 @@ your current config, and saving overwrites the config file.
 ## Roadmap
 
 ### Phase 1 — Core
-- [ ] TUI shell-like interface
-- [ ] Shell-first command execution
-- [ ] LLM fallback for unrecognized input
-- [ ] OpenAI endpoint support
-- [ ] Onboarding wizard
-- [ ] Settings page
-- [ ] JSON config file
+- [x] TUI shell-like interface
+- [x] Shell-first command execution
+- [x] LLM fallback for unrecognized input
+- [x] OpenAI endpoint support
+- [x] Onboarding wizard
+- [x] Settings page
+- [x] JSON config file
 
 ### Phase 2 — Tooling
-- [ ] Open Terminal integration (embedded)
-- [ ] SearXNG integration (external/optional)
+- [x] Open Terminal integration (Basher-managed sidecar)
+- [x] SearXNG integration (external/optional)
 - [ ] Crawl4AI integration (external/optional)
 - [ ] MCP tool server protocol support
 
 ### Phase 3 — Polish
-- [ ] Streaming AI responses in terminal
+- [x] Streaming AI responses in terminal
 - [ ] Session history / scrollback
 - [ ] Custom themes
 - [ ] Keyboard shortcuts and bindings

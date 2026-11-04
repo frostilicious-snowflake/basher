@@ -148,6 +148,43 @@ context ring (`▮▮▮▯▯  60%`, green/yellow/red, `!` at ≥ 80%) showing 
 conversation's last assembled view against its context size. 290 tests pass
 (264 pre-existing + 26 new), `cargo clippy --all-targets` clean.
 
+### Session — 2026-11-04 (task 005: AI agent wiring)
+
+Task 005 is complete (phases A–I). User-facing changes:
+
+- **Open Terminal sidecar (DC-014)** — the AI's shell is a Basher-managed
+  bare-metal service: on first use Basher installs `uv` into a Basher-private
+  location, runs a **pinned** `open-terminal` via `uvx`, allocates a free
+  `127.0.0.1` port, generates a random API key, health-checks `GET /health`,
+  reuses a healthy instance on relaunch, and tears it down (SIGTERM) on exit.
+- **Streaming tool-calling agent loop (DC-015)** — unrecognized input runs a
+  server-side multi-round native tool-calling loop (Open Terminal tools:
+  `run_command`, `read_file`, `write_file`, `list_dir`, `search`; optional
+  `web_search` via SearXNG; `spawn_subagent` for sub-tasks), rendered live in
+  a structured trace panel: a `thinking…` block, one block per tool step
+  (display + duration + ✓/✗/… + a 6-line output tail for the most recent
+  step), inline `(compressing: …)` notices, and an always-visible `Answer:`.
+  `Tab` collapses the trace to one `▸ trace (N steps)` line (the Answer stays
+  visible), `Esc` stops the run.
+- **Sticky conversation (DC-016)** — the conversation persists across
+  unrecognized inputs; a real command exits AI mode and clears the context.
+- **Read-only mode (DC-017)** — `:ro` toggles it mid-conversation (RO badge in
+  the HUD and the panel topbar); mutating tools/commands are blocked.
+- **Destructive-command approval** — heuristically-risky `run_command` calls
+  ask `allow? [y/N]` inline (`y` allow, `n`/Enter/Esc deny).
+- **Context management** — compression notices in the panel + the HUD context
+  ring.
+- **Conversation persistence (phase I)** — every conversation is saved to
+  `~/.config/basher/sessions/<id>.json` (full message history, derived
+  command list, auto title, timestamps, model, read-only flag); one file per
+  conversation id, overwritten on each turn, corrupt files skipped by
+  `list`/`load_latest` (reserved for the `:conversations` follow-up).
+
+322 tests pass (290 pre-existing + 32 new: panel block-building/rendering,
+collapsed trace line, persistence round-trip/list/load-latest/corrupt-skip,
+auto-title, command derivation). `cargo build` / `cargo clippy --all-targets`
+clean, `cargo fmt` clean.
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui

@@ -1,0 +1,520 @@
+//! Conversation persistence (task 005, phase I).
+//!
+//! One pretty-JSON file per conversation in the sessions directory
+//! (`~/.config/basher/sessions/` in production): `<id>.json`, where the id
+//! is the conversation id (e.g. `conv-1730730000000`). The record carries
+//! the full message history (full fidelity — the stored buffer is never
+//! compressed), the commands the agent ran (derived from the tool-call
+//! echoes + their results), and metadata for a future `:conversations`
+//! list/reopen (id, auto title, timestamps, model, read-only flag).
+//!
+//! All entry points take an explicit directory so unit tests never touch
+//! the real config dir. Persistence is best-effort and never fatal:
+//! [`list`] and [`load_latest`] skip corrupt files silently, and the app
+//! logs a warning (and continues) when a save fails.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::agent::context::ConversationBuffer;
+use crate::agent::ConversationState;
+use crate::error::AppError;
+use crate::llm::{ChatMessage, ChatRole};
+
+/// One command the agent ran, derived from the conversation buffer (the
+/// assistant tool-call echoes paired with the tool results answering them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandRecord {
+    /// The tool name (e.g. `run_command`).
+    pub name: String,
+    /// The raw JSON arguments the model produced.
+    pub args: String,
+    /// Whether the tool result looks like a success; `None` when the buffer
+    /// carries no (usable) result for the call (e.g. a run that was stopped
+    /// before the tool ran, or an empty result).
+    pub ok: Option<bool>,
+}
+
+/// One persisted conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    /// The conversation id (the file name, without the `.json`).
+    pub id: String,
+    /// A short auto-generated title (see [`auto_title`]).
+    pub title: String,
+    /// When the conversation started (UTC, RFC 3339).
+    pub started_at: String,
+    /// When the conversation was last saved (UTC, RFC 3339).
+    pub updated_at: String,
+    /// The model the conversation ran with.
+    pub model: String,
+    /// Whether the conversation was in read-only mode (DC-017).
+    pub read_only: bool,
+    /// The full message history (full fidelity, uncompressed).
+    pub messages: Vec<ChatMessage>,
+    /// The commands the agent ran (derived from the history).
+    pub commands: Vec<CommandRecord>,
+}
+
+/// The real sessions directory (`~/.config/basher/sessions/`), if a config
+/// directory is resolvable.
+#[must_use]
+pub fn sessions_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("basher").join("sessions"))
+}
+
+/// Save `record` as `<id>.json` (pretty JSON) in `dir`, creating `dir` (and
+/// any missing parents) if needed. An existing file for the same
+/// conversation id is overwritten.
+pub fn save(record: &SessionRecord, dir: &Path) -> Result<(), AppError> {
+    std::fs::create_dir_all(dir)?;
+    let json = serde_json::to_string_pretty(record)
+        .map_err(|err| AppError::Config(format!("failed to serialize the conversation: {err}")))?;
+    std::fs::write(dir.join(format!("{}.json", record.id)), json)?;
+    Ok(())
+}
+
+/// Read one conversation file; `None` when it is missing or corrupt.
+fn read_one(path: &Path) -> Option<SessionRecord> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// The (id, title) pairs of every conversation in `dir`. Corrupt files are
+/// skipped (never fatal). The result is available for the future
+/// `:conversations` list/reopen built-in.
+// Exercised by the tests and reserved for the `:conversations` follow-up
+// (not yet wired into the binary).
+#[allow(dead_code)]
+#[must_use]
+pub fn list(dir: &Path) -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        if let Some(record) = read_one(&path) {
+            out.push((record.id.clone(), record.title));
+        }
+    }
+    out
+}
+
+/// The most recently updated conversation in `dir`, if any (by
+/// `updated_at`; RFC 3339 UTC strings sort lexicographically). Corrupt
+/// files are skipped (never fatal).
+// Exercised by the tests and reserved for the `:conversations` follow-up
+// (not yet wired into the binary).
+#[allow(dead_code)]
+#[must_use]
+pub fn load_latest(dir: &Path) -> Option<SessionRecord> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut latest: Option<SessionRecord> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(record) = read_one(&path) else {
+            continue;
+        };
+        let newer = match &latest {
+            Some(current) => record.updated_at > current.updated_at,
+            None => true,
+        };
+        if newer {
+            latest = Some(record);
+        }
+    }
+    latest
+}
+
+/// The maximum title length in characters (before the ellipsis).
+const TITLE_MAX_CHARS: usize = 48;
+
+/// The auto title of a conversation: its first user message, cleaned
+/// (whitespace collapsed, leading shell-ish noise stripped) and truncated
+/// to ~48 characters with an ellipsis. Deterministic — an LLM-generated
+/// title is a later refinement. A conversation with no user message gets a
+/// fixed fallback title.
+#[must_use]
+pub fn auto_title(state: &ConversationState) -> String {
+    let Some(first) = state
+        .buffer()
+        .messages()
+        .iter()
+        .find(|m| m.role == ChatRole::User)
+    else {
+        return "AI conversation".to_owned();
+    };
+    clean_title(&first.content)
+}
+
+/// Clean a title candidate: strip a `<shell>: <cmd>: command not found`
+/// prefix, a trailing `: command not found`, a leading `$`/`>` prompt
+/// character, collapse whitespace, and truncate to ~48 characters with an
+/// ellipsis.
+fn clean_title(text: &str) -> String {
+    let mut s = text.trim().to_owned();
+    // Only the `<shell>: <cmd>: command not found` form is shell noise —
+    // other `<shell>: …` text (e.g. a zsh error) is kept.
+    for shell in ["bash", "zsh", "sh", "dash", "ksh"] {
+        if let Some(rest) = s.strip_prefix(&format!("{shell}: ")) {
+            if let Some(cmd) = rest.strip_suffix(": command not found") {
+                s = cmd.to_owned();
+            }
+            break;
+        }
+    }
+    if let Some(stripped) = s.strip_suffix(": command not found") {
+        s = stripped.to_owned();
+    }
+    if s.starts_with('$') || s.starts_with('>') {
+        s = s.chars().skip(1).collect::<String>();
+        s = s.trim_start().to_owned();
+    }
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= TITLE_MAX_CHARS {
+        return collapsed;
+    }
+    let cut: String = collapsed.chars().take(TITLE_MAX_CHARS).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Derive the command records from a buffer: every assistant tool-call
+/// echo becomes a record, paired in order with the tool result answering
+/// its call id (when one exists).
+#[must_use]
+pub fn commands_from_buffer(buffer: &ConversationBuffer) -> Vec<CommandRecord> {
+    let mut out: Vec<CommandRecord> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for message in buffer.messages() {
+        match message.role {
+            ChatRole::Assistant => {
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        index.insert(call.id.clone(), out.len());
+                        out.push(CommandRecord {
+                            name: call.function.name.clone(),
+                            args: call.function.arguments.clone(),
+                            ok: None,
+                        });
+                    }
+                }
+            }
+            ChatRole::Tool => {
+                let Some(call_id) = message.tool_call_id.as_deref() else {
+                    continue;
+                };
+                let Some(&pos) = index.get(call_id) else {
+                    continue;
+                };
+                out[pos].ok = if message.content.trim().is_empty() {
+                    None
+                } else {
+                    Some(!result_looks_failed(&message.content))
+                };
+            }
+            ChatRole::System | ChatRole::User => {}
+        }
+    }
+    out
+}
+
+/// Heuristic: does a tool result look like a failure? The wire format
+/// carries no status flag, so the known failure message prefixes (declined
+/// approval, read-only refusal, dispatch failure, stop) are matched.
+fn result_looks_failed(output: &str) -> bool {
+    let output = output.trim_start();
+    output.starts_with("the user declined")
+        || output.starts_with("read-only mode is on")
+        || output.starts_with("the run was stopped")
+        || (output.starts_with("tool '") && output.contains("failed"))
+}
+
+/// Now (UTC, RFC 3339, whole seconds) — the `updated_at` stamp.
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Build a [`SessionRecord`] from a live conversation: the full buffer as
+/// `messages`, the derived command list, the auto title, and the given
+/// start/model/read-only metadata.
+#[must_use]
+pub fn record_from_state(
+    state: &ConversationState,
+    started_at: &str,
+    model: &str,
+    read_only: bool,
+) -> SessionRecord {
+    SessionRecord {
+        id: state.session_id.clone(),
+        title: auto_title(state),
+        started_at: started_at.to_owned(),
+        updated_at: now_rfc3339(),
+        model: model.to_owned(),
+        read_only,
+        messages: state.buffer().messages().to_vec(),
+        commands: commands_from_buffer(state.buffer()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::ToolCallRecord;
+
+    /// A unique temp dir that never touches the real config dir.
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "basher-test-persist-{}-{nanos}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn record(id: &str, title: &str, updated_at: &str) -> SessionRecord {
+        SessionRecord {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            started_at: "2026-11-04T10:00:00Z".to_owned(),
+            updated_at: updated_at.to_owned(),
+            model: "gpt-4o".to_owned(),
+            read_only: false,
+            messages: vec![
+                ChatMessage::user("hello"),
+                ChatMessage::assistant("hi there"),
+            ],
+            commands: vec![CommandRecord {
+                name: "run_command".to_owned(),
+                args: r#"{"command":"ls"}"#.to_owned(),
+                ok: Some(true),
+            }],
+        }
+    }
+
+    #[test]
+    fn save_load_round_trip() {
+        let dir = temp_dir("round-trip");
+        let r = record("conv-1", "a title", "2026-11-04T10:00:00Z");
+        save(&r, &dir).unwrap();
+        let path = dir.join("conv-1.json");
+        assert!(path.is_file());
+        let loaded: SessionRecord =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded, r);
+        // Pretty JSON (indented).
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\n  "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_overwrites_the_same_conversation_id() {
+        let dir = temp_dir("overwrite");
+        let r1 = record("conv-1", "old title", "2026-11-04T10:00:00Z");
+        save(&r1, &dir).unwrap();
+        let r2 = record("conv-1", "new title", "2026-11-04T11:00:00Z");
+        save(&r2, &dir).unwrap();
+        let loaded: SessionRecord =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("conv-1.json")).unwrap())
+                .unwrap();
+        assert_eq!(loaded.title, "new title");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_creates_the_directory() {
+        let dir = temp_dir("create").join("nested");
+        assert!(!dir.exists());
+        save(&record("conv-9", "t", "2026-11-04T10:00:00Z"), &dir).unwrap();
+        assert!(dir.join("conv-9.json").is_file());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn list_returns_id_and_title_and_skips_corrupt_files() {
+        let dir = temp_dir("list");
+        save(&record("conv-1", "first", "2026-11-04T10:00:00Z"), &dir).unwrap();
+        save(&record("conv-2", "second", "2026-11-04T11:00:00Z"), &dir).unwrap();
+        // A corrupt file and a non-JSON file are both ignored.
+        std::fs::write(dir.join("conv-3.json"), "{not json").unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+
+        let mut listed = list(&dir);
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![
+                ("conv-1".to_owned(), "first".to_owned()),
+                ("conv-2".to_owned(), "second".to_owned()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_missing_dir_is_empty() {
+        assert!(list(&temp_dir("missing-nope")).is_empty());
+    }
+
+    #[test]
+    fn load_latest_picks_the_newest_and_skips_corrupt_files() {
+        let dir = temp_dir("latest");
+        save(&record("conv-old", "old", "2026-11-04T09:00:00Z"), &dir).unwrap();
+        save(&record("conv-new", "new", "2026-11-04T12:00:00Z"), &dir).unwrap();
+        std::fs::write(dir.join("conv-bad.json"), "{corrupt").unwrap();
+
+        let latest = load_latest(&dir).expect("a record");
+        assert_eq!(latest.id, "conv-new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_latest_missing_dir_is_none() {
+        assert!(load_latest(&temp_dir("missing-latest")).is_none());
+    }
+
+    fn state_with_user(text: &str) -> ConversationState {
+        let mut state = ConversationState::new("conv-t", "You are Basher.");
+        state.push_user(text);
+        state
+    }
+
+    #[test]
+    fn auto_title_is_the_first_user_message() {
+        let mut state = state_with_user("what is the load average");
+        state.push_user("a second question");
+        assert_eq!(auto_title(&state), "what is the load average");
+    }
+
+    #[test]
+    fn auto_title_collapses_whitespace() {
+        let state = state_with_user("  what's   the\t\tweather  in Reykjavik? ");
+        assert_eq!(auto_title(&state), "what's the weather in Reykjavik?");
+    }
+
+    #[test]
+    fn auto_title_strips_shell_noise() {
+        let state = state_with_user("bash: frobnicate: command not found");
+        assert_eq!(auto_title(&state), "frobnicate");
+        let state = state_with_user("zsh: no such file: thing");
+        assert_eq!(auto_title(&state), "zsh: no such file: thing");
+        let state = state_with_user("$ what is the weather");
+        assert_eq!(auto_title(&state), "what is the weather");
+        let state = state_with_user("frobnicate: command not found");
+        assert_eq!(auto_title(&state), "frobnicate");
+    }
+
+    #[test]
+    fn auto_title_truncates_long_input() {
+        let long = format!("a {}", "b".repeat(120));
+        let title = auto_title(&state_with_user(&long));
+        assert!(title.ends_with('…'));
+        // 48 chars + the ellipsis.
+        assert_eq!(title.chars().count(), TITLE_MAX_CHARS + 1);
+        assert!(title.starts_with("a bbbb"));
+    }
+
+    #[test]
+    fn auto_title_truncation_does_not_leave_a_trailing_space() {
+        // 49 words of "a": the 48-char cut lands mid-word on "a a a…".
+        let long = "a ".repeat(49);
+        let title = auto_title(&state_with_user(long.trim_end()));
+        assert!(title.ends_with('…'));
+        assert!(!title.ends_with(" …"));
+    }
+
+    #[test]
+    fn auto_title_fallback_without_a_user_message() {
+        let state = ConversationState::new("conv-x", "You are Basher.");
+        assert_eq!(auto_title(&state), "AI conversation");
+    }
+
+    #[test]
+    fn commands_are_derived_from_the_buffer() {
+        let mut state = state_with_user("list the files");
+        state.push_assistant_with_tool_calls(
+            "",
+            vec![
+                ToolCallRecord::function("c1", "run_command", r#"{"command":"ls -la"}"#),
+                ToolCallRecord::function("c2", "read_file", r#"{"path":"a.txt"}"#),
+            ],
+        );
+        state.push_tool("c1", "total 3\nfiles");
+        state.push_tool("c2", "the user declined to run this command");
+
+        let commands = commands_from_buffer(state.buffer());
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].name, "run_command");
+        assert_eq!(commands[0].args, r#"{"command":"ls -la"}"#);
+        assert_eq!(commands[0].ok, Some(true));
+        assert_eq!(commands[1].name, "read_file");
+        assert_eq!(commands[1].ok, Some(false));
+    }
+
+    #[test]
+    fn commands_without_results_stay_none() {
+        let mut state = state_with_user("go");
+        state.push_assistant_with_tool_calls(
+            "",
+            vec![ToolCallRecord::function(
+                "c1",
+                "run_command",
+                r#"{"command":"sleep 1"}"#,
+            )],
+        );
+        let commands = commands_from_buffer(state.buffer());
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].ok, None);
+    }
+
+    #[test]
+    fn record_from_state_carries_the_full_history_and_metadata() {
+        let mut state = state_with_user("hello agent");
+        state.push_assistant("hi");
+        let r = record_from_state(&state, "2026-11-04T10:00:00Z", "gpt-4o", true);
+        assert_eq!(r.id, "conv-t");
+        assert_eq!(r.title, "hello agent");
+        assert_eq!(r.model, "gpt-4o");
+        assert!(r.read_only);
+        assert_eq!(r.started_at, "2026-11-04T10:00:00Z");
+        assert!(!r.updated_at.is_empty());
+        assert_eq!(
+            r.messages,
+            vec![
+                ChatMessage::user("hello agent"),
+                ChatMessage::assistant("hi"),
+            ]
+        );
+        assert!(r.commands.is_empty());
+    }
+
+    #[test]
+    fn sessions_dir_is_under_the_config_dir() {
+        let Some(dir) = sessions_dir() else {
+            return; // no config dir in this environment
+        };
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert_eq!(name, "sessions");
+        assert_eq!(
+            dir.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("basher")
+        );
+    }
+}

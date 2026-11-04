@@ -47,6 +47,9 @@ pub struct AiSession {
     pub read_only: bool,
     /// The approval policy for the conversation's turns.
     pub policy: ApprovalPolicy,
+    /// When the conversation started (UTC, RFC 3339) — persisted with it
+    /// (phase I).
+    pub started_at: String,
 }
 
 /// What an agent turn sends back to the app when it ends: the conversation
