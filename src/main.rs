@@ -24,6 +24,10 @@ mod theme;
 // the onboarding wizard (chunk 2).
 #[allow(dead_code)]
 mod widgets;
+// Not wired into the app yet — introduced in task 002 chunk 2; runs on first
+// launch / from `:settings` (task 002).
+#[allow(dead_code)]
+mod wizard;
 
 use clap::Parser;
 use cli::Cli;

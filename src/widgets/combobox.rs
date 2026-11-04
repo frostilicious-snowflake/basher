@@ -112,6 +112,12 @@ impl Combobox {
         self.selected.as_deref()
     }
 
+    /// Whether the dropdown is open.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub fn open(&mut self) {
         self.open = true;
     }
