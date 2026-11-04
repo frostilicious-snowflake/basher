@@ -1,0 +1,269 @@
+//! In-shell built-in `:`-commands (DC-011).
+//!
+//! [`LineWatcher`] mirrors the shell's current readline line from the key
+//! events Basher forwards, so that when Enter is pressed a built-in command
+//! such as `:settings` can be intercepted *before* it reaches the PTY shell.
+//!
+//! The watcher is deliberately conservative: it tracks only plain printable
+//! characters and Backspace. Any other key (arrows, Tab, Esc, Ctrl+anything,
+//! F-keys, Home/End/Delete, PageUp/Down, ...) disarms it — we cannot track
+//! readline history and completion, so disarming can only ever cause a
+//! *missed* interception, never a false one.
+//!
+//! The module is pure (no I/O) and fully unit-testable.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+/// A built-in command recognized at the shell prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Builtin {
+    /// `:settings` — re-open the onboarding wizard (pre-filled).
+    Settings,
+    /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
+    /// name *without* the leading colon (empty for a bare `:`).
+    Unknown(String),
+}
+
+/// Mirrors the shell's current readline line from the keys Basher forwards,
+/// and reports a built-in command when Enter is pressed.
+#[derive(Debug)]
+pub struct LineWatcher {
+    /// The mirrored current line (cleared whenever the watcher disarms).
+    line: String,
+    /// Whether the mirror is in sync with the shell's line editor.
+    armed: bool,
+}
+
+impl Default for LineWatcher {
+    /// A fresh watcher, armed with an empty line.
+    fn default() -> Self {
+        Self {
+            line: String::new(),
+            armed: true,
+        }
+    }
+}
+
+impl LineWatcher {
+    /// A fresh watcher, armed with an empty line.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Observe one key event, exactly as Basher sees it *before* forwarding
+    /// the action to the PTY.
+    ///
+    /// Returns `Some(builtin)` when Enter was pressed on a recognized
+    /// `:`-prefixed line; the caller must then swallow the Enter, erase the
+    /// half-typed line in the shell, and run the built-in. Returns `None`
+    /// for every other key (forward it as usual).
+    #[must_use]
+    pub fn observe(&mut self, key: &KeyEvent) -> Option<Builtin> {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            // Plain printable character: extend the mirrored line.
+            KeyCode::Char(c) if plain => {
+                if self.armed {
+                    self.line.push(c);
+                }
+                None
+            }
+            // Backspace: shorten the mirrored line.
+            KeyCode::Backspace => {
+                if self.armed {
+                    self.line.pop();
+                }
+                None
+            }
+            // Enter: evaluate the line, then start a fresh armed mirror.
+            KeyCode::Enter => {
+                let candidate = self.line.trim().to_owned();
+                let was_armed = self.armed;
+                self.line.clear();
+                self.armed = true;
+                if was_armed {
+                    if let Some(rest) = candidate.strip_prefix(':') {
+                        return if rest == "settings" {
+                            // Case-sensitive match.
+                            Some(Builtin::Settings)
+                        } else {
+                            Some(Builtin::Unknown(rest.to_owned()))
+                        };
+                    }
+                }
+                None
+            }
+            // Any other key: we cannot track what readline did with it
+            // (history, completion, movement), so disarm. A later Enter must
+            // not intercept; this can only miss, never falsely fire.
+            _ => {
+                self.line.clear();
+                self.armed = false;
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    /// Type a whole string into the watcher, key by key.
+    fn type_str(watcher: &mut LineWatcher, text: &str) {
+        for c in text.chars() {
+            assert!(watcher.observe(&press(KeyCode::Char(c))).is_none());
+        }
+    }
+
+    #[test]
+    fn settings_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":settings");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Settings)
+        );
+    }
+
+    #[test]
+    fn ordinary_lines_are_not_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "ls");
+        assert_eq!(watcher.observe(&press(KeyCode::Enter)), None);
+    }
+
+    #[test]
+    fn typos_report_the_unknown_name() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":se.ttings");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("se.ttings".to_owned()))
+        );
+    }
+
+    #[test]
+    fn unknown_command_carries_the_name_without_the_colon() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":xyz");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("xyz".to_owned()))
+        );
+    }
+
+    #[test]
+    fn settings_match_is_case_sensitive() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":Settings");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("Settings".to_owned()))
+        );
+    }
+
+    #[test]
+    fn backspace_edits_the_tracked_line() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":settings");
+        assert!(watcher.observe(&press(KeyCode::Backspace)).is_none());
+        assert!(watcher.observe(&press(KeyCode::Char('s'))).is_none());
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Settings)
+        );
+    }
+
+    #[test]
+    fn backspace_beyond_start_is_a_noop() {
+        let mut watcher = LineWatcher::new();
+        assert!(watcher.observe(&press(KeyCode::Backspace)).is_none());
+        assert!(watcher.observe(&press(KeyCode::Backspace)).is_none());
+        assert_eq!(watcher.line, "");
+    }
+
+    #[test]
+    fn ctrl_key_mid_line_disarms() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":set");
+        assert!(watcher.observe(&ctrl(KeyCode::Char('u'))).is_none());
+        type_str(&mut watcher, "tings");
+        assert_eq!(watcher.observe(&press(KeyCode::Enter)), None);
+    }
+
+    #[test]
+    fn arrow_keys_disarm() {
+        for code in [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down] {
+            let mut watcher = LineWatcher::new();
+            type_str(&mut watcher, ":setti");
+            assert!(watcher.observe(&press(code)).is_none());
+            type_str(&mut watcher, "ngs");
+            assert_eq!(watcher.observe(&press(KeyCode::Enter)), None);
+        }
+    }
+
+    #[test]
+    fn esc_tab_and_edit_keys_disarm() {
+        for code in [
+            KeyCode::Esc,
+            KeyCode::Tab,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Delete,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::F(1),
+        ] {
+            let mut watcher = LineWatcher::new();
+            type_str(&mut watcher, ":setti");
+            assert!(watcher.observe(&press(code)).is_none());
+            type_str(&mut watcher, "ngs");
+            assert_eq!(watcher.observe(&press(KeyCode::Enter)), None);
+        }
+    }
+
+    #[test]
+    fn enter_on_empty_line_is_none_and_resets() {
+        let mut watcher = LineWatcher::new();
+        assert_eq!(watcher.observe(&press(KeyCode::Enter)), None);
+        type_str(&mut watcher, ":settings");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Settings)
+        );
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_trimmed() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "  :settings  ");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Settings)
+        );
+    }
+
+    #[test]
+    fn release_events_are_ignored() {
+        let mut watcher = LineWatcher::new();
+        let mut event = press(KeyCode::Char(':'));
+        event.kind = KeyEventKind::Release;
+        assert!(watcher.observe(&event).is_none());
+        assert_eq!(watcher.line, "");
+    }
+}

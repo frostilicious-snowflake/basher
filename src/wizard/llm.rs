@@ -17,7 +17,7 @@ use crate::theme;
 use crate::widgets::combobox::Combobox;
 
 use super::{
-    Flow, WizardShared, dim_style, draw, error_style, field_row, focused_style, plain_style,
+    dim_style, draw, error_style, field_row, focused_style, plain_style, Flow, WizardShared,
 };
 
 /// The LLM screen's fields, in focus order.
@@ -328,7 +328,11 @@ impl LlmScreen {
 
         // Mode: both options, the active one bright, the other dim.
         let mode_focused = self.focus == Field::Mode;
-        let label_style = if mode_focused { focused_style() } else { plain_style() };
+        let label_style = if mode_focused {
+            focused_style()
+        } else {
+            plain_style()
+        };
         let marker = if mode_focused { ">" } else { " " };
         draw(f, 2, 2, &format!("{marker} Mode: "), label_style);
         let active = Style::default().fg(theme::ANSI[15]).bold();
@@ -343,7 +347,13 @@ impl LlmScreen {
             }
         }
 
-        field_row(f, 3, "Base URL", &shared.config.llm.base_url, self.focus == Field::BaseUrl);
+        field_row(
+            f,
+            3,
+            "Base URL",
+            &shared.config.llm.base_url,
+            self.focus == Field::BaseUrl,
+        );
         let masked = "*".repeat(shared.config.llm.api_key.len());
         field_row(f, 4, "API key", &masked, self.focus == Field::ApiKey);
 
@@ -384,7 +394,13 @@ impl LlmScreen {
         } else {
             shared.context_text.clone()
         };
-        field_row(f, y, "Context size", &context, self.focus == Field::ContextSize);
+        field_row(
+            f,
+            y,
+            "Context size",
+            &context,
+            self.focus == Field::ContextSize,
+        );
         if context_text_to_u64(&shared.context_text) == 0 {
             draw(
                 f,
@@ -427,15 +443,31 @@ impl LlmScreen {
     fn render_native(&self, f: &mut Frame) {
         let area = f.area();
         let mode_focused = self.focus == Field::Mode;
-        let label_style = if mode_focused { focused_style() } else { plain_style() };
+        let label_style = if mode_focused {
+            focused_style()
+        } else {
+            plain_style()
+        };
         let marker = if mode_focused { ">" } else { " " };
         draw(f, 2, 2, &format!("{marker} Mode: "), label_style);
         draw(f, 10, 2, "OpenAI-compatible", dim_style());
         let active = Style::default().fg(theme::ANSI[15]).bold();
         draw(f, 29, 2, " | Native", active);
 
-        draw(f, 4, 4, "Basher runs its own embedded llama.cpp + model.", plain_style());
-        draw(f, 4, 5, "This significantly increases RAM usage and downloads a model", plain_style());
+        draw(
+            f,
+            4,
+            4,
+            "Basher runs its own embedded llama.cpp + model.",
+            plain_style(),
+        );
+        draw(
+            f,
+            4,
+            5,
+            "This significantly increases RAM usage and downloads a model",
+            plain_style(),
+        );
         draw(f, 4, 6, "on first run. (placeholder.)", plain_style());
 
         let bottom = area.height.saturating_sub(2);
@@ -790,7 +822,10 @@ mod tests {
         let mut screen = LlmScreen::new();
         let mut shared = shared_with_url();
         screen.focus = Field::ContextSize;
-        assert_eq!(screen.handle_key(press(KeyCode::Enter), &mut shared), Flow::Next);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Next
+        );
     }
 
     #[test]
@@ -799,7 +834,10 @@ mod tests {
         let mut shared = shared_with_url();
         shared.context_text.clear();
         screen.focus = Field::ContextSize;
-        assert_eq!(screen.handle_key(press(KeyCode::Enter), &mut shared), Flow::Stay);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
         assert!(screen
             .error
             .as_deref()
@@ -812,14 +850,20 @@ mod tests {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         shared.config.llm.mode = LlmMode::Native;
-        assert_eq!(screen.handle_key(press(KeyCode::Enter), &mut shared), Flow::Next);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Next
+        );
     }
 
     #[test]
     fn esc_with_closed_dropdown_goes_back() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        assert_eq!(screen.handle_key(press(KeyCode::Esc), &mut shared), Flow::Back);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Esc), &mut shared),
+            Flow::Back
+        );
     }
 
     #[test]
@@ -835,7 +879,10 @@ mod tests {
         screen.model_box.set_items(vec!["alpha".to_owned()]);
         screen.model_box.open();
         screen.handle_key(press(KeyCode::Char('z')), &mut shared);
-        assert_eq!(screen.handle_key(press(KeyCode::Enter), &mut shared), Flow::Stay);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
         assert_eq!(shared.config.llm.model, "z");
         assert!(!screen.model_box.is_open());
     }
@@ -852,7 +899,10 @@ mod tests {
         screen.focus = Field::Model;
         screen.model_box.set_items(vec!["beta".to_owned()]);
         screen.model_box.open();
-        assert_eq!(screen.handle_key(press(KeyCode::Enter), &mut shared), Flow::Stay);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
         assert_eq!(shared.config.llm.model, "beta");
         assert_eq!(shared.context_text, "4096");
         assert!(shared.context_auto);
@@ -866,7 +916,10 @@ mod tests {
         screen.focus = Field::Model;
         screen.model_box.set_items(vec!["a".to_owned()]);
         screen.model_box.open();
-        assert_eq!(screen.handle_key(press(KeyCode::Esc), &mut shared), Flow::Stay);
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Esc), &mut shared),
+            Flow::Stay
+        );
         assert!(!screen.model_box.is_open());
     }
 
@@ -876,7 +929,10 @@ mod tests {
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         screen.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut shared);
         assert_eq!(screen.focus, Field::BaseUrl);
-        screen.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), &mut shared);
+        screen.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
+            &mut shared,
+        );
         assert_eq!(screen.focus, Field::Mode);
     }
 }

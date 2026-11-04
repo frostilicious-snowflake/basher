@@ -105,6 +105,33 @@ passthrough to the shell child. `cargo fmt` clean,
 parent shell) plus the splash path (grace window, skip, type-ahead forwarded to
 the shell).
 
+### Added
+
+- **Onboarding wizard (task 002)** — a 5-screen first-run setup (Welcome →
+  LLM → Tools → Preferences → Review) that runs automatically on first launch
+  and writes `~/.config/basher/config.json` on finish. **Skip** finishes with
+  AI disabled (defaults otherwise); **aborting** saves nothing, so the next
+  launch re-runs the wizard.
+- `--wizard` flag — reopen the wizard at any time, pre-filled from the
+  existing config.
+- In-shell `:settings` command (DC-011) — type `:settings` at the prompt to
+  reopen the wizard (pre-filled) from inside the running shell; the
+  half-typed command is erased from the shell line and the Enter is swallowed.
+  Unknown `:`-commands show a short "try :settings" notice.
+- The splash now honors the `ui.splash` config preference (`first_launch` /
+  `always` / `never`); `--splash` still forces it.
+
+### Session — 2026-11-04 (task 002: onboarding wizard)
+
+Wired the wizard (chunks 1–2) into the app: config-driven splash decision,
+first-launch/auto-wizard entry flow with quiet abort, `--wizard` flag, and the
+in-shell `:settings` built-in (pure `LineWatcher` key mirroring in
+`input::builtins`, Enter-swallow + readline kill-line, modal `wizard::run_modal`
+on the app's own terminal, 1.5 s notice for unknown `:`-commands). 113 tests
+pass (100 pre-existing + 13 new for the line watcher), `cargo build` and
+`cargo clippy --all-targets` clean. README Configuration/First Launch sections
+updated to the real schema and wizard flow.
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui

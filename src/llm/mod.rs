@@ -87,10 +87,7 @@ impl LlmClient {
         let latency_ms = start.elapsed().as_millis();
 
         let noun = if models.len() == 1 { "model" } else { "models" };
-        let mut message = format!(
-            "connected · {} {noun} · {latency_ms}ms",
-            models.len()
-        );
+        let mut message = format!("connected · {} {noun} · {latency_ms}ms", models.len());
         if let Some(wanted) = model {
             if !models.iter().any(|m| m.id == wanted) {
                 message = format!("{message} · '{wanted}' is not in the model list");
@@ -110,10 +107,7 @@ impl LlmClient {
     fn fetch(&self, url: &str) -> Result<String, AppError> {
         let mut request = self.http.get(url);
         if let Some(key) = &self.api_key {
-            request = request.header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {key}"),
-            );
+            request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"));
         }
         let response = request.send().map_err(map_transport_error)?;
         let status = response.status();
@@ -153,8 +147,7 @@ fn http_status_error(status: reqwest::StatusCode) -> AppError {
 pub fn parse_models(body: &str) -> Result<Vec<Model>, AppError> {
     let not_a_list = || AppError::Llm("the endpoint did not return a model list".to_owned());
 
-    let value: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| not_a_list())?;
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| not_a_list())?;
 
     let items: Vec<serde_json::Value> = match value {
         serde_json::Value::Array(items) => items,
@@ -225,7 +218,8 @@ mod tests {
 
     #[test]
     fn parses_openai_shape() {
-        let body = r#"{"object":"list","data":[{"id":"gpt-4o","object":"model"},{"id":"gpt-4o-mini"}]}"#;
+        let body =
+            r#"{"object":"list","data":[{"id":"gpt-4o","object":"model"},{"id":"gpt-4o-mini"}]}"#;
         let models = parse_models(body).expect("should parse");
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gpt-4o");
