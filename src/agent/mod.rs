@@ -20,6 +20,7 @@
 //! - **Single assembly point.** [`assemble`] builds the request messages;
 //!   the context-management chunk (phase G) refines it in one place.
 
+pub mod context;
 pub mod events;
 pub mod gate;
 pub mod prompt;
@@ -231,66 +232,139 @@ fn is_system_path(path: &str) -> bool {
         || p.starts_with("/lib/")
 }
 
-/// Build the request messages for one round: the system prompt, the rolling
-/// summary (when set) as a user message, then the full history.
+/// Build the request view for one round: the system prompt, the rolling
+/// summary (when set) as a user message, then the history — compressed into
+/// the context window by [`context::compress_buffer`] when the total is at
+/// or above the soft threshold (~60% of `context_size`; ~80% is the
+/// mandatory hard threshold).
 ///
-/// This is the single assembly point — the context-management chunk refines
-/// it here only.
+/// This is the single assembly point. The stored history is never mutated
+/// (it keeps full fidelity for persistence); the returned view is what
+/// will actually be sent, and its `tokens` count is what the context ring
+/// shows. The view's token total is stored in `state.last_view_tokens`.
 #[must_use]
-pub fn assemble(state: &ConversationState) -> Vec<ChatMessage> {
-    let mut messages = Vec::with_capacity(2 + state.messages.len());
-    messages.push(ChatMessage::system(&state.system_prompt));
-    if let Some(summary) = &state.rolling_summary {
-        messages.push(ChatMessage::user(format!(
-            "Summary of the earlier conversation: {summary}"
-        )));
-    }
-    messages.extend(state.messages.iter().cloned());
-    messages
+pub fn assemble(state: &mut ConversationState) -> context::CompressedView {
+    let view = context::compress_buffer(state);
+    state.last_view_tokens = view.tokens;
+    view
 }
 
 /// The append-only state of one conversation.
 ///
-/// `messages` is never rewound by the loop (the context-management chunk
-/// will summarize into `rolling_summary` instead of trimming).
+/// The history lives in a [`context::ConversationBuffer`] (append-only,
+/// per-message token counts) and is never rewound by the loop; compression
+/// happens in the assembly view, and a rolling summary (when set) is
+/// included ahead of the history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationState {
     /// The conversation id; sent as `X-Session-Id` by the tools.
     pub session_id: String,
     /// Injected as the first message of every round.
     pub system_prompt: String,
-    /// A rolling summary of earlier turns (set by the context-management
-    /// chunk; the loop only includes it when present).
+    /// A rolling summary of earlier turns (a later refinement — an
+    /// LLM-generated summary; the loop only includes it when present).
     pub rolling_summary: Option<String>,
-    /// The append-only message history.
-    pub messages: Vec<ChatMessage>,
+    /// The model context size in tokens; `0` = unset, which disables
+    /// compression entirely (an unset size must never trigger it).
+    pub context_size: u64,
+    /// The estimated token total of the last assembled (compressed) view —
+    /// what the context ring shows.
+    pub last_view_tokens: usize,
+    /// The append-only message history with per-message token counts.
+    buffer: context::ConversationBuffer,
 }
 
 impl ConversationState {
-    /// A fresh conversation with no history.
+    /// A fresh conversation with no history (context size unset).
     #[must_use]
     pub fn new(session_id: impl Into<String>, system_prompt: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
             system_prompt: system_prompt.into(),
             rolling_summary: None,
-            messages: Vec::new(),
+            context_size: 0,
+            last_view_tokens: 0,
+            buffer: context::ConversationBuffer::new(),
         }
+    }
+
+    /// Set the model context size (builder; `0` disables compression).
+    #[must_use]
+    pub fn with_context_size(mut self, context_size: u64) -> Self {
+        self.context_size = context_size;
+        self
     }
 
     /// Append a `user` message.
     pub fn push_user(&mut self, text: impl Into<String>) {
-        self.messages.push(ChatMessage::user(text));
+        self.buffer.push_message(ChatMessage::user(text));
     }
 
     /// Append a plain `assistant` message.
     pub fn push_assistant(&mut self, text: impl Into<String>) {
-        self.messages.push(ChatMessage::assistant(text));
+        self.buffer.push_message(ChatMessage::assistant(text));
+    }
+
+    /// Append an `assistant` message echoing the model's tool calls (the
+    /// history stays wire-valid for the next round).
+    pub fn push_assistant_with_tool_calls(
+        &mut self,
+        content: impl Into<String>,
+        tool_calls: Vec<ToolCallRecord>,
+    ) {
+        self.buffer
+            .push_message(ChatMessage::assistant_with_tool_calls(content, tool_calls));
     }
 
     /// Append a `tool` result message answering `call_id`.
     pub fn push_tool(&mut self, call_id: impl Into<String>, output: impl Into<String>) {
-        self.messages.push(ChatMessage::tool(call_id, output));
+        self.buffer.push_message(ChatMessage::tool(call_id, output));
+    }
+
+    /// Append an arbitrary wire message (computes its token count).
+    // Exercised by the tests.
+    #[allow(dead_code)]
+    pub fn push_message(&mut self, message: ChatMessage) {
+        self.buffer.push_message(message);
+    }
+
+    /// The append-only message history.
+    // Exercised by the tests (and by persistence in phase I).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn messages(&self) -> &[ChatMessage] {
+        self.buffer.messages()
+    }
+
+    /// The number of stored messages.
+    // Exercised by the tests.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// The estimated token count of the message at `index`.
+    // Exercised by the tests.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn token_count(&self, index: usize) -> usize {
+        self.buffer.token_count(index)
+    }
+
+    /// The total estimated tokens of a full request: the system prompt,
+    /// the rolling summary (when set), and the history.
+    // Exercised by the tests.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn total_tokens(&self) -> usize {
+        context::full_token_total(self)
+    }
+
+    /// The buffer (for the assembly point and persistence).
+    #[must_use]
+    pub fn buffer(&self) -> &context::ConversationBuffer {
+        &self.buffer
     }
 }
 
@@ -381,7 +455,17 @@ impl Agent {
                 return Ok(());
             }
 
-            let messages = assemble(state);
+            // Assemble the request view (compressing the context when the
+            // total is at/above the soft threshold). A compression is a
+            // per-round notice, not an answer.
+            let view = assemble(state);
+            if view.compressed {
+                emit(AgentEvent::notice(format!(
+                    "(compressing: {} messages, ~{} tokens)",
+                    view.removed_messages, view.removed_tokens
+                )));
+            }
+            let messages = view.messages;
             let tools = deps.registry.build_tools_spec();
 
             let mut source = match deps.transport.stream(&messages, &tools, None) {
@@ -441,9 +525,7 @@ impl Agent {
                 .iter()
                 .map(|(id, name, args)| ToolCallRecord::function(id, name, args))
                 .collect();
-            state
-                .messages
-                .push(ChatMessage::assistant_with_tool_calls(content, records));
+            state.push_assistant_with_tool_calls(content, records);
 
             // Execute each call in order.
             let calls: Vec<(String, String, String)> = tool_calls;
@@ -774,9 +856,9 @@ mod tests {
                 "finished:FinalAnswer".to_owned()
             ]
         );
-        assert_eq!(state.messages.len(), 2);
-        assert_eq!(state.messages[0], ChatMessage::user("hi"));
-        assert_eq!(state.messages[1], ChatMessage::assistant("hello back"));
+        assert_eq!(state.messages().len(), 2);
+        assert_eq!(state.messages()[0], ChatMessage::user("hi"));
+        assert_eq!(state.messages()[1], ChatMessage::assistant("hello back"));
         assert_eq!(h.mock.call_count(), 1);
     }
 
@@ -826,8 +908,8 @@ mod tests {
         assert_eq!(second[3], ChatMessage::tool("call_1", "file contents"));
 
         // History: user, assistant(echo), tool, assistant(final).
-        assert_eq!(state.messages.len(), 4);
-        assert_eq!(state.messages[3], ChatMessage::assistant("all done"));
+        assert_eq!(state.messages().len(), 4);
+        assert_eq!(state.messages()[3], ChatMessage::assistant("all done"));
         assert_eq!(
             h.events.last(),
             Some(&AgentEvent::finished(FinishReason::FinalAnswer))
@@ -859,7 +941,7 @@ mod tests {
         .expect("run");
 
         let tool_msgs: Vec<&ChatMessage> = state
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.role == crate::llm::ChatRole::Tool)
             .collect();
@@ -908,14 +990,14 @@ mod tests {
         .expect("run");
 
         // The assistant echo carries both calls, in order.
-        let echo = &state.messages[1];
+        let echo = &state.messages()[1];
         assert_eq!(echo.tool_calls.as_ref().map(Vec::len), Some(2));
         assert_eq!(echo.tool_calls.as_ref().unwrap()[0].id, "a");
         assert_eq!(echo.tool_calls.as_ref().unwrap()[1].id, "b");
 
         // Two tool results in order.
         let tool_msgs: Vec<&ChatMessage> = state
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.role == crate::llm::ChatRole::Tool)
             .collect();
@@ -1119,7 +1201,7 @@ mod tests {
         // The echoed assistant message is followed by exactly one tool
         // message per call id (c1 executed, c2 synthetic).
         let tool_ids: Vec<Option<&String>> = state
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.role == crate::llm::ChatRole::Tool)
             .map(|m| m.tool_call_id.as_ref())
@@ -1166,7 +1248,7 @@ mod tests {
             .any(|s| s.contains("finished:c1:run_command:ok=false")));
         assert!(!summary.iter().any(|s| s.contains("SHOULD NOT RUN")));
         let tool_msgs: Vec<&ChatMessage> = state
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.role == crate::llm::ChatRole::Tool)
             .collect();
@@ -1529,16 +1611,89 @@ mod tests {
 
     #[test]
     fn assemble_is_centralized_and_pure() {
-        let state = ConversationState {
-            session_id: "s".to_owned(),
-            system_prompt: "sys".to_owned(),
-            rolling_summary: None,
-            messages: vec![ChatMessage::user("u")],
-        };
-        let messages = assemble(&state);
+        let mut state = ConversationState::new("s", "sys");
+        state.push_user("u");
+        let view = assemble(&mut state);
         assert_eq!(
-            messages,
+            view.messages,
             vec![ChatMessage::system("sys"), ChatMessage::user("u")]
+        );
+        assert!(!view.compressed);
+        // The view's token total is stored for the context ring.
+        assert_eq!(state.last_view_tokens, view.tokens);
+        assert!(state.last_view_tokens > 0);
+    }
+
+    #[test]
+    fn compressing_run_emits_the_notice_and_sends_the_marker() {
+        // A scripted conversation above the hard threshold with a tiny
+        // context size: the round's request must contain the compression
+        // marker, and the loop must emit the "(compressing: …)" notice.
+        let mut state = ConversationState::new("conv-c", "You are Basher.").with_context_size(200);
+        state.push_user("old question");
+        state.push_assistant_with_tool_calls(
+            "",
+            vec![ToolCallRecord::function(
+                "c1",
+                "read_file",
+                r#"{"path":"a"}"#,
+            )],
+        );
+        state.push_tool("c1", "x".repeat(400));
+        state.push_assistant("earlier final answer");
+
+        let mut h = harness(
+            MockTransport::new(vec![round_content("new answer")]),
+            ToolRegistry::new(),
+            &[],
+        );
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "new question",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        // The notice is in the events.
+        let summary = events_summary(&h.events);
+        assert!(
+            summary
+                .iter()
+                .any(|s| s.starts_with("notice:(compressing:")),
+            "expected a compression notice, got {summary:?}"
+        );
+
+        // The request carries the marker, and the old tool output is gone
+        // from it; the new question and the final answer survive.
+        let request = &h.mock.record()[0].messages;
+        let marker = request
+            .iter()
+            .find(|m| m.content.starts_with("[context compressed]"))
+            .expect("a compression marker in the request");
+        assert_eq!(marker.role, crate::llm::ChatRole::User);
+        assert!(request.iter().all(|m| m.content != "x".repeat(400)));
+        assert!(request.contains(&ChatMessage::user("new question")));
+        // The stored history keeps full fidelity.
+        assert!(state
+            .messages()
+            .iter()
+            .any(|m| m.content == "x".repeat(400)));
+    }
+
+    #[test]
+    fn conversation_state_counts_track_the_buffer() {
+        let mut state = ConversationState::new("s", "sys").with_context_size(4096);
+        assert_eq!(state.context_size, 4096);
+        assert_eq!(state.len(), 0);
+        let tokens = context::estimate_tokens("hello there");
+        state.push_user("hello there");
+        assert_eq!(state.messages().len(), 1);
+        assert_eq!(state.token_count(0), tokens);
+        assert_eq!(
+            state.total_tokens(),
+            context::estimate_tokens("sys") + tokens
         );
     }
 
@@ -1618,9 +1773,10 @@ mod tests {
         state.push_assistant("a");
         state.push_tool("c1", "t");
         assert_eq!(state.session_id, "s1");
-        assert_eq!(state.messages.len(), 3);
-        assert_eq!(state.messages[2].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(state.messages().len(), 3);
+        assert_eq!(state.messages()[2].tool_call_id.as_deref(), Some("c1"));
         assert_eq!(state.rolling_summary, None);
+        assert_eq!(state.context_size, 0);
     }
 
     #[test]

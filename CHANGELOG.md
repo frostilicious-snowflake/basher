@@ -132,6 +132,22 @@ pass (100 pre-existing + 13 new for the line watcher), `cargo build` and
 `cargo clippy --all-targets` clean. README Configuration/First Launch sections
 updated to the real schema and wizard flow.
 
+### Session — 2026-11-04 (task 005, chunk 4: context management)
+
+Phase G of the AI agent wiring (DC-015): the conversation history is now an
+append-only, token-counted message buffer (`agent::context`), and request
+assembly produces a **compressed view** — above ~60% of the configured model
+context size, old tool outputs and intermediate assistant messages (never
+user messages, never the latest turn) are folded into a
+`[context compressed]` marker, and repeated identical tool calls are
+deduplicated to a placeholder. The stored history keeps full fidelity
+(persistence later uses the full log). `context_size: 0` (unset) disables
+compression entirely. The agent loop emits a `(compressing: N messages,
+~M tokens)` notice per affected round, and the HUD row gains a compact
+context ring (`▮▮▮▯▯  60%`, green/yellow/red, `!` at ≥ 80%) showing the
+conversation's last assembled view against its context size. 290 tests pass
+(264 pre-existing + 26 new), `cargo clippy --all-targets` clean.
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui
