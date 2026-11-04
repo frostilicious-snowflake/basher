@@ -1,0 +1,1624 @@
+//! The server-side agent loop engine (task 005, phase D).
+//!
+//! [`Agent::run`] is the whole engine: it drives a conversation between the
+//! user, the model (through a [`ChatTransport`]) and the tools (through a
+//! [`ToolRegistry`]) until the model gives a final answer, the round ceiling
+//! is hit, the stop flag is set, or something goes wrong.
+//!
+//! Design notes:
+//!
+//! - **Synchronous and threadable.** `run` blocks until it emits its
+//!   terminal [`AgentEvent::Finished`]; [`thread::AgentThread`] runs it on a
+//!   background thread with events flowing through an `mpsc` channel.
+//! - **Errors as events.** Model/transport failures and unproductive rounds
+//!   become `Finished { reason: FinishReason::Error(..) }` events and `run`
+//!   returns `Ok(())`. `Err` is reserved for unexpected internal failures.
+//!   The UI chunk therefore always receives a clean terminal event.
+//! - **Tool failures are data.** A failed [`ToolResult`] (unknown tool,
+//!   declined approval, read-only refusal) is fed back to the model as a
+//!   tool-result message; it never aborts the run.
+//! - **Single assembly point.** [`assemble`] builds the request messages;
+//!   the context-management chunk (phase G) refines it in one place.
+
+pub mod events;
+pub mod subagent;
+pub mod thread;
+pub mod transport;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use serde_json::Value;
+
+use crate::config::Config;
+use crate::error::AppError;
+use crate::llm::{ChatMessage, StreamEvent, ToolCallRecord};
+use crate::tools::{ToolContext, ToolRegistry, ToolResult};
+
+pub use transport::ChatTransport;
+
+// Re-exported for the integration chunk (and the tests); the module is
+// dead code until it is wired into the app.
+#[allow(unused_imports)]
+pub use transport::{EventSource, LlmTransport, MockTransport};
+
+pub use events::{display_for_tool, AgentEvent, FinishReason};
+
+/// The default round ceiling for an agent run. Deliberately high: real
+/// conversations usually need a handful of rounds; the ceiling exists to
+/// bound runaway loops, not to shape normal behavior.
+pub const DEFAULT_MAX_ROUNDS: usize = 40;
+
+/// The maximum nesting depth of `spawn_subagent` runs (depth 0 = the
+/// user-facing run; subagent runs at depth 1 may not spawn further).
+pub const MAX_SUBAGENT_DEPTH: usize = 1;
+
+/// Loop-level settings. Kept a struct (not free params) so later phases
+/// (budgets, compression triggers) can extend it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentConfig {
+    /// The maximum number of model rounds per run.
+    pub max_rounds: usize,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            max_rounds: DEFAULT_MAX_ROUNDS,
+        }
+    }
+}
+
+/// The user's answer to an [`AgentEvent::ApprovalRequested`] prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    /// Run the command.
+    Allow,
+    /// Do not run it; the loop feeds a "declined" tool result back to the
+    /// model and continues.
+    Deny,
+}
+
+/// Asks the user whether a command may run. The UI chunk implements the
+/// interactive prompt; tests use scripted gates.
+pub trait ApprovalGate {
+    /// Ask about `command` and return the decision.
+    fn approve(&mut self, command: &str) -> ApprovalDecision;
+}
+
+/// When `run_command` calls require user approval (DC-017).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalPolicy {
+    /// Ask only for commands [`is_destructive`] flags.
+    #[default]
+    ConfirmRiskyOnly,
+    /// Ask for every command.
+    ConfirmAll,
+    /// Never ask (the user accepts full autonomy).
+    AutoApprove,
+}
+
+/// Whether `command` needs an approval prompt under `policy`.
+#[must_use]
+pub fn needs_approval(policy: ApprovalPolicy, command: &str) -> bool {
+    match policy {
+        ApprovalPolicy::ConfirmRiskyOnly => is_destructive(command),
+        ApprovalPolicy::ConfirmAll => true,
+        ApprovalPolicy::AutoApprove => false,
+    }
+}
+
+/// Conservative heuristic: does `command` look destructive?
+///
+/// A word-boundary matcher (not substring): `"killall"` must not match
+/// `"kill"`, `"format"` must not match `"rm"`, `"killing"` must not match
+/// `"kill"`. It errs on the side of flagging — a false positive costs one
+/// approval prompt, a false negative can damage the user's system.
+#[must_use]
+pub fn is_destructive(command: &str) -> bool {
+    // Bare command names that are destructive in (almost) any use.
+    const DESTRUCTIVE_COMMANDS: &[&str] = &[
+        "rm", "sudo", "mkfs", "shutdown", "reboot", "kill", "pkill", "killall", "truncate",
+    ];
+    if DESTRUCTIVE_COMMANDS
+        .iter()
+        .any(|name| has_word(command, name))
+    {
+        return true;
+    }
+
+    // `dd` is only dangerous when it writes (an `if=` source implies an
+    // `of=` target; flag it whenever an input is named).
+    if has_word(command, "dd") && command.contains("if=") {
+        return true;
+    }
+
+    // Recursive permission/ownership changes sweep whole trees.
+    if (has_word(command, "chmod") || has_word(command, "chown")) && has_word(command, "-R") {
+        return true;
+    }
+
+    // Git operations that discard work or rewrite published history.
+    if has_word(command, "git")
+        && (command.contains("reset --hard")
+            || command.contains("push --force")
+            || command.contains("push -f"))
+    {
+        return true;
+    }
+
+    // Moving into /dev/null deletes the source.
+    if has_word(command, "mv") && command.contains("/dev/null") {
+        return true;
+    }
+
+    // Redirects into block devices or system files.
+    if redirects_to_system_path(command) {
+        return true;
+    }
+
+    false
+}
+
+/// A `Command` that may be blocked without consulting the approval gate when
+/// read-only mode is on (DC-017): mutating-looking shell commands.
+#[must_use]
+pub fn is_mutating_command(command: &str) -> bool {
+    is_destructive(command)
+}
+
+/// Find `word` in `command` at word boundaries: the characters immediately
+/// before and after the match must not be alphanumeric or `_`.
+fn has_word(command: &str, word: &str) -> bool {
+    let chars: Vec<char> = command.chars().collect();
+    let word_chars: Vec<char> = word.chars().collect();
+    let (n, m) = (chars.len(), word_chars.len());
+    if m == 0 || m > n {
+        return false;
+    }
+    for i in 0..=n - m {
+        let bounded_before = i == 0 || !is_word_char(chars[i - 1]);
+        let bounded_after = i + m == n || !is_word_char(chars[i + m]);
+        if chars[i..i + m] == word_chars && bounded_before && bounded_after {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// True when some `>` / `>>` in `command` redirects into a block device or a
+/// system-file path.
+fn redirects_to_system_path(command: &str) -> bool {
+    let mut rest = command;
+    while let Some(idx) = rest.find('>') {
+        let after = &rest[idx + 1..];
+        let target = after.split_whitespace().next().unwrap_or("");
+        if is_system_path(target) {
+            return true;
+        }
+        rest = &rest[idx + 1..];
+    }
+    false
+}
+
+/// The system paths a redirect is considered destructive into.
+fn is_system_path(path: &str) -> bool {
+    let p = path.trim_end_matches([';', ')', '|', '&']);
+    p.starts_with("/dev/sd")
+        || p.starts_with("/dev/nvme")
+        || p == "/dev/zero"
+        || p.starts_with("/etc/")
+        || p == "/etc"
+        || p.starts_with("/boot/")
+        || p == "/boot"
+        || p.starts_with("/sys/")
+        || p.starts_with("/usr/")
+        || p.starts_with("/bin/")
+        || p.starts_with("/sbin/")
+        || p.starts_with("/lib/")
+}
+
+/// Build the request messages for one round: the system prompt, the rolling
+/// summary (when set) as a user message, then the full history.
+///
+/// This is the single assembly point — the context-management chunk refines
+/// it here only.
+#[must_use]
+pub fn assemble(state: &ConversationState) -> Vec<ChatMessage> {
+    let mut messages = Vec::with_capacity(2 + state.messages.len());
+    messages.push(ChatMessage::system(&state.system_prompt));
+    if let Some(summary) = &state.rolling_summary {
+        messages.push(ChatMessage::user(format!(
+            "Summary of the earlier conversation: {summary}"
+        )));
+    }
+    messages.extend(state.messages.iter().cloned());
+    messages
+}
+
+/// The append-only state of one conversation.
+///
+/// `messages` is never rewound by the loop (the context-management chunk
+/// will summarize into `rolling_summary` instead of trimming).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationState {
+    /// The conversation id; sent as `X-Session-Id` by the tools.
+    pub session_id: String,
+    /// Injected as the first message of every round.
+    pub system_prompt: String,
+    /// A rolling summary of earlier turns (set by the context-management
+    /// chunk; the loop only includes it when present).
+    pub rolling_summary: Option<String>,
+    /// The append-only message history.
+    pub messages: Vec<ChatMessage>,
+}
+
+impl ConversationState {
+    /// A fresh conversation with no history.
+    #[must_use]
+    pub fn new(session_id: impl Into<String>, system_prompt: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            system_prompt: system_prompt.into(),
+            rolling_summary: None,
+            messages: Vec::new(),
+        }
+    }
+
+    /// Append a `user` message.
+    pub fn push_user(&mut self, text: impl Into<String>) {
+        self.messages.push(ChatMessage::user(text));
+    }
+
+    /// Append a plain `assistant` message.
+    pub fn push_assistant(&mut self, text: impl Into<String>) {
+        self.messages.push(ChatMessage::assistant(text));
+    }
+
+    /// Append a `tool` result message answering `call_id`.
+    pub fn push_tool(&mut self, call_id: impl Into<String>, output: impl Into<String>) {
+        self.messages.push(ChatMessage::tool(call_id, output));
+    }
+}
+
+/// The mutable dependencies of one [`Agent::run`] call.
+pub struct AgentDeps<'a> {
+    /// The model to talk to.
+    pub transport: &'a mut dyn ChatTransport,
+    /// The tools the model may call.
+    pub registry: &'a mut ToolRegistry,
+    /// The approval prompt (consulted only for commands the policy flags).
+    pub approval: &'a mut dyn ApprovalGate,
+}
+
+/// The agent loop engine.
+///
+/// Stateless between runs except the approval-prompt counter; everything
+/// else (model access, tools, approval, conversation) arrives per call via
+/// [`AgentDeps`] and [`ConversationState`], which is what lets the same
+/// engine run a parent run and a nested subagent run.
+#[derive(Debug, Clone)]
+pub struct Agent {
+    /// Snapshot of the config; handed to tools as [`ToolContext::config`].
+    config: Config,
+    /// When `run_command` needs approval.
+    policy: ApprovalPolicy,
+    /// Read-only mode (DC-017): mutating tools refuse inside the registry,
+    /// and mutating-looking commands are auto-denied here without asking.
+    read_only: bool,
+    /// Monotonic counter for [`AgentEvent::ApprovalRequested`] ids.
+    approval_ids: u64,
+}
+
+impl Agent {
+    /// An agent with the given config snapshot, approval policy and
+    /// read-only mode.
+    #[must_use]
+    pub fn new(config: Config, policy: ApprovalPolicy, read_only: bool) -> Self {
+        Self {
+            config,
+            policy,
+            read_only,
+            approval_ids: 0,
+        }
+    }
+
+    /// The approval policy in effect.
+    #[must_use]
+    pub fn policy(&self) -> ApprovalPolicy {
+        self.policy
+    }
+
+    /// Whether read-only mode is on.
+    #[must_use]
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Run the loop for one user turn, until it emits `Finished`.
+    ///
+    /// `user_input` is appended to `state` first. `stop` is checked between
+    /// rounds and before every tool execution; when set, the run ends with
+    /// `Finished { Stopped }`. `emit` receives every event in order,
+    /// `Finished` last.
+    ///
+    /// Returns `Ok(())` for every controlled outcome (final answer, round
+    /// ceiling, stop, model error) — the outcome is in the events. `Err` is
+    /// reserved for unexpected internal failures.
+    pub fn run(
+        &mut self,
+        deps: AgentDeps<'_>,
+        cfg: AgentConfig,
+        state: &mut ConversationState,
+        user_input: &str,
+        stop: &AtomicBool,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(), AppError> {
+        state.push_user(user_input);
+
+        let mut empty_retries = 0usize;
+
+        for _round in 0..cfg.max_rounds {
+            // Stop check between rounds.
+            if stop.load(Ordering::Relaxed) {
+                emit(AgentEvent::finished(FinishReason::Stopped));
+                return Ok(());
+            }
+
+            let messages = assemble(state);
+            let tools = deps.registry.build_tools_spec();
+
+            let mut source = match deps.transport.stream(&messages, &tools, None) {
+                Ok(source) => source,
+                Err(err) => {
+                    emit(AgentEvent::finished(FinishReason::Error(err.to_string())));
+                    return Ok(());
+                }
+            };
+
+            // Consume the round: forward deltas, accumulate the answer,
+            // buffer the tool calls. The round ends when the source is
+            // exhausted (the `Done` event is just a marker).
+            let mut content = String::new();
+            let mut tool_calls: Vec<(String, String, String)> = Vec::new();
+            while let Some(event) = source.next_event() {
+                match event {
+                    StreamEvent::Reasoning(text) => {
+                        emit(AgentEvent::ReasoningDelta(text));
+                    }
+                    StreamEvent::ContentDelta(text) => {
+                        content.push_str(&text);
+                        emit(AgentEvent::ContentDelta(text));
+                    }
+                    StreamEvent::ToolCall { id, name, args } => {
+                        tool_calls.push((id, name, args));
+                    }
+                    // A marker; exhaustion of the source ends the round.
+                    StreamEvent::Done { .. } => {}
+                }
+            }
+
+            // No tool calls: this is (or must be) the final answer.
+            if tool_calls.is_empty() {
+                if content.trim().is_empty() {
+                    // Defensive: an empty round. Retry once, then report.
+                    if empty_retries < 1 {
+                        empty_retries += 1;
+                        emit(AgentEvent::notice(
+                            "the model returned an empty response — retrying",
+                        ));
+                        continue;
+                    }
+                    emit(AgentEvent::finished(FinishReason::Error(
+                        "the model returned an empty response".to_owned(),
+                    )));
+                    return Ok(());
+                }
+                state.push_assistant(content);
+                emit(AgentEvent::finished(FinishReason::FinalAnswer));
+                return Ok(());
+            }
+
+            // Echo the calls in the assistant message so the history stays
+            // wire-valid, then execute each call in order.
+            let records: Vec<ToolCallRecord> = tool_calls
+                .iter()
+                .map(|(id, name, args)| ToolCallRecord::function(id, name, args))
+                .collect();
+            state
+                .messages
+                .push(ChatMessage::assistant_with_tool_calls(content, records));
+
+            // Execute each call in order.
+            let calls: Vec<(String, String, String)> = tool_calls;
+            for index in 0..calls.len() {
+                let (call_id, name, args) = (
+                    calls[index].0.clone(),
+                    calls[index].1.clone(),
+                    calls[index].2.clone(),
+                );
+
+                // Stop check before each tool execution. The echoed tool
+                // calls must still be answered (wire-valid history): fill
+                // every call that will not run with a synthetic result.
+                if stop.load(Ordering::Relaxed) {
+                    for (missed_id, _, _) in &calls[index..] {
+                        state.push_tool(missed_id, "the run was stopped before this tool ran.");
+                    }
+                    emit(AgentEvent::finished(FinishReason::Stopped));
+                    return Ok(());
+                }
+
+                let args_value = parse_tool_args(&args);
+                let display = display_for_tool(&name, &args_value);
+
+                // Approval (run_command only): a denial is a tool result,
+                // never an abort.
+                let blocked = if name == "run_command" {
+                    self.authorize_command(
+                        args_value
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        deps.approval,
+                        emit,
+                    )
+                } else {
+                    None
+                };
+
+                let result = match blocked {
+                    Some(result) => result,
+                    None => {
+                        let ctx = self.tool_ctx(state);
+                        emit(AgentEvent::ToolStarted {
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            display,
+                        });
+                        let started = Instant::now();
+                        let result = deps.registry.dispatch(&name, &args_value, &ctx);
+                        let duration_ms = started.elapsed().as_millis() as u64;
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(err) => ToolResult::fail(format!("tool '{name}' failed: {err}")),
+                        };
+                        emit(AgentEvent::ToolFinished {
+                            call_id: call_id.clone(),
+                            name,
+                            ok: result.ok,
+                            output: result.output.clone(),
+                            duration_ms,
+                        });
+                        state.push_tool(&call_id, &result.output);
+                        continue;
+                    }
+                };
+
+                // A blocked command is reported as a tool result without
+                // executing anything.
+                emit(AgentEvent::ToolFinished {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    ok: result.ok,
+                    output: result.output.clone(),
+                    duration_ms: 0,
+                });
+                state.push_tool(&call_id, &result.output);
+            }
+        }
+
+        // The ceiling: a controlled stop, not a failure.
+        emit(AgentEvent::notice(format!(
+            "reached the round limit ({} rounds); stopping",
+            cfg.max_rounds
+        )));
+        emit(AgentEvent::finished(FinishReason::MaxRounds));
+        Ok(())
+    }
+
+    /// Decide whether a `run_command` call may execute.
+    ///
+    /// Returns `Some(result)` when the command must NOT run (the result is
+    /// fed to the model as a failed tool result), `None` when it may.
+    fn authorize_command(
+        &mut self,
+        command: &str,
+        gate: &mut dyn ApprovalGate,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Option<ToolResult> {
+        // Read-only mode (DC-017): mutating-looking commands are denied
+        // outright — no prompt, the user must turn the mode off.
+        if self.read_only && is_mutating_command(command) {
+            return Some(ToolResult::fail(
+                "read-only mode is on: this command looks mutating, so it was not run. \
+                 Ask the user to turn read-only mode off to allow it.",
+            ));
+        }
+
+        if needs_approval(self.policy, command) {
+            let id = self.next_approval_id();
+            emit(AgentEvent::ApprovalRequested {
+                id,
+                command: command.to_owned(),
+            });
+            return match gate.approve(command) {
+                ApprovalDecision::Allow => None,
+                ApprovalDecision::Deny => {
+                    Some(ToolResult::fail("the user declined to run this command"))
+                }
+            };
+        }
+
+        None
+    }
+
+    fn next_approval_id(&mut self) -> u64 {
+        self.approval_ids = self.approval_ids.saturating_add(1);
+        self.approval_ids
+    }
+
+    /// A [`ToolContext`] for a tool call in this conversation.
+    fn tool_ctx(&self, state: &ConversationState) -> ToolContext {
+        let mut ctx = ToolContext::new(&state.session_id, self.config.clone());
+        ctx.read_only = self.read_only;
+        ctx
+    }
+}
+
+/// Parse a tool call's raw JSON `args` string into a `Value`. Empty input
+/// becomes an empty object (tools report missing arguments themselves);
+/// malformed input becomes `Null` (which tools likewise report).
+fn parse_tool_args(args: &str) -> Value {
+    if args.trim().is_empty() {
+        return Value::Object(serde_json::Map::new());
+    }
+    serde_json::from_str(args).unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::Tool;
+    use std::sync::Arc;
+
+    /// A fake tool returning a scripted result.
+    struct FakeTool {
+        name: String,
+        result: ToolResult,
+    }
+
+    impl Tool for FakeTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn description(&self) -> &str {
+            "a fake tool"
+        }
+        fn parameters(&self) -> Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn execute(&mut self, _args: &Value, _ctx: &ToolContext) -> Result<ToolResult, AppError> {
+            Ok(self.result.clone())
+        }
+    }
+
+    fn fake_tool(name: &str, ok: bool, output: &str) -> Box<dyn Tool> {
+        Box::new(FakeTool {
+            name: name.to_owned(),
+            result: ToolResult {
+                ok,
+                output: output.to_owned(),
+            },
+        })
+    }
+
+    /// A scripted approval gate that records the commands it was asked about.
+    struct ScriptedGate {
+        decisions: std::collections::VecDeque<ApprovalDecision>,
+        seen: Vec<String>,
+    }
+
+    impl ScriptedGate {
+        fn new(decisions: &[ApprovalDecision]) -> Self {
+            Self {
+                decisions: decisions.iter().copied().collect(),
+                seen: Vec::new(),
+            }
+        }
+    }
+
+    impl ApprovalGate for ScriptedGate {
+        fn approve(&mut self, command: &str) -> ApprovalDecision {
+            self.seen.push(command.to_owned());
+            self.decisions.pop_front().unwrap_or(ApprovalDecision::Deny)
+        }
+    }
+
+    struct H {
+        mock: MockTransport,
+        registry: ToolRegistry,
+        gate: ScriptedGate,
+        events: Vec<AgentEvent>,
+        stop: Arc<AtomicBool>,
+    }
+
+    fn harness(mock: MockTransport, registry: ToolRegistry, decisions: &[ApprovalDecision]) -> H {
+        H {
+            mock,
+            registry,
+            gate: ScriptedGate::new(decisions),
+            events: Vec::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn run_harness(
+        h: &mut H,
+        agent: Agent,
+        state: &mut ConversationState,
+        input: &str,
+        cfg: AgentConfig,
+    ) -> Result<(), AppError> {
+        let mut agent = agent;
+        agent.run(
+            AgentDeps {
+                transport: &mut h.mock,
+                registry: &mut h.registry,
+                approval: &mut h.gate,
+            },
+            cfg,
+            state,
+            input,
+            &h.stop,
+            &mut |event| h.events.push(event),
+        )
+    }
+
+    fn final_answer() -> Agent {
+        Agent::new(Config::default(), ApprovalPolicy::default(), false)
+    }
+
+    fn round_content(text: &str) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::ContentDelta(text.to_owned()),
+            StreamEvent::Done {
+                finish_reason: "stop".to_owned(),
+            },
+        ]
+    }
+
+    fn round_tool_call(id: &str, name: &str, args: &str) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::ToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                args: args.to_owned(),
+            },
+            StreamEvent::Done {
+                finish_reason: "tool_calls".to_owned(),
+            },
+        ]
+    }
+
+    fn state() -> ConversationState {
+        ConversationState::new("conv-1", "You are Basher.")
+    }
+
+    fn events_summary(events: &[AgentEvent]) -> Vec<String> {
+        events
+            .iter()
+            .map(|event| match event {
+                AgentEvent::ReasoningDelta(t) => format!("reasoning:{t}"),
+                AgentEvent::ToolStarted {
+                    call_id,
+                    name,
+                    display,
+                } => {
+                    format!("started:{call_id}:{name}:{display}")
+                }
+                AgentEvent::ToolFinished {
+                    call_id,
+                    name,
+                    ok,
+                    output,
+                    ..
+                } => format!("finished:{call_id}:{name}:ok={ok}:{output}"),
+                AgentEvent::ApprovalRequested { id, command } => {
+                    format!("approval:{id}:{command}")
+                }
+                AgentEvent::Notice(t) => format!("notice:{t}"),
+                AgentEvent::ContentDelta(t) => format!("content:{t}"),
+                AgentEvent::Finished { reason } => format!("finished:{reason:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn final_answer_run_shape() {
+        let mut h = harness(
+            MockTransport::new(vec![round_content("hello back")]),
+            ToolRegistry::new(),
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "hi",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        assert_eq!(
+            events_summary(&h.events),
+            vec![
+                "content:hello back".to_owned(),
+                "finished:FinalAnswer".to_owned()
+            ]
+        );
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0], ChatMessage::user("hi"));
+        assert_eq!(state.messages[1], ChatMessage::assistant("hello back"));
+        assert_eq!(h.mock.call_count(), 1);
+    }
+
+    #[test]
+    fn message_sequence_shape_user_assistant_tool_assistant() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("call_1", "read_file", r#"{"path":"a.txt"}"#),
+                round_content("all done"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("read_file", true, "file contents"));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "read a.txt",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        // Round 1 request: system + user.
+        let first = &h.mock.record()[0].messages;
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].role, crate::llm::ChatRole::System);
+        assert_eq!(first[0].content, "You are Basher.");
+        assert_eq!(first[1], ChatMessage::user("read a.txt"));
+
+        // Round 2 request: system + user + assistant(echo) + tool(result).
+        let second = &h.mock.record()[1].messages;
+        assert_eq!(second.len(), 4);
+        assert_eq!(second[2].role, crate::llm::ChatRole::Assistant);
+        assert_eq!(
+            second[2].tool_calls,
+            Some(vec![ToolCallRecord::function(
+                "call_1",
+                "read_file",
+                r#"{"path":"a.txt"}"#
+            )])
+        );
+        assert_eq!(second[3], ChatMessage::tool("call_1", "file contents"));
+
+        // History: user, assistant(echo), tool, assistant(final).
+        assert_eq!(state.messages.len(), 4);
+        assert_eq!(state.messages[3], ChatMessage::assistant("all done"));
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::FinalAnswer))
+        );
+    }
+
+    #[test]
+    fn tool_result_ids_pair_with_calls() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("id_a", "alpha", "{}"),
+                round_content("done"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("alpha", true, "alpha out"));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "go",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        let tool_msgs: Vec<&ChatMessage> = state
+            .messages
+            .iter()
+            .filter(|m| m.role == crate::llm::ChatRole::Tool)
+            .collect();
+        assert_eq!(tool_msgs.len(), 1);
+        assert_eq!(tool_msgs[0].tool_call_id.as_deref(), Some("id_a"));
+        assert_eq!(tool_msgs[0].content, "alpha out");
+    }
+
+    #[test]
+    fn multi_tool_call_round_runs_in_order() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                vec![
+                    StreamEvent::ToolCall {
+                        id: "a".to_owned(),
+                        name: "alpha".to_owned(),
+                        args: "{}".to_owned(),
+                    },
+                    StreamEvent::ToolCall {
+                        id: "b".to_owned(),
+                        name: "beta".to_owned(),
+                        args: "{}".to_owned(),
+                    },
+                    StreamEvent::Done {
+                        finish_reason: "tool_calls".to_owned(),
+                    },
+                ],
+                round_content("done"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("alpha", true, "alpha out"));
+                r.register(fake_tool("beta", true, "beta out"));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "go",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        // The assistant echo carries both calls, in order.
+        let echo = &state.messages[1];
+        assert_eq!(echo.tool_calls.as_ref().map(Vec::len), Some(2));
+        assert_eq!(echo.tool_calls.as_ref().unwrap()[0].id, "a");
+        assert_eq!(echo.tool_calls.as_ref().unwrap()[1].id, "b");
+
+        // Two tool results in order.
+        let tool_msgs: Vec<&ChatMessage> = state
+            .messages
+            .iter()
+            .filter(|m| m.role == crate::llm::ChatRole::Tool)
+            .collect();
+        assert_eq!(tool_msgs[0].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(tool_msgs[0].content, "alpha out");
+        assert_eq!(tool_msgs[1].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(tool_msgs[1].content, "beta out");
+
+        let summary = events_summary(&h.events);
+        let started = summary.iter().filter(|s| s.starts_with("started:")).count();
+        assert_eq!(started, 2);
+    }
+
+    #[test]
+    fn runaway_ceiling_emits_max_rounds() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "alpha", "{}"),
+                round_tool_call("c2", "alpha", "{}"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("alpha", true, "out"));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        let result = run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "go",
+            AgentConfig { max_rounds: 2 },
+        );
+        result.expect("max rounds is a controlled stop, not an error");
+
+        assert_eq!(h.mock.call_count(), 2);
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.starts_with("notice:reached the round limit")));
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::MaxRounds))
+        );
+    }
+
+    #[test]
+    fn stop_flag_before_run_stops_immediately() {
+        let mut h = harness(
+            MockTransport::new(vec![round_content("never")]),
+            ToolRegistry::new(),
+            &[],
+        );
+        h.stop.store(true, Ordering::Relaxed);
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "hi",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        assert_eq!(h.mock.call_count(), 0);
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::Stopped))
+        );
+    }
+
+    #[test]
+    fn stop_flag_between_rounds_stops_before_next_stream() {        // A tool that trips the stop flag while executing: the loop must
+        // notice it before starting the next round.
+        struct StopperTool {
+            stop: Arc<AtomicBool>,
+        }
+        impl Tool for StopperTool {
+            fn name(&self) -> &str {
+                "stopper"
+            }
+            fn description(&self) -> &str {
+                "trips the stop flag"
+            }
+            fn parameters(&self) -> Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn execute(
+                &mut self,
+                _args: &Value,
+                _ctx: &ToolContext,
+            ) -> Result<ToolResult, AppError> {
+                self.stop.store(true, Ordering::Relaxed);
+                Ok(ToolResult::ok("tripped"))
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "stopper", "{}"),
+                round_content("never reached"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(Box::new(StopperTool { stop: stop.clone() }));
+                r
+            },
+            &[],
+        );
+        // The tool trips the same flag the harness hands to the loop.
+        h.stop = stop;
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "go",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        // Round 1 ran; the loop stopped before round 2's stream call.
+        assert_eq!(h.mock.call_count(), 1);
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::Stopped))
+        );
+    }
+
+    #[test]
+    fn stop_mid_tool_loop_keeps_history_wire_valid() {
+        // Two tool calls in one round; the first trips the stop flag. The
+        // echoed assistant tool_calls must still be answered by a tool
+        // message for EVERY call id, so the next request stays valid.
+        struct StopperTool {
+            stop: Arc<AtomicBool>,
+        }
+        impl Tool for StopperTool {
+            fn name(&self) -> &str {
+                "stopper"
+            }
+            fn description(&self) -> &str {
+                "trips the stop flag"
+            }
+            fn parameters(&self) -> Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn execute(
+                &mut self,
+                _args: &Value,
+                _ctx: &ToolContext,
+            ) -> Result<ToolResult, AppError> {
+                self.stop.store(true, Ordering::Relaxed);
+                Ok(ToolResult::ok("tripped"))
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut h = harness(
+            MockTransport::new(vec![vec![
+                StreamEvent::ToolCall {
+                    id: "c1".to_owned(),
+                    name: "stopper".to_owned(),
+                    args: "{}".to_owned(),
+                },
+                StreamEvent::ToolCall {
+                    id: "c2".to_owned(),
+                    name: "stopper".to_owned(),
+                    args: "{}".to_owned(),
+                },
+                StreamEvent::Done {
+                    finish_reason: "tool_calls".to_owned(),
+                },
+            ]]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(Box::new(StopperTool { stop: stop.clone() }));
+                r
+            },
+            &[],
+        );
+        h.stop = stop;
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "go",
+            AgentConfig::default(),
+        )
+        .expect("run");
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::Stopped))
+        );
+
+        // The echoed assistant message is followed by exactly one tool
+        // message per call id (c1 executed, c2 synthetic).
+        let tool_ids: Vec<Option<&String>> = state
+            .messages
+            .iter()
+            .filter(|m| m.role == crate::llm::ChatRole::Tool)
+            .map(|m| m.tool_call_id.as_ref())
+            .collect();
+        assert_eq!(tool_ids, vec![Some(&"c1".to_owned()), Some(&"c2".to_owned())]);
+    }
+
+    #[test]
+    fn risky_command_requests_approval_and_denial_is_data() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "run_command", r#"{"command":"rm -rf /"}"#),
+                round_content("understood, I will leave it"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("run_command", true, "SHOULD NOT RUN"));
+                r
+            },
+            &[ApprovalDecision::Deny],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "clean up",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        let summary = events_summary(&h.events);
+        assert!(
+            summary.iter().any(|s| s == "approval:1:rm -rf /"),
+            "expected an approval prompt, got {summary:?}"
+        );
+        // The denial is fed back as a failed tool result; the tool itself
+        // never ran (no "SHOULD NOT RUN" anywhere).
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("finished:c1:run_command:ok=false")));
+        assert!(!summary.iter().any(|s| s.contains("SHOULD NOT RUN")));
+        let tool_msgs: Vec<&ChatMessage> = state
+            .messages
+            .iter()
+            .filter(|m| m.role == crate::llm::ChatRole::Tool)
+            .collect();
+        assert_eq!(
+            tool_msgs[0].content,
+            "the user declined to run this command"
+        );
+        // The loop continued to a final answer.
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::FinalAnswer))
+        );
+    }
+
+    #[test]
+    fn risky_command_allows_execution() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "run_command", r#"{"command":"sudo apt install x"}"#),
+                round_content("done"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("run_command", true, "installed"));
+                r
+            },
+            &[ApprovalDecision::Allow],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "install",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("finished:c1:run_command:ok=true:installed")));
+        assert_eq!(h.gate.seen, vec!["sudo apt install x".to_owned()]);
+    }
+
+    #[test]
+    fn safe_command_needs_no_approval() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "run_command", r#"{"command":"ls -la"}"#),
+                round_content("done"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("run_command", true, "files"));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "list",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        assert!(h.gate.seen.is_empty(), "no prompt for a safe command");
+        assert!(h
+            .events
+            .iter()
+            .all(|e| !matches!(e, AgentEvent::ApprovalRequested { .. })));
+    }
+
+    #[test]
+    fn confirm_all_policy_prompts_for_safe_commands() {
+        let agent = Agent::new(Config::default(), ApprovalPolicy::ConfirmAll, false);
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "run_command", r#"{"command":"ls"}"#),
+                round_content("done"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("run_command", true, "ok"));
+                r
+            },
+            &[ApprovalDecision::Allow],
+        );
+        let mut state = state();
+        run_harness(&mut h, agent, &mut state, "list", AgentConfig::default()).expect("run");
+        assert_eq!(h.gate.seen, vec!["ls".to_owned()]);
+    }
+
+    #[test]
+    fn auto_approve_never_prompts() {
+        let agent = Agent::new(Config::default(), ApprovalPolicy::AutoApprove, false);
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "run_command", r#"{"command":"rm -rf /tmp/x"}"#),
+                round_content("done"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("run_command", true, "gone"));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(&mut h, agent, &mut state, "rm", AgentConfig::default()).expect("run");
+        assert!(h.gate.seen.is_empty());
+        assert!(h
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolFinished { ok: true, .. })));
+    }
+
+    #[test]
+    fn read_only_auto_denies_mutating_commands_without_the_gate() {
+        let agent = Agent::new(Config::default(), ApprovalPolicy::default(), true);
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "run_command", r#"{"command":"rm -rf /tmp/x"}"#),
+                round_content("understood"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("run_command", true, "SHOULD NOT RUN"));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(&mut h, agent, &mut state, "clean", AgentConfig::default()).expect("run");
+
+        assert!(h.gate.seen.is_empty(), "no prompt in read-only mode");
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("finished:c1:run_command:ok=false") && s.contains("read-only")));
+        assert!(!summary.iter().any(|s| s.contains("SHOULD NOT RUN")));
+    }
+
+    #[test]
+    fn read_only_write_file_refusal_is_data_and_loop_continues() {
+        let agent = Agent::new(Config::default(), ApprovalPolicy::default(), true);
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "write_file", r#"{"path":"a.txt","content":"x"}"#),
+                round_content("noted"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool(
+                    "write_file",
+                    false,
+                    "read-only mode is on: files cannot be modified",
+                ));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(&mut h, agent, &mut state, "write", AgentConfig::default()).expect("run");
+
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("finished:c1:write_file:ok=false") && s.contains("read-only")));
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::FinalAnswer))
+        );
+    }
+
+    #[test]
+    fn unknown_tool_is_fed_back_and_loop_continues() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "no_such_tool", "{}"),
+                round_content("apologies"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("alpha", true, "alpha"));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "mystery",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        let summary = events_summary(&h.events);
+        assert!(
+            summary
+                .iter()
+                .any(|s| s.contains("finished:c1:no_such_tool:ok=false")
+                    && s.contains("unknown tool"))
+        );
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::FinalAnswer))
+        );
+    }
+
+    #[test]
+    fn empty_round_retries_once_then_succeeds() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                vec![StreamEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                }],
+                round_content("here it is"),
+            ]),
+            ToolRegistry::new(),
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "hi",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.starts_with("notice:the model returned an empty response")));
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::FinalAnswer))
+        );
+    }
+
+    #[test]
+    fn empty_round_twice_is_an_error_terminal() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                vec![StreamEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                }],
+                vec![StreamEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                }],
+            ]),
+            ToolRegistry::new(),
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "hi",
+            AgentConfig::default(),
+        )
+        .expect("a model error is an event, not an Err");
+
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::Error(
+                "the model returned an empty response".to_owned()
+            )))
+        );
+    }
+
+    #[test]
+    fn transport_error_becomes_error_terminal_event() {
+        let mut h = harness(
+            MockTransport::new(Vec::new()), // any stream() call → "mock exhausted"
+            ToolRegistry::new(),
+            &[],
+        );
+        let mut state = state();
+        let result = run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "hi",
+            AgentConfig::default(),
+        );
+        result.expect("transport errors are events, not Err");
+
+        match h.events.last() {
+            Some(AgentEvent::Finished {
+                reason: FinishReason::Error(message),
+            }) => assert!(message.contains("mock exhausted")),
+            other => panic!("expected an Error terminal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reasoning_deltas_are_forwarded() {
+        let mut h = harness(
+            MockTransport::new(vec![vec![
+                StreamEvent::Reasoning("hmm ".to_owned()),
+                StreamEvent::Reasoning("let me think".to_owned()),
+                StreamEvent::ContentDelta("answer".to_owned()),
+                StreamEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                },
+            ]]),
+            ToolRegistry::new(),
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "hi",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        let summary = events_summary(&h.events);
+        assert_eq!(summary[0], "reasoning:hmm ");
+        assert_eq!(summary[1], "reasoning:let me think");
+        assert_eq!(summary[2], "content:answer");
+    }
+
+    #[test]
+    fn rolling_summary_is_included_in_requests() {
+        let mut h = harness(
+            MockTransport::new(vec![round_content("ok")]),
+            ToolRegistry::new(),
+            &[],
+        );
+        let mut state = state();
+        state.rolling_summary = Some("earlier we discussed X".to_owned());
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "more",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        let messages = &h.mock.record()[0].messages;
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[1],
+            ChatMessage::user("Summary of the earlier conversation: earlier we discussed X")
+        );
+    }
+
+    #[test]
+    fn assemble_is_centralized_and_pure() {
+        let state = ConversationState {
+            session_id: "s".to_owned(),
+            system_prompt: "sys".to_owned(),
+            rolling_summary: None,
+            messages: vec![ChatMessage::user("u")],
+        };
+        let messages = assemble(&state);
+        assert_eq!(
+            messages,
+            vec![ChatMessage::system("sys"), ChatMessage::user("u")]
+        );
+    }
+
+    // --- is_destructive heuristics ---
+
+    #[test]
+    fn is_destructive_positive_cases() {
+        for command in [
+            "rm file.txt",
+            "rm -rf /",
+            "sudo apt install x",
+            "mkfs.ext4 /dev/sda1",
+            "dd if=/dev/zero of=/dev/sda",
+            "chmod -R 777 /",
+            "chown -R user:group /home",
+            "shutdown -h now",
+            "reboot",
+            "kill 1234",
+            "pkill node",
+            "killall Xorg",
+            "cat img > /dev/sda",
+            "echo junk > /etc/passwd",
+            "git reset --hard",
+            "git push --force origin main",
+            "truncate -s 0 big.log",
+            "mv important.txt /dev/null",
+        ] {
+            assert!(
+                is_destructive(command),
+                "expected {command:?} to be destructive"
+            );
+        }
+    }
+
+    #[test]
+    fn is_destructive_negative_cases() {
+        for command in [
+            "ls -la",
+            "echo hello world",
+            "cat file.txt",
+            "grep -r pattern .",
+            "git status",
+            "git push origin main",
+            "echo data > out.txt",
+            "echo log > /tmp/app.log",
+            // Substring traps: no word-boundary matches.
+            "format document.docx",
+            "echo killing two birds",
+            "echo killed process earlier",
+            "cat information.txt",
+            "echo rebooting is fine",
+            "ls skillz",
+            "ddump something",
+            "echo mv is a word",
+            "chmod 644 file.txt",
+            "chown user file.txt",
+        ] {
+            assert!(
+                !is_destructive(command),
+                "expected {command:?} NOT to be destructive"
+            );
+        }
+    }
+
+    #[test]
+    fn needs_approval_follows_the_policy() {
+        assert!(needs_approval(ApprovalPolicy::ConfirmRiskyOnly, "rm -rf /"));
+        assert!(!needs_approval(ApprovalPolicy::ConfirmRiskyOnly, "ls"));
+        assert!(needs_approval(ApprovalPolicy::ConfirmAll, "ls"));
+        assert!(!needs_approval(ApprovalPolicy::AutoApprove, "rm -rf /"));
+    }
+
+    #[test]
+    fn conversation_state_helpers() {
+        let mut state = ConversationState::new("s1", "sys");
+        state.push_user("u");
+        state.push_assistant("a");
+        state.push_tool("c1", "t");
+        assert_eq!(state.session_id, "s1");
+        assert_eq!(state.messages.len(), 3);
+        assert_eq!(state.messages[2].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(state.rolling_summary, None);
+    }
+
+    #[test]
+    fn default_agent_config_uses_the_default_ceiling() {
+        let cfg = AgentConfig::default();
+        assert_eq!(cfg.max_rounds, DEFAULT_MAX_ROUNDS);
+        assert_eq!(DEFAULT_MAX_ROUNDS, 40);
+    }
+
+    #[test]
+    fn parse_tool_args_variants() {
+        assert_eq!(parse_tool_args(""), serde_json::json!({}));
+        assert_eq!(parse_tool_args("   "), serde_json::json!({}));
+        assert_eq!(parse_tool_args(r#"{"a":1}"#), serde_json::json!({"a":1}));
+        assert_eq!(parse_tool_args("not json"), serde_json::json!(null));
+    }
+}

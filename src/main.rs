@@ -6,6 +6,10 @@
 //! application (a real PTY-backed terminal emulator).
 
 mod ai;
+// The agent loop engine (task 005, phase D) is not wired into the app yet;
+// the integration chunk connects it.
+#[allow(dead_code)]
+mod agent;
 mod app;
 mod cli;
 mod config;
