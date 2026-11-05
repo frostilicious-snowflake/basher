@@ -223,6 +223,37 @@ are all unchanged. The agent thread still performs no terminal I/O.
 tests; `LineFilter` and the transcript builder each carry their own suites).
 `cargo build` / `cargo clippy --all-targets` clean, `cargo fmt` clean.
 
+### Session — 2026-11-05 (task 006, chunks B–D: onboarding sidecar + triage fixes)
+
+**Chunk B — Open Terminal installs during onboarding.** The wizard's Tools
+screen now starts the sidecar automatically (only for OpenAI-compatible setups)
+on a background thread, with live progress on the Open Terminal row:
+`installing uv…` → `starting Open Terminal…` → `✓ running on port N` (or a
+non-fatal `install failed: …` — the agent turn retries later). The wizard loop
+polls at 100 ms only while an install is in flight and blocks otherwise (this
+also removes a constant 16 ms idle poll). `Sidecar::ensure_running` is now
+serialized process-wide (`SIDECAR_LOCK`) so the wizard install and an agent
+turn can never double-spawn, and the startup budget is 300 s (the first-run
+download previously exceeded 120 s and the failure was invisible). The
+`starting the terminal service…` notice is skipped when a healthy instance is
+already reachable.
+
+**Chunk C — degenerate-size panic fix.** A 0×0 terminal report (pty winsize
+unset at first read, non-interactive launchers) panicked on the very first
+frame inside alacritty's grid (`last_column` underflow). `terminal_area` and
+`pty_size` now floor both axes at 2, covering startup and `Event::Resize`.
+
+**Chunk D — failed turns commit their error.** `drain_turn_events` took the
+`FinishReason` out of the turn before `end_turn`, so `commit_transcript` never
+saw an error and the persistent `> error: …` line was silently dropped. The
+reason is now threaded through explicitly (`error_of` helper shared by the
+overlay and the commit).
+
+Verified live against a real endpoint: inline transcript with the 127 line
+suppressed, inline `allow? [y/N]` approval, persistent error line, and the
+wizard bringing the sidecar up with visible progress. 349 tests pass; clippy
+and fmt clean.
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui

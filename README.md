@@ -191,7 +191,8 @@ five steps:
 
 1. Welcome
 2. LLM — mode, endpoint, API key, model, context size
-3. Tools — Open Terminal and SearXNG
+3. Tools — Open Terminal (installed and started here automatically, live
+   progress shown) and SearXNG
 4. Preferences — theme and splash behaviour
 5. Review — confirm, which saves `~/.config/basher/config.json`
 
