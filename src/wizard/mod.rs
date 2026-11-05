@@ -22,6 +22,7 @@
 //! - `s`/`S` on Welcome: skip. Esc/Ctrl+C/Ctrl+Q on Welcome (or Ctrl+C/Ctrl+Q
 //!   anywhere): abort.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossterm::cursor::{Hide, Show};
@@ -36,6 +37,7 @@ use ratatui::Terminal;
 use crate::config::{Config, LlmMode};
 use crate::error::AppError;
 use crate::llm::Model;
+use crate::sidecar::{Sidecar, SidecarProgress, SidecarStage};
 use crate::theme;
 
 mod done;
@@ -46,9 +48,13 @@ mod tools;
 mod welcome;
 
 use self::llm::{context_text_to_u64, resolve_api_key};
+use self::tools::InstallState;
 
-/// Crossterm poll timeout — approx. a 60fps cadence; never spins when idle.
-const POLL_TIMEOUT: Duration = Duration::from_millis(16);
+/// Poll interval while a background sidecar install is in flight: the loop
+/// wakes ~10 times a second so the progress line repaints with no key
+/// input. When nothing is in flight the loop blocks on the event queue
+/// (zero idle CPU).
+const INSTALL_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// The outcome of the wizard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +218,11 @@ pub struct Wizard {
     pub shared: WizardShared,
     /// The screen currently shown.
     pub screen: Screen,
+    /// True once the Tools screen has been entered (the sidecar install is
+    /// started on first entry only, per wizard run).
+    tools_visited: bool,
+    /// The background sidecar install's shared state (`None` = not started).
+    install: Option<Arc<Mutex<InstallState>>>,
     welcome: welcome::Welcome,
     llm: llm::LlmScreen,
     tools: tools::Tools,
@@ -227,6 +238,8 @@ impl Wizard {
         Self {
             shared: WizardShared::from_prefill(prefill, first_launch),
             screen: Screen::Welcome,
+            tools_visited: false,
+            install: None,
             welcome: welcome::Welcome,
             llm: llm::LlmScreen::new(),
             tools: tools::Tools::new(),
@@ -264,7 +277,10 @@ impl Wizard {
         match self.screen {
             Screen::Welcome => self.welcome.render(f),
             Screen::Llm => self.llm.render(f, &self.shared),
-            Screen::Tools => self.tools.render(f, &self.shared),
+            Screen::Tools => {
+                let install = self.install.as_deref().and_then(|state| state.lock().ok());
+                self.tools.render(f, &self.shared, install.as_deref())
+            }
             Screen::Prefs => self.prefs.render(f, &self.shared),
             Screen::Review => self.review.render(f, &self.shared),
             Screen::Done => self.done.render(f),
@@ -276,7 +292,12 @@ impl Wizard {
         match flow {
             Flow::Stay => None,
             Flow::Next => {
-                self.screen = self.screen.next().unwrap_or(Screen::Done);
+                let next = self.screen.next().unwrap_or(Screen::Done);
+                self.screen = next;
+                if next == Screen::Tools && !self.tools_visited {
+                    self.tools_visited = true;
+                    self.start_sidecar_install();
+                }
                 None
             }
             Flow::Back => match self.screen.previous() {
@@ -314,6 +335,74 @@ impl Wizard {
             resolve_api_key(&config.llm.api_key, self.shared.env_api_key.as_deref());
         config.llm.context_size = context_text_to_u64(&self.shared.context_text);
         config
+    }
+
+    /// Pure decision: the background sidecar install starts only for LLM
+    /// setups with the Open Terminal tool enabled (Native/Disabled Basher
+    /// runs without a sidecar).
+    #[must_use]
+    fn should_start_sidecar_install(config: &Config) -> bool {
+        config.llm.mode == LlmMode::OpenAiCompatible && config.tools.open_terminal.enabled
+    }
+
+    /// Start the background sidecar install for the Tools screen (first
+    /// entry only). The thread never touches the terminal/stdout — progress
+    /// goes through the shared [`InstallState`] only. It is deliberately
+    /// detached and is never joined or cancelled: if the wizard is aborted
+    /// (and the process exits) while a download is in flight, the thread
+    /// dies with the process — that is fine, a partial install is never
+    /// worse than the clean retry `ensure_running` performs next time.
+    fn start_sidecar_install(&mut self) {
+        if !Self::should_start_sidecar_install(&self.shared.config) {
+            return;
+        }
+        let state = Arc::new(Mutex::new(InstallState::default()));
+        let progress = state.clone();
+        std::thread::spawn(move || {
+            // A fresh manager: the state file paths are global, so a
+            // healthy instance started earlier (e.g. a re-opened wizard)
+            // is reused in ~1 s.
+            let Some(sidecar) = Sidecar::new() else {
+                set_install_failure(
+                    &progress,
+                    "no home directory: the sidecar cannot be installed",
+                );
+                return;
+            };
+            let report = |p: SidecarProgress| {
+                if let Ok(mut current) = progress.lock() {
+                    current.stage = Some(p.stage);
+                    current.detail = p.detail;
+                }
+            };
+            if let Err(err) = sidecar.ensure_running_with_progress(&report) {
+                set_install_failure(&progress, &err.to_string());
+            }
+        });
+        self.install = Some(state);
+    }
+
+    /// Whether the background install is still running (the event loop uses
+    /// this to switch to the [`INSTALL_POLL_TIMEOUT`] repaint cadence).
+    #[must_use]
+    fn install_in_flight(&self) -> bool {
+        match self.install.as_deref().and_then(|state| state.lock().ok()) {
+            Some(state) => !matches!(
+                state.stage,
+                Some(SidecarStage::Ready) | Some(SidecarStage::Failed)
+            ),
+            None => false,
+        }
+    }
+}
+
+/// Record a failure in the shared install state (poison-tolerant: a
+/// poisoned mutex simply means the reader gives up on this update).
+fn set_install_failure(state: &Mutex<InstallState>, message: &str) {
+    if let Ok(mut current) = state.lock() {
+        current.stage = Some(SidecarStage::Failed);
+        current.detail = message.to_owned();
+        current.error = Some(message.to_owned());
     }
 }
 
@@ -376,27 +465,37 @@ pub fn run_modal(
         }
     }
 
-    // Initial paint; after that the screen only repaints when an event was
-    // handled (event-driven redraw, per the DC-002 rule — no fixed-FPS loop).
+    // Initial paint; after that the screen repaints on every handled event,
+    // and — while a background sidecar install is in flight — on every poll
+    // wake so the progress line advances with no key input.
     terminal.draw(|f| wizard.render(f)).map_err(AppError::Io)?;
 
     loop {
-        if !event::poll(POLL_TIMEOUT).map_err(AppError::Io)? {
-            continue;
-        }
-        let event = event::read().map_err(AppError::Io)?;
-        match event {
-            Event::Resize(w, h) => {
-                terminal
-                    .resize(ratatui::layout::Rect::new(0, 0, w, h))
-                    .map_err(AppError::Io)?;
+        let event = if wizard.install_in_flight() {
+            // Install in flight: poll so the progress repaints ~10 times a
+            // second even without input.
+            match event::poll(INSTALL_POLL_TIMEOUT).map_err(AppError::Io)? {
+                true => Some(event::read().map_err(AppError::Io)?),
+                false => None,
             }
-            Event::Key(key) => {
-                if let Some(outcome) = wizard.handle_key(key) {
-                    return Ok(outcome);
+        } else {
+            // Nothing to animate: block on the event queue (zero idle CPU).
+            Some(event::read().map_err(AppError::Io)?)
+        };
+        if let Some(event) = event {
+            match event {
+                Event::Resize(w, h) => {
+                    terminal
+                        .resize(ratatui::layout::Rect::new(0, 0, w, h))
+                        .map_err(AppError::Io)?;
                 }
+                Event::Key(key) => {
+                    if let Some(outcome) = wizard.handle_key(key) {
+                        return Ok(outcome);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
         terminal.draw(|f| wizard.render(f)).map_err(AppError::Io)?;
     }
@@ -571,6 +670,64 @@ mod tests {
         wizard.shared.env_api_key = Some("sk-env".to_owned());
         wizard.shared.config.llm.api_key = "sk-field".to_owned();
         assert_eq!(wizard.final_config().llm.api_key, "sk-field");
+    }
+
+    #[test]
+    fn sidecar_install_starts_only_for_llm_setups() {
+        let mut config = Config::default();
+        assert!(Wizard::should_start_sidecar_install(&config));
+
+        config.llm.mode = LlmMode::Native;
+        assert!(!Wizard::should_start_sidecar_install(&config));
+
+        config.llm.mode = LlmMode::Disabled;
+        assert!(!Wizard::should_start_sidecar_install(&config));
+
+        config.llm.mode = LlmMode::OpenAiCompatible;
+        config.tools.open_terminal.enabled = false;
+        assert!(!Wizard::should_start_sidecar_install(&config));
+    }
+
+    #[test]
+    fn tools_entry_records_the_visit_and_skips_install_without_llm() {
+        let mut wizard = wizard(true);
+        wizard.shared.config.llm.mode = LlmMode::Disabled; // no thread spawn
+        wizard.shared.context_text = "1234".to_owned(); // Llm validation
+        assert!(wizard.handle_key(press(KeyCode::Enter)).is_none()); // → Llm
+        assert!(wizard.handle_key(press(KeyCode::Enter)).is_none()); // → Tools
+        assert_eq!(wizard.screen, Screen::Tools);
+        assert!(
+            wizard.install.is_none(),
+            "no install thread without an LLM setup"
+        );
+        // Going back and re-entering must not change anything.
+        assert!(wizard.handle_key(press(KeyCode::Esc)).is_none()); // → Llm
+        assert!(wizard.handle_key(press(KeyCode::Enter)).is_none()); // → Tools
+        assert!(wizard.install.is_none());
+    }
+
+    #[test]
+    fn install_in_flight_tracks_the_stage() {
+        let mut wizard = wizard(true);
+        assert!(!wizard.install_in_flight(), "no install started");
+
+        let state = Arc::new(Mutex::new(InstallState::default()));
+        wizard.install = Some(state.clone());
+        assert!(wizard.install_in_flight(), "no report yet = in flight");
+
+        *state.lock().expect("state lock") = InstallState {
+            stage: Some(SidecarStage::Ready),
+            detail: "✓ running on port 1".to_owned(),
+            error: None,
+        };
+        assert!(!wizard.install_in_flight(), "ready = not in flight");
+
+        *state.lock().expect("state lock") = InstallState {
+            stage: Some(SidecarStage::Failed),
+            detail: String::new(),
+            error: Some("boom".to_owned()),
+        };
+        assert!(!wizard.install_in_flight(), "failed = not in flight");
     }
 
     #[test]

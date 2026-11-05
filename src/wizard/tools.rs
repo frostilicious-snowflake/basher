@@ -1,16 +1,67 @@
 //! The Tools screen: Open Terminal (required, always on) and the SearXNG
 //! toggle with its base URL.
+//!
+//! On first entry the screen starts a background sidecar install (for LLM
+//! setups) and renders its live progress on the Open Terminal row. The
+//! install is non-blocking and non-fatal: a failure never prevents
+//! finishing the wizard — a later agent turn retries and surfaces the
+//! error in the transcript.
+
+use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Style;
 use ratatui::Frame;
 
+use crate::sidecar::SidecarStage;
 use crate::theme;
 
 use super::{dim_style, draw, field_row, focused_style, plain_style, Flow, WizardShared};
 
 /// Default SearXNG base URL (matches the config schema default).
 const DEFAULT_SEARXNG: &str = "http://localhost:8888";
+
+/// Spinner frames for the in-progress install status (the wizard repaints
+/// ~10 times a second while an install is in flight).
+const SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
+
+/// Shared state of the background sidecar install: written by the install
+/// thread, read by the Tools screen (progress) and the wizard loop
+/// (in-flight check).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallState {
+    /// The last reported stage (`None` = the thread has not reported yet).
+    pub stage: Option<SidecarStage>,
+    /// Human-readable detail of the last report.
+    pub detail: String,
+    /// The failure reason, set once the install fails.
+    pub error: Option<String>,
+}
+
+/// The status suffix for the Open Terminal row: `None` while nothing has
+/// been reported yet, the live detail while the install runs, the running
+/// port when it is ready, and a short failure reason when it failed.
+#[must_use]
+pub fn sidecar_status_line(state: &InstallState) -> Option<String> {
+    match state.stage {
+        None => None,
+        Some(SidecarStage::Failed) => Some(format!(
+            "install failed: {}",
+            state.error.as_deref().unwrap_or("unknown error")
+        )),
+        Some(_) => Some(state.detail.clone()).filter(|detail| !detail.is_empty()),
+    }
+}
+
+/// The current spinner frame (time-based; advances every 250 ms).
+#[must_use]
+fn spinner_frame() -> &'static str {
+    let millis = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    SPINNER_FRAMES[(millis / 250 % SPINNER_FRAMES.len() as u128) as usize]
+}
 
 /// The Tools screen: one focus position over the tool rows
 /// (0 = Open Terminal, 1 = SearXNG toggle, 2 = SearXNG base URL when on).
@@ -104,9 +155,10 @@ impl Tools {
         self.focus = (self.focus as isize + delta).rem_euclid(count) as usize;
     }
 
-    /// Paint the screen: the required Open Terminal row, the SearXNG toggle
+    /// Paint the screen: the required Open Terminal row (with the live
+    /// sidecar install progress, when one is tracked), the SearXNG toggle
     /// and URL, the curl hint, and the action hints.
-    pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
+    pub fn render(&self, f: &mut Frame, shared: &WizardShared, install: Option<&InstallState>) {
         let area = f.area();
         let title = Style::default().fg(theme::ANSI[15]).bold();
         draw(f, 2, 0, "Tools", title);
@@ -125,7 +177,25 @@ impl Tools {
             &format!("{marker} ✓ Open Terminal — let the AI run shell commands"),
             style,
         );
-        draw(f, 4, 3, "required · always on", dim_style());
+        let base = "required · always on";
+        draw(f, 4, 3, base, dim_style());
+        // The live install status, drawn right after the base text.
+        if let Some(state) = install {
+            if let Some(status) = sidecar_status_line(state) {
+                let (text, status_style) = match state.stage {
+                    Some(SidecarStage::Ready) => {
+                        (format!(" · {status}"), Style::default().fg(theme::ANSI[2]))
+                    }
+                    Some(SidecarStage::Failed) => {
+                        (format!(" · {status}"), Style::default().fg(theme::ANSI[1]))
+                    }
+                    Some(_) => (format!(" · {} {status}", spinner_frame()), dim_style()),
+                    None => (String::new(), dim_style()),
+                };
+                let x = 4 + base.chars().count() as u16;
+                draw(f, x, 3, &text, status_style);
+            }
+        }
 
         // SearXNG toggle (and URL when on).
         let on = shared.config.tools.searxng.enabled;
@@ -248,5 +318,143 @@ mod tests {
         screen.handle_key(press(KeyCode::Left), &mut shared); // toggle off
         assert!(!shared.config.tools.searxng.enabled);
         assert_ne!(screen.focus, 2);
+    }
+
+    #[test]
+    fn status_line_is_empty_before_any_report() {
+        assert_eq!(sidecar_status_line(&InstallState::default()), None);
+    }
+
+    #[test]
+    fn status_line_shows_the_live_detail_while_installing() {
+        let installing = InstallState {
+            stage: Some(SidecarStage::UvBootstrap),
+            detail: "installing uv…".to_owned(),
+            error: None,
+        };
+        assert_eq!(
+            sidecar_status_line(&installing),
+            Some("installing uv…".to_owned())
+        );
+        let starting = InstallState {
+            stage: Some(SidecarStage::Starting),
+            detail: "starting Open Terminal (first run downloads it)…".to_owned(),
+            error: None,
+        };
+        assert_eq!(
+            sidecar_status_line(&starting),
+            Some("starting Open Terminal (first run downloads it)…".to_owned())
+        );
+    }
+
+    #[test]
+    fn status_line_shows_the_port_when_ready() {
+        let state = InstallState {
+            stage: Some(SidecarStage::Ready),
+            detail: "✓ running on port 43695".to_owned(),
+            error: None,
+        };
+        assert_eq!(
+            sidecar_status_line(&state),
+            Some("✓ running on port 43695".to_owned())
+        );
+    }
+
+    #[test]
+    fn status_line_shows_the_failure_reason() {
+        let state = InstallState {
+            stage: Some(SidecarStage::Failed),
+            detail: String::new(),
+            error: Some("no network".to_owned()),
+        };
+        assert_eq!(
+            sidecar_status_line(&state),
+            Some("install failed: no network".to_owned())
+        );
+    }
+
+    #[test]
+    fn status_line_falls_back_when_the_error_is_missing() {
+        let state = InstallState {
+            stage: Some(SidecarStage::Failed),
+            detail: String::new(),
+            error: None,
+        };
+        assert_eq!(
+            sidecar_status_line(&state),
+            Some("install failed: unknown error".to_owned())
+        );
+    }
+
+    /// The text of row `y` of a freshly rendered Tools screen.
+    fn rendered_row(
+        screen: &Tools,
+        shared: &WizardShared,
+        install: Option<&InstallState>,
+        y: u16,
+    ) -> String {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|f| screen.render(f, shared, install))
+            .expect("draw");
+        let row = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .skip(usize::from(y) * 80)
+            .take(80)
+            .map(|cell| cell.symbol().to_owned())
+            .collect::<String>();
+        row.trim().to_owned()
+    }
+
+    #[test]
+    fn tools_row_shows_the_install_progress() {
+        let screen = Tools::new();
+        let shared = shared_searxng(false);
+        let install = InstallState {
+            stage: Some(SidecarStage::UvBootstrap),
+            detail: "installing uv…".to_owned(),
+            error: None,
+        };
+        let row = rendered_row(&screen, &shared, Some(&install), 3);
+        assert!(row.starts_with("required · always on"), "row was: {row}");
+        assert!(row.contains("installing uv…"), "row was: {row}");
+    }
+
+    #[test]
+    fn tools_row_shows_the_running_port_when_ready() {
+        let screen = Tools::new();
+        let shared = shared_searxng(false);
+        let install = InstallState {
+            stage: Some(SidecarStage::Ready),
+            detail: "✓ running on port 43695".to_owned(),
+            error: None,
+        };
+        let row = rendered_row(&screen, &shared, Some(&install), 3);
+        assert!(row.contains("✓ running on port 43695"), "row was: {row}");
+    }
+
+    #[test]
+    fn tools_row_shows_the_failure_when_failed() {
+        let screen = Tools::new();
+        let shared = shared_searxng(false);
+        let install = InstallState {
+            stage: Some(SidecarStage::Failed),
+            detail: String::new(),
+            error: Some("no network".to_owned()),
+        };
+        let row = rendered_row(&screen, &shared, Some(&install), 3);
+        assert!(row.contains("install failed: no network"), "row was: {row}");
+    }
+
+    #[test]
+    fn tools_row_is_plain_without_install_state() {
+        let screen = Tools::new();
+        let shared = shared_searxng(false);
+        let row = rendered_row(&screen, &shared, None, 3);
+        assert_eq!(row, "required · always on");
     }
 }

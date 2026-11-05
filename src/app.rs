@@ -831,7 +831,15 @@ impl App {
             // The conversation state is always sent back (even on the early
             // error paths below) so a failed turn never loses the context.
             let mut state = session.state;
-            notify(AgentEvent::notice("starting the terminal service…"));
+            // Best-effort pre-check: skip the "starting…" notice when the
+            // saved instance is already healthy (the onboarding install
+            // makes that the common case; a turn then starts instantly). A
+            // wrong guess merely shows the notice.
+            let notice_start = config.tools.open_terminal.enabled
+                && !matches!(&sidecar, Some(s) if s.healthy_instance().is_some());
+            if notice_start {
+                notify(AgentEvent::notice("starting the terminal service…"));
+            }
 
             // The sidecar is only needed when the Open Terminal tools are
             // enabled; starting it downloads uv + Python + the pinned
