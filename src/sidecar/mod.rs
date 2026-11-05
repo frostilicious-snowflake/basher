@@ -14,6 +14,7 @@ pub mod uv;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -24,9 +25,36 @@ use crate::error::AppError;
 pub const OPEN_TERMINAL_PIN: &str = "0.16.1";
 
 /// How long `ensure_running` waits for a fresh instance to become healthy.
-/// The first start may download the pinned package via `uvx`, so this is
-/// generous.
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+/// The first start may download `uv`, a Python runtime, and the pinned
+/// package via `uvx`, so this is generous: onboarding installs run in a
+/// background thread without timeout pressure, but an agent turn started
+/// with a stale state file can still hit a fresh install.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Process-wide sidecar lifecycle lock.
+///
+/// `ensure_running` is called from at least two places that can overlap in
+/// time: the wizard's background install thread (onboarding) and a later
+/// agent turn's `ensure_running`. Without serialization, both could pass
+/// the reuse probe (no healthy instance yet) and both spawn a fresh
+/// instance — two `open-terminal` processes clobbering each other's state
+/// file. The lock is held for the WHOLE `ensure_running` body: a waiter
+/// blocks until the first caller finishes, then re-probes and reuses the
+/// instance it started. Reuse probes take ~1 s, so the typical hold time
+/// is short; a fresh-install hold (up to [`STARTUP_TIMEOUT`]) is
+/// intentional — the waiter must not start a second instance in the
+/// meantime.
+static SIDECAR_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquire the process-wide sidecar lock, recovering from poisoning (a
+/// poisoned lock means a prior holder panicked; the state file is the
+/// source of truth, so proceeding is safe).
+fn sidecar_lock() -> MutexGuard<'static, ()> {
+    match SIDECAR_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 /// Interval between health probes while waiting for a fresh instance.
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Per-probe budget for the startup health-check loop.
@@ -82,6 +110,28 @@ pub struct SidecarInfo {
     pub version: String,
 }
 
+/// A stage of the sidecar (re)start, for progress reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarStage {
+    /// `uv` is being ensured (downloaded on first run).
+    UvBootstrap,
+    /// The pinned `open-terminal` is being spawned (first run downloads it).
+    Starting,
+    /// The instance is healthy and usable.
+    Ready,
+    /// The install/start failed; the report's detail carries the reason.
+    Failed,
+}
+
+/// A progress report from [`Sidecar::ensure_running_with_progress`].
+#[derive(Debug, Clone)]
+pub struct SidecarProgress {
+    /// The stage being entered.
+    pub stage: SidecarStage,
+    /// Human-readable detail ("installing uv…", "running on port 43695", …).
+    pub detail: String,
+}
+
 /// The runtime state persisted to `open-terminal.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidecarState {
@@ -121,11 +171,33 @@ impl Sidecar {
     }
 
     /// Ensure a sidecar instance is running: reuse a healthy saved instance
-    /// of the pinned version, otherwise start a fresh one.
+    /// of the pinned version, otherwise start a fresh one. Progress is not
+    /// reported (see [`Sidecar::ensure_running_with_progress`]).
     pub fn ensure_running(&self) -> Result<SidecarInfo, AppError> {
+        fn noop(_: SidecarProgress) {}
+        self.ensure_running_with_progress(&noop)
+    }
+
+    /// Ensure a sidecar instance is running, reporting each stage
+    /// transition through `report` (called on the calling thread).
+    ///
+    /// The call is serialized process-wide (see `SIDECAR_LOCK`): the
+    /// wizard's install thread and a later agent turn's `ensure_running`
+    /// must never spawn two instances. A caller that arrives while a fresh
+    /// install is in flight blocks until it finishes, then re-probes and
+    /// reuses the result.
+    pub fn ensure_running_with_progress(
+        &self,
+        report: &(dyn Fn(SidecarProgress) + Send + Sync),
+    ) -> Result<SidecarInfo, AppError> {
+        let _lock = sidecar_lock();
         if let Some(state) = load_state(&self.paths.state_file) {
             let healthy = health_check(state.port, REUSE_PROBE_TIMEOUT);
             if should_reuse(healthy, &state.version) {
+                report(SidecarProgress {
+                    stage: SidecarStage::Ready,
+                    detail: format!("✓ running on port {}", state.port),
+                });
                 return Ok(SidecarInfo {
                     pid: state.pid,
                     port: state.port,
@@ -142,7 +214,27 @@ impl Sidecar {
             }
             let _ = std::fs::remove_file(&self.paths.state_file);
         }
-        self.start_fresh()
+        self.start_fresh_with_progress(report)
+    }
+
+    /// Best-effort pre-check: the saved instance when it is already healthy
+    /// and runs the pinned version. Callers use this to skip a "starting…"
+    /// notice without taking the lifecycle lock.
+    #[must_use]
+    pub fn healthy_instance(&self) -> Option<SidecarInfo> {
+        let state = load_state(&self.paths.state_file)?;
+        if !should_reuse(
+            health_check(state.port, REUSE_PROBE_TIMEOUT),
+            &state.version,
+        ) {
+            return None;
+        }
+        Some(SidecarInfo {
+            pid: state.pid,
+            port: state.port,
+            api_key: state.api_key,
+            version: state.version,
+        })
     }
 
     /// Stop the saved instance (SIGTERM) and remove the state file.
@@ -163,15 +255,36 @@ impl Sidecar {
 
     /// Start a fresh instance: ensure `uv`, pick a port and API key, spawn
     /// the pinned `open-terminal`, wait for it to become healthy, and record
-    /// the state.
-    fn start_fresh(&self) -> Result<SidecarInfo, AppError> {
-        uv::ensure_uv(&self.paths.uv_dir)?;
-        let port = free_port()?;
-        let api_key = generate_api_key_random()?;
+    /// the state. Each stage transition is reported through `report`; every
+    /// failure path reports [`SidecarStage::Failed`] before returning.
+    fn start_fresh_with_progress(
+        &self,
+        report: &(dyn Fn(SidecarProgress) + Send + Sync),
+    ) -> Result<SidecarInfo, AppError> {
+        // Report a failure and then propagate it.
+        let fail = |err: AppError| {
+            report(SidecarProgress {
+                stage: SidecarStage::Failed,
+                detail: err.to_string(),
+            });
+            err
+        };
+
+        report(SidecarProgress {
+            stage: SidecarStage::UvBootstrap,
+            detail: "installing uv…".to_owned(),
+        });
+        uv::ensure_uv(&self.paths.uv_dir).map_err(fail)?;
+        report(SidecarProgress {
+            stage: SidecarStage::Starting,
+            detail: "starting Open Terminal (first run downloads it)…".to_owned(),
+        });
+        let port = free_port().map_err(fail)?;
+        let api_key = generate_api_key_random().map_err(fail)?;
 
         let (stdout, stderr) = match open_log_file(&self.paths.log_file) {
             Some(file) => (
-                std::process::Stdio::from(file.try_clone().map_err(AppError::Io)?),
+                std::process::Stdio::from(file.try_clone().map_err(AppError::Io).map_err(fail)?),
                 std::process::Stdio::from(file),
             ),
             None => (std::process::Stdio::null(), std::process::Stdio::null()),
@@ -189,9 +302,12 @@ impl Sidecar {
             .arg(&api_key)
             .stdout(stdout)
             .stderr(stderr);
-        let child = command.spawn().map_err(|err| {
-            AppError::Sidecar(format!("failed to spawn open terminal via uvx: {err}"))
-        })?;
+        let child = command
+            .spawn()
+            .map_err(|err| {
+                AppError::Sidecar(format!("failed to spawn open terminal via uvx: {err}"))
+            })
+            .map_err(fail)?;
         let pid = child.id();
         // Dropping the `Child` handle does not kill the process: the instance
         // is intentionally detached and lives as long as Basher wants it.
@@ -204,19 +320,19 @@ impl Sidecar {
                 break;
             }
             if !pid_alive(pid) {
-                return Err(AppError::Sidecar(format!(
+                return Err(fail(AppError::Sidecar(format!(
                     "open terminal exited during startup (see {})",
                     self.paths.log_file.display()
-                )));
+                ))));
             }
             if Instant::now() >= deadline {
                 let _ = terminate_pid(pid);
-                return Err(AppError::Sidecar(format!(
+                return Err(fail(AppError::Sidecar(format!(
                     "open terminal did not become healthy within {}s (first start may download the \
                      package; see {})",
                     STARTUP_TIMEOUT.as_secs(),
                     self.paths.log_file.display()
-                )));
+                ))));
             }
             std::thread::sleep(HEALTH_POLL_INTERVAL);
         }
@@ -224,7 +340,7 @@ impl Sidecar {
         let info = SidecarInfo {
             pid,
             port,
-            api_key: api_key.clone(),
+            api_key,
             version: OPEN_TERMINAL_PIN.to_owned(),
         };
         save_state(
@@ -233,7 +349,12 @@ impl Sidecar {
                 started_at: chrono::Utc::now().to_rfc3339(),
                 ..state_from_info(&info)
             },
-        )?;
+        )
+        .map_err(fail)?;
+        report(SidecarProgress {
+            stage: SidecarStage::Ready,
+            detail: format!("✓ running on port {port}"),
+        });
         Ok(info)
     }
 }
@@ -376,6 +497,9 @@ pub fn save_state(path: &Path, state: &SidecarState) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::sync::Arc;
+
     use super::*;
 
     /// A unique temp directory that never touches the real home directory.
@@ -499,5 +623,119 @@ mod tests {
     #[test]
     fn pid_alive_reports_the_current_process() {
         assert!(pid_alive(std::process::id()));
+    }
+
+    #[test]
+    fn startup_timeout_is_300_seconds() {
+        assert_eq!(STARTUP_TIMEOUT, Duration::from_secs(300));
+    }
+
+    /// A minimal HTTP stub: answers every request on its port with
+    /// `200 OK` (enough for the sidecar's `GET /health` probe).
+    fn http_stub() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().expect("stub addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        port
+    }
+
+    /// Write a state file pointing at a healthy instance of the pinned
+    /// version on `port`.
+    fn healthy_state_file(sidecar: &Sidecar, port: u16) {
+        save_state(
+            &sidecar.paths().state_file,
+            &SidecarState {
+                pid: 1,
+                port,
+                api_key: "test-key".to_owned(),
+                version: OPEN_TERMINAL_PIN.to_owned(),
+                started_at: "now".to_owned(),
+            },
+        )
+        .expect("save state");
+    }
+
+    #[test]
+    fn ensure_running_with_progress_reports_ready_on_reuse() {
+        let (sidecar, dir) = test_sidecar("progress-reuse");
+        let port = http_stub();
+        healthy_state_file(&sidecar, port);
+
+        let recorded: Arc<Mutex<Vec<(SidecarStage, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = recorded.clone();
+        let report = |p: SidecarProgress| {
+            if let Ok(mut entries) = sink.lock() {
+                entries.push((p.stage, p.detail));
+            }
+        };
+
+        let info = sidecar
+            .ensure_running_with_progress(&report)
+            .expect("ensure running");
+        assert_eq!(info.port, port);
+
+        let entries = recorded.lock().expect("not poisoned");
+        // The reuse path reports exactly one stage: Ready, with the port.
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, SidecarStage::Ready);
+        assert!(
+            entries[0].1.contains(&port.to_string()),
+            "detail was: {}",
+            entries[0].1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_lock_serializes_ensure_running() {
+        let (sidecar, dir) = test_sidecar("lock-serialize");
+        let port = http_stub();
+        healthy_state_file(&sidecar, port);
+
+        // The holder takes the process-wide lock and keeps it for a while.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _lock = sidecar_lock();
+            let _ = held_tx.send(());
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        held_rx.recv().expect("lock held");
+
+        // The worker is spawned only after the lock is held, so it must
+        // block on the lock until the holder releases it.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let info = sidecar
+                .ensure_running_with_progress(&|_| {})
+                .expect("ensure running");
+            let _ = done_tx.send(info.port);
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the worker must not pass the lock while the holder keeps it"
+        );
+        holder.join().expect("holder finished");
+        assert_eq!(
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("worker finished"),
+            port
+        );
+        worker.join().expect("worker join");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
