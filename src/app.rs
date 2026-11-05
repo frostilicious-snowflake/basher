@@ -248,6 +248,17 @@ fn transcript(
     lines
 }
 
+/// The human-readable error message of a failed turn, if the reason is
+/// [`FinishReason::Error`]. The pure derivation shared by the overlay and the
+/// committed transcript, so both always agree on what the error line is.
+#[must_use]
+fn error_of(reason: Option<&FinishReason>) -> Option<&str> {
+    match reason {
+        Some(FinishReason::Error(message)) => Some(message.as_str()),
+        _ => None,
+    }
+}
+
 /// The plain-text transcript lines (the commit text), in display order. The
 /// answer is split into its logical lines (the VT wraps them visually).
 #[must_use]
@@ -658,10 +669,26 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Smallest grid dimension we ever hand to the PTY or the alacritty grid.
+///
+/// `Grid::last_column` subtracts one from the column count, so a grid with zero
+/// columns panics with "attempt to subtract with overflow" on the very first
+/// frame. A degenerate outer size (a pty whose `winsize` was never set, a
+/// non-interactive launcher, a 0x0 or 1x1 report) must therefore never reach the
+/// grid; two is the smallest sane dimension.
+const MIN_GRID_DIM: u16 = 2;
+
 /// Compute the terminal-grid area from the full terminal size (minus the HUD row).
+///
+/// The HUD owns the top row, so the shell grid gets `height - 1` rows and the
+/// full width. Every step saturates and the result is clamped to at least
+/// [`MIN_GRID_DIM`] on both axes, so a degenerate outer size can never reach the
+/// grid (see [`MIN_GRID_DIM`]) and a tiny/absurd size is passed through.
 #[must_use]
 fn terminal_area(width: u16, height: u16) -> (u16, u16) {
-    (width, height.saturating_sub(1))
+    let cols = width.max(MIN_GRID_DIM);
+    let rows = height.saturating_sub(1).max(MIN_GRID_DIM);
+    (cols, rows)
 }
 
 /// Apply one agent event to the running turn; returns `true` when the view
@@ -1015,14 +1042,14 @@ impl App {
             turn.reason.take()
         };
         if finished.is_some() {
-            self.end_turn();
+            self.end_turn(finished);
         }
     }
 
     /// End the running turn: commit the transcript into the grid (so it stays
     /// in the scrollback, DC-019), drop the approval channel, and reclaim the
     /// conversation state (dropping the conversation on failure).
-    fn end_turn(&mut self) {
+    fn end_turn(&mut self, reason: Option<FinishReason>) {
         let Some(turn) = self.turn.take() else {
             return;
         };
@@ -1030,8 +1057,10 @@ impl App {
         self.gate_sender = None;
 
         // Commit the transcript before reclaiming: the injected text becomes
-        // real grid content, and the overlay is cleared with the turn.
-        self.commit_transcript(&turn);
+        // real grid content, and the overlay is cleared with the turn. The
+        // reason is threaded through explicitly because `drain_turn_events`
+        // has already taken it out of the turn.
+        self.commit_transcript(&turn, reason.as_ref());
 
         let (state, sidecar_info) = match turn.state_rx.recv_timeout(TURN_OUTCOME_TIMEOUT) {
             Ok(outcome) => (Some(outcome.state), outcome.sidecar_info),
@@ -1064,17 +1093,14 @@ impl App {
     /// end of bash's fresh prompt row, printed right after the suppressed 127
     /// line), then one newline is sent to the shell so bash prints a fresh
     /// prompt below the transcript — keeping readline in sync.
-    fn commit_transcript(&mut self, turn: &ActiveTurn) {
-        let error: Option<String> = turn.reason.as_ref().and_then(|reason| match reason {
-            FinishReason::Error(message) => Some(message.clone()),
-            _ => None,
-        });
+    fn commit_transcript(&mut self, turn: &ActiveTurn, reason: Option<&FinishReason>) {
+        let error = error_of(reason);
         let lines = transcript_lines(
             turn.reasoning,
             &turn.activity,
             &turn.notes,
             &turn.answer,
-            error.as_deref(),
+            error,
         );
         // The leading `\r\n` drops below the prompt; each line follows.
         if !lines.is_empty() {
@@ -1216,16 +1242,13 @@ impl App {
         // The answer, wrapped to the terminal width (so it does not clip).
         let width = term_area.width as usize;
         let answer_lines = wrap_lines(&turn.answer, width);
-        let error: Option<String> = turn.reason.as_ref().and_then(|reason| match reason {
-            FinishReason::Error(message) => Some(message.clone()),
-            _ => None,
-        });
+        let error = error_of(turn.reason.as_ref());
         let mut lines = transcript(
             turn.reasoning,
             &turn.activity,
             &turn.notes,
             &answer_lines,
-            error.as_deref(),
+            error,
         );
         // The inline approval prompt (always visible, at the bottom).
         if let Some((_, command)) = &turn.approval_pending {
@@ -1327,6 +1350,44 @@ mod tests {
             ok,
             output: String::new(),
             duration_ms: 400,
+        }
+    }
+
+    #[test]
+    fn terminal_area_clamps_degenerate_sizes() {
+        // The function's rule: the HUD owns the top row, so
+        // `rows = height.saturating_sub(1)`; `cols` is the full width. Both axes
+        // are then floored at `MIN_GRID_DIM` (2), and nothing is clamped at the
+        // top end. Cases are (width, height) -> (expected cols, expected rows).
+        let cases = [
+            ((0, 0), (2, 2)),         // degenerate pty winsize: fully floored
+            ((1, 1), (2, 2)),         // HUD subtraction underflows, then floored
+            ((1, 80), (2, 79)),       // width floored; rows = 80 - 1
+            ((3, 24), (3, 23)),       // sane small; rows = 24 - 1
+            ((80, 24), (80, 23)),     // typical terminal; rows = 24 - 1
+            ((500, 200), (500, 199)), // large: no upper clamp
+        ];
+        for ((width, height), expected) in cases {
+            let (cols, rows) = terminal_area(width, height);
+            assert_eq!((cols, rows), expected, "terminal_area({width}, {height})");
+            assert!(cols >= MIN_GRID_DIM, "cols {cols} below minimum");
+            assert!(rows >= MIN_GRID_DIM, "rows {rows} below minimum");
+        }
+    }
+
+    #[test]
+    fn terminal_area_never_returns_a_sub_minimum_grid() {
+        // Exhaustive over the small sizes a degenerate launcher can report: the
+        // grid must never see fewer than 2 columns or rows (alacritty panics on
+        // a zero-column grid).
+        for width in 0..=8u16 {
+            for height in 0..=8u16 {
+                let (cols, rows) = terminal_area(width, height);
+                assert!(
+                    cols >= MIN_GRID_DIM && rows >= MIN_GRID_DIM,
+                    "terminal_area({width}, {height}) = ({cols}, {rows})"
+                );
+            }
         }
     }
 
@@ -1608,6 +1669,33 @@ mod tests {
         let mut commit = String::from("\r\n");
         commit.push_str(&lines.join("\r\n"));
         assert_eq!(commit, "\r\na\r\nb");
+    }
+
+    #[test]
+    fn error_of_extracts_only_error_messages() {
+        assert_eq!(
+            error_of(Some(&FinishReason::Error("boom".to_owned()))),
+            Some("boom")
+        );
+        assert_eq!(error_of(Some(&FinishReason::FinalAnswer)), None);
+        assert_eq!(error_of(Some(&FinishReason::MaxRounds)), None);
+        assert_eq!(error_of(Some(&FinishReason::Stopped)), None);
+        assert_eq!(error_of(None), None);
+    }
+
+    #[test]
+    fn the_committed_error_line_is_last_for_a_failed_turn() {
+        // Regression: the reason is taken out of the turn before the commit,
+        // so the commit text must be built from the threaded-through reason.
+        // Mirrors `commit_transcript`'s byte assembly and derivation.
+        let reason = FinishReason::Error("the model returned an empty response".to_owned());
+        let lines = transcript_lines(false, &[], &[], "partial answer", error_of(Some(&reason)));
+        let mut commit = String::from("\r\n");
+        commit.push_str(&lines.join("\r\n"));
+        assert_eq!(
+            commit.lines().last(),
+            Some("> error: the model returned an empty response")
+        );
     }
 
     #[test]

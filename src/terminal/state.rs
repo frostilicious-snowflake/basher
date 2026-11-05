@@ -74,11 +74,32 @@ impl TerminalState {
     }
 }
 
+/// Smallest dimension handed to the PTY: matches the grid's minimum so the shell
+/// and the grid never disagree about the degenerate-size floor.
+const MIN_PTY_DIM: usize = 2;
+
 /// Convenience: resize the PTY to match a new terminal size, returning the size
-/// in `u16`. Clamps to the PTY's supported range.
+/// in `u16`. Clamps to the PTY's supported range, with the same 2x2 floor as the
+/// grid so a degenerate outer size (0x0, 1x1, ...) cannot propagate.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn pty_size(rows: usize, cols: usize) -> (u16, u16) {
-    let rows = rows.clamp(1, u16::MAX as usize) as u16;
-    let cols = cols.clamp(1, u16::MAX as usize) as u16;
+    let rows = rows.clamp(MIN_PTY_DIM, u16::MAX as usize) as u16;
+    let cols = cols.clamp(MIN_PTY_DIM, u16::MAX as usize) as u16;
     (rows, cols)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pty_size_floors_degenerate_sizes_at_the_grid_minimum() {
+        // Degenerate sizes are floored to 2x2, matching the grid minimum.
+        assert_eq!(pty_size(0, 0), (2, 2));
+        assert_eq!(pty_size(1, 1), (2, 2));
+        // Sane sizes pass through unchanged (rows, cols order preserved).
+        assert_eq!(pty_size(24, 80), (24, 80));
+        // Nothing is clamped at the top end beyond the `u16` ceiling.
+        assert_eq!(pty_size(usize::MAX, usize::MAX), (u16::MAX, u16::MAX));
+    }
 }
