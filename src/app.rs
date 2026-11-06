@@ -55,7 +55,13 @@ use crate::tools::subagent::SpawnSubagentTool;
 use crate::wizard::{self, WizardOutcome};
 
 /// Crossterm poll timeout — approx. a 60fps cadence, but we never spin when idle.
+/// Idle poll cadence of the main loop.
 const POLL_TIMEOUT: Duration = Duration::from_millis(16);
+/// Poll cadence right after bytes were forwarded to the shell: readline
+/// echoes typed characters within a couple of milliseconds, so a short poll
+/// lets the next drain pick the echo up immediately instead of once per full
+/// [`POLL_TIMEOUT`] (which measured a ~33 ms keystroke latency).
+const ECHO_POLL_TIMEOUT: Duration = Duration::from_millis(2);
 /// HUD refresh cadence.
 const HUD_TICK: Duration = Duration::from_millis(1000);
 /// How long a one-line notice (e.g. an unknown `:`-command) stays visible.
@@ -482,6 +488,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
 
     let pty = Pty::spawn(rows, cols)?;
     let writer = pty.writer();
+    // Set when raw bytes were just forwarded to the shell: the next poll waits
+    // [`ECHO_POLL_TIMEOUT`] so the readline echo is drained right away.
+    let mut echo_pending = false;
     let state = TerminalState::new(rows as usize, cols as usize);
     let seam = CommandNotFoundDetector::new();
     // The 127-line filter is enabled iff AI is enabled (DC-019); a disabled
@@ -535,7 +544,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // seam. Order matters (DC-012/DC-013): the seam sees the *raw* chunk
         // before the state machine does, and the 127-line filter (DC-019)
         // decides what the state machine (the grid) sees.
+        let mut echo_arrived = false;
         while let Ok(chunk) = app.pty.receiver.try_recv() {
+            echo_arrived = true;
             // The filter returns the display bytes (the 127 line, if any,
             // removed). The seam keeps the raw chunk so detection still fires.
             let display = app.filter.feed(&chunk);
@@ -588,8 +599,27 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             None => {}
         }
 
-        // Block briefly for an input/resize event.
-        let event = if event::poll(POLL_TIMEOUT).map_err(AppError::Io)? {
+        // Paint whatever this iteration produced *before* blocking on
+        // input: drawing after the poll (the old position) delayed them by
+        // a whole poll timeout — a keystroke drained at the top then waited
+        // in a fresh `event::poll` before the render that echoes it, which
+        // measured as a ~33 ms typed-character latency.
+        if app.dirty {
+            app.draw()?;
+            app.dirty = false;
+        }
+
+        // Block briefly for an input/resize event. When bytes were just
+        // forwarded to the shell, the readline echo usually lands within a
+        // couple of milliseconds — poll shorter so the next iteration's
+        // drain sees it right away instead of at the full timeout.
+        let poll_timeout = if echo_pending && !echo_arrived {
+            ECHO_POLL_TIMEOUT
+        } else {
+            POLL_TIMEOUT
+        };
+        echo_pending = false;
+        let event = if event::poll(poll_timeout).map_err(AppError::Io)? {
             Some(event::read().map_err(AppError::Io)?)
         } else {
             None
@@ -597,8 +627,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
 
         if let Some(evt) = event {
             match evt {
-                Event::Resize(w, h) => {
-                    app.terminal
+                Event::Resize(w, h) => {                    app.terminal
                         .resize(ratatui::layout::Rect::new(0, 0, w, h))
                         .map_err(AppError::Io)?;
                     let (cols, rows) = terminal_area(w, h);
@@ -618,6 +647,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // (it must not reach the shell) and erase the
                         // half-typed command with readline's kill-line.
                         writer.write(KILL_LINE)?;
+                        echo_pending = true;
                         match builtin {
                             builtins::Builtin::Settings => {
                                 // Re-open the wizard on the app's own
@@ -696,6 +726,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             }
                             InputAction::Raw(bytes) => {
                                 writer.write(&bytes)?;
+                                echo_pending = true;
                             }
                             InputAction::ScrollUp(n) => app.scroll_up(n),
                             InputAction::ScrollDown(n) => app.scroll_down(n),
@@ -707,6 +738,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                     if app.turn.is_none() {
                         if let InputAction::Raw(bytes) = input::from_paste(&text) {
                             writer.write(&bytes)?;
+                            echo_pending = true;
                         }
                     }
                 }
@@ -717,11 +749,6 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                 },
                 _ => {}
             }
-        }
-
-        if app.dirty {
-            app.draw()?;
-            app.dirty = false;
         }
 
         // If the shell exited, show a message and quit on the next key.
