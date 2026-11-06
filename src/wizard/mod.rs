@@ -384,14 +384,24 @@ impl Wizard {
 
     /// Whether the background install is still running (the event loop uses
     /// this to switch to the [`INSTALL_POLL_TIMEOUT`] repaint cadence).
+    /// Covers the sidecar install and the SearXNG setup sub-flow (task 015).
     #[must_use]
     fn install_in_flight(&self) -> bool {
-        match self.install.as_deref().and_then(|state| state.lock().ok()) {
+        let sidecar_in_flight = match self.install.as_deref().and_then(|state| state.lock().ok()) {
             Some(state) => !matches!(
                 state.stage,
                 Some(SidecarStage::Ready) | Some(SidecarStage::Failed)
             ),
             None => false,
+        };
+        sidecar_in_flight || self.tools.setup_in_flight()
+    }
+
+    /// Apply the background threads' reports between frames (the SearXNG
+    /// setup sub-flow, task 015): a no-op while nothing is in flight.
+    fn tick(&mut self) {
+        if self.screen == Screen::Tools {
+            self.tools.tick(&mut self.shared);
         }
     }
 }
@@ -497,6 +507,9 @@ pub fn run_modal(
                 _ => {}
             }
         }
+        // Background reports (SearXNG setup) apply between frames, so the
+        // next draw reflects them even without a key press.
+        wizard.tick();
         terminal.draw(|f| wizard.render(f)).map_err(AppError::Io)?;
     }
 }
@@ -728,6 +741,16 @@ mod tests {
             error: Some("boom".to_owned()),
         };
         assert!(!wizard.install_in_flight(), "failed = not in flight");
+    }
+
+    #[test]
+    fn tick_is_a_noop_without_an_open_setup() {
+        let mut wizard = wizard(true);
+        // No setup sub-flow open: the tick must be a safe no-op on any screen.
+        for _ in 0..3 {
+            wizard.tick();
+        }
+        assert_eq!(wizard.screen, Screen::Welcome);
     }
 
     #[test]
