@@ -401,6 +401,30 @@ disarming key (Ctrl+C aborts of a PS2 hang included), the *first*
 submission misses the interception — the mirror re-arms at that Enter, so
 the following submission asks again.
 
+### Session — 2026-11-06 (feature: AI-mode, Ctrl+Space toggle + active-turn badge, DC-021)
+
+Task 007's remaining owner decisions implemented by delegating the full
+spec to the local `swift` worker model (kept here for the record).
+**AI-mode** (`Ctrl+Space` at the prompt, only when no turn/modal owns the
+keyboard; same key or `Esc` back; disabled AI shows a notice): while on,
+Basher owns the input line — a dim-red `(AI active)` prefix before the
+shell's prompt text plus a Basher line editor (`src/input/editor.rs`,
+char-indexed cursor: insert/backspace/delete/arrows/home/end; paste
+collapses newlines to spaces; the real cursor sits at the editor position).
+Enter submits the line to the AI without ever reaching the PTY (the only
+PTY write in AI-mode is the `Ctrl+U` sent on toggle-in to clear any
+half-typed shell line, so display and shell agree). The turn echo reuses
+the grid-injection machinery so scrollback shows prompt+input, transcript,
+fresh prompt with the `(AI active)` prefix repainted. The conversation
+never expires in AI-mode (first DC-016 waiver), and every turn start now
+injects the shell lines run since the previous turn plus the current
+directory (`inject_shell_context`, last 30 entries, empty log = byte-
+identical input) — the AI sees the bash history between prompts. **HUD
+badge**: a dim-red `(AI active)` segment on the top line while a turn runs
+or AI-mode is on. Verified: 409 unit tests (was 375), clippy/fmt clean,
+and two real-turn PTY captures plus a 9/9 no-LLM pass (editor-only echo,
+Esc discards, shell path intact after toggle-off).
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui
