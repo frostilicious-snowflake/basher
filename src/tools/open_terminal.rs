@@ -247,13 +247,34 @@ pub fn parse_execute_response(body: &str) -> Result<ExecuteOutcome, AppError> {
 }
 
 /// Turn an `output` field (array of lines, or a plain string) into text.
+///
+/// Entries may be plain strings (treated as lines) or objects of the shape
+/// the 0.16 sidecar actually logs: `{"type": "stdout|stderr|output", "data":
+/// "<chunk>"}`. Object entries are stream *fragments*, so they are
+/// concatenated as-is instead of getting a newline separator between them —
+/// the chunks already carry their own `\r\n` where lines end.
 fn join_output(value: Option<&Value>) -> String {
     match value {
-        Some(Value::Array(lines)) => lines
-            .iter()
-            .map(|line| line.as_str().unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Some(Value::Array(items)) => {
+            let mut text = String::new();
+            for item in items {
+                match item {
+                    Value::String(line) => {
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        text.push_str(line);
+                    }
+                    Value::Object(fields) => {
+                        if let Some(chunk) = fields.get("data").and_then(Value::as_str) {
+                            text.push_str(chunk);
+                        }
+                    }
+                    other => text.push_str(&other.to_string()),
+                }
+            }
+            text
+        }
         Some(Value::String(text)) => text.clone(),
         Some(other) => other.to_string(),
         None => String::new(),
@@ -738,6 +759,42 @@ mod tests {
         let body = r#"{ "id": "p-3", "status": "completed", "output": "plain text" }"#;
         let outcome = parse_execute_response(body).expect("parse");
         assert_eq!(outcome.output, "plain text");
+    }
+
+    /// The 0.16 sidecar logs output entries as
+    /// `{"type": "stdout|stderr|output", "data": "<chunk>"}` objects (see the
+    /// owner report "shell command output isn't being captured": the old
+    /// parser read every entry as a string and dropped them all).
+    #[test]
+    fn parse_execute_response_reads_object_entries_data_field() {
+        let body = r#"{
+            "id": "p-4",
+            "status": "done",
+            "exit_code": 0,
+            "output": [{"type": "output", "data": "/tmp\r\n"}],
+            "next_offset": 1
+        }"#;
+        let outcome = parse_execute_response(body).expect("parse");
+        assert_eq!(outcome.output, "/tmp\r\n");
+        assert!(format_outcome(&outcome).contains("/tmp"));
+    }
+
+    /// Object entries are stream fragments: no separator is injected between
+    /// them (their own `\r\n` carries the line breaks).
+    #[test]
+    fn parse_execute_response_concatenates_object_entry_fragments() {
+        let body = r#"{
+            "id": "p-5",
+            "status": "done",
+            "output": [
+                {"type": "stdout", "data": "hel"},
+                {"type": "stdout", "data": "lo\r\n"},
+                {"type": "stderr", "data": "!"},
+                {"type": "stdout", "data": "\nnext line"}
+            ]
+        }"#;
+        let outcome = parse_execute_response(body).expect("parse");
+        assert_eq!(outcome.output, "hello\r\n!\nnext line");
     }
 
     #[test]
