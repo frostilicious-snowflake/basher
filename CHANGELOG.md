@@ -341,6 +341,19 @@ conversation never expires, shell lines run between turns are injected as
 context; Basher owns the AI-mode prompt row with an `(AI active)` prefix)
 record the owner's direction.
 
+### Session — 2026-11-06 (bugfix: typing latency ~33 ms → ~3 ms, measured)
+
+Typing at the prompt lagged ~33 ms behind the keystroke (measured with a PTY
+harness: key → echoed bytes, median 33.3 ms, dead stable). The echo lands
+~1–2 ms after the key is forwarded, but the main loop drew *after* a fresh
+16 ms `event::poll` and only drained PTY chunks at the top of the following
+iteration — key → poll-timeout → drain → poll-timeout → draw ≈ 33 ms. Two
+changes: the grid is now painted before the loop blocks on input (any state
+change this iteration renders immediately), and once bytes were forwarded to
+the shell the next poll uses a 2 ms timeout (`ECHO_POLL_TIMEOUT`) so the
+readline echo is drained right away. Re-measured with the same harness:
+median 3.2 ms (min 2.5, max 3.4).
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui
