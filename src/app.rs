@@ -23,7 +23,7 @@ use alacritty_terminal::vte::ansi::CursorShape;
 use crossterm::cursor::Show;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::style::{Attribute, ResetColor, SetAttribute};
@@ -47,7 +47,7 @@ use crate::ai::session::{
 };
 use crate::config::Config;
 use crate::error::AppError;
-use crate::hud;
+use crate::hud::{self, TopbarAction};
 use crate::input::{self, builtins, editor::AiEditor, InputAction};
 use crate::llm::LlmClient;
 use crate::sidecar::{Sidecar, SidecarInfo};
@@ -491,6 +491,9 @@ struct App {
     /// The shell lines run since the previous AI turn (the context
     /// injection, DC-021), most recent last, capped at [`SHELL_LOG_MAX`].
     shell_log: Vec<String>,
+    /// The topbar segment under the mouse (hover highlight); `None` when
+    /// the pointer is not over a clickable segment.
+    hovered: Option<TopbarAction>,
 }
 
 /// Run the Basher terminal application until the user quits.
@@ -577,6 +580,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         ai_prompt: String::new(),
         editor: AiEditor::new(),
         shell_log: Vec::new(),
+        hovered: None,
     };
 
     // Pre-warm the terminal-service sidecar at startup (so a first turn never
@@ -875,11 +879,16 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         }
                     }
                 }
-                Event::Mouse(mouse) if app.turn.is_none() => match input::from_mouse(mouse) {
-                    InputAction::ScrollUp(n) => app.scroll_up(n),
-                    InputAction::ScrollDown(n) => app.scroll_down(n),
-                    _ => {}
-                },
+                Event::Mouse(mouse) if app.turn.is_none() => {
+                    // Topbar hover/click (no-op off row 0 and while the
+                    // choice owns the keyboard); then wheel scrolling.
+                    app.handle_topbar_mouse(&mouse);
+                    match input::from_mouse(mouse) {
+                        InputAction::ScrollUp(n) => app.scroll_up(n),
+                        InputAction::ScrollDown(n) => app.scroll_down(n),
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }
@@ -1015,6 +1024,139 @@ impl App {
         self.state
             .term()
             .scroll_display(alacritty_terminal::grid::Scroll::Delta(-(lines as i32)));
+        self.dirty = true;
+    }
+
+    /// The topbar's state — the single input to the segment layout, the
+    /// renderer and the click mapper, so they cannot drift.
+    fn topbar_state(&self) -> hud::TopbarState {
+        hud::TopbarState {
+            read_only: self.read_only,
+            ai_active: self.turn.is_some() || self.ai_mode,
+            ai_enabled: AiAvailability::from_config(&self.config).is_enabled(),
+            context: self.context_usage,
+        }
+    }
+
+    /// Mouse events on the topbar row: hover highlights a segment (the
+    /// frame is marked dirty only when the hovered segment *changes*, so
+    /// mouse-move events never force idle redraws), and a left click
+    /// activates it. Wheel scrolling is handled by the caller; events on
+    /// the terminal grid are no-ops.
+    fn handle_topbar_mouse(&mut self, mouse: &MouseEvent) {
+        if self.not_found.is_some() {
+            // The choice owns the keyboard (DC-020); ignore the pointer.
+            return;
+        }
+        let action = if mouse.row == 0 {
+            let state = self.topbar_state();
+            let width = self.terminal.size().map(|s| s.width).unwrap_or(0);
+            let segs = hud::segments(width as usize, &state);
+            hud::hit(&segs, mouse.column)
+        } else {
+            None
+        };
+        match mouse.kind {
+            MouseEventKind::Moved => {
+                if action != self.hovered {
+                    self.hovered = action;
+                    self.dirty = true;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(action) = action {
+                    let _ = self.activate_topbar_action(action);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Run a topbar action — the one mapping shared by the clickable
+    /// segments and the Alt-key hotkeys. Returns `true` when a PTY write
+    /// happened (the caller must flag the echo as pending).
+    fn activate_topbar_action(&mut self, action: TopbarAction) -> Result<bool, AppError> {
+        match action {
+            TopbarAction::Settings => {
+                self.open_settings();
+                Ok(false)
+            }
+            TopbarAction::ToggleAi => self.toggle_ai_mode(),
+            TopbarAction::ToggleReadOnly => {
+                self.toggle_read_only();
+                Ok(false)
+            }
+        }
+    }
+
+    /// Toggle AI mode (DC-021, the Ctrl+Space path). Returns `true` when a
+    /// PTY write happened (the caller must flag the echo as pending).
+    fn toggle_ai_mode(&mut self) -> Result<bool, AppError> {
+        if self.ai_mode {
+            self.ai_mode = false;
+            self.editor.clear();
+            self.dirty = true;
+            return Ok(false);
+        }
+        if !AiAvailability::from_config(&self.config).is_enabled() {
+            self.notice = Some(("AI is not configured".to_owned(), Instant::now()));
+            self.dirty = true;
+            return Ok(false);
+        }
+        // Clear any half-typed shell line so display and shell agree (the
+        // only PTY write AI mode makes).
+        self.pty.writer().write(KILL_LINE)?;
+        self.ai_mode = true;
+        self.editor.clear();
+        self.ai_prompt.clear();
+        self.notice = Some((
+            "AI mode on — type a message for the assistant, Ctrl+Space or Esc to exit".to_owned(),
+            Instant::now(),
+        ));
+        self.dirty = true;
+        Ok(true)
+    }
+
+    /// Open the settings wizard on the app's terminal (the `:settings`
+    /// path, no terminal setup/teardown): prefill from a fresh config
+    /// load, falling back to the startup config on error.
+    fn open_settings(&mut self) {
+        let prefill = match Config::load() {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                eprintln!("warning: could not reload config for the settings wizard: {err}");
+                self.config.clone()
+            }
+        };
+        match wizard::run_modal(&mut self.terminal, &prefill, false) {
+            Ok(WizardOutcome::Saved(saved)) => {
+                if let Err(err) = saved.save() {
+                    eprintln!("warning: failed to save config after the settings wizard: {err}");
+                }
+            }
+            Ok(WizardOutcome::Aborted) => {}
+            Err(err) => {
+                eprintln!("warning: settings wizard failed: {err}");
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Toggle read-only mode (DC-017, the `:ro` path): applies to new turns
+    /// and the current conversation's next turn; a turn already running
+    /// keeps the mode it started with.
+    fn toggle_read_only(&mut self) {
+        self.read_only = !self.read_only;
+        if let Some(session) = &mut self.ai {
+            session.read_only = self.read_only;
+        }
+        self.notice = Some((
+            format!(
+                "read-only mode {}",
+                if self.read_only { "on" } else { "off" }
+            ),
+            Instant::now(),
+        ));
         self.dirty = true;
     }
 
@@ -1893,6 +2035,17 @@ impl App {
         // itself while AI mode is on (and no turn / choice owns the view).
         let ai_row = self.compose_ai_row_view(term_area);
 
+        // The topbar's state and hover highlight, composed *before* the
+        // draw call so the closure never borrows `self` (as above). The
+        // hover only applies when the pointer may interact (no turn, no
+        // open choice).
+        let topbar_state = self.topbar_state();
+        let topbar_hover = if self.turn.is_none() && self.not_found.is_none() {
+            self.hovered
+        } else {
+            None
+        };
+
         self.terminal
             .draw(|f| {
                 // Reset the buffer so stale cells from the previous frame do
@@ -1928,16 +2081,11 @@ impl App {
                     draw_overlay(f, ov, term_area);
                 }
 
-                // HUD row on top (with the context ring, when a
-                // conversation with a context size is active, and the
-                // `(AI active)` badge while a turn runs or AI mode is on).
-                hud::draw(
-                    f,
-                    hud_area,
-                    self.read_only,
-                    self.turn.is_some() || self.ai_mode,
-                    self.context_usage,
-                );
+                // Topbar row on top: clickable segments (left) + system
+                // info (right), with the context ring when a conversation
+                // has a context size and the `(AI active)` badge while a
+                // turn runs or AI mode is on.
+                hud::draw(f, hud_area, &topbar_state, topbar_hover);
 
                 // Short-lived one-line notice, bottom-left (e.g. an unknown
                 // built-in `:`-command).
