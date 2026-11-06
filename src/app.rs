@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::vte::ansi::CursorShape;
 use crossterm::cursor::Show;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::style::{Attribute, ResetColor, SetAttribute};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
@@ -431,6 +431,10 @@ struct App {
     context_usage: Option<(usize, usize)>,
     /// A running agent turn; `None` = the shell view.
     turn: Option<ActiveTurn>,
+    /// An open "talk to the assistant?" choice for a detected `command not
+    /// found` (DC-020): the shell stays at its prompt, the display stream is
+    /// frozen in the filter, and the choice owns the keyboard until resolved.
+    not_found: Option<NotFoundChoice>,
     /// The last line submitted to the shell (sticky-conversation
     /// bookkeeping, DC-016).
     pending: PendingLine,
@@ -518,6 +522,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         ai: None,
         context_usage: None,
         turn: None,
+        not_found: None,
         pending: PendingLine::new(),
         sidecar: None,
         sidecar_info: None,
@@ -543,16 +548,19 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // Drain all pending PTY output into the state machine and the AI
         // seam. Order matters (DC-012/DC-013): the seam sees the *raw* chunk
         // before the state machine does, and the 127-line filter (DC-019)
-        // decides what the state machine (the grid) sees.
+        // decides what the state machine (the grid) sees. The seam fires
+        // first so a not-found choice (DC-020) can suspend the filter before
+        // the chunk's own 127 line reaches it.
         let mut echo_arrived = false;
         while let Ok(chunk) = app.pty.receiver.try_recv() {
             echo_arrived = true;
-            // The filter returns the display bytes (the 127 line, if any,
-            // removed). The seam keeps the raw chunk so detection still fires.
-            let display = app.filter.feed(&chunk);
-            if let Some(command) = app.seam.feed(&chunk) {
-                app.on_command_not_found(&command);
+            let seam_hit = app.seam.feed(&chunk);
+            if let Some(command) = &seam_hit {
+                app.on_command_not_found(command);
             }
+            // The filter returns the display bytes (the 127 line, if any,
+            // removed — or buffered while a choice is open).
+            let display = app.filter.feed(&chunk);
             if !display.is_empty() {
                 app.state.feed(&display);
             }
@@ -627,7 +635,8 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
 
         if let Some(evt) = event {
             match evt {
-                Event::Resize(w, h) => {                    app.terminal
+                Event::Resize(w, h) => {
+                    app.terminal
                         .resize(ratatui::layout::Rect::new(0, 0, w, h))
                         .map_err(AppError::Io)?;
                     let (cols, rows) = terminal_area(w, h);
@@ -637,10 +646,15 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                     app.dirty = true;
                 }
                 Event::Key(key) => {
-                    // During a turn the panel owns the keyboard: no key
-                    // reaches the PTY (the shell would execute it behind
-                    // the panel).
-                    if app.turn.is_some() {
+                    // The not-found choice owns the keyboard while open
+                    // (DC-020): y accepts, n/N/Esc/Enter decline, anything
+                    // else waits.
+                    if app.not_found.is_some() {
+                        app.handle_not_found_key(key);
+                    } else if app.turn.is_some() {
+                        // During a turn the panel owns the keyboard: no key
+                        // reaches the PTY (the shell would execute it behind
+                        // the panel).
                         app.handle_turn_key(key);
                     } else if let Some(builtin) = app.watcher.observe(&key) {
                         // Built-in `:`-commands (DC-011): swallow the Enter
@@ -762,7 +776,41 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Smallest grid dimension we ever hand to the PTY or the alacritty grid.
+/// An open "talk to the assistant?" choice for a detected `command not found`
+/// (DC-020).
+#[derive(Debug, Clone)]
+pub struct NotFoundChoice {
+    /// The detected command name (shown in the choice line).
+    command: String,
+    /// The AI input if the choice is accepted: the full pending line when it
+    /// matches (arguments survive), else the bare detected command.
+    input: String,
+}
+
+/// The choice prompt line for a detected `command not found` (DC-020).
+#[must_use]
+pub fn not_found_choice_line(command: &str) -> String {
+    format!("command not found: '{command}' — talk to the assistant? [y/N]")
+}
+
+/// What a key press does to the open not-found choice (DC-020): `y` accepts,
+/// `n`/`N`/`Esc`/`Enter` decline, anything else keeps the choice waiting.
+/// Unmodified keys only — `Ctrl+Y` is a shell binding, not an acceptance.
+#[must_use]
+pub fn not_found_decision(key: &KeyEvent) -> NotFoundDecision {
+    if !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
+        return NotFoundDecision::Keep;
+    }
+    match key.code {
+        KeyCode::Char('y') | KeyCode::Char('Y') => NotFoundDecision::Accept,
+        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => {
+            NotFoundDecision::Decline
+        }
+        _ => NotFoundDecision::Keep,
+    }
+}
+
+/// The smallest grid dimension we ever hand to the PTY or the alacritty grid.
 ///
 /// `Grid::last_column` subtracts one from the column count, so a grid with zero
 /// columns panics with "attempt to subtract with overflow" on the very first
@@ -770,6 +818,17 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
 /// non-interactive launcher, a 0x0 or 1x1 report) must therefore never reach the
 /// grid; two is the smallest sane dimension.
 const MIN_GRID_DIM: u16 = 2;
+
+/// What a key press does to the open not-found choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFoundDecision {
+    /// `y`: start the AI turn with the choice's input (127 line stays hidden).
+    Accept,
+    /// `n`/`N`/`Esc`/`Enter`: reveal the 127 line in red, no turn starts.
+    Decline,
+    /// Anything else: the choice stays open (modal).
+    Keep,
+}
 
 /// Compute the terminal-grid area from the full terminal size (minus the HUD row).
 ///
@@ -843,12 +902,56 @@ impl App {
         if !AiAvailability::from_config(&self.config).is_enabled() || self.turn.is_some() {
             return;
         }
+        if self.not_found.is_some() {
+            // A choice is already open: its frozen display buffer covers this
+            // hit too, so resolving the choice decides every buffered 127
+            // line at once (DC-020).
+            return;
+        }
         // The AI input is the full pending line when this 127 is for it
         // (arguments survive), else the bare detected command name. The
         // matched pending line is consumed.
         let input = input_for_seam(&self.pending.peek().map(str::to_owned), command);
         self.pending.matched(command);
-        self.start_turn(input);
+        // Freeze the display stream before this chunk's 127 line is fed to
+        // the filter: accept keeps the line hidden, decline releases
+        // everything byte-exact with the 127 line(s) in red (DC-020).
+        self.filter.suspend();
+        self.not_found = Some(NotFoundChoice {
+            command: command.to_owned(),
+            input,
+        });
+        self.dirty = true;
+    }
+
+    /// Resolve the open not-found choice with a key press (DC-020): `y`
+    /// accepts — the buffered 127 line stays hidden and the AI turn starts
+    /// with the choice's input; `n`/`N`/`Esc`/`Enter` decline — the frozen
+    /// bytes are released with the 127 lines revealed in red (the AI-off
+    /// behavior); any other key is swallowed while the choice is open.
+    fn handle_not_found_key(&mut self, key: KeyEvent) {
+        let Some(choice) = self.not_found.take() else {
+            return;
+        };
+        match not_found_decision(&key) {
+            NotFoundDecision::Accept => {
+                let bytes = self.filter.resume(false);
+                if !bytes.is_empty() {
+                    self.state.feed(&bytes);
+                }
+                self.dirty = true;
+                self.start_turn(choice.input);
+            }
+            NotFoundDecision::Decline => {
+                let bytes = self.filter.resume(true);
+                if !bytes.is_empty() {
+                    self.state.feed(&bytes);
+                }
+                self.dirty = true;
+            }
+            // Keep waiting: the choice stays open.
+            NotFoundDecision::Keep => self.not_found = Some(choice),
+        }
     }
 
     /// The context ring's `(used, total)` for the current sticky
@@ -1367,7 +1470,9 @@ impl App {
     /// cursor; the lines are the transcript's tail, capped to the space
     /// between the anchor and the bottom of the terminal area.
     fn compose_overlay(&mut self, term_area: Rect) -> Option<Overlay> {
-        let turn = self.turn.as_ref()?;
+        if self.turn.is_none() && self.not_found.is_none() {
+            return None;
+        }
         // The shell cursor's screen row (the same source the cursor-positioning
         // code uses): the VT cursor point, mapped through the display offset.
         let term = self.state.term();
@@ -1386,6 +1491,19 @@ impl App {
                 lines: Vec::new(),
             });
         }
+
+        // No turn running: the overlay is the not-found choice alone — a
+        // single reverse-video line below the fresh prompt (DC-020).
+        let Some(turn) = self.turn.as_ref() else {
+            let choice = self.not_found.as_ref().expect("checked above");
+            return Some(Overlay {
+                anchor_row,
+                lines: vec![Line::styled(
+                    not_found_choice_line(&choice.command),
+                    style_for(TKind::Approval),
+                )],
+            });
+        };
 
         // The transcript as ratatui lines: the styled head (reasoning marker,
         // tool steps, notices), the model's answer rendered as markdown, and —
