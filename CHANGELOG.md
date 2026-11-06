@@ -9,6 +9,32 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Per-candidate SearXNG detection (task 026).** The wizard's setup flow
+  now probes the configured base URL **plus** `localhost:8080` and
+  `localhost:8888` in parallel, and its Found phase shows a status per
+  candidate: up (with a test-search sample and one-key reuse), JSON API
+  blocked (403, with the exact `search.formats` fix and a live re-test —
+  `r` or Enter), or unreachable. Enter on the Base URL row probes the
+  typed URL **before** accepting it, so a bad URL no longer saves
+  silently as "ok".
+- **Settings hot-reload (task 026).** Saving the settings wizard (the
+  `:settings` builtin or the topbar Settings action) now applies the
+  config to the live app — config, AI-filter availability, context size
+  and context usage — with a "settings saved — the new config is active"
+  notice. Nothing requires a restart after Save; the next agent turn
+  picks up newly enabled/disabled tools.
+
+### Fixed
+
+- **System prompt no longer offers tools that are not registered (task
+  026).** The prompt is derived from the tool registry actually built for
+  the turn (plus `spawn_subagent`), so a disabled `web_search` is no
+  longer described to the model — the model stopped hallucinating the
+  tool after the user turned SearXNG off.
+- **SearXNG 403 now names the fix (task 026).** Both the setup probe and
+  the `web_search` tool report the JSON-API 403 with the exact remedy:
+  set `search.formats: [html, json]` in settings.yml (search section)
+  and restart — stock SearXNG refuses `format=json` without it.
 - **Guided SearXNG setup on the wizard's Tools page (task 015).** A
   "Set up SearXNG…" action detects a running instance first (the
   configured base URL, then `localhost:8080`) with a JSON-API health
