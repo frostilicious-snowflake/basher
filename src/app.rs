@@ -21,7 +21,10 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape;
 use crossterm::cursor::Show;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::style::{Attribute, ResetColor, SetAttribute};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
@@ -499,7 +502,7 @@ struct App {
 pub fn run(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     let mut stdout = std::io::stdout();
     terminal::enable_raw_mode().map_err(AppError::Io)?;
-    execute!(stdout, EnterAlternateScreen, Show).map_err(AppError::Io)?;
+    execute!(stdout, EnterAlternateScreen, Show, EnableMouseCapture).map_err(AppError::Io)?;
 
     let result = run_inner(typeahead, config);
 
@@ -515,6 +518,7 @@ pub fn run(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         Show,
         ResetColor,
         SetAttribute(Attribute::Reset),
+        DisableMouseCapture,
         LeaveAlternateScreen
     );
     let _ = terminal::disable_raw_mode();
