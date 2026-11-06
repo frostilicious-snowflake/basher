@@ -3,10 +3,12 @@
 //! `tools.searxng` in the config.
 //!
 //! Detection-first: the probe hits the SearXNG JSON search API
-//! (`GET /search?q=test&format=json`) against the config's base URL and
-//! `http://localhost:8080`; a 200 with parseable JSON means a usable
-//! instance, and the probe doubles as the one-line test search the success
-//! notice shows. Install snippets target `http://localhost:8888` (the config
+//! (`GET /search?q=test&format=json`) against the config's base URL plus the
+//! common local ports (`http://localhost:8080` and `http://localhost:8888`,
+//! task 026); a 200 with parseable JSON means a usable instance, and the
+//! probe doubles as the one-line test search the success notice shows. A 403
+//! is reported as [`ProbeOutcome::JsonBlocked`] with the exact fix
+//! ([`json_blocked_message`]). Install snippets target `http://localhost:8888` (the config
 //! default): a docker compose file (preferred when docker is available) or a
 //! `uv` venv. SearXNG refuses the JSON API (403) unless its settings allow
 //! `json` in `search.formats` — every snippet Basher writes sets that
@@ -50,8 +52,33 @@ pub enum ProbeOutcome {
     /// The instance answered the JSON search API; `sample` is the one-line
     /// test-search result (the first hit, or "(no results)").
     Up { sample: String },
+    /// The instance is up but refuses the JSON API (403): `fix` is the exact
+    /// settings change that unblocks it (task 026).
+    JsonBlocked { fix: String },
     /// The instance is missing or unusable; `reason` is human-readable.
     Down { reason: String },
+}
+
+impl ProbeOutcome {
+    /// Whether this candidate is a usable instance.
+    #[must_use]
+    pub fn is_up(&self) -> bool {
+        matches!(self, Self::Up { .. })
+    }
+}
+
+/// The exact fix shared by the probe and the `web_search` tool (task 026):
+/// stock SearXNG refuses `format=json` unless its settings allow it, so the
+/// error must name the fix, not just the status code. Kept short enough to
+/// fit two wrapped lines in the wizard's Found phase at 80 columns.
+pub const JSON_BLOCKED_FIX: &str =
+    "set `search.formats: [html, json]` in settings.yml (search section) and restart";
+
+/// The full 403 explanation (URL-less; the wizard shows the URL on the row
+/// above, the tool prefixes its own).
+#[must_use]
+pub fn json_blocked_message() -> String {
+    format!("SearXNG refused the JSON API (403). Fix: {JSON_BLOCKED_FIX}")
 }
 
 /// The outcome of the install/detection thread, shared with the wizard's
@@ -64,8 +91,14 @@ pub struct SetupProgress {
     pub docker_ok: bool,
     /// `uv` is on the PATH (detected by the thread).
     pub uv_ok: bool,
+    /// The per-candidate probe results, in candidate order (task 026: the
+    /// wizard shows a status row per candidate).
+    pub results: Vec<(String, ProbeOutcome)>,
     /// A healthy instance was found: `(base_url, test-search sample)`.
     pub found: Option<(String, String)>,
+    /// A single-candidate re-test result (`base_url`, new outcome), written
+    /// by the re-test thread and consumed by the wizard's tick (task 026).
+    pub retest: Option<(String, ProbeOutcome)>,
     /// The failure reason (set when `done` and `found` is `None`).
     pub error: Option<String>,
     /// The thread finished (with `found` or `error`).
@@ -141,11 +174,8 @@ pub fn probe(base_url: &str) -> ProbeOutcome {
     };
     let status = response.status();
     if status.as_u16() == 403 {
-        return ProbeOutcome::Down {
-            reason: format!(
-                "SearXNG at {url} refused the JSON API (403) — its settings \
-                 need `search.formats: [html, json]` to allow it"
-            ),
+        return ProbeOutcome::JsonBlocked {
+            fix: json_blocked_message(),
         };
     }
     if !status.is_success() {
@@ -198,8 +228,10 @@ pub fn normalize(base_url: &str) -> String {
 }
 
 /// The base URLs to probe, in order: the config's `tools.searxng.base_url`
-/// (when set) first, then the bare docker default `http://localhost:8080`.
-/// Duplicates (by normalized form) are dropped, order preserved.
+/// (when set) first, then the common local ports `http://localhost:8080`
+/// (bare docker) and `http://localhost:8888` (the Basher-managed default —
+/// docker compose mappings commonly land on 8888, task 026). Duplicates
+/// (by normalized form) are dropped, order preserved.
 #[must_use]
 pub fn candidates(config: &Config) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -216,6 +248,7 @@ pub fn candidates(config: &Config) -> Vec<String> {
         &mut out,
         &format!("http://localhost:{DOCKER_INTERNAL_PORT}"),
     );
+    push(&mut out, &format!("http://localhost:{SEARXNG_PORT}"));
     out
 }
 
@@ -230,6 +263,30 @@ pub fn detect(config: &Config) -> Option<(String, String)> {
         }
     }
     None
+}
+
+/// Probe every candidate in parallel (one thread each) and return the
+/// `(base_url, outcome)` per candidate in candidate order (task 026). A
+/// crashed probe thread yields no row — unreachable is the safe default the
+/// wizard shows for a missing row.
+#[must_use]
+pub fn probe_all(candidates: &[String]) -> Vec<(String, ProbeOutcome)> {
+    std::thread::scope(|scope| {
+        let handles = candidates
+            .iter()
+            .map(|url| {
+                let url = url.clone();
+                scope.spawn(move || {
+                    let outcome = probe(&url);
+                    (url, outcome)
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    })
 }
 
 /// Whether the `docker` CLI is present AND its daemon answers.
@@ -568,18 +625,38 @@ mod tests {
     }
 
     #[test]
-    fn probe_403_names_the_formats_allowlist() {
+    fn probe_403_is_json_blocked_and_names_the_formats_allowlist() {
         let port =
             stub_server("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        let outcome = probe(&format!("http://127.0.0.1:{port}"));
+        let url = format!("http://127.0.0.1:{port}");
+        let outcome = probe(&url);
         match outcome {
-            ProbeOutcome::Down { reason } => {
-                assert!(reason.contains("403"), "reason: {reason}");
-                assert!(reason.contains("formats"), "reason: {reason}");
-                assert!(reason.contains("json"), "reason: {reason}");
+            ProbeOutcome::JsonBlocked { fix } => {
+                assert!(fix.contains("403"), "fix: {fix}");
+                assert!(fix.contains("search.formats: [html, json]"), "fix: {fix}");
+                assert!(fix.contains("settings.yml"), "fix: {fix}");
+                assert!(fix.contains("restart"), "fix: {fix}");
             }
-            other => panic!("expected Down, got {other:?}"),
+            other => panic!("expected JsonBlocked, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn json_blocked_message_is_the_shared_403_fix_text() {
+        let message = json_blocked_message();
+        assert!(
+            message.contains("refused the JSON API (403)"),
+            "msg: {message}"
+        );
+        assert!(
+            message.contains("search.formats: [html, json]"),
+            "msg: {message}"
+        );
+        assert!(message.contains("settings.yml"), "msg: {message}");
+        assert!(message.contains("restart"), "msg: {message}");
+        // The wizard wraps the fix into at most two 76-char lines — the whole
+        // message must fit (task 026).
+        assert!(message.len() <= 152, "msg too long to wrap: {message:?}");
     }
 
     #[test]
@@ -619,7 +696,9 @@ mod tests {
     // --- candidates / detect ---
 
     #[test]
-    fn candidates_put_the_config_url_first_then_8080() {
+    fn candidates_put_the_config_url_first_then_the_local_ports() {
+        // Default config: base_url is 8888, so 8888 comes first (from the
+        // config) and 8080 after; the later 8888 default is deduplicated.
         let config = Config::default();
         assert_eq!(
             candidates(&config),
@@ -631,12 +710,53 @@ mod tests {
     }
 
     #[test]
+    fn candidates_without_a_config_url_are_the_local_ports() {
+        let mut config = Config::default();
+        config.tools.searxng.base_url = None;
+        assert_eq!(
+            candidates(&config),
+            vec![
+                "http://localhost:8080".to_owned(),
+                "http://localhost:8888".to_owned()
+            ]
+        );
+    }
+
+    #[test]
     fn candidates_deduplicate_the_default_8080_url() {
         let mut config = Config::default();
         config.tools.searxng.base_url = Some("http://localhost:8080/".to_owned());
         assert_eq!(
             candidates(&config),
-            vec!["http://localhost:8080".to_owned()]
+            vec![
+                "http://localhost:8080".to_owned(),
+                "http://localhost:8888".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn probe_all_reports_per_candidate_in_order() {
+        let port = stub_server(&json_response(SEARCH_BODY));
+        let candidates = vec![
+            format!("http://127.0.0.1:{port}"),
+            "http://127.0.0.1:1".to_owned(),
+        ];
+        let results = probe_all(&candidates);
+        assert_eq!(results.len(), 2, "one row per candidate");
+        assert_eq!(
+            results[0],
+            (
+                format!("http://127.0.0.1:{port}"),
+                ProbeOutcome::Up {
+                    sample: "SearXNG — https://searx.org".to_owned()
+                }
+            )
+        );
+        assert!(
+            matches!(&results[1].1, ProbeOutcome::Down { reason } if reason.contains("nothing is listening")),
+            "the dead port must be reported unreachable: {:?}",
+            results[1]
         );
     }
 
@@ -658,11 +778,24 @@ mod tests {
         assert_eq!(first, second, "idempotency: re-run finds the same instance");
     }
 
+    // The old "detect returns none when nothing is running" test depended
+    // on `localhost:8888` being free on the test machine; task 026 added
+    // 8888 as a fixed candidate, and a real instance there is exactly the
+    // common case. The hermetic equivalent is `probe_all` on dead ports.
     #[test]
-    fn detect_returns_none_when_nothing_is_running() {
-        let mut config = Config::default();
-        config.tools.searxng.base_url = Some("http://127.0.0.1:1".to_owned());
-        assert_eq!(detect(&config), None);
+    fn probe_all_reports_every_dead_candidate_as_down() {
+        let candidates = vec![
+            "http://127.0.0.1:1".to_owned(),
+            "http://127.0.0.1:2".to_owned(),
+        ];
+        let results = probe_all(&candidates);
+        assert_eq!(results.len(), 2, "one row per candidate");
+        for (url, outcome) in &results {
+            assert!(
+                matches!(outcome, ProbeOutcome::Down { .. }),
+                "{url} must be unreachable: {outcome:?}"
+            );
+        }
     }
 
     // --- config wiring ---
