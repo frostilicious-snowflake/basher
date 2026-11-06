@@ -74,6 +74,11 @@ pub fn draw(
     if area.height == 0 {
         return;
     }
+    // Paint the whole row with the HUD background first: the spans only
+    // cover the cells they use, and the rest of the row would keep the
+    // buffer's default black, making the bar look two-tone.
+    f.buffer_mut()
+        .set_style(area, Style::default().bg(theme::BG));
     let bar = Paragraph::new(line(read_only, ai_active, context))
         .alignment(ratatui::layout::Alignment::Right);
     f.render_widget(bar, area);
@@ -103,5 +108,50 @@ mod tests {
             .expect("badge present");
         assert_eq!(span.style.fg, Some(theme::ANSI[1]));
         assert!(span.style.add_modifier.contains(Modifier::DIM));
+    }
+
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn draw_row_to_buffer(width: u16) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(width, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| {
+                draw(f, Rect::new(0, 0, width, 1), false, false, None);
+            })
+            .expect("draw");
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn draw_paints_the_entire_row_with_the_hud_background() {
+        let buffer = draw_row_to_buffer(80);
+        for x in 0..80u16 {
+            let cell = buffer.cell((x, 0)).expect("cell in bounds");
+            assert_eq!(cell.bg, theme::BG, "cell {x} must share the HUD background");
+        }
+    }
+
+    #[test]
+    fn draw_paints_the_full_row_even_with_a_badge_and_ring() {
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    Rect::new(0, 0, 100, 1),
+                    true,
+                    true,
+                    Some((120_000, 200_000)),
+                );
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        for x in 0..100u16 {
+            let cell = buffer.cell((x, 0)).expect("cell in bounds");
+            assert_eq!(cell.bg, theme::BG, "cell {x} must share the HUD background");
+        }
     }
 }
