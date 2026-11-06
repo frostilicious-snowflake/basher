@@ -70,11 +70,11 @@ the prompt.
 
 ## Definition of done
 
-- [ ] Code written and run (smoke test verified)
-- [ ] All affected tests pass
-- [ ] CONVENTIONS.md rules respected
+- [x] Code written and run (smoke test verified)
+- [x] All affected tests pass
+- [x] CONVENTIONS.md rules respected
 - [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] ADR written if a decision was made or changed (DC-020/021 — done)
+- [x] ADR written if a decision was made or changed (DC-020/021 — done)
 - [ ] Task card moved to `tasks/done/`
 
 ## References

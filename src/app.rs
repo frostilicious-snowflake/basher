@@ -1875,8 +1875,15 @@ impl App {
                 }
 
                 // HUD row on top (with the context ring, when a
-                // conversation with a context size is active).
-                hud::draw(f, hud_area, self.read_only, self.context_usage);
+                // conversation with a context size is active, and the
+                // `(AI active)` badge while a turn runs or AI mode is on).
+                hud::draw(
+                    f,
+                    hud_area,
+                    self.read_only,
+                    self.turn.is_some() || self.ai_mode,
+                    self.context_usage,
+                );
 
                 // Short-lived one-line notice, bottom-left (e.g. an unknown
                 // built-in `:`-command).
