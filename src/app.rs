@@ -709,32 +709,21 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // reaches the PTY (the shell would execute it behind
                         // the panel).
                         app.handle_turn_key(key);
+                    } else if let Some(action) = input::topbar_action(&key) {
+                        // Topbar hotkeys (Alt+S/A/R): the same shared
+                        // actions as the clickable segments, only at the
+                        // prompt — a running turn or an open choice owns
+                        // the keyboard (handled above).
+                        if app.activate_topbar_action(action)? {
+                            echo_pending = true;
+                        }
                     } else if input::is_ai_mode_toggle(&key) {
                         // Ctrl+Space toggles AI mode (DC-021), only at the
                         // prompt: a running turn or an open choice owns the
                         // keyboard (handled above), and the key is a
                         // legitimate shell key otherwise.
-                        if app.ai_mode {
-                            app.ai_mode = false;
-                            app.editor.clear();
-                            app.dirty = true;
-                        } else if AiAvailability::from_config(&app.config).is_enabled() {
-                            // Clear any half-typed shell line so display and
-                            // shell agree (the only PTY write AI mode makes).
-                            writer.write(KILL_LINE)?;
+                        if app.toggle_ai_mode()? {
                             echo_pending = true;
-                            app.ai_mode = true;
-                            app.editor.clear();
-                            app.ai_prompt.clear();
-                            app.notice = Some((
-                                "AI mode on — type a message for the assistant, Ctrl+Space or Esc to exit"
-                                    .to_owned(),
-                                Instant::now(),
-                            ));
-                            app.dirty = true;
-                        } else {
-                            app.notice = Some(("AI is not configured".to_owned(), Instant::now()));
-                            app.dirty = true;
                         }
                     } else if app.ai_mode {
                         // AI mode: Basher owns the input line — no key
@@ -752,51 +741,14 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         echo_pending = true;
                         match builtin {
                             builtins::Builtin::Settings => {
-                                // Re-open the wizard on the app's own
-                                // terminal (no terminal setup/teardown):
-                                // prefill from a fresh config load, falling
-                                // back to the startup config on error.
-                                let prefill = match Config::load() {
-                                    Ok(loaded) => loaded,
-                                    Err(err) => {
-                                        eprintln!(
-                                            "warning: could not reload config for the settings wizard: {err}"
-                                        );
-                                        app.config.clone()
-                                    }
-                                };
-                                match wizard::run_modal(&mut app.terminal, &prefill, false) {
-                                    Ok(WizardOutcome::Saved(saved)) => {
-                                        if let Err(err) = saved.save() {
-                                            eprintln!(
-                                                "warning: failed to save config after the settings wizard: {err}"
-                                            );
-                                        }
-                                    }
-                                    Ok(WizardOutcome::Aborted) => {}
-                                    Err(err) => {
-                                        eprintln!("warning: settings wizard failed: {err}");
-                                    }
-                                }
-                                app.dirty = true;
+                                // The shared `:settings` path (also the
+                                // Settings segment / Alt+S).
+                                app.open_settings();
                             }
                             builtins::Builtin::ReadOnly => {
-                                // Read-only mode (DC-017): applies to new
-                                // turns and the current conversation's next
-                                // turn; a turn already running keeps the
-                                // mode it started with.
-                                app.read_only = !app.read_only;
-                                if let Some(session) = &mut app.ai {
-                                    session.read_only = app.read_only;
-                                }
-                                app.notice = Some((
-                                    format!(
-                                        "read-only mode {}",
-                                        if app.read_only { "on" } else { "off" }
-                                    ),
-                                    Instant::now(),
-                                ));
-                                app.dirty = true;
+                                // The shared `:ro` path (also the RO
+                                // segment / Alt+R).
+                                app.toggle_read_only();
                             }
                             builtins::Builtin::Unknown(name) => {
                                 app.notice = Some((
