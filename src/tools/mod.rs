@@ -134,6 +134,17 @@ impl ToolRegistry {
         self.tools.is_empty()
     }
 
+    /// The `(name, description)` of every registered tool, in registration
+    /// order — the honest tool list the system prompt is built from
+    /// (task 026).
+    #[must_use]
+    pub fn list(&self) -> Vec<(String, String)> {
+        self.tools
+            .iter()
+            .map(|tool| (tool.name().to_owned(), tool.description().to_owned()))
+            .collect()
+    }
+
     /// Build the `tools[]` array for the LLM request.
     #[must_use]
     pub fn build_tools_spec(&self) -> Vec<ToolSpec> {

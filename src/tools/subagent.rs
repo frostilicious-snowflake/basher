@@ -10,6 +10,13 @@ use serde_json::Value;
 use crate::error::AppError;
 use crate::tools::{Tool, ToolContext, ToolResult};
 
+/// The tool's description, as a constant so the system prompt can list the
+/// tool without constructing a runner (task 026).
+pub const DESCRIPTION: &str = "Offload a self-contained sub-task to a fresh-context run of the \
+         same model and tools (it cannot see this conversation). Returns a \
+         summary of the result. Use it for work that would flood this \
+         conversation's context, e.g. \"summarize this codebase\".";
+
 /// Runs a sub-task in a fresh context and returns its summary.
 pub trait SubagentRunner {
     /// Run `task` and return a text summary of the outcome.
@@ -44,10 +51,7 @@ impl Tool for SpawnSubagentTool {
         "spawn_subagent"
     }
     fn description(&self) -> &str {
-        "Offload a self-contained sub-task to a fresh-context run of the same \
-         model and tools (it cannot see this conversation). Returns a summary \
-         of the result. Use it for work that would flood this conversation's \
-         context, e.g. \"summarize this codebase\"."
+        DESCRIPTION
     }
     fn parameters(&self) -> Value {
         serde_json::json!({

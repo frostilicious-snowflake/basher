@@ -111,6 +111,13 @@ impl LineFilter {
         std::mem::take(&mut self.pending)
     }
 
+    /// Re-derive the enabled flag from a reloaded config (task 026): after a
+    /// Settings → Save the filter must mirror the new AI availability with no
+    /// restart. Toggling never touches the pending/buffered state.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
     /// Suspend forwarding: every display byte is buffered until
     /// [`Self::resume`]. Used when a not-found choice opens (DC-020) — the
     /// chunk that triggered it may still contain the 127 line itself, so the
@@ -194,6 +201,17 @@ mod tests {
         let mut f = LineFilter::new(true);
         let out = f.feed(b"ok\nbash: x: command not found\nafter\n");
         assert_eq!(out, b"ok\nafter\n".to_vec());
+    }
+
+    #[test]
+    fn set_enabled_toggles_the_filter_live() {
+        let mut f = LineFilter::new(false);
+        let input = b"bash: x: command not found\n";
+        assert_eq!(f.feed(input), input.to_vec(), "disabled = pass-through");
+        f.set_enabled(true);
+        assert_eq!(f.feed(input), Vec::<u8>::new(), "enabled = needle dropped");
+        f.set_enabled(false);
+        assert_eq!(f.feed(input), input.to_vec(), "back to pass-through");
     }
 
     #[test]
