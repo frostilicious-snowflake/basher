@@ -7,8 +7,31 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **AI answers are now indented (task 011).** Markdown-rendered answer lines —
+  in the live overlay and in the committed transcript — get a uniform
+  two-space indent, so AI text reads as distinct from shell output at a
+  glance. Tool-step and reasoning lines keep their `>`/`✓` markers and stay
+  unindented. Two spaces were chosen over a dim left-bar glyph (`▎`): the
+  box-drawing bar has *ambiguous* East-Asian width and renders one cell wide
+  on CJK-configured terminals, shifting every line by a cell; plain spaces
+  are unambiguous everywhere. (A CHANGELOG note, not an ADR — a rendering
+  detail, not an architectural decision.)
+
 ### Fixed
 
+- **Long AI-mode input disappeared off the right edge (task 011).** The
+  Basher-owned AI-mode editor (DC-021) windowed the buffer around the cursor
+  on a single row, so long lines were never fully visible. The buffer now
+  **word-wraps** across as many rows as fit (bounded by the terminal bottom),
+  with the caret tracked on the wrapped layout — wide glyphs (CJK, Hangul,
+  fullwidth, emoji) count two cells, and home/end/arrows move across wrap
+  boundaries. The `(AI active)` prefix + captured shell prompt stay on the
+  first row; continuation rows align under the editor's start column. The
+  overlay's anchor shifts past a multi-row editor so a running turn's
+  transcript never underlaps the input. Shell mode was verified untouched
+  (bash readline wraps natively).
 - **Long-conversation hang + terminal garbage after exit (task 010).** Three
   root causes, reproduced with a PTY stress driver (12 back-to-back AI turns,
   mid-stream PTY resizes, SIGINT mid-turn):
@@ -32,6 +55,24 @@ and this project adheres to semantic versioning.
   - Defensive anchors: the overlay can never paint past the grid bottom
     (out-of-range anchor draws nothing), the AI row skips an out-of-range row,
     and the cursor is only positioned inside the area.
+
+### Session — 2026-11-06 (task 011: chat UX wrap + indent)
+
+Both owner complaints addressed. The AI-mode editor now word-wraps (pure
+layout in `src/input/editor.rs`: `wrap_buffer` + a conservative
+dependency-free wide-glyph width model matching the grid's
+`WIDE_CHAR_SPACER` layout); `src/app.rs` composes the multi-row editor,
+aligns continuation rows under the prefix, and shifts the overlay anchor by
+the editor's extra rows. The answer indent lives in `src/ai/markdown.rs`
+(`indent_ratatui_lines` / `indent_ansi_lines`, two spaces). 20 new unit
+tests: wrap points (exact width, CJK/wide, hard break), caret math across
+wraps (incl. the wrap-gap edge), windowing, degradation on tiny terminals,
+indent rendering, and the anchor shift. 475 tests pass, clippy + fmt clean.
+E2E PTY driver (`/tmp/opencode/task011_e2e.py`, kept there): 200-char line
+wraps fully visible with the caret correct at end/home/mid, one real turn
+shows the committed answer indented and the tool-step line not, and the
+overlay anchors below the multi-row editor. No architectural decision, so no
+ADR. No OS-specific code touched.
 
 ### Session — 2026-11-06 (task 010: overlay hang + teardown)
 
