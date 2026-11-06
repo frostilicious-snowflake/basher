@@ -1,9 +1,8 @@
-//! The top HUD row: version badge · live RAM · live clock (right-aligned).
+//! The top row: clickable topbar segments (left) + system info (right),
+//! painted on a uniform full-width background.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 
 use crate::theme;
 
@@ -15,99 +14,285 @@ pub mod ring;
 /// Accent color for the HUD (the theme's cyan so the ramp stays coherent).
 const ACCENT: Color = theme::ANSI[6];
 
-/// Compose the HUD text (badge, RAM, clock, context ring, read-only badge)
-/// as a line of spans. The read-only badge is red so it stands out from the
-/// accent ramp; the context ring is colored by its own thresholds.
-///
-/// `context` is the current conversation's `(used, total)` token counts
-/// (the last assembled view against the model's context size); `None` when
-/// there is no conversation (no ring is shown). `ai_active` shows the dim
-/// red `(AI active)` badge while an agent turn runs or AI mode is on
-/// (DC-021) — the same style family as the AI-mode editor row prefix.
-#[must_use]
-pub fn line(read_only: bool, ai_active: bool, context: Option<(usize, usize)>) -> Line<'static> {
-    let text = format!(
-        "{}  {}  {}",
-        badges::version_badge(),
-        ram::badge(),
-        clock::now_hms()
-    );
-    let mut spans = vec![Span::styled(
-        text,
+/// The gap between segments and between info items.
+const SEP: &str = "  ";
+
+/// A topbar action — the single mapping shared by the clickable segments
+/// and the Alt-key hotkeys, so the two can never drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopbarAction {
+    /// Open the settings wizard (the `:settings` path).
+    Settings,
+    /// Toggle AI mode (the Ctrl+Space path, DC-021).
+    ToggleAi,
+    /// Toggle read-only mode (the `:ro` path, DC-017).
+    ToggleReadOnly,
+}
+
+/// One painted topbar cell: a label at columns `[start, end)`, its base
+/// style, and its action (`None` = plain system info, not clickable).
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub label: String,
+    pub style: Style,
+    pub action: Option<TopbarAction>,
+    pub start: u16,
+    pub end: u16,
+}
+
+/// Everything the topbar shows, in one place. The renderer
+/// ([`draw`]) and the click mapper ([`hit`]) both derive their layout
+/// from [`segments`], so they cannot drift apart.
+#[derive(Debug, Clone, Copy)]
+pub struct TopbarState {
+    /// Read-only mode is on (styles the `RO` segment + shows the badge).
+    pub read_only: bool,
+    /// A turn is running or AI mode is on (styles the `AI` segment and
+    /// shows the `(AI active)` badge).
+    pub ai_active: bool,
+    /// The AI is configured: the `AI` segment is clickable only when true.
+    pub ai_enabled: bool,
+    /// The context ring's `(used, total)` token counts; `None` hides the
+    /// ring.
+    pub context: Option<(usize, usize)>,
+}
+
+/// The clickable segments, in menu order, with their state styles. Column
+/// ranges are filled in by [`segments`].
+fn left_segments(state: &TopbarState) -> Vec<Segment> {
+    let dim = Style::default().fg(theme::ANSI[8]).bg(theme::BG);
+    let ai_style = if !state.ai_enabled {
+        dim
+    } else if state.ai_active {
+        // The dim-red active family (like the `(AI active)` badge).
+        Style::default()
+            .fg(theme::ANSI[1])
+            .bg(theme::BG)
+            .add_modifier(Modifier::DIM)
+    } else {
+        dim
+    };
+    let ro_style = if state.read_only {
+        Style::default().fg(theme::ANSI[1]).bg(theme::BG).bold()
+    } else {
+        dim
+    };
+    vec![
+        Segment {
+            label: "Settings(S)".to_owned(),
+            style: Style::default().fg(theme::FG).bg(theme::BG),
+            action: Some(TopbarAction::Settings),
+            start: 0,
+            end: 0,
+        },
+        Segment {
+            label: "AI(A)".to_owned(),
+            style: ai_style,
+            action: state.ai_enabled.then_some(TopbarAction::ToggleAi),
+            start: 0,
+            end: 0,
+        },
+        Segment {
+            label: "RO(R)".to_owned(),
+            style: ro_style,
+            action: Some(TopbarAction::ToggleReadOnly),
+            start: 0,
+            end: 0,
+        },
+    ]
+}
+
+/// The right-aligned system info, in order: version·RAM·clock (always),
+/// the context ring, the `(AI active)` badge, the read-only badge.
+fn right_items(state: &TopbarState) -> Vec<(String, Style)> {
+    let mut items = vec![(
+        format!(
+            "{}{SEP}{}{SEP}{}",
+            badges::version_badge(),
+            ram::badge(),
+            clock::now_hms()
+        ),
         Style::default().fg(ACCENT).bg(theme::BG).bold(),
     )];
-    if let Some((used, total)) = context {
-        spans.push(Span::raw("  "));
-        spans.push(ring::span(used, total));
+    if let Some((used, total)) = state.context {
+        let span = ring::span(used, total);
+        items.push((span.content.as_ref().to_string(), span.style));
     }
-    if ai_active {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            "(AI active)",
+    if state.ai_active {
+        items.push((
+            "(AI active)".to_owned(),
             Style::default()
                 .fg(theme::ANSI[1])
                 .bg(theme::BG)
                 .add_modifier(Modifier::DIM),
         ));
     }
-    if let Some(ro) = badges::read_only_badge(read_only) {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            ro,
+    if let Some(ro) = badges::read_only_badge(state.read_only) {
+        items.push((
+            ro.to_owned(),
             Style::default().fg(theme::ANSI[1]).bg(theme::BG).bold(),
         ));
     }
-    Line::from(spans)
+    items
 }
 
-/// Draw the HUD into the top row of `area` (right-aligned).
+/// The total width of info items joined by [`SEP`].
+fn items_width(items: &[(String, Style)]) -> u16 {
+    let text: u16 = items.iter().map(|(label, _)| label.len() as u16).sum();
+    text.saturating_add(items.len().saturating_sub(1) as u16 * SEP.len() as u16)
+}
+
+/// The total width of segments joined by [`SEP`].
+fn segs_width(segs: &[Segment]) -> u16 {
+    let text: u16 = segs.iter().map(|s| s.label.len() as u16).sum();
+    text.saturating_add(segs.len().saturating_sub(1) as u16 * SEP.len() as u16)
+}
+
+/// The topbar layout for a row of `width` columns: clickable segments
+/// left-aligned at the row start, system info right-aligned at the row
+/// end. When the row is too narrow, clickable segments are dropped from
+/// the right first (RO, then AI, then Settings); if the row is still too
+/// small, info items are dropped from the right — the version·RAM·clock
+/// block is always kept (it is clipped only if the row is narrower than
+/// it).
+#[must_use]
+pub fn segments(width: usize, state: &TopbarState) -> Vec<Segment> {
+    let width = width as u16;
+    let mut right = right_items(state);
+    while right.len() > 1 && items_width(&right) > width {
+        right.pop();
+    }
+    let right_width = items_width(&right);
+
+    let mut left = left_segments(state);
+    while !left.is_empty() && segs_width(&left) + right_width > width {
+        left.pop();
+    }
+
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    let mut col = 0u16;
+    for mut seg in left {
+        seg.start = col;
+        let end = col + seg.label.len() as u16;
+        seg.end = end;
+        out.push(seg);
+        col = end + SEP.len() as u16;
+    }
+    let mut col = width.saturating_sub(right_width);
+    for (label, style) in right {
+        let len = label.len() as u16;
+        out.push(Segment {
+            start: col,
+            end: col + len,
+            label,
+            style,
+            action: None,
+        });
+        col += len + SEP.len() as u16;
+    }
+    out
+}
+
+/// The action of the segment under column `col`, or `None` (gaps and
+/// system info are not clickable).
+#[must_use]
+pub fn hit(segments: &[Segment], col: u16) -> Option<TopbarAction> {
+    segments
+        .iter()
+        .find(|seg| seg.start <= col && col < seg.end)
+        .and_then(|seg| seg.action)
+}
+
+/// The painted style of a segment: its base style, plus reverse video
+/// while hovered (only clickable segments can be hovered).
+#[must_use]
+pub fn style_for(seg: &Segment, hovered: bool) -> Style {
+    if hovered && seg.action.is_some() {
+        seg.style.add_modifier(Modifier::REVERSED)
+    } else {
+        seg.style
+    }
+}
+
+/// Draw the topbar into the top row of `area`: a uniform background
+/// edge-to-edge, then the segments (left) and system info (right).
 ///
-/// `context` is the current conversation's `(used, total)` token counts for
-/// the context ring; `None` when there is no conversation.
-pub fn draw(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    read_only: bool,
-    ai_active: bool,
-    context: Option<(usize, usize)>,
-) {
+/// `hover` highlights a segment (reverse video); it is ignored for gaps
+/// and system info.
+pub fn draw(f: &mut ratatui::Frame, area: Rect, state: &TopbarState, hover: Option<TopbarAction>) {
     if area.height == 0 {
         return;
     }
-    // Paint the whole row with the HUD background first: the spans only
+    // Paint the whole row with the HUD background first: the segments only
     // cover the cells they use, and the rest of the row would keep the
     // buffer's default black, making the bar look two-tone.
     f.buffer_mut()
         .set_style(area, Style::default().bg(theme::BG));
-    let bar = Paragraph::new(line(read_only, ai_active, context))
-        .alignment(ratatui::layout::Alignment::Right);
-    f.render_widget(bar, area);
+    for seg in segments(area.width as usize, state) {
+        let style = style_for(&seg, hover == seg.action);
+        f.buffer_mut().set_stringn(
+            area.x.saturating_add(seg.start),
+            area.y,
+            &seg.label,
+            seg.label.len(),
+            style,
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn has_ai_badge(line: &Line) -> bool {
-        line.iter()
-            .any(|span| span.content.as_ref() == "(AI active)")
+    fn has_ai_badge(state: &TopbarState) -> bool {
+        right_items(state)
+            .iter()
+            .any(|(label, _)| label == "(AI active)")
+    }
+
+    fn layout(width: usize, state: &TopbarState) -> Vec<Segment> {
+        segments(width, state)
+    }
+
+    fn label_at<'a>(segs: &'a [Segment], label: &str) -> Option<&'a Segment> {
+        segs.iter().find(|s| s.label == label)
+    }
+
+    fn full_state() -> TopbarState {
+        TopbarState {
+            read_only: false,
+            ai_active: false,
+            ai_enabled: true,
+            context: None,
+        }
     }
 
     #[test]
     fn the_ai_active_badge_is_shown_only_when_active() {
-        assert!(!has_ai_badge(&line(false, false, None)));
-        assert!(has_ai_badge(&line(false, true, None)));
+        let off = TopbarState {
+            ai_active: false,
+            ..full_state()
+        };
+        let on = TopbarState {
+            ai_active: true,
+            ..full_state()
+        };
+        assert!(!has_ai_badge(&off));
+        assert!(has_ai_badge(&on));
     }
 
     #[test]
     fn the_ai_active_badge_is_dim_red_like_the_editor_prefix() {
-        let line = line(false, true, None);
-        let span = line
-            .iter()
-            .find(|span| span.content.as_ref() == "(AI active)")
+        let state = TopbarState {
+            ai_active: true,
+            ..full_state()
+        };
+        let (_, style) = right_items(&state)
+            .into_iter()
+            .find(|(label, _)| label == "(AI active)")
             .expect("badge present");
-        assert_eq!(span.style.fg, Some(theme::ANSI[1]));
-        assert!(span.style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(style.fg, Some(theme::ANSI[1]));
+        assert!(style.add_modifier.contains(Modifier::DIM));
     }
 
     use ratatui::backend::TestBackend;
@@ -118,7 +303,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("terminal");
         terminal
             .draw(|f| {
-                draw(f, Rect::new(0, 0, width, 1), false, false, None);
+                draw(f, Rect::new(0, 0, width, 1), &full_state(), None);
             })
             .expect("draw");
         terminal.backend().buffer().clone()
@@ -137,21 +322,185 @@ mod tests {
     fn draw_paints_the_full_row_even_with_a_badge_and_ring() {
         let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
+        let state = TopbarState {
+            read_only: true,
+            ai_active: true,
+            ai_enabled: true,
+            context: Some((120_000, 200_000)),
+        };
         terminal
-            .draw(|f| {
-                draw(
-                    f,
-                    Rect::new(0, 0, 100, 1),
-                    true,
-                    true,
-                    Some((120_000, 200_000)),
-                );
-            })
+            .draw(|f| draw(f, Rect::new(0, 0, 100, 1), &state, None))
             .expect("draw");
         let buffer = terminal.backend().buffer();
         for x in 0..100u16 {
             let cell = buffer.cell((x, 0)).expect("cell in bounds");
             assert_eq!(cell.bg, theme::BG, "cell {x} must share the HUD background");
         }
+    }
+
+    #[test]
+    fn segments_are_left_aligned_and_info_is_right_aligned() {
+        let segs = layout(80, &full_state());
+        let settings = label_at(&segs, "Settings(S)").expect("settings present");
+        assert_eq!(settings.start, 0);
+        assert_eq!(settings.action, Some(TopbarAction::Settings));
+        // The last segment is the version·RAM·clock block, anchored to the
+        // row end.
+        let info = segs.last().expect("info present");
+        assert_eq!(info.action, None);
+        assert!(info.label.starts_with("basher v"));
+        assert_eq!(info.end, 80, "info must end at the row end");
+    }
+
+    #[test]
+    fn separators_between_segments_are_not_clickable() {
+        let segs = layout(80, &full_state());
+        let settings = label_at(&segs, "Settings(S)").expect("settings present");
+        let ai = label_at(&segs, "AI(A)").expect("ai present");
+        // The two gap columns between Settings and AI.
+        assert_eq!(hit(&segs, settings.end), None);
+        assert_eq!(hit(&segs, settings.end + 1), None);
+        assert_eq!(ai.start, settings.end + 2);
+    }
+
+    #[test]
+    fn hit_maps_each_segment_to_its_action() {
+        let segs = layout(80, &full_state());
+        assert_eq!(hit(&segs, 0), Some(TopbarAction::Settings));
+        for seg in &segs {
+            if let Some(action) = seg.action {
+                assert_eq!(hit(&segs, seg.start), Some(action));
+                assert_eq!(hit(&segs, seg.end - 1), Some(action));
+            }
+        }
+        // Beyond the row.
+        assert_eq!(hit(&segs, 999u16), None);
+    }
+
+    #[test]
+    fn narrow_rows_drop_segments_from_the_right() {
+        // Wide enough for all three.
+        let segs = layout(80, &full_state());
+        assert!(label_at(&segs, "RO(R)").is_some());
+        assert!(label_at(&segs, "AI(A)").is_some());
+        assert!(label_at(&segs, "Settings(S)").is_some());
+        // Find the widths at which RO and then AI disappear (the info
+        // block alone is ~30 cols, so 30-40 drops RO, <30 drops AI too).
+        let at_40 = layout(40, &full_state());
+        assert!(
+            label_at(&at_40, "RO(R)").is_none(),
+            "RO drops first at 40 cols"
+        );
+        let at_30 = layout(30, &full_state());
+        assert!(label_at(&at_30, "AI(A)").is_none() || label_at(&at_30, "RO(R)").is_none());
+        // The info block survives (it is the minimum).
+        assert!(segs
+            .last()
+            .map(|s| s.label.starts_with("basher v"))
+            .unwrap_or(false));
+        // Zero width: nothing panics, no out-of-range columns.
+        let at_0 = layout(0, &full_state());
+        for seg in &at_0 {
+            assert!(seg.start <= seg.end);
+        }
+    }
+
+    #[test]
+    fn the_click_map_matches_the_rendered_width() {
+        // Every rendered segment is clickable exactly within its range.
+        for width in [0usize, 1, 10, 30, 40, 60, 80, 200] {
+            let segs = layout(width, &full_state());
+            for col in 0..width as u16 {
+                let expected = segs
+                    .iter()
+                    .find(|s| s.start <= col && col < s.end)
+                    .and_then(|s| s.action);
+                assert_eq!(hit(&segs, col), expected, "width {width}, col {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_ai_segment_is_greyed_when_ai_is_disabled() {
+        let state = TopbarState {
+            ai_enabled: false,
+            ..full_state()
+        };
+        let segs = layout(80, &state);
+        let ai = label_at(&segs, "AI(A)").expect("ai present");
+        assert_eq!(
+            ai.action, None,
+            "the AI segment is not clickable when disabled"
+        );
+        assert_eq!(
+            ai.style.fg,
+            Some(theme::ANSI[8]),
+            "the AI segment is dimmed"
+        );
+        // Hovering a disabled segment does nothing (style_for keeps the
+        // base style when the segment has no action).
+        assert_eq!(style_for(ai, true), ai.style);
+    }
+
+    #[test]
+    fn the_ro_segment_shows_its_state() {
+        let off = layout(80, &full_state());
+        let ro_off = label_at(&off, "RO(R)").expect("ro present");
+        assert_eq!(ro_off.style.fg, Some(theme::ANSI[8]));
+        let on = layout(
+            80,
+            &TopbarState {
+                read_only: true,
+                ..full_state()
+            },
+        );
+        let ro_on = label_at(&on, "RO(R)").expect("ro present");
+        assert_eq!(ro_on.style.fg, Some(theme::ANSI[1]));
+        assert!(ro_on.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn the_ai_segment_is_active_styled_when_ai_mode_is_on() {
+        let segs = layout(
+            80,
+            &TopbarState {
+                ai_active: true,
+                ..full_state()
+            },
+        );
+        let ai = label_at(&segs, "AI(A)").expect("ai present");
+        assert_eq!(ai.style.fg, Some(theme::ANSI[1]));
+        assert!(ai.style.add_modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn hover_adds_reverse_video_only_to_clickable_segments() {
+        let segs = layout(80, &full_state());
+        let settings = label_at(&segs, "Settings(S)").expect("settings present");
+        let hovered = style_for(settings, true);
+        assert!(hovered.add_modifier.contains(Modifier::REVERSED));
+        assert!(!style_for(settings, false)
+            .add_modifier
+            .contains(Modifier::REVERSED));
+        let info = segs.last().expect("info present");
+        assert!(
+            !style_for(info, true)
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "system info never inverts"
+        );
+    }
+
+    #[test]
+    fn the_right_info_keeps_the_legacy_content() {
+        let state = TopbarState {
+            read_only: true,
+            ai_active: true,
+            ..full_state()
+        };
+        let labels: Vec<String> = right_items(&state).into_iter().map(|(l, _)| l).collect();
+        assert!(labels[0].starts_with("basher v"), "version block first");
+        assert!(labels.iter().any(|l| l == "(AI active)"));
+        assert!(labels.last().map(String::as_str) == Some("RO"));
     }
 }
