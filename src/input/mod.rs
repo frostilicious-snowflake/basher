@@ -61,6 +61,40 @@ pub fn from_paste(text: &str) -> InputAction {
     InputAction::Raw(text.as_bytes().to_vec())
 }
 
+/// Whether `line` ends inside an unterminated quote (DC-020).
+///
+/// `'` and `"` are tracked; each quote type is literal inside the other
+/// (`echo "it's fine"` is balanced) and a backslash escapes the next character
+/// outside single quotes (where it is literal). Such a line would swallow the
+/// Enter into the shell's PS2 continuation — Basher asks about it before
+/// handing the Enter over.
+#[must_use]
+pub fn has_unbalanced_quote(line: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_single {
+            // Only a closing `'` exits; everything else is literal.
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' if !in_double => in_single = true,
+            '"' => in_double = !in_double,
+            _ => {}
+        }
+    }
+    in_single || in_double
+}
+
 /// Translate a mouse event into an [`InputAction`] (wheel scrolling only).
 #[must_use]
 pub fn from_mouse(event: MouseEvent) -> InputAction {
@@ -136,5 +170,45 @@ fn f_key(n: u8) -> Vec<u8> {
             vec![0x1b, b'[', b'1', n, b'~']
         }
         _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_language_with_apostrophe_is_unbalanced() {
+        // The owner's failing input: bash swallowed the Enter into a PS2
+        // continuation prompt.
+        assert!(has_unbalanced_quote("what's the current folder"));
+    }
+
+    #[test]
+    fn balanced_quotes_pass_through() {
+        assert!(!has_unbalanced_quote("echo \"it's fine\""));
+        assert!(!has_unbalanced_quote("echo 'say \"hi\"'"));
+        assert!(!has_unbalanced_quote("grep -r \"TODO\" src/"));
+        assert!(!has_unbalanced_quote("cd ~/dev/basher"));
+    }
+
+    #[test]
+    fn escaped_quote_does_not_close_the_context() {
+        assert!(has_unbalanced_quote(r#"echo "a\"b"#));
+        assert!(!has_unbalanced_quote(r#"echo "a\"b""#));
+    }
+
+    #[test]
+    fn backslash_is_literal_inside_single_quotes() {
+        // bash agrees: the backslash is literal here, so the trailing '
+        // opens a NEW quote and the line ends in a PS2 continuation.
+        assert!(has_unbalanced_quote(r"echo 'it\'s fine'"));
+        assert!(has_unbalanced_quote(r"echo 'unterminated"));
+    }
+
+    #[test]
+    fn empty_line_is_balanced() {
+        assert!(!has_unbalanced_quote(""));
+        assert!(!has_unbalanced_quote("plain command"));
     }
 }

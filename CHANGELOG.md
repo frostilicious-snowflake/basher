@@ -376,6 +376,31 @@ a PTY session: the choice opens after a bogus command, `n` reveals
 the command, and a second bogus command accepted with `y` starts the AI
 turn with the full line ("anotherboguscommand456 with arguments") as input.
 
+### Session — 2026-11-06 (feature: unterminated quotes ask instead of hanging at PS2)
+
+The owner's `> ^C` mystery is handled at the source: a submitted line with an
+unterminated quote (`what's the current folder`) no longer swallows the Enter
+into bash's PS2 continuation. Before the Enter is forwarded, the mirrored
+line (DC-018's `LineWatcher`, which never falsely fires) is checked with the
+new `input::has_unbalanced_quote` (tracks `'`/`"` literally-per-context and
+backslash escapes; `echo "it's fine"` passes). When it is unbalanced and the
+AI is enabled, the choice machinery (DC-020) opens with
+`unterminated quote: <line> — talk to the assistant? [y/N]`: `y` starts the
+AI turn with the full line (the pending bookkeeping is consumed — the line
+never reached the shell); `n`/`N`/`Esc`/`Enter` decline and the intercepted
+Enter is released to the shell (exactly today's PS2 behavior); other keys
+keep the choice open. `NotFoundChoice` now carries the full prompt line and
+an optional release byte string (the 404 case releases nothing — its error
+was already printed). Verified end to end in a PTY session: the choice
+opens on the apostrophe line, declining lands in bash's PS2 continuation
+(and `^C` aborts as before), and after Ctrl+C plus one benign submission
+(see the limitation below) the second quoted line accepted with `y`
+produces a correct AI answer ("Current folder is /home/user").
+Known limitation (inherited from DC-018's conservative mirror): after any
+disarming key (Ctrl+C aborts of a PS2 hang included), the *first*
+submission misses the interception — the mirror re-arms at that Enter, so
+the following submission asks again.
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui

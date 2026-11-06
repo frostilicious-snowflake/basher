@@ -726,25 +726,48 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // (DC-016). A real command the shell accepts
                         // expires the previous pending line and ends the AI
                         // conversation.
+                        let mut intercepted = false;
                         if let Some(line) = app.watcher.take_submitted_line() {
                             let expired = app.pending.submit(&line);
                             if expired && app.ai.is_some() {
                                 app.ai = None;
                                 app.context_usage = None;
                             }
+                            // DC-020: an unterminated quote would swallow
+                            // the Enter into bash's PS2 continuation — ask
+                            // before handing the Enter over.
+                            if input::has_unbalanced_quote(&line)
+                                && AiAvailability::from_config(&app.config).is_enabled()
+                            {
+                                let enter = match input::from_key(key) {
+                                    InputAction::Raw(bytes) => Some(bytes),
+                                    _ => None,
+                                };
+                                if enter.is_some() {
+                                    app.not_found = Some(NotFoundChoice {
+                                        prompt: quote_choice_line(&line),
+                                        input: line,
+                                        release: enter,
+                                    });
+                                    app.dirty = true;
+                                    intercepted = true;
+                                }
+                            }
                         }
-                        match input::from_key(key) {
-                            InputAction::Quit => {
-                                app.cleanup();
-                                return Ok(());
+                        if !intercepted {
+                            match input::from_key(key) {
+                                InputAction::Quit => {
+                                    app.cleanup();
+                                    return Ok(());
+                                }
+                                InputAction::Raw(bytes) => {
+                                    writer.write(&bytes)?;
+                                    echo_pending = true;
+                                }
+                                InputAction::ScrollUp(n) => app.scroll_up(n),
+                                InputAction::ScrollDown(n) => app.scroll_down(n),
+                                InputAction::None => {}
                             }
-                            InputAction::Raw(bytes) => {
-                                writer.write(&bytes)?;
-                                echo_pending = true;
-                            }
-                            InputAction::ScrollUp(n) => app.scroll_up(n),
-                            InputAction::ScrollDown(n) => app.scroll_down(n),
-                            InputAction::None => {}
                         }
                     }
                 }
@@ -776,21 +799,34 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     Ok(())
 }
 
-/// An open "talk to the assistant?" choice for a detected `command not found`
-/// (DC-020).
+/// An open "talk to the assistant?" choice (DC-020) — either for a detected
+/// `command not found` or for a line with an unterminated quote.
 #[derive(Debug, Clone)]
 pub struct NotFoundChoice {
-    /// The detected command name (shown in the choice line).
-    command: String,
+    /// The full choice prompt line (shown reverse-video).
+    prompt: String,
     /// The AI input if the choice is accepted: the full pending line when it
     /// matches (arguments survive), else the bare detected command.
     input: String,
+    /// Bytes released to the shell on decline. The quote case intercepts an
+    /// Enter that never reached the shell — declining hands it over
+    /// (today's PS2 behavior). The 404 case printed its error already:
+    /// nothing to release.
+    release: Option<Vec<u8>>,
 }
 
 /// The choice prompt line for a detected `command not found` (DC-020).
 #[must_use]
 pub fn not_found_choice_line(command: &str) -> String {
     format!("command not found: '{command}' — talk to the assistant? [y/N]")
+}
+
+/// The choice prompt line for a submitted line with an unterminated quote
+/// (DC-020). The line is shown as-is — wrapping it in quotes would misquote
+/// it (it contains the very quote that broke the shell).
+#[must_use]
+pub fn quote_choice_line(line: &str) -> String {
+    format!("unterminated quote: {line} — talk to the assistant? [y/N]")
 }
 
 /// What a key press does to the open not-found choice (DC-020): `y` accepts,
@@ -918,17 +954,20 @@ impl App {
         // everything byte-exact with the 127 line(s) in red (DC-020).
         self.filter.suspend();
         self.not_found = Some(NotFoundChoice {
-            command: command.to_owned(),
+            prompt: not_found_choice_line(command),
             input,
+            release: None,
         });
         self.dirty = true;
     }
 
     /// Resolve the open not-found choice with a key press (DC-020): `y`
-    /// accepts — the buffered 127 line stays hidden and the AI turn starts
-    /// with the choice's input; `n`/`N`/`Esc`/`Enter` decline — the frozen
-    /// bytes are released with the 127 lines revealed in red (the AI-off
-    /// behavior); any other key is swallowed while the choice is open.
+    /// accepts — the buffered 127 line stays hidden (or the quoted line goes
+    /// to the AI untouched) and the AI turn starts with the choice's input;
+    /// `n`/`N`/`Esc`/`Enter` decline — for a 404 the frozen bytes are
+    /// released with the 127 lines revealed in red, for a quoted line the
+    /// intercepted Enter is handed to the shell (today's PS2 behavior); any
+    /// other key is swallowed while the choice is open.
     fn handle_not_found_key(&mut self, key: KeyEvent) {
         let Some(choice) = self.not_found.take() else {
             return;
@@ -939,6 +978,9 @@ impl App {
                 if !bytes.is_empty() {
                     self.state.feed(&bytes);
                 }
+                // The quoted line never reached the shell: it is not "in
+                // flight" anymore, so the pending bookkeeping is consumed.
+                self.pending.take();
                 self.dirty = true;
                 self.start_turn(choice.input);
             }
@@ -946,6 +988,9 @@ impl App {
                 let bytes = self.filter.resume(true);
                 if !bytes.is_empty() {
                     self.state.feed(&bytes);
+                }
+                if let Some(release) = choice.release {
+                    let _ = self.pty.writer().write(&release);
                 }
                 self.dirty = true;
             }
@@ -1499,7 +1544,7 @@ impl App {
             return Some(Overlay {
                 anchor_row,
                 lines: vec![Line::styled(
-                    not_found_choice_line(&choice.command),
+                    choice.prompt.clone(),
                     style_for(TKind::Approval),
                 )],
             });
