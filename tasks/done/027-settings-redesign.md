@@ -47,13 +47,13 @@
 
 ## Definition of done
 
-- [ ] Code implemented and run end-to-end
-- [ ] All tests pass; clippy + fmt clean
-- [ ] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] ADR: DC-026 — single-page settings panel vs wizard flow, explicit
-      Save/Cancel semantics (record during implementation)
-- [ ] Task card moved to `tasks/done/`
+- [x] Code implemented and run end-to-end (7/7 PTY smoke: `:settings` opens the panel, all sections render, shell intact after exit)
+- [x] All tests pass; clippy + fmt clean (544 tests, +21)
+- [x] CONVENTIONS.md rules respected
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] ADR: DC-026 — single-page settings panel vs wizard flow, explicit
+      Save/Cancel semantics
+- [x] Task card moved to `tasks/done/`
 
 ## Files
 
