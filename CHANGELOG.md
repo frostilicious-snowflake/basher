@@ -317,6 +317,30 @@ sidecar reports `{"cwd": "/tmp"}` for that session; the spinner frames are
 visible in the captured stream from the first frame after submit. `cargo test`
 (364 pass), `cargo clippy --all-targets`, and `cargo fmt` clean.
 
+### Session — 2026-11-06 (bugfix: run_command output was dropped, task 007 started)
+
+`run_command` results reached the model as `status: done (exit 0)` with an
+**empty body** whenever the command finished within the inline wait — the
+sidecar logs output entries as `{"type": "…", "data": "<chunk>"}` objects,
+but the parser read every array element as a plain string and silently
+dropped them all (`unwrap_or_default`). The model then reported "the shell
+command output isn't being captured" and answered by guessing from
+`list_dir` (owner's paste: three ok-empty `run_command` steps). `join_output`
+now reads the `data` field of object entries and concatenates them as stream
+fragments (their own `\r\n` carries line breaks), while plain string arrays
+keep the line-joined handling. Verified against a live sidecar (`curl POST
+/execute?wait=5` returned `{"data":"/tmp\r\n"}` object entries) and
+end-to-end in a PTY session: the same failing prompt now answers
+"You're in /home/user." straight from `pwd` — one tool call, no
+fallback guessing. Task 007 was opened (`plans/007-ai-mode.md`,
+`tasks/007-ai-mode.md`) and decisions DC-020 (explicit yes/no choice before
+an AI turn — on `command not found` and unmatched quotes instead of the old
+auto-AI 404 fallback) and DC-021 (locked AI-mode on Ctrl+Space: every line
+goes to the AI, the agent runs real commands through its tools, the
+conversation never expires, shell lines run between turns are injected as
+context; Basher owns the AI-mode prompt row with an `(AI active)` prefix)
+record the owner's direction.
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui
