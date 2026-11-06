@@ -354,6 +354,28 @@ the shell the next poll uses a 2 ms timeout (`ECHO_POLL_TIMEOUT`) so the
 readline echo is drained right away. Re-measured with the same harness:
 median 3.2 ms (min 2.5, max 3.4).
 
+### Session — 2026-11-06 (feature: `command not found` asks before starting an AI turn)
+
+The auto-AI 404 fallback (DC-016) is replaced by an explicit choice
+(DC-020): on a detected `command not found`, Basher now shows an inline
+reverse-video `command not found: '<cmd>' — talk to the assistant? [y/N]`
+below the fresh prompt instead of silently starting a turn. `y` starts the
+AI turn as before (the 127 line stays hidden); `n`/`N`/`Esc`/`Enter` decline
+and the suppressed line is revealed exactly where bash printed it, in red —
+byte-exact, because the filter now *suspends* on a seam hit: every display
+byte after the detection (the 127 line included, the fresh prompt included)
+is buffered until the choice resolves, then either released with the needle
+lines dropped (accept) or wrapped in red SGR (decline). Any other key keeps
+the choice open (it is modal, unmodified keys only — `Ctrl+Y` is a shell
+binding). The seam detector now feeds before the filter in the main loop so
+the choice can suspend the filter before the chunk's own 127 line reaches
+it; the seam still sees the raw chunk either way. During a turn the old
+behavior stands (a 127 inside the turn is ignored). Verified end to end in
+a PTY session: the choice opens after a bogus command, `n` reveals
+`bash: nonsensecommand123: command not found` in the theme red right below
+the command, and a second bogus command accepted with `y` starts the AI
+turn with the full line ("anotherboguscommand456 with arguments") as input.
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui
