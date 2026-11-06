@@ -263,21 +263,38 @@ pub fn uv_available() -> bool {
 ///
 /// `search.formats` MUST list `json`: SearXNG's default allowlist is HTML
 /// only, and without this the JSON API (and Basher's probe) gets a 403.
+/// `server.secret_key` MUST be non-default: current SearXNG refuses to
+/// start with the built-in placeholder (the worker exits on boot).
 #[must_use]
-pub fn searxng_settings_yaml() -> String {
-    r#"# Basher-managed SearXNG settings (task 015).
+pub fn searxng_settings_yaml(secret_key: &str) -> String {
+    format!(
+        r#"# Basher-managed SearXNG settings (task 015).
 # `formats: [html, json]` is required — without it the JSON search API
 # (used by Basher's web_search tool) is refused with a 403.
+# `secret_key` must be non-default — SearXNG refuses to start with the
+# built-in placeholder.
 use_default_settings: true
 server:
   port: 8888
   bind_address: "127.0.0.1"
+  secret_key: "{secret_key}"
 search:
   formats:
     - html
     - json
 "#
-    .to_owned()
+    )
+}
+
+/// A random 32-hex-character `server.secret_key`: 16 bytes from
+/// `/dev/urandom` (Linux/macOS — the install paths are
+/// Windows-out-of-scope, see the module docs).
+fn random_secret_key() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes))
+        .map_err(|err| format!("could not read /dev/urandom for the secret key: {err}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The docker compose file for the docker path: the official image with the
@@ -354,8 +371,9 @@ pub fn write_install_files(choice: InstallChoice, dir: &Path) -> Result<Vec<Stri
             dir.display()
         )
     })?;
+    let secret_key = random_secret_key()?;
     let settings = dir.join("settings.yml");
-    std::fs::write(&settings, searxng_settings_yaml())
+    std::fs::write(&settings, searxng_settings_yaml(&secret_key))
         .map_err(|err| format!("could not write {}: {err}", settings.display()))?;
     if choice == InstallChoice::Docker {
         let compose = dir.join("docker-compose.yml");
@@ -663,11 +681,24 @@ mod tests {
     // --- install snippets ---
 
     #[test]
-    fn settings_yaml_allows_the_json_format() {
-        let yaml = searxng_settings_yaml();
+    fn settings_yaml_allows_the_json_format_and_sets_a_secret() {
+        let yaml = searxng_settings_yaml("0123456789abcdef0123456789abcdef");
         assert!(yaml.contains("formats"), "snippet: {yaml}");
         assert!(yaml.contains("json"), "snippet: {yaml}");
         assert!(yaml.contains("8888"), "snippet: {yaml}");
+        assert!(
+            yaml.contains(r#"secret_key: "0123456789abcdef0123456789abcdef""#),
+            "the non-default secret key must be embedded: {yaml}"
+        );
+    }
+
+    #[test]
+    fn random_secret_key_is_32_hex_chars_and_varies() {
+        let a = random_secret_key().expect("key");
+        let b = random_secret_key().expect("key");
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "key: {a}");
+        assert_ne!(a, b, "two generated keys must differ");
     }
 
     #[test]
@@ -691,6 +722,7 @@ mod tests {
         assert!(compose.contains("8888:8080"));
         let settings = std::fs::read_to_string(dir.join("settings.yml")).expect("settings");
         assert!(settings.contains("json"));
+        assert!(settings.contains("secret_key"), "settings: {settings}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
