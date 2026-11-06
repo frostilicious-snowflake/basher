@@ -54,6 +54,16 @@ impl AgentThread {
         self.receiver.recv_timeout(timeout)
     }
 
+    /// Whether the background thread has finished (returned or panicked).
+    /// The UI polls this so a thread that dies without delivering a
+    /// `Finished` event cannot wedge the turn (task 010).
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished())
+    }
+
     /// Wait for the thread to finish and return its result. A thread
     /// panic (which the loop is written not to produce) surfaces as an
     /// `AppError` so callers always get a value, never a panic.
@@ -326,6 +336,45 @@ mod tests {
         // recv_timeout reports a Disconnected error.
         assert!(thread.recv_timeout(Duration::from_millis(50)).is_err());
         thread.join().expect("done");
+    }
+
+    #[test]
+    fn is_finished_tracks_thread_life() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let thread = AgentThread::spawn(move |_tx| {
+            // Block until released so the "still alive" assertion is not
+            // racy.
+            let _ = release_rx.recv();
+            Ok(())
+        });
+        assert!(!thread.is_finished(), "the blocked thread is still alive");
+        release_tx.send(()).expect("release the thread");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "thread did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        thread.join().expect("thread finished cleanly");
+    }
+
+    #[test]
+    fn is_finished_detects_a_panicked_thread() {
+        // Task 010: a thread that panics (and so never sends `Finished`)
+        // must be detectable by the UI, which ends the turn as an error
+        // instead of wedging.
+        let thread = AgentThread::spawn(|_tx| panic!("simulated agent panic"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "thread did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(thread.join().is_err(), "the panic surfaces as an error");
     }
 
     #[test]
