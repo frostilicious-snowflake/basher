@@ -1,6 +1,7 @@
 //! Input: translate crossterm events into PTY bytes or application commands.
 
 pub mod builtins;
+pub mod editor;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
@@ -59,6 +60,17 @@ pub fn from_key(event: KeyEvent) -> InputAction {
 #[must_use]
 pub fn from_paste(text: &str) -> InputAction {
     InputAction::Raw(text.as_bytes().to_vec())
+}
+
+/// Whether the key toggles AI mode (DC-021): Ctrl+Space.
+///
+/// Crossterm parses the Ctrl+Space byte (0x00) as `Char(' ')` with the
+/// CONTROL modifier. CONTROL is the signal — no other modifier is required.
+#[must_use]
+pub fn is_ai_mode_toggle(key: &KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && key.code == KeyCode::Char(' ')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
 /// Whether `line` ends inside an unterminated quote (DC-020).
@@ -210,5 +222,49 @@ mod tests {
     fn empty_line_is_balanced() {
         assert!(!has_unbalanced_quote(""));
         assert!(!has_unbalanced_quote("plain command"));
+    }
+
+    fn ctrl_space() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn ctrl_space_toggles_ai_mode() {
+        assert!(is_ai_mode_toggle(&ctrl_space()));
+    }
+
+    #[test]
+    fn a_plain_space_does_not_toggle_ai_mode() {
+        assert!(!is_ai_mode_toggle(&KeyEvent::new(
+            KeyCode::Char(' '),
+            KeyModifiers::NONE
+        )));
+    }
+
+    #[test]
+    fn ctrl_space_with_extra_modifiers_still_toggles() {
+        assert!(is_ai_mode_toggle(&KeyEvent::new(
+            KeyCode::Char(' '),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )));
+    }
+
+    #[test]
+    fn the_ctrl_space_release_does_not_toggle() {
+        let mut key = ctrl_space();
+        key.kind = KeyEventKind::Release;
+        assert!(!is_ai_mode_toggle(&key));
+    }
+
+    #[test]
+    fn other_keys_are_not_toggles() {
+        assert!(!is_ai_mode_toggle(&KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_ai_mode_toggle(&KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE
+        )));
     }
 }

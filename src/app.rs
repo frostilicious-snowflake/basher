@@ -27,7 +27,7 @@ use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Terminal;
 
@@ -38,11 +38,13 @@ use crate::agent::{
 };
 use crate::ai::filter::LineFilter;
 use crate::ai::seam::CommandNotFoundDetector;
-use crate::ai::session::{input_for_seam, AiAvailability, AiSession, PendingLine, TurnOutcome};
+use crate::ai::session::{
+    inject_shell_context, input_for_seam, AiAvailability, AiSession, PendingLine, TurnOutcome,
+};
 use crate::config::Config;
 use crate::error::AppError;
 use crate::hud;
-use crate::input::{self, builtins, InputAction};
+use crate::input::{self, builtins, editor::AiEditor, InputAction};
 use crate::llm::LlmClient;
 use crate::sidecar::{Sidecar, SidecarInfo};
 use crate::terminal::pty::Pty;
@@ -69,6 +71,9 @@ const NOTICE_DURATION: Duration = Duration::from_millis(1500);
 /// The readline kill-line byte (Ctrl+U): erases the half-typed built-in
 /// command from the shell's line editor after Basher swallows the Enter.
 const KILL_LINE: &[u8] = &[0x15];
+/// The shell-log cap for the AI-mode context injection (DC-021): the oldest
+/// line is dropped beyond this.
+const SHELL_LOG_MAX: usize = 100;
 /// How long [`App::end_turn`] waits for the agent thread to send back the
 /// conversation state (the thread sends it right after the `Finished` event).
 const TURN_OUTCOME_TIMEOUT: Duration = Duration::from_secs(1);
@@ -447,6 +452,17 @@ struct App {
     gate_sender: Option<Sender<ApprovalDecision>>,
     /// Read-only mode (DC-017), toggled with `:ro`.
     read_only: bool,
+    /// AI mode (DC-021): Basher owns the prompt row and every submitted
+    /// line goes to the AI. Toggled with Ctrl+Space.
+    ai_mode: bool,
+    /// The shell's prompt text captured from the grid's cursor row (used to
+    /// compose the AI-mode editor row); empty until captured.
+    ai_prompt: String,
+    /// The AI-mode line editor (the Basher-owned input line).
+    editor: AiEditor,
+    /// The shell lines run since the previous AI turn (the context
+    /// injection, DC-021), most recent last, capped at [`SHELL_LOG_MAX`].
+    shell_log: Vec<String>,
 }
 
 /// Run the Basher terminal application until the user quits.
@@ -528,6 +544,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         sidecar_info: None,
         gate_sender: None,
         read_only: false,
+        ai_mode: false,
+        ai_prompt: String::new(),
+        editor: AiEditor::new(),
+        shell_log: Vec::new(),
     };
 
     // Pre-warm the terminal-service sidecar at startup (so a first turn never
@@ -656,6 +676,41 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // reaches the PTY (the shell would execute it behind
                         // the panel).
                         app.handle_turn_key(key);
+                    } else if input::is_ai_mode_toggle(&key) {
+                        // Ctrl+Space toggles AI mode (DC-021), only at the
+                        // prompt: a running turn or an open choice owns the
+                        // keyboard (handled above), and the key is a
+                        // legitimate shell key otherwise.
+                        if app.ai_mode {
+                            app.ai_mode = false;
+                            app.editor.clear();
+                            app.dirty = true;
+                        } else if AiAvailability::from_config(&app.config).is_enabled() {
+                            // Clear any half-typed shell line so display and
+                            // shell agree (the only PTY write AI mode makes).
+                            writer.write(KILL_LINE)?;
+                            echo_pending = true;
+                            app.ai_mode = true;
+                            app.editor.clear();
+                            app.ai_prompt.clear();
+                            app.notice = Some((
+                                "AI mode on — type a message for the assistant, Ctrl+Space or Esc to exit"
+                                    .to_owned(),
+                                Instant::now(),
+                            ));
+                            app.dirty = true;
+                        } else {
+                            app.notice = Some(("AI is not configured".to_owned(), Instant::now()));
+                            app.dirty = true;
+                        }
+                    } else if app.ai_mode {
+                        // AI mode: Basher owns the input line — no key
+                        // reaches the shell (the agent runs commands through
+                        // its own tools).
+                        if app.handle_ai_mode_key(key) {
+                            app.cleanup();
+                            return Ok(());
+                        }
                     } else if let Some(builtin) = app.watcher.observe(&key) {
                         // Built-in `:`-commands (DC-011): swallow the Enter
                         // (it must not reach the shell) and erase the
@@ -727,6 +782,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // expires the previous pending line and ends the AI
                         // conversation.
                         let mut intercepted = false;
+                        let mut submitted: Option<String> = None;
                         if let Some(line) = app.watcher.take_submitted_line() {
                             let expired = app.pending.submit(&line);
                             if expired && app.ai.is_some() {
@@ -746,15 +802,21 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 if enter.is_some() {
                                     app.not_found = Some(NotFoundChoice {
                                         prompt: quote_choice_line(&line),
-                                        input: line,
+                                        input: line.clone(),
                                         release: enter,
                                     });
                                     app.dirty = true;
                                     intercepted = true;
                                 }
                             }
+                            submitted = Some(line);
                         }
                         if !intercepted {
+                            // The line reaches the shell: record it for the
+                            // AI-mode context injection (DC-021).
+                            if let Some(line) = submitted {
+                                app.push_shell_log(line);
+                            }
                             match input::from_key(key) {
                                 InputAction::Quit => {
                                     app.cleanup();
@@ -773,7 +835,12 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                 }
                 Event::Paste(text) => {
                     if app.turn.is_none() {
-                        if let InputAction::Raw(bytes) = input::from_paste(&text) {
+                        if app.ai_mode {
+                            // AI mode: the paste goes into the editor, not
+                            // the shell (newlines collapse to spaces).
+                            app.editor.insert_paste(&text);
+                            app.dirty = true;
+                        } else if let InputAction::Raw(bytes) = input::from_paste(&text) {
                             writer.write(&bytes)?;
                             echo_pending = true;
                         }
@@ -981,6 +1048,12 @@ impl App {
                 // The quoted line never reached the shell: it is not "in
                 // flight" anymore, so the pending bookkeeping is consumed.
                 self.pending.take();
+                // An accepted 404 line already ran (it was recorded when
+                // submitted): it becomes the turn's input, so take it back
+                // from the context log (DC-021).
+                if choice.release.is_none() {
+                    self.unlog_shell_line(&choice.input);
+                }
                 self.dirty = true;
                 self.start_turn(choice.input);
             }
@@ -991,6 +1064,9 @@ impl App {
                 }
                 if let Some(release) = choice.release {
                     let _ = self.pty.writer().write(&release);
+                    // The quoted line now reaches the shell: record it for
+                    // the AI-mode context injection (DC-021).
+                    self.push_shell_log(choice.input.clone());
                 }
                 self.dirty = true;
             }
@@ -999,6 +1075,309 @@ impl App {
         }
     }
 
+    /// Handle a key while AI mode is on (DC-021): the shell must not see it.
+    /// Returns `true` when the app should quit (Ctrl+Q).
+    fn handle_ai_mode_key(&mut self, key: KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        // Ctrl+Q quits and Ctrl+Alt+Up/Down scroll, exactly like the normal
+        // path.
+        match input::from_key(key) {
+            InputAction::Quit => return true,
+            InputAction::ScrollUp(n) => {
+                self.scroll_up(n);
+                return false;
+            }
+            InputAction::ScrollDown(n) => {
+                self.scroll_down(n);
+                return false;
+            }
+            _ => {}
+        }
+        // The toggle key or Esc exits AI mode (the buffer is discarded).
+        if input::is_ai_mode_toggle(&key) || key.code == KeyCode::Esc {
+            self.ai_mode = false;
+            self.editor.clear();
+            self.dirty = true;
+            return false;
+        }
+        let changed = match key.code {
+            // Enter submits the line to the AI (the PTY never sees it); an
+            // empty buffer submits nothing (no turn, no newline, no PTY
+            // write).
+            KeyCode::Enter => {
+                if self.editor.is_empty() {
+                    false
+                } else {
+                    if let Some(line) = self.editor.take_line() {
+                        self.submit_ai_line(line);
+                    }
+                    true
+                }
+            }
+            // Ctrl+A / Ctrl+E jump to the line's edges.
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.editor.home();
+                true
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.editor.end();
+                true
+            }
+            // Printable characters (SHIFT is fine) extend the buffer.
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.editor.insert(c);
+                true
+            }
+            KeyCode::Backspace => {
+                self.editor.backspace();
+                true
+            }
+            KeyCode::Delete => {
+                self.editor.delete();
+                true
+            }
+            KeyCode::Left => {
+                self.editor.left();
+                true
+            }
+            KeyCode::Right => {
+                self.editor.right();
+                true
+            }
+            KeyCode::Home => {
+                self.editor.home();
+                true
+            }
+            KeyCode::End => {
+                self.editor.end();
+                true
+            }
+            // F-keys, PageUp/Down, other Ctrl+anything: ignored.
+            _ => false,
+        };
+        if changed {
+            self.dirty = true;
+        }
+        false
+    }
+
+    /// Submit an AI-mode line to the AI (DC-021): echo it into the grid (the
+    /// shell never receives it) so the prompt row reads like the shell had
+    /// echoed the input, then start the turn. The committed transcript lands
+    /// directly below it, and the fresh prompt reappears under that.
+    fn submit_ai_line(&mut self, line: String) {
+        self.state.feed(format!("{line}\r\n").as_bytes());
+        self.start_turn(line);
+    }
+
+    /// Record a shell line for the AI-mode context injection (DC-021),
+    /// capped at [`SHELL_LOG_MAX`] (the oldest is dropped).
+    fn push_shell_log(&mut self, line: String) {
+        push_shell_log_entry(&mut self.shell_log, line);
+    }
+
+    /// Drop the last recorded shell line when it becomes the AI turn's input
+    /// (an accepted 404 choice): it must not be injected as "shell work".
+    fn unlog_shell_line(&mut self, line: &str) {
+        if self.shell_log.last().is_some_and(|last| last == line) {
+            self.shell_log.pop();
+        }
+    }
+
+    /// The grid cursor's viewport row and that row's text (left to right),
+    /// used to capture the shell's prompt while AI mode is on.
+    fn grid_cursor_row(&mut self) -> (usize, String) {
+        let term = self.state.term();
+        let offset = term.grid().display_offset();
+        let cursor_point = term.renderable_content().cursor.point;
+        let row = alacritty_terminal::term::point_to_viewport(offset, cursor_point)
+            .map(|viewport| viewport.line)
+            .unwrap_or(0);
+        let mut text = String::new();
+        for indexed in term.renderable_content().display_iter {
+            if let Some(viewport) =
+                alacritty_terminal::term::point_to_viewport(offset, indexed.point)
+            {
+                if viewport.line == row {
+                    text.push(indexed.cell.c);
+                }
+            }
+        }
+        (row, text)
+    }
+
+    /// The AI-mode editor row (DC-021), composed before the draw: Basher
+    /// paints the prompt row itself — the dim-red `(AI active)` prefix, the
+    /// captured shell prompt, and the editor buffer with the cursor.
+    /// `None` when AI mode is off or a turn / choice owns the view.
+    ///
+    /// Also (re)captures the shell's prompt text from the grid's cursor row:
+    /// the shell receives no input in AI mode, so that row is always the
+    /// clean prompt (transient partial frames self-correct on the next
+    /// draw).
+    fn compose_ai_row_view(&mut self, term_area: Rect) -> Option<AiRow> {
+        if !self.ai_mode || self.turn.is_some() || self.not_found.is_some() {
+            return None;
+        }
+        let (row, text) = self.grid_cursor_row();
+        if !text.trim_end().is_empty() {
+            self.ai_prompt = text.trim_end().to_owned();
+        }
+        let (spans, cursor_col) = compose_ai_row(
+            &self.ai_prompt,
+            self.editor.buffer(),
+            self.editor.cursor(),
+            term_area.width as usize,
+        );
+        Some(AiRow {
+            row,
+            spans,
+            cursor_col,
+        })
+    }
+}
+
+/// The composed AI-mode editor row (DC-021): the screen row to paint over,
+/// the styled content, and the editor cursor's column.
+struct AiRow {
+    row: usize,
+    spans: Vec<Span<'static>>,
+    cursor_col: usize,
+}
+
+/// Push a line onto the shell log, keeping at most [`SHELL_LOG_MAX`]
+/// entries (the oldest is dropped).
+fn push_shell_log_entry(log: &mut Vec<String>, line: String) {
+    log.push(line);
+    if log.len() > SHELL_LOG_MAX {
+        log.remove(0);
+    }
+}
+
+/// The dim-red style shared by the AI-mode prefix (editor row) and the HUD
+/// badge.
+fn ai_prefix_style() -> Style {
+    Style::default()
+        .fg(theme::ANSI[1])
+        .add_modifier(Modifier::DIM)
+}
+
+/// The reverse-video style of the AI-mode cursor cell.
+fn ai_cursor_style() -> Style {
+    Style::default().add_modifier(Modifier::REVERSED)
+}
+
+/// Compose the AI-mode editor row (DC-021): the dim-red `(AI active)`
+/// prefix, the captured shell prompt, and the editor buffer with the cursor
+/// cell in reverse video.
+///
+/// Width policy: when the content exceeds `width`, the prompt degrades to
+/// `…` and the buffer is windowed around the cursor — the cursor cell is
+/// never lost (the user must always see where they are typing). Returns the
+/// styled spans and the cursor's column (0-based within the row).
+#[must_use]
+fn compose_ai_row(
+    prompt: &str,
+    buffer: &str,
+    cursor: usize,
+    width: usize,
+) -> (Vec<Span<'static>>, usize) {
+    const PREFIX: &str = "(AI active) ";
+    let prefix_len = PREFIX.chars().count();
+    let buf: Vec<char> = buffer.chars().collect();
+    let cursor = cursor.min(buf.len());
+    // The trailing cursor cell (a reverse space) exists only when the
+    // cursor is at the end of the buffer.
+    let trailing = cursor == buf.len();
+    let extra = usize::from(trailing);
+    let prompt_len = prompt.chars().count();
+
+    // Degenerate widths: never lose the cursor cell.
+    if width == 0 {
+        return (Vec::new(), 0);
+    }
+    if width <= prefix_len + 1 {
+        return (vec![Span::styled(" ", ai_cursor_style())], 0);
+    }
+
+    let fits = |prompt_len: usize, keep: usize| prefix_len + prompt_len + keep + extra <= width;
+    let (prompt_show, start, keep): (String, usize, usize) = if fits(prompt_len, buf.len()) {
+        (prompt.to_owned(), 0, buf.len())
+    } else if fits(1, buf.len()) {
+        ("…".to_owned(), 0, buf.len())
+    } else {
+        let keep = width - prefix_len - 1 - extra;
+        let start = cursor
+            .saturating_sub(keep.saturating_sub(1))
+            .min(buf.len().saturating_sub(keep));
+        ("…".to_owned(), start, keep)
+    };
+
+    let window_end = start + keep;
+    let cursor_in_window = cursor >= start && cursor < window_end;
+    let prompt_show_len = prompt_show.chars().count();
+
+    let mut spans = Vec::new();
+    spans.push(Span::styled(PREFIX.to_owned(), ai_prefix_style()));
+    if !prompt_show.is_empty() {
+        spans.push(Span::raw(prompt_show));
+    }
+    // The visible buffer window, with the cursor cell in reverse video.
+    if keep > 0 {
+        if cursor_in_window {
+            let at = cursor - start;
+            for (i, ch) in buf[start..window_end].iter().enumerate() {
+                let style = if i == at {
+                    ai_cursor_style()
+                } else {
+                    Style::default()
+                };
+                spans.push(Span::styled(ch.to_string(), style));
+            }
+        } else {
+            for ch in &buf[start..window_end] {
+                spans.push(Span::raw(ch.to_string()));
+            }
+        }
+    }
+    if trailing {
+        spans.push(Span::styled(" ", ai_cursor_style()));
+    }
+
+    let cursor_col = prefix_len + prompt_show_len + (cursor.min(window_end) - start);
+    (spans, cursor_col)
+}
+
+/// Paint the AI-mode editor row over the grid's cursor row (DC-021) and
+/// clear the rest of the row (leftover shell text).
+fn paint_ai_row(f: &mut ratatui::Frame, row: &AiRow, term_area: Rect) {
+    let buf = f.buffer_mut();
+    let y = term_area.y + row.row as u16;
+    let mut x = 0u16;
+    for span in &row.spans {
+        for ch in span.content.chars() {
+            if x >= term_area.width {
+                return;
+            }
+            buf[(term_area.x + x, y)].set_char(ch).set_style(span.style);
+            x += 1;
+        }
+    }
+    while x < term_area.width {
+        buf[(term_area.x + x, y)]
+            .set_char(' ')
+            .set_style(Style::default().bg(theme::BG));
+        x += 1;
+    }
+}
+
+impl App {
     /// The context ring's `(used, total)` for the current sticky
     /// conversation: the last assembled view's token count against the
     /// conversation's context size. `None` when there is no conversation
@@ -1017,6 +1396,15 @@ impl App {
         if self.turn.is_some() {
             return;
         }
+        // The shell prompt's current working directory, captured on the UI
+        // thread: it feeds the context injection below and the sidecar
+        // session cwd re-sync on the agent thread.
+        let pty_cwd = self.pty.cwd();
+        // DC-021: inject the shell lines run since the previous turn (plus
+        // the current directory) into the input; an empty log leaves the
+        // input byte-identical.
+        let input = inject_shell_context(&input, &self.shell_log, pty_cwd.as_deref());
+        self.shell_log.clear();
         if self.ai.is_none() {
             let now = chrono::Utc::now();
             let session_id = format!("conv-{}", now.timestamp_millis());
@@ -1043,10 +1431,6 @@ impl App {
         }
         let sidecar = self.sidecar.clone();
         let config = self.config.clone();
-        // The shell prompt's current working directory, captured on the UI
-        // thread: the agent thread re-syncs the sidecar session's cwd to it
-        // so every Open Terminal tool runs where the user actually is.
-        let pty_cwd = self.pty.cwd();
         let read_only = session.read_only;
         let policy = session.policy;
         let started_at = session.started_at;
@@ -1451,6 +1835,10 @@ impl App {
         // state borrow would conflict with it).
         let overlay = self.compose_overlay(term_area);
 
+        // The AI-mode editor row (DC-021): Basher paints the prompt row
+        // itself while AI mode is on (and no turn / choice owns the view).
+        let ai_row = self.compose_ai_row_view(term_area);
+
         self.terminal
             .draw(|f| {
                 // Reset the buffer so stale cells from the previous frame do
@@ -1461,11 +1849,17 @@ impl App {
                 let term = self.state.term();
                 render::draw(f, term, term_area);
 
-                // Position the hardware cursor at the shell's cursor, if
-                // visible.
+                // Position the hardware cursor: at the AI-mode editor cursor
+                // (the row is painted below), else at the shell's cursor.
                 let content = term.renderable_content();
                 let offset = term.grid().display_offset();
-                if content.cursor.shape != CursorShape::Hidden {
+                if let Some(row) = &ai_row {
+                    paint_ai_row(f, row, term_area);
+                    f.set_cursor_position(ratatui::layout::Position {
+                        x: term_area.x + row.cursor_col as u16,
+                        y: term_area.y + row.row as u16,
+                    });
+                } else if content.cursor.shape != CursorShape::Hidden {
                     if let Some(viewport) =
                         alacritty_terminal::term::point_to_viewport(offset, content.cursor.point)
                     {
@@ -1667,6 +2061,129 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ai_row_text(spans: &[Span<'static>]) -> String {
+        spans
+            .iter()
+            .map(|span| span.content.as_ref().to_owned())
+            .collect()
+    }
+
+    /// The style of the row cell at column `col` (the spans are laid out
+    /// left to right).
+    fn ai_row_style_at(spans: &[Span<'static>], col: usize) -> Option<Style> {
+        let mut x = 0usize;
+        for span in spans {
+            let len = span.content.chars().count();
+            if col >= x && col < x + len {
+                return Some(span.style);
+            }
+            x += len;
+        }
+        None
+    }
+
+    #[test]
+    fn the_ai_row_shows_prefix_prompt_and_buffer() {
+        let (spans, col) = compose_ai_row("PROMPT> ", "hi", 2, 80);
+        assert_eq!(ai_row_text(&spans), "(AI active) PROMPT> hi ");
+        // The cursor is at the end: the trailing (reverse) space cell.
+        assert_eq!(col, 12 + 8 + 2);
+        assert!(ai_row_style_at(&spans, col)
+            .expect("cursor cell")
+            .add_modifier
+            .contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn the_ai_row_cursor_char_is_reversed() {
+        let (spans, col) = compose_ai_row("P> ", "abc", 1, 80);
+        assert_eq!(col, 12 + 3 + 1);
+        let style = ai_row_style_at(&spans, col).expect("cursor cell");
+        assert!(style.add_modifier.contains(Modifier::REVERSED));
+        // The neighboring cells are not reversed.
+        assert!(!ai_row_style_at(&spans, col - 1)
+            .expect("cell")
+            .add_modifier
+            .contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn the_ai_row_prefix_is_dim_red() {
+        let (spans, _) = compose_ai_row("P> ", "", 0, 80);
+        let style = ai_row_style_at(&spans, 0).expect("prefix cell");
+        assert_eq!(style.fg, Some(theme::ANSI[1]));
+        assert!(style.add_modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn the_ai_row_degrades_the_prompt_when_too_wide() {
+        let (spans, col) = compose_ai_row("a very long prompt text", "ab", 1, 30);
+        let text = ai_row_text(&spans);
+        assert!(text.starts_with("(AI active) …"), "{text}");
+        assert!(text.contains("ab"), "{text}");
+        assert_eq!(col, 12 + 1 + 1);
+    }
+
+    #[test]
+    fn the_ai_row_never_loses_the_cursor_cell() {
+        let buffer: String = (0..20).map(|i| char::from(b'a' + i as u8)).collect();
+        for cursor in 0..=20 {
+            let (spans, col) = compose_ai_row("P> ", &buffer, cursor, 24);
+            let text = ai_row_text(&spans);
+            assert!(
+                text.chars().count() <= 24,
+                "cursor {cursor}: row wider than the area: {text}"
+            );
+            assert!(col < 24, "cursor {cursor}: column {col} outside the row");
+            let style = ai_row_style_at(&spans, col)
+                .unwrap_or_else(|| panic!("cursor {cursor}: no cell at column {col} in {text:?}"));
+            assert!(
+                style.add_modifier.contains(Modifier::REVERSED),
+                "cursor {cursor}: the cursor cell is not visible in {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ai_row_windows_the_buffer_around_the_cursor() {
+        let buffer: String = (0..20).map(|i| char::from(b'a' + i as u8)).collect();
+        // The cursor near the end of a long buffer: the window is centered
+        // on it and the row starts with the degraded prompt.
+        let (spans, col) = compose_ai_row("P> ", &buffer, 15, 24);
+        let text = ai_row_text(&spans);
+        assert!(text.starts_with("(AI active) …"), "{text}");
+        // The visible window is 11 chars: f..p, the cursor cell last.
+        assert_eq!(col, 12 + 1 + 10);
+        assert!(text.contains("fghijklmnop"), "{text}");
+        assert!(!text.contains("ab"), "{text}");
+    }
+
+    #[test]
+    fn the_ai_row_survives_degenerate_widths() {
+        let (spans, col) = compose_ai_row("P> ", "abc", 1, 0);
+        assert!(spans.is_empty());
+        assert_eq!(col, 0);
+        let (spans, col) = compose_ai_row("P> ", "abc", 1, 13);
+        // Only room for the prefix plus the cursor cell.
+        assert_eq!(ai_row_text(&spans).chars().count(), 1);
+        assert_eq!(col, 0);
+        assert!(ai_row_style_at(&spans, 0)
+            .expect("cursor cell")
+            .add_modifier
+            .contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn the_shell_log_caps_at_100_dropping_the_oldest() {
+        let mut log = Vec::new();
+        for i in 0..105 {
+            push_shell_log_entry(&mut log, format!("cmd{i}"));
+        }
+        assert_eq!(log.len(), SHELL_LOG_MAX);
+        assert_eq!(log.first(), Some(&"cmd5".to_owned()));
+        assert_eq!(log.last(), Some(&"cmd104".to_owned()));
+    }
 
     fn tool_started(call_id: &str, display: &str) -> AgentEvent {
         AgentEvent::ToolStarted {
