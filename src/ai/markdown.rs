@@ -62,6 +62,44 @@ pub fn parse(markdown: &str) -> Vec<MdLine> {
     builder.finish()
 }
 
+/// The suffix of `text` the live overlay should parse for its tail rendering:
+/// at most `min_lines` raw lines, starting from a blank-line (block) boundary
+/// when one exists inside the window — parsing from such a boundary renders
+/// the tail identically to a full parse, so the per-frame cost stays bounded
+/// while the answer grows (a full re-parse of a long answer per draw is what
+/// made streaming painting lag grow with the answer size).
+///
+/// Returns the whole text when it has at most `min_lines` lines, or when no
+/// blank-line boundary exists in the window (a single giant block such as one
+/// long code fence): the caller then pays the full cost, as before.
+#[must_use]
+pub fn overlay_tail(text: &str, min_lines: usize) -> &str {
+    let line_count = text.bytes().filter(|&b| b == b'\n').count() + 1;
+    if line_count <= min_lines {
+        return text;
+    }
+    // The start of 0-based line `line_count - min_lines`: the earliest line
+    // that can still leave `min_lines` lines behind.
+    let target = line_count - min_lines;
+    let mut seen = 0usize;
+    let mut start = 0usize;
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            seen += 1;
+            if seen == target {
+                start = i + 1;
+                break;
+            }
+        }
+    }
+    // Advance to the next blank-line boundary at/after `start`; the suffix
+    // begins on the line after the blank one.
+    match text[start..].find("\n\n") {
+        Some(p) => &text[start + p + 2..],
+        None => text,
+    }
+}
+
 /// Render the parsed form to ratatui lines, word-wrapped to `width`. Used by
 /// the live overlay.
 #[must_use]
@@ -556,6 +594,81 @@ mod tests {
             out.push(c);
         }
         out
+    }
+
+    // --- overlay_tail: bounded suffix for the live overlay ---
+
+    fn raw_lines(text: &str) -> usize {
+        text.bytes().filter(|&b| b == b'\n').count() + 1
+    }
+
+    #[test]
+    fn overlay_tail_short_text_is_the_whole_text() {
+        let text = "one\ntwo\n\nthree";
+        assert_eq!(overlay_tail(text, 10), text);
+    }
+
+    #[test]
+    fn overlay_tail_starts_at_a_blank_line_boundary() {
+        let mut text = String::new();
+        for i in 0..100 {
+            text.push_str(&format!("paragraph {i}\n\n"));
+        }
+        let tail = overlay_tail(&text, 10);
+        // The window is at most `min_lines` raw lines long…
+        assert!(raw_lines(tail) <= 10, "window too large: {tail:?}");
+        // …begins on a content line (never mid-blank), and keeps the end.
+        assert!(!tail.starts_with('\n'), "{tail:?}");
+        assert!(
+            text.ends_with(tail),
+            "the tail must end with the answer end"
+        );
+        // The first paragraph of the window is a real one (boundary cut, not
+        // a mid-paragraph cut).
+        assert!(tail.starts_with("paragraph "), "{tail:?}");
+    }
+
+    #[test]
+    fn overlay_tail_without_boundaries_falls_back_to_the_whole_text() {
+        // A single giant block (no blank lines): no clean cut exists.
+        let text = (0..100)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(overlay_tail(&text, 10), text);
+    }
+
+    #[test]
+    fn overlay_tail_keeps_the_last_lines_exactly() {
+        let mut text = String::new();
+        for i in 0..50 {
+            text.push_str(&format!("- item {i}\n\n"));
+        }
+        let tail = overlay_tail(&text, 5);
+        // The last raw line survives byte-for-byte.
+        assert!(tail.ends_with("- item 49\n\n"), "{tail:?}");
+    }
+
+    #[test]
+    fn overlay_tail_suffix_parse_matches_full_parse_tail() {
+        // The reason the cut is safe: parsing from the boundary renders the
+        // same tail lines as a full parse (for blank-line-separated blocks).
+        let mut text = String::new();
+        for i in 0..80 {
+            text.push_str(&format!(
+                "## Heading {i}\n\nsome body text {i} with words\n\n"
+            ));
+        }
+        let full = to_ratatui_lines(&parse(&text), 40);
+        let tail = overlay_tail(&text, 60);
+        let partial = to_ratatui_lines(&parse(tail), 40);
+        assert!(!partial.is_empty());
+        let n = partial.len();
+        assert_eq!(
+            &full[full.len() - n..],
+            &partial,
+            "the visible tail must be identical to the full-parse tail"
+        );
     }
 
     #[test]
