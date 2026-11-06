@@ -23,8 +23,9 @@
 //! (tier 3, no POSIX shell by default) is out of scope for the install path;
 //! detection and config wiring are pure HTTP/JSON and portable.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -250,19 +251,6 @@ pub fn candidates(config: &Config) -> Vec<String> {
     );
     push(&mut out, &format!("http://localhost:{SEARXNG_PORT}"));
     out
-}
-
-/// Probe every candidate in order; `Some((base_url, sample))` for the first
-/// healthy instance (this is what makes a re-run short-circuit: a second
-/// invocation finds the first one's install).
-#[must_use]
-pub fn detect(config: &Config) -> Option<(String, String)> {
-    for url in candidates(config) {
-        if let ProbeOutcome::Up { sample } = probe(&url) {
-            return Some((normalize(&url), sample));
-        }
-    }
-    None
 }
 
 /// Probe every candidate in parallel (one thread each) and return the
@@ -551,6 +539,426 @@ pub fn wire_config(config: &mut Config, base_url: &str) {
     config.tools.searxng.base_url = Some(normalize(base_url));
 }
 
+// ───────────────────────────────────────────────────────────────────────────
+// Guided setup sub-flow state machine (task 027)
+//
+// THE single state machine behind the SearXNG sub-flow, shared by the
+// first-run wizard (`src/wizard/tools.rs`) and the settings panel
+// (`src/settings/`). A host translates keys and mouse clicks into
+// [`SetupIntent`]s, applies the returned [`SetupHostAction`]s (thread
+// spawning stays host-side so tests can substitute fakes), and calls
+// [`setup_tick`] between frames.
+// ───────────────────────────────────────────────────────────────────────────
+
+/// A phase of the guided SearXNG setup sub-flow (task 015).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupPhase {
+    /// Probing for a running instance in a background thread.
+    Detecting,
+    /// The probe results are in: one status row per candidate (task 026) —
+    /// Up (with its test-search sample), JSON-blocked (with the exact fix
+    /// and a re-test action), or unreachable. Activate reuses the focused
+    /// Up candidate; on a non-Up candidate it re-tests that candidate.
+    Found {
+        /// The per-candidate probe status, in candidate order.
+        results: Vec<(String, ProbeOutcome)>,
+        /// The focused candidate row.
+        focus: usize,
+        /// The candidate being re-probed (live row update); `None` = idle.
+        retesting: Option<usize>,
+        docker_ok: bool,
+        uv_ok: bool,
+    },
+    /// No instance: the install paths and their exact commands are shown;
+    /// running them requires consent (Activate).
+    Choosing {
+        choice: InstallChoice,
+        docker_ok: bool,
+        uv_ok: bool,
+        dir: String,
+    },
+    /// The consented install runs in a background thread.
+    Running { choice: InstallChoice },
+    /// Success: the draft config is wired and the test search is shown.
+    Success { base_url: String, sample: String },
+    /// Failure: a clear message; the config was not touched.
+    Failed { message: String },
+}
+
+/// The guided SearXNG setup sub-flow (open when the user picks
+/// "Set up SearXNG…"); `progress` is shared with the background thread.
+#[derive(Debug, Clone)]
+pub struct SearxngSetup {
+    /// The current phase.
+    pub phase: SetupPhase,
+    /// The background thread's progress state.
+    pub progress: Option<Arc<Mutex<SetupProgress>>>,
+}
+
+/// What the user wants to do in the sub-flow — the shared vocabulary for
+/// keyboard and mouse (task 027: every mouse action has a key equivalent
+/// because both compile to the same intent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupIntent {
+    /// Move the candidate-row focus (Found phase, wraps).
+    MoveFocus(isize),
+    /// Activate the focused row: reuse if up, re-test otherwise (Found);
+    /// consent to install (Choosing); close (Success/Failed).
+    Activate,
+    /// Re-test the focused candidate (Found).
+    Retest,
+    /// Decline reuse: offer a fresh install (Found).
+    DeclineReuse,
+    /// Switch the install path (Choosing, when both paths are available).
+    TogglePath,
+    /// Close the sub-flow.
+    Close,
+    /// Nothing (keys the current phase does not bind).
+    Noop,
+}
+
+/// What the host must do after an intent was applied: only the effects that
+/// need a host-side thread spawn (so tests can substitute fakes) or that
+/// close the sub-flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupHostAction {
+    /// Nothing for the host.
+    None,
+    /// Close the sub-flow.
+    Close,
+    /// Consent given: spawn the install thread for this path and directory.
+    StartInstall { choice: InstallChoice, dir: PathBuf },
+    /// Re-test one candidate: spawn a single-candidate probe thread.
+    Retest { index: usize, url: String },
+}
+
+/// Apply a user intent to the sub-flow. In-place effects (focus moves, path
+/// toggles, reuse wiring, decline→choosing) are applied directly; thread
+/// spawns and the close are returned for the host to perform.
+pub fn setup_handle(
+    setup: &mut SearxngSetup,
+    config: &mut Config,
+    intent: SetupIntent,
+) -> SetupHostAction {
+    if intent == SetupIntent::Close {
+        return SetupHostAction::Close;
+    }
+    match &setup.phase {
+        SetupPhase::Detecting | SetupPhase::Running { .. } => SetupHostAction::None,
+        SetupPhase::Found {
+            results,
+            focus,
+            docker_ok,
+            uv_ok,
+            ..
+        } => {
+            let count = results.len().max(1);
+            let (url, outcome) = results.get(focus.rem_euclid(count)).cloned().unwrap_or((
+                String::new(),
+                ProbeOutcome::Down {
+                    reason: "no candidate at this position".to_owned(),
+                },
+            ));
+            match intent {
+                SetupIntent::MoveFocus(delta) if count > 1 => {
+                    if let SetupPhase::Found { results, focus, .. } = &mut setup.phase {
+                        *focus =
+                            (*focus as isize + delta).rem_euclid(results.len() as isize) as usize;
+                    }
+                    SetupHostAction::None
+                }
+                // Activate reuses the focused instance when it is up; on a
+                // JSON-blocked/unreachable candidate it re-tests it.
+                SetupIntent::Activate => match outcome {
+                    ProbeOutcome::Up { sample } => {
+                        // Reuse wires the draft config (the install-success
+                        // path in [`setup_tick`] is the other one that does).
+                        wire_config(config, &url);
+                        setup.phase = SetupPhase::Success {
+                            base_url: url,
+                            sample,
+                        };
+                        SetupHostAction::None
+                    }
+                    _ => SetupHostAction::Retest { index: *focus, url },
+                },
+                // Explicit re-test of the focused candidate.
+                SetupIntent::Retest => SetupHostAction::Retest { index: *focus, url },
+                // Decline reuse: offer a fresh install instead.
+                SetupIntent::DeclineReuse => {
+                    to_choosing(setup, *docker_ok, *uv_ok);
+                    SetupHostAction::None
+                }
+                _ => SetupHostAction::None,
+            }
+        }
+        SetupPhase::Choosing {
+            choice,
+            docker_ok,
+            uv_ok,
+            dir,
+        } => match intent {
+            SetupIntent::TogglePath if *docker_ok && *uv_ok => {
+                if let SetupPhase::Choosing { choice, .. } = &mut setup.phase {
+                    *choice = choice.toggle();
+                }
+                SetupHostAction::None
+            }
+            // Consent: the exact commands shown above are what runs.
+            SetupIntent::Activate => SetupHostAction::StartInstall {
+                choice: *choice,
+                dir: PathBuf::from(dir.as_str()),
+            },
+            _ => SetupHostAction::None,
+        },
+        SetupPhase::Success { .. } | SetupPhase::Failed { .. } => {
+            if intent == SetupIntent::Activate {
+                SetupHostAction::Close
+            } else {
+                SetupHostAction::None
+            }
+        }
+    }
+}
+
+/// Apply the background threads' reports between frames (called by the host
+/// loop every iteration; a no-op while no thread runs).
+pub fn setup_tick(setup: &mut SearxngSetup, config: &mut Config) {
+    let Some(progress) = setup.progress.as_ref() else {
+        return;
+    };
+    let report = match progress.lock() {
+        Ok(state) => state.clone(),
+        Err(_) => return,
+    };
+    // A finished re-test updates its candidate row live (task 026) and is
+    // consumed so the next re-test starts clean.
+    if let Some((url, outcome)) = report.retest {
+        if let SetupPhase::Found {
+            results, retesting, ..
+        } = &mut setup.phase
+        {
+            if let Some(pos) = results.iter().position(|(u, _)| *u == url) {
+                results[pos] = (url, outcome);
+                *retesting = None;
+            }
+        }
+        if let Ok(mut state) = progress.lock() {
+            state.retest = None;
+        }
+    }
+    if !report.done {
+        return;
+    }
+    match &setup.phase {
+        SetupPhase::Detecting => {
+            // Per-candidate results (task 026); `found` is the fallback for
+            // reports without per-candidate data.
+            let results = if report.results.is_empty() {
+                report
+                    .found
+                    .as_ref()
+                    .map(|(url, sample)| {
+                        vec![(
+                            url.clone(),
+                            ProbeOutcome::Up {
+                                sample: sample.clone(),
+                            },
+                        )]
+                    })
+                    .unwrap_or_default()
+            } else {
+                report.results.clone()
+            };
+            if results.is_empty() {
+                to_choosing(setup, report.docker_ok, report.uv_ok);
+            } else {
+                let focus = results
+                    .iter()
+                    .position(|(_, outcome)| outcome.is_up())
+                    .unwrap_or(0);
+                setup.phase = SetupPhase::Found {
+                    results,
+                    focus,
+                    retesting: None,
+                    docker_ok: report.docker_ok,
+                    uv_ok: report.uv_ok,
+                };
+            }
+        }
+        SetupPhase::Running { .. } => {
+            if let Some((url, sample)) = report.found {
+                // Success is the ONLY path that touches the config.
+                wire_config(config, &url);
+                setup.phase = SetupPhase::Success {
+                    base_url: url,
+                    sample,
+                };
+            } else {
+                setup.phase = SetupPhase::Failed {
+                    message: report
+                        .error
+                        .unwrap_or_else(|| "SearXNG setup failed (no reason reported)".to_owned()),
+                };
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the sub-flow is waiting on a background thread (the host loop
+/// uses this to repaint at the 100 ms in-flight cadence). Covers the
+/// detection/install threads and a single-candidate re-test in flight.
+#[must_use]
+pub fn setup_in_flight(setup: &Option<SearxngSetup>) -> bool {
+    match setup {
+        Some(setup) => match &setup.phase {
+            SetupPhase::Detecting | SetupPhase::Running { .. } => setup
+                .progress
+                .as_ref()
+                .is_some_and(|progress| progress.lock().is_ok_and(|state| !state.done)),
+            SetupPhase::Found { retesting, .. } => {
+                retesting.is_some()
+                    && setup.progress.as_ref().is_some_and(|progress| {
+                        progress.lock().is_ok_and(|state| state.retest.is_none())
+                    })
+            }
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// Start the sub-flow: probe for a running instance in a background thread
+/// (config value first, then `localhost:8080` and `localhost:8888` —
+/// [`candidates`] builds the list).
+#[must_use]
+pub fn start_detection(candidates: Vec<String>) -> SearxngSetup {
+    let progress = Arc::new(Mutex::new(SetupProgress::default()));
+    spawn_detection(candidates, progress.clone());
+    SearxngSetup {
+        phase: SetupPhase::Detecting,
+        progress: Some(progress),
+    }
+}
+
+/// Spawn a single-candidate re-test thread (task 026) and mark the candidate
+/// as retesting; [`setup_tick`] applies the result to the row.
+pub fn start_retest(setup: &mut SearxngSetup, index: usize, url: String) {
+    let progress = setup
+        .progress
+        .clone()
+        .unwrap_or_else(|| Arc::new(Mutex::new(SetupProgress::default())));
+    spawn_retest(url, progress.clone());
+    // The tick reads the thread's report through this handle.
+    setup.progress = Some(progress);
+    if let SetupPhase::Found { retesting, .. } = &mut setup.phase {
+        *retesting = Some(index);
+    }
+}
+
+/// Spawn the consented install thread (write files, run the shown commands,
+/// wait for the instance to answer the probe). Detached, like the sidecar
+/// install: if the user cancels or quits, the thread dies with the process
+/// — a partial install is never worse than the clean retry detection
+/// performs next time.
+pub fn spawn_setup_install(
+    choice: InstallChoice,
+    dir: PathBuf,
+    progress: Arc<Mutex<SetupProgress>>,
+) {
+    std::thread::spawn(move || run_setup_install(choice, &dir, &progress));
+}
+
+/// Wrap a Found-phase detail line at 76 characters into at most two lines,
+/// so the full 403 fix text stays visible instead of being clipped (task
+/// 026).
+#[must_use]
+pub fn wrap_detail(text: &str) -> Vec<String> {
+    const WIDTH: usize = 76;
+    if text.len() <= WIDTH {
+        return vec![text.to_owned()];
+    }
+    let first: String = text.chars().take(WIDTH).collect();
+    let rest: String = text.chars().skip(WIDTH).collect();
+    let second: String = rest.chars().take(WIDTH).collect();
+    vec![first, second]
+}
+
+/// Move the sub-flow into the choosing (or failed) phase: docker is the
+/// preferred path when it is available, venv next, and a clear message when
+/// neither install path exists (the config is untouched in all cases).
+fn to_choosing(setup: &mut SearxngSetup, docker_ok: bool, uv_ok: bool) {
+    match (docker_ok, uv_ok, install_dir()) {
+        (true, _, Some(dir)) => {
+            setup.phase = SetupPhase::Choosing {
+                choice: InstallChoice::Docker,
+                docker_ok,
+                uv_ok,
+                dir: dir.display().to_string(),
+            };
+        }
+        (false, true, Some(dir)) => {
+            setup.phase = SetupPhase::Choosing {
+                choice: InstallChoice::Venv,
+                docker_ok,
+                uv_ok,
+                dir: dir.display().to_string(),
+            };
+        }
+        (false, false, _) => {
+            setup.phase = SetupPhase::Failed {
+                message: "neither docker nor uv is available — install SearXNG \
+                          manually (https://docs.searxng.org) and set its URL on \
+                          the Web search row"
+                    .to_owned(),
+            };
+        }
+        (_, _, None) => {
+            setup.phase = SetupPhase::Failed {
+                message: "no resolvable state directory for the install \
+                          (is $HOME set?)"
+                    .to_owned(),
+            };
+        }
+    }
+}
+
+/// Spawn the detection thread: probe all candidates in parallel (task 026)
+/// and report the per-candidate results plus the available install paths
+/// (`docker`/`uv`). The thread never touches the terminal or stdout.
+fn spawn_detection(candidates: Vec<String>, progress: Arc<Mutex<SetupProgress>>) {
+    std::thread::spawn(move || {
+        if let Ok(mut current) = progress.lock() {
+            current.detail = format!("probing {}…", candidates.join(", "));
+        }
+        let results = probe_all(&candidates);
+        let found = results.iter().find_map(|(url, outcome)| match outcome {
+            ProbeOutcome::Up { sample } => Some((url.clone(), sample.clone())),
+            _ => None,
+        });
+        if let Ok(mut current) = progress.lock() {
+            current.results = results;
+            current.found = found;
+            current.docker_ok = docker_available();
+            current.uv_ok = uv_available();
+            current.done = true;
+        }
+    });
+}
+
+/// Spawn a single-candidate re-test thread (task 026): re-probe one URL and
+/// report it through `progress.retest` for [`setup_tick`] to apply to the
+/// row.
+fn spawn_retest(url: String, progress: Arc<Mutex<SetupProgress>>) {
+    std::thread::spawn(move || {
+        let outcome = probe(&url);
+        if let Ok(mut current) = progress.lock() {
+            current.retest = Some((url, outcome));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,24 +1166,6 @@ mod tests {
             "the dead port must be reported unreachable: {:?}",
             results[1]
         );
-    }
-
-    #[test]
-    fn detect_finds_the_stub_and_a_second_run_short_circuits_to_the_same_url() {
-        let port = stub_server(&json_response(SEARCH_BODY));
-        let mut config = Config::default();
-        config.tools.searxng.base_url = Some(format!("http://127.0.0.1:{port}"));
-
-        let first = detect(&config);
-        let second = detect(&config);
-        assert_eq!(
-            first,
-            Some((
-                format!("http://127.0.0.1:{port}"),
-                "SearXNG — https://searx.org".to_owned()
-            ))
-        );
-        assert_eq!(first, second, "idempotency: re-run finds the same instance");
     }
 
     // The old "detect returns none when nothing is running" test depended
