@@ -3,7 +3,9 @@
 pub mod builtins;
 pub mod editor;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use crate::hud::TopbarAction;
 
@@ -142,6 +144,58 @@ pub fn from_mouse(event: MouseEvent) -> InputAction {
     }
 }
 
+/// The button bytes xterm uses for wheel scroll-up / scroll-down reports.
+const WHEEL_UP: u16 = 64;
+const WHEEL_DOWN: u16 = 65;
+
+/// Encode a mouse event the way a real terminal (xterm) would report it to
+/// an app that asked for mouse tracking (task 009).
+///
+/// `sgr` selects the encoding the app requested: with DECSET `1006` the SGR
+/// form `\x1b[<{b};{x};{y}{M|m}` (releases end in `m`), otherwise the X10
+/// form `\x1b[M` + three bytes `(b+32)(x+32)(y+32)` — 1-based coordinates
+/// clamped to 223 (the largest value that still fits in a byte offset by 32).
+///
+/// Button bytes: left/right/middle press = 0/1/2, any release = 3, motion
+/// (drag) = 32 + button, wheel up/down = 64/65. `pos` is 0-based, relative
+/// to the terminal-grid origin: the caller has already subtracted the HUD
+/// row and clamped to the grid size.
+///
+/// Returns `None` for events that carry no reportable button.
+#[must_use]
+pub fn encode_mouse_report(event: MouseEvent, sgr: bool, pos: (u16, u16)) -> Option<Vec<u8>> {
+    let (x, y) = (pos.0.saturating_add(1), pos.1.saturating_add(1));
+    let button: u16 = match event.kind {
+        MouseEventKind::Down(MouseButton::Left) => 0,
+        MouseEventKind::Down(MouseButton::Right) => 1,
+        MouseEventKind::Down(MouseButton::Middle) => 2,
+        MouseEventKind::Up(_) => 3,
+        MouseEventKind::Moved => 32,
+        MouseEventKind::ScrollUp => WHEEL_UP,
+        MouseEventKind::ScrollDown => WHEEL_DOWN,
+        _ => return None,
+    };
+    if sgr {
+        let terminator = if matches!(event.kind, MouseEventKind::Up(_)) {
+            'm'
+        } else {
+            'M'
+        };
+        Some(format!("\x1b[<{button};{x};{y}{terminator}").into_bytes())
+    } else {
+        // The button byte never overflows (the largest is wheel-down 65);
+        // only the coordinates need the 223 clamp.
+        let clamp = |v: u16| v.clamp(1, 223);
+        Some(vec![
+            0x1b,
+            b'M',
+            32 + button as u8,
+            32 + clamp(x) as u8,
+            32 + clamp(y) as u8,
+        ])
+    }
+}
+
 /// Map a crossterm key to the byte sequence a real terminal would emit.
 fn key_to_bytes(code: KeyCode, mods: KeyModifiers) -> Option<Vec<u8>> {
     // Control characters: Ctrl+letter produces 0x00..0x1f.
@@ -213,6 +267,122 @@ fn f_key(n: u8) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mouse(kind: MouseEventKind, col: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn sgr_encodes_presses_and_wheel() {
+        assert_eq!(
+            encode_mouse_report(
+                mouse(MouseEventKind::Down(MouseButton::Left), 0, 0),
+                true,
+                (0, 0)
+            ),
+            Some(b"\x1b[<0;1;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_report(
+                mouse(MouseEventKind::Down(MouseButton::Right), 4, 3),
+                true,
+                (4, 3)
+            ),
+            Some(b"\x1b[<1;5;4M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_report(
+                mouse(MouseEventKind::Down(MouseButton::Middle), 0, 0),
+                true,
+                (0, 0)
+            ),
+            Some(b"\x1b[<2;1;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_report(mouse(MouseEventKind::ScrollUp, 10, 5), true, (10, 5)),
+            Some(b"\x1b[<64;11;6M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_report(mouse(MouseEventKind::ScrollDown, 0, 0), true, (0, 0)),
+            Some(b"\x1b[<65;1;1M".to_vec())
+        );
+    }
+
+    #[test]
+    fn sgr_uses_m_for_releases_and_32_for_motion() {
+        assert_eq!(
+            encode_mouse_report(
+                mouse(MouseEventKind::Up(MouseButton::Left), 2, 1),
+                true,
+                (2, 1)
+            ),
+            Some(b"\x1b[<3;3;2m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_report(mouse(MouseEventKind::Moved, 7, 3), true, (7, 3)),
+            Some(b"\x1b[<32;8;4M".to_vec())
+        );
+    }
+
+    #[test]
+    fn x10_encodes_presses_wheel_and_release() {
+        // \x1b[M + (32+b)(32+x)(32+y), 1-based coordinates.
+        assert_eq!(
+            encode_mouse_report(
+                mouse(MouseEventKind::Down(MouseButton::Left), 0, 0),
+                false,
+                (0, 0)
+            ),
+            Some(vec![0x1b, b'M', 32, 33, 33])
+        );
+        assert_eq!(
+            encode_mouse_report(
+                mouse(MouseEventKind::Down(MouseButton::Right), 0, 0),
+                false,
+                (0, 0)
+            ),
+            Some(vec![0x1b, b'M', 33, 33, 33])
+        );
+        assert_eq!(
+            encode_mouse_report(mouse(MouseEventKind::ScrollUp, 0, 0), false, (0, 0)),
+            Some(vec![0x1b, b'M', 32 + 64, 33, 33])
+        );
+        assert_eq!(
+            encode_mouse_report(mouse(MouseEventKind::ScrollDown, 0, 0), false, (0, 0)),
+            Some(vec![0x1b, b'M', 32 + 65, 33, 33])
+        );
+        assert_eq!(
+            encode_mouse_report(
+                mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
+                false,
+                (0, 0)
+            ),
+            Some(vec![0x1b, b'M', 35, 33, 33])
+        );
+        // Motion adds 32 to the button byte (left drag = 32).
+        assert_eq!(
+            encode_mouse_report(mouse(MouseEventKind::Moved, 0, 0), false, (0, 0)),
+            Some(vec![0x1b, b'M', 64, 33, 33])
+        );
+    }
+
+    #[test]
+    fn x10_clamps_coordinates_to_223() {
+        // 1-based 301/501 would overflow the byte encoding: clamp to 223.
+        assert_eq!(
+            encode_mouse_report(
+                mouse(MouseEventKind::Down(MouseButton::Left), 0, 0),
+                false,
+                (300, 500)
+            ),
+            Some(vec![0x1b, b'M', 32, 32 + 223, 32 + 223])
+        );
+    }
 
     #[test]
     fn natural_language_with_apostrophe_is_unbalanced() {

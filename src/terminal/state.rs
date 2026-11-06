@@ -3,7 +3,7 @@
 
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 
 /// Maximum scrollback lines kept in the grid history.
@@ -61,6 +61,21 @@ impl TerminalState {
         self.processor.advance(&mut self.term, bytes);
     }
 
+    /// The terminal modes the shell app has requested (task 009).
+    ///
+    /// The alacritty `Term` tracks the DECSET/DECRST private modes
+    /// internally, including the mouse-tracking trio `1000` (clicks,
+    /// `MOUSE_REPORT_CLICK`), `1002` (drag, `MOUSE_DRAG`), `1003` (motion,
+    /// `MOUSE_MOTION`) and the encodings `1005` (`UTF8_MOUSE`) / `1006`
+    /// (`SGR_MOUSE`). `1015` (urxvt) is not tracked by the vendored
+    /// alacritty_terminal 0.26, so it leaves every encoding bit unset — the
+    /// mouse router falls back to X10 for it, which is what nano/htop/vim
+    /// never request anyway (they all use 1006).
+    #[must_use]
+    pub fn mouse_mode(&self) -> TermMode {
+        *self.term.mode()
+    }
+
     /// Resize the grid to a new `rows` x `cols`.
     pub fn resize(&mut self, rows: usize, cols: usize) {
         let dimensions = TermSize { rows, cols };
@@ -91,6 +106,68 @@ pub fn pty_size(rows: usize, cols: usize) -> (u16, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mouse_mode_starts_empty() {
+        let state = TerminalState::new(24, 80);
+        // The grid starts with SHOW_CURSOR/LINE_WRAP/ALTERNATE_SCROLL/
+        // URGENCY_HINTS set; no mouse bits.
+        assert!(!state
+            .mouse_mode()
+            .intersects(TermMode::MOUSE_MODE | TermMode::SGR_MOUSE | TermMode::UTF8_MOUSE));
+    }
+
+    #[test]
+    fn decset_sets_the_mouse_tracking_bits() {
+        let mut state = TerminalState::new(24, 80);
+        state.feed(b"\x1b[?1000h");
+        assert!(state.mouse_mode().contains(TermMode::MOUSE_REPORT_CLICK));
+        // The tracking protocols are mutually exclusive in the alacritty
+        // Term (DECSET 1002/1003 clear the other bits): htop/nano/vim send
+        // 1000, 1002 and 1003 in sequence, so the last one wins — but any
+        // of them puts the `MOUSE_MODE` bits on, which is all the router
+        // needs.
+        state.feed(b"\x1b[?1002h");
+        assert!(state.mouse_mode().contains(TermMode::MOUSE_DRAG));
+        state.feed(b"\x1b[?1003h");
+        assert!(state.mouse_mode().contains(TermMode::MOUSE_MOTION));
+        assert!(state.mouse_mode().intersects(TermMode::MOUSE_MODE));
+        state.feed(b"\x1b[?1006h");
+        assert!(state.mouse_mode().contains(TermMode::SGR_MOUSE));
+    }
+
+    #[test]
+    fn decrst_clears_the_mouse_tracking_bits() {
+        let mut state = TerminalState::new(24, 80);
+        state.feed(b"\x1b[?1000h");
+        state.feed(b"\x1b[?1006h");
+        state.feed(b"\x1b[?1000l");
+        state.feed(b"\x1b[?1006l");
+        let mode = state.mouse_mode();
+        assert!(!mode.intersects(TermMode::MOUSE_MODE));
+        assert!(!mode.contains(TermMode::SGR_MOUSE));
+    }
+
+    #[test]
+    fn the_sgr_and_utf8_encodings_are_mutually_exclusive() {
+        let mut state = TerminalState::new(24, 80);
+        state.feed(b"\x1b[?1006h");
+        assert!(state.mouse_mode().contains(TermMode::SGR_MOUSE));
+        assert!(!state.mouse_mode().contains(TermMode::UTF8_MOUSE));
+        state.feed(b"\x1b[?1005h");
+        assert!(state.mouse_mode().contains(TermMode::UTF8_MOUSE));
+        assert!(!state.mouse_mode().contains(TermMode::SGR_MOUSE));
+    }
+
+    #[test]
+    fn the_urxvt_mode_is_not_tracked_so_x10_is_the_fallback() {
+        // alacritty_terminal 0.26 has no bit for DECSET 1015: requesting it
+        // must not set the SGR bit, so the router falls back to X10.
+        let mut state = TerminalState::new(24, 80);
+        state.feed(b"\x1b[?1000h");
+        state.feed(b"\x1b[?1015h");
+        assert!(!state.mouse_mode().contains(TermMode::SGR_MOUSE));
+    }
 
     #[test]
     fn pty_size_floors_degenerate_sizes_at_the_grid_minimum() {
