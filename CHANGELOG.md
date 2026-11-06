@@ -425,6 +425,26 @@ or AI-mode is on. Verified: 409 unit tests (was 375), clippy/fmt clean,
 and two real-turn PTY captures plus a 9/9 no-LLM pass (editor-only echo,
 Esc discards, shell path intact after toggle-off).
 
+### Session — 2026-11-06 (fix: heavy-session typing jank + AI-mode prompt row)
+
+Two owner-reported defects, both measured before/after with PTY harnesses.
+**Streamed-turn jank** (`[fix]`): while a turn runs, the inline transcript
+re-parsed and re-word-wrapped the model's *entire* answer on every draw
+(10 fps spinner ticks + every content delta) — per-frame cost grew with the
+answer size, so a multi-MB answer painted with 20–50 ms frame times
+(measured: 43 ms late-stream paint latency, growing over a 160 s stream).
+`compose_overlay` now renders only the visible tail: `markdown::overlay_tail`
+bounds the parse to the last `capacity+4` raw lines at a blank-line block
+boundary (whole text when shorter), and the uncollapsed reasoning stream is
+wrapped from its last `capacity+2` lines. Measured: late-stream paint latency
+43→20 ms and flat across the stream (p50 29→17 ms on a 2.4 MB answer);
+short streams unchanged (p50 ~12 ms, the 16 ms poll floor). Plain shell
+typing was never slow (3 ms fresh and after ~1800 lines of scrollback), and
+AI-mode editor typing measures 0.1–1.1 ms. **AI-mode prompt row** (`[tui]`):
+the mirrored prompt is now stripped of ANSI/SGR styling so it renders in one
+uniform foreground (the dim-red `(AI active)` prefix is unchanged) and always
+carries exactly one trailing space before the input.
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui

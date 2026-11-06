@@ -312,6 +312,30 @@ fn error_of(reason: Option<&FinishReason>) -> Option<&str> {
     }
 }
 
+/// The last `n` raw lines of `text` (cut at a newline). Wrapping plain text
+/// is line-independent, so the tail of the wrap equals the wrap of the tail —
+/// bounding the per-frame cost of the uncollapsed reasoning view while the
+/// streamed text grows.
+#[must_use]
+fn last_raw_lines(text: &str, n: usize) -> &str {
+    let count = text.bytes().filter(|&b| b == b'\n').count();
+    if count < n {
+        return text;
+    }
+    // Skip past the first `count - n + 1` newlines: `n` lines remain.
+    let skip = count - n + 1;
+    let mut seen = 0usize;
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            seen += 1;
+            if seen == skip {
+                return &text[i + 1..];
+            }
+        }
+    }
+    text
+}
+
 /// The transcript's tail line: the `> error: …` line of a failed turn (shown
 /// after the model's answer), if any.
 #[must_use]
@@ -1964,9 +1988,12 @@ impl App {
                 *marker = reasoning_head_line(turn.spinner_frame);
             }
             // Uncollapsed reasoning (Tab): the streamed reasoning text
-            // (wrapped, dim) inserted right after the marker.
+            // (wrapped, dim) inserted right after the marker. Only the last
+            // few raw lines can ever be visible (the overlay shows a tail),
+            // so wrap just those — a full re-wrap per frame is O(text).
             if turn.reasoning_expanded && !turn.reasoning_text.is_empty() {
-                let wrapped = wrapped_reasoning_lines(&turn.reasoning_text, width)
+                let text = last_raw_lines(&turn.reasoning_text, capacity.saturating_add(2));
+                let wrapped = wrapped_reasoning_lines(text, width)
                     .into_iter()
                     .map(|text| TLine {
                         text,
@@ -1979,7 +2006,13 @@ impl App {
             .into_iter()
             .map(|t| Line::styled(t.text, style_for(t.kind)))
             .collect();
-        let answer_md = crate::ai::markdown::parse(&turn.answer);
+        // Only the visible tail of the answer is ever shown, so parse a
+        // bounded suffix of it (from a block boundary): a full re-parse of
+        // the whole answer on every draw made the streaming paint lag grow
+        // with the answer size (measured ~100 ms per frame at 150k chars).
+        let answer_tail =
+            crate::ai::markdown::overlay_tail(&turn.answer, capacity.saturating_add(4));
+        let answer_md = crate::ai::markdown::parse(answer_tail);
         lines.extend(crate::ai::markdown::to_ratatui_lines(&answer_md, width));
         if let Some(tail) = tail_line(error) {
             lines.push(Line::styled(tail.text, style_for(tail.kind)));
@@ -2647,5 +2680,17 @@ mod tests {
             wrapped_reasoning_lines("åäö åäö åäö", 7),
             vec!["åäö åäö", "åäö"]
         );
+    }
+
+    #[test]
+    fn last_raw_lines_keeps_the_tail_and_only_the_tail() {
+        let text = "a\nb\nc\nd\ne";
+        assert_eq!(last_raw_lines(text, 2), "d\ne");
+        assert_eq!(last_raw_lines(text, 3), "c\nd\ne");
+        // More lines requested than present: the whole text.
+        assert_eq!(last_raw_lines(text, 10), text);
+        assert_eq!(last_raw_lines("", 3), "");
+        // Exactly `n` lines: the whole text (no cut).
+        assert_eq!(last_raw_lines("x\ny", 2), "x\ny");
     }
 }
