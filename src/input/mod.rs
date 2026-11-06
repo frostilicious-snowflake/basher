@@ -5,6 +5,8 @@ pub mod editor;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
+use crate::hud::TopbarAction;
+
 /// An action produced by translating a crossterm event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputAction {
@@ -71,6 +73,29 @@ pub fn is_ai_mode_toggle(key: &KeyEvent) -> bool {
     key.kind == KeyEventKind::Press
         && key.code == KeyCode::Char(' ')
         && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+/// The topbar action of a hotkey, if any (task 008): Alt+S → settings,
+/// Alt+A → AI-mode toggle, Alt+R → read-only toggle.
+///
+/// This is the one mapping shared with the clickable topbar segments
+/// (Requirement 4): the segment labels carry the same letters. Only a
+/// plain Alt+letter counts (no CONTROL — Ctrl+Alt+* is scrollback);
+/// `None` lets the key fall through to the normal routing.
+#[must_use]
+pub fn topbar_action(key: &KeyEvent) -> Option<TopbarAction> {
+    if key.kind != KeyEventKind::Press
+        || !key.modifiers.contains(KeyModifiers::ALT)
+        || key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('s') | KeyCode::Char('S') => Some(TopbarAction::Settings),
+        KeyCode::Char('a') | KeyCode::Char('A') => Some(TopbarAction::ToggleAi),
+        KeyCode::Char('r') | KeyCode::Char('R') => Some(TopbarAction::ToggleReadOnly),
+        _ => None,
+    }
 }
 
 /// Whether `line` ends inside an unterminated quote (DC-020).
@@ -266,5 +291,51 @@ mod tests {
             KeyCode::Enter,
             KeyModifiers::NONE
         )));
+    }
+
+    fn alt(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+    }
+
+    #[test]
+    fn the_alt_hotkeys_map_to_the_topbar_actions() {
+        assert_eq!(topbar_action(&alt('s')), Some(TopbarAction::Settings));
+        assert_eq!(topbar_action(&alt('S')), Some(TopbarAction::Settings));
+        assert_eq!(topbar_action(&alt('a')), Some(TopbarAction::ToggleAi));
+        assert_eq!(topbar_action(&alt('A')), Some(TopbarAction::ToggleAi));
+        assert_eq!(topbar_action(&alt('r')), Some(TopbarAction::ToggleReadOnly));
+        assert_eq!(topbar_action(&alt('R')), Some(TopbarAction::ToggleReadOnly));
+    }
+
+    #[test]
+    fn plain_letters_are_not_topbar_hotkeys() {
+        assert_eq!(
+            topbar_action(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+            None
+        );
+        assert_eq!(
+            topbar_action(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            None
+        );
+        assert_eq!(
+            topbar_action(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_letters_stay_scrollback_not_hotkeys() {
+        for c in ['s', 'a', 'r'] {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT);
+            assert_eq!(topbar_action(&key), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn other_alt_letters_and_releases_are_not_hotkeys() {
+        assert_eq!(topbar_action(&alt('e')), None);
+        let mut key = alt('s');
+        key.kind = KeyEventKind::Release;
+        assert_eq!(topbar_action(&key), None);
     }
 }
