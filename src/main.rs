@@ -18,6 +18,7 @@ mod input;
 #[allow(dead_code)]
 mod llm;
 #[allow(dead_code)]
+mod settings;
 mod setup;
 mod sidecar;
 mod splash;
