@@ -477,6 +477,36 @@ with notices; `echo` after the toggles; wheel scroll; `less` full-screen
 with mouse over it; clean exit with `?1000l`/`?1006l` in the teardown
 stream and no mouse-report escapes ever in the app output).
 
+### Session — 2026-11-06 (fix: mouse forwarding to full-screen apps, task 009, DC-022)
+
+Wheel scrolling worked for Basher's own scrollback but did nothing inside
+full-screen apps that request mouse reporting (nano, htop, vim) — Basher
+consumed every captured mouse event for its own purposes, while a real
+terminal forwards them to the app in the encoding the app requested.
+**Mode exposure**: `TerminalState::mouse_mode()` now surfaces the
+alacritty `Term`'s mode bitfield, which already tracks DECSET
+1000/1002/1003 (click/drag/motion — mutually exclusive, last one wins) and
+1005/1006 (UTF-8/SGR encodings); 1015 (urxvt) has no bit in the vendored
+alacritty_terminal 0.26, so it falls back to X10. **Encoding**:
+`input::encode_mouse_report` renders a crossterm event the way xterm
+would: SGR `\x1b[<b;x;yM|m` (releases end in `m`) when 1006 is on, else
+X10 `\x1b[M` + `(b+32)(x+32)(y+32)` with 1-based coordinates clamped to
+223; wheel = buttons 64/65, release = 3, motion = 32 + button. **Routing**
+(DC-022): a pure `route_mouse(mode, event)` in the `Event::Mouse` arm —
+the topbar row always belongs to Basher (segments keep working over
+full-screen apps), Shift+wheel is the viewport escape hatch, every other
+event over a tracking app is translated to grid coordinates (HUD row
+subtracted, clamped) and forwarded to the PTY; without tracking, today's
+behavior is unchanged. The `turn.is_some()` guard and the AI-mode editor
+path are untouched. Verified: 446 unit tests (12 new: both encodings,
+clamps, DECSET/DECRST detection, routing table), clippy/fmt clean, and an
+11-check PTY E2E — basher's own wheel scroll with no tracking app; htop
+(`-d 1`, the system nano was compiled without the mouse feature) scrolling
+its process list from forwarded SGR wheel events; the Settings segment
+clicking open the wizard over htop; wheel scrolling restored after
+quitting htop; clean exit with no `\x1b[<` mouse-report escapes ever in
+the outer stream.
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui
