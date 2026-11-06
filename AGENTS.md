@@ -25,6 +25,15 @@
 | `scripts/tokens.py` | Token counter — reads opencode.db, writes `data/tokens.json` |
 | `src/` | Rust source code |
 
+## Portability Rules
+
+Basher targets Linux as tier 1, macOS as tier 2, and Windows as tier 3 (ConPTY path reserved, work not started) — see `DECISIONS.md` DC-025 for the full decision.
+
+- **Portable core, named seams**: all OS-specific code lives in an explicit seam — `src/terminal/pty.rs` (shell spawn profile, cwd query), `src/config` (paths via the `dirs` crate), `src/hud` (metrics). Never inline `/proc` reads, `~/.config` paths, or POSIX shell assumptions elsewhere.
+- **Shell-agnostic output parsing**: seams that read shell output must match substrings that hold across shells (bash and zsh at minimum), not exact bash strings. Per-shell quirks stay inside the seam.
+- **zsh matters**: macOS defaults to zsh; changes to PTY spawn, cwd tracking, prompt capture, or quote/echo handling must at least not assume bash-only behavior. Add zsh to the E2E matrix when touching these.
+- When a change adds a new OS dependency (syscall, path convention, shell behavior), put it behind the existing seam or create one, and note the portability impact in the commit message.
+
 ## Token Tracking
 
 > **Run `python3 scripts/tokens.py` at the end of each session or after each git commit.** This is non-optional — it tracks cost awareness and model usage. The script reads opencode's SQLite storage and updates `data/tokens.json`. It is idempotent (overwrites on each run).
