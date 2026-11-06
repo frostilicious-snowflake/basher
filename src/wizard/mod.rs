@@ -47,8 +47,11 @@ mod review;
 mod tools;
 mod welcome;
 
-use self::llm::{context_text_to_u64, resolve_api_key};
 use self::tools::InstallState;
+
+// The field-editing helpers, shared with the settings panel (task 027):
+// the panel edits the same fields with the same conventions.
+pub(crate) use self::llm::{context_text_to_u64, resolve_api_key};
 
 /// Poll interval while a background sidecar install is in flight: the loop
 /// wakes ~10 times a second so the progress line repaints with no key
