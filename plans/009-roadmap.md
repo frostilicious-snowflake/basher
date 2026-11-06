@@ -56,3 +56,12 @@ sequencing and dependency record.
 
 One flat loop, one real shell, zero accounts, opt-in AI, inspectable state. No
 multi-agent fleets, no plugin labyrinths, no opt-out AI.
+
+## Addendum (2026-11-06, evening): tasks 026-027
+
+Owner test report on the task-015 settings flow: five root causes confirmed
+(no mouse in the wizard; config saved but never hot-applied; prompt advertises
+unregistered tools; SearXNG detection too narrow + the stock 403 JSON-API trap;
+hostile linear flow for quick tweaks). Task 026 = functional fixes (do first);
+task 027 = the approved single-page settings redesign (plans/027). These slot
+ahead of the Phase B cards.
