@@ -18,6 +18,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape;
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -1225,6 +1226,11 @@ impl App {
             .unwrap_or(0);
         let mut text = String::new();
         for indexed in term.renderable_content().display_iter {
+            // Skip wide-char spacer cells: a wide glyph occupies two cells,
+            // and counting the spacer would shift every following column.
+            if indexed.cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
             if let Some(viewport) =
                 alacritty_terminal::term::point_to_viewport(offset, indexed.point)
             {
@@ -1250,8 +1256,13 @@ impl App {
             return None;
         }
         let (row, text) = self.grid_cursor_row();
-        if !text.trim_end().is_empty() {
-            self.ai_prompt = text.trim_end().to_owned();
+        // Normalize the capture: any escape bytes (they cannot survive the
+        // grid, but this keeps the mirror clean no matter the source) are
+        // stripped and the trailing spaces trimmed (the compose step re-adds
+        // exactly one space before the input).
+        let clean = crate::ai::seam::strip_ansi(text.as_bytes());
+        if !clean.trim_end().is_empty() {
+            self.ai_prompt = clean.trim_end().to_owned();
         }
         let (spans, cursor_col) = compose_ai_row(
             &self.ai_prompt,
@@ -1301,6 +1312,11 @@ fn ai_cursor_style() -> Style {
 /// prefix, the captured shell prompt, and the editor buffer with the cursor
 /// cell in reverse video.
 ///
+/// The prompt is normalized before display: ANSI/SGR/OSC escape bytes are
+/// stripped (the row renders in one uniform default foreground — never the
+/// PS1's own styling) and trailing spaces are trimmed, with exactly one
+/// space re-added between the prompt and the input.
+///
 /// Width policy: when the content exceeds `width`, the prompt degrades to
 /// `…` and the buffer is windowed around the cursor — the cursor cell is
 /// never lost (the user must always see where they are typing). Returns the
@@ -1320,6 +1336,10 @@ fn compose_ai_row(
     // cursor is at the end of the buffer.
     let trailing = cursor == buf.len();
     let extra = usize::from(trailing);
+    // Normalize the mirrored prompt (see the function docs): uniform style,
+    // no escape bytes, no trailing spaces.
+    let cleaned = crate::ai::seam::strip_ansi(prompt.as_bytes());
+    let prompt = cleaned.trim_end();
     let prompt_len = prompt.chars().count();
 
     // Degenerate widths: never lose the cursor cell.
@@ -1331,17 +1351,23 @@ fn compose_ai_row(
     }
 
     let fits = |prompt_len: usize, keep: usize| prefix_len + prompt_len + keep + extra <= width;
-    let (prompt_show, start, keep): (String, usize, usize) = if fits(prompt_len, buf.len()) {
-        (prompt.to_owned(), 0, buf.len())
-    } else if fits(1, buf.len()) {
-        ("…".to_owned(), 0, buf.len())
-    } else {
-        let keep = width - prefix_len - 1 - extra;
-        let start = cursor
-            .saturating_sub(keep.saturating_sub(1))
-            .min(buf.len().saturating_sub(keep));
-        ("…".to_owned(), start, keep)
-    };
+    let (prompt_show, start, keep): (String, usize, usize) =
+        if prompt_len > 0 && fits(prompt_len + 1, buf.len()) {
+            // The full prompt, with exactly one space before the input.
+            (format!("{prompt} "), 0, buf.len())
+        } else if prompt_len == 0 {
+            // No prompt captured yet: the prefix's own trailing space is the
+            // only one.
+            (String::new(), 0, buf.len())
+        } else if fits(1, buf.len()) {
+            ("…".to_owned(), 0, buf.len())
+        } else {
+            let keep = width - prefix_len - 1 - extra;
+            let start = cursor
+                .saturating_sub(keep.saturating_sub(1))
+                .min(buf.len().saturating_sub(keep));
+            ("…".to_owned(), start, keep)
+        };
 
     let window_end = start + keep;
     let cursor_in_window = cursor >= start && cursor < window_end;
@@ -2154,6 +2180,35 @@ mod tests {
         let style = ai_row_style_at(&spans, 0).expect("prefix cell");
         assert_eq!(style.fg, Some(theme::ANSI[1]));
         assert!(style.add_modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn the_ai_row_keeps_exactly_one_space_after_the_prompt() {
+        // A prompt without a trailing space gets exactly one space before the
+        // input (the last cell is the reverse cursor cell at the buffer end)…
+        let (spans, _) = compose_ai_row("P>", "hi", 2, 80);
+        assert_eq!(ai_row_text(&spans), "(AI active) P> hi ");
+        // …and a prompt with trailing spaces is collapsed to the same row.
+        let (spans, _) = compose_ai_row("P>   ", "hi", 2, 80);
+        assert_eq!(ai_row_text(&spans), "(AI active) P> hi ");
+        // The space sits between the prompt and the buffer, not at the cursor.
+        let (spans, col) = compose_ai_row("P>", "hi", 1, 80);
+        assert_eq!(ai_row_text(&spans), "(AI active) P> hi");
+        assert_eq!(col, 12 + 3 + 1);
+    }
+
+    #[test]
+    fn the_ai_row_has_no_extra_space_after_an_empty_prompt() {
+        let (spans, _) = compose_ai_row("", "hi", 0, 80);
+        assert_eq!(ai_row_text(&spans), "(AI active) hi");
+    }
+
+    #[test]
+    fn the_ai_row_strips_ansi_and_osc_from_the_prompt() {
+        // SGR styling and OSC sequences must not leak into the visible row —
+        // the prompt renders in one uniform default foreground.
+        let (spans, _) = compose_ai_row("a\x1b[1;32mb\x1b]0;title\x07c", "x", 1, 80);
+        assert_eq!(ai_row_text(&spans), "(AI active) abc x ");
     }
 
     #[test]

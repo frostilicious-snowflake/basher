@@ -443,7 +443,10 @@ typing was never slow (3 ms fresh and after ~1800 lines of scrollback), and
 AI-mode editor typing measures 0.1–1.1 ms. **AI-mode prompt row** (`[tui]`):
 the mirrored prompt is now stripped of ANSI/SGR styling so it renders in one
 uniform foreground (the dim-red `(AI active)` prefix is unchanged) and always
-carries exactly one trailing space before the input.
+carries exactly one trailing space before the input. Verified: 418 unit
+tests, clippy/fmt clean, an E2E byte capture (the mirrored prompt now paints
+in one uniform SGR with the cursor one column past it), and a full AI-turn
+smoke run.
 
 ### Planned
 
