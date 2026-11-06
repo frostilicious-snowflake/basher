@@ -1105,6 +1105,9 @@ impl SettingsPanel {
                 }
             }
             RowKind::Info => {
+                if !row.value.is_empty() {
+                    draw(f, lay.value_x, y, &row.value, base);
+                }
                 if let Some(hint) = &row.hint {
                     let value_end = lay.value_x + row.value.chars().count() as u16;
                     draw(f, value_end.saturating_add(1), y, hint, dim_style());
@@ -1151,8 +1154,6 @@ pub fn run_modal(
             // Nothing to animate: block on the event queue (zero idle CPU).
             Some(event::read().map_err(AppError::Io)?)
         };
-        // A poll timeout while in flight repaints (the spinner cadence).
-        let mut redraw = in_flight && event.is_none();
         if let Some(event) = event {
             match event {
                 Event::Resize(w, h) => {
@@ -1165,16 +1166,17 @@ pub fn run_modal(
                 }
                 Event::Mouse(mouse) => match panel.handle_mouse(&mouse) {
                     MouseResult::Unchanged => {}
-                    MouseResult::Changed => redraw = true,
+                    MouseResult::Changed => {}
                     MouseResult::Exit(outcome) => return Ok(outcome),
                 },
                 _ => {}
             }
         }
         panel.tick();
-        if redraw {
-            terminal.draw(|f| panel.render(f))?;
-        }
+        // Draw every iteration (the wizard modal's pattern): a key press,
+        // a mouse change, a tick, or an in-flight poll timeout can all
+        // change the frame. The draw is a buffer diff — idle cost is tiny.
+        terminal.draw(|f| panel.render(f))?;
     }
 }
 
@@ -1528,6 +1530,7 @@ mod tests {
             "Context limit",
             "Tools",
             "Open Terminal",
+            "✓ required · always on",
             "Web search",
             "Set up SearXNG…",
             "Behavior",
@@ -1541,6 +1544,32 @@ mod tests {
         // The masked key (one dot per char) and the usage ring.
         assert!(text.contains(&"●".repeat(test_config().llm.api_key.len())));
         assert!(text.contains("% used"));
+    }
+
+    #[test]
+    fn the_probe_status_line_renders_as_an_info_row() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut p = panel();
+        // A finished probe report: the ↳ status row carries the result.
+        p.search_status = Some((
+            "http://localhost:8888".to_owned(),
+            ProbeOutcome::Up {
+                sample: "a result".to_owned(),
+            },
+        ));
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| p.render(f)).expect("draw");
+        let text = buffer_text(terminal.backend().buffer(), 100, 24);
+        assert!(text.contains("↳ ✓ a result"), "missing:\n{text}");
+        // And the probing state (in flight).
+        let mut p = panel();
+        p.search_probe = Some(Arc::new(Mutex::new(InlineProbe::default())));
+        terminal.draw(|f| p.render(f)).expect("draw");
+        let text = buffer_text(terminal.backend().buffer(), 100, 24);
+        assert!(text.contains("↳ ⟳ probing…"), "missing:\n{text}");
     }
 
     #[test]
