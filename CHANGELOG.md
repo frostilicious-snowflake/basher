@@ -448,6 +448,35 @@ tests, clippy/fmt clean, an E2E byte capture (the mirrored prompt now paints
 in one uniform SGR with the cursor one column past it), and a full AI-turn
 smoke run.
 
+### Session — 2026-11-06 (feature: interactive topbar, task 008)
+
+The top HUD row is now a real interactive topbar (`[tui]` × 4 commits).
+**Uniform bar**: `hud::draw` paints the full row background first, so the bar
+is seamless edge-to-edge in every state (the old right-aligned `Paragraph`
+left empty cells on the buffer's black). **Clickable segments**: `Settings(S)
+AI(A) RO(R)` sit left-aligned, the system info (version·RAM·clock, context
+ring, badges) stays right-aligned. A single pure `hud::segments(width,
+state)` returns the positioned segments and is consumed by *both* the
+renderer and the click mapper, so keys, clicks and what is actually painted
+cannot diverge; narrow widths truncate from the right with clock/RAM always
+visible. Hover inverts a segment (repaint only when the hover target
+changes — task 007's typing latency is untouched) and a left click activates
+it. **Mouse**: crossterm mouse capture is enabled with the alternate screen
+and disabled in the one unconditional teardown that covers every exit path;
+mouse-report escapes are parsed by crossterm and never reach the PTY.
+**Hotkeys**: `Alt+S` / `Alt+A` / `Alt+R` map through the same segment
+actions (and are inert while a turn or the choice modal owns the keyboard);
+the AI toggle reuses the exact DC-021 Ctrl+Space path — same guards, same
+"AI is not configured" notice, same KILL_LINE line-clear on toggle-in — and
+a disabled AI renders the AI segment greyed and unclickable. Verified: 434
+unit tests (16 new: segment layout at widths 0–200, hit mapping, truncation
+order, hover styling, AI-disabled greying, hotkey mapping), clippy/fmt
+clean, and a 23-check PTY E2E (uniform row background; hover on/off with no
+stray repaints; click → settings wizard and abort; Alt+R and Alt+A toggles
+with notices; `echo` after the toggles; wheel scroll; `less` full-screen
+with mouse over it; clean exit with `?1000l`/`?1006l` in the teardown
+stream and no mouse-report escapes ever in the app output).
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui
