@@ -1346,8 +1346,15 @@ impl App {
         };
         match wizard::run_modal(&mut self.terminal, &prefill, false) {
             Ok(WizardOutcome::Saved(saved)) => {
-                if let Err(err) = saved.save() {
-                    eprintln!("warning: failed to save config after the settings wizard: {err}");
+                let saved_ok = saved.save().is_ok();
+                // Hot-reload (task 026): the saved config becomes the live
+                // config — the next turn registers its tools, nothing needs
+                // a restart. A disk-save failure still applies the in-memory
+                // draft (with a warning) so the app state never lags the
+                // user's intent.
+                self.apply_config(*saved);
+                if !saved_ok {
+                    eprintln!("warning: failed to save config after the settings wizard");
                 }
             }
             Ok(WizardOutcome::Aborted) => {}
@@ -1355,6 +1362,27 @@ impl App {
                 eprintln!("warning: settings wizard failed: {err}");
             }
         }
+        self.dirty = true;
+    }
+
+    /// Apply a saved config to the live app (task 026 hot-reload): the next
+    /// turn builds its tool registry from the new config, the 127-line
+    /// filter mirrors the new AI availability, and the context ring picks
+    /// up a new context size. Nothing requires a restart after a Save.
+    fn apply_config(&mut self, config: Config) {
+        self.config = config;
+        self.filter
+            .set_enabled(AiAvailability::from_config(&self.config).is_enabled());
+        // The conversation's context size was captured at creation; re-derive
+        // it so compression and the ring total track the new config.
+        if let Some(session) = self.ai.as_mut() {
+            session.state.context_size = self.config.llm.context_size;
+        }
+        self.context_usage = self.context_usage_of();
+        self.notice = Some((
+            "settings saved — the new config is active (no restart needed)".to_owned(),
+            Instant::now(),
+        ));
         self.dirty = true;
     }
 
@@ -1869,7 +1897,17 @@ impl App {
         if self.ai.is_none() {
             let now = chrono::Utc::now();
             let session_id = format!("conv-{}", now.timestamp_millis());
-            let prompt = system_prompt(&self.config);
+            // Honest tool list (task 026): the prompt describes exactly the
+            // tools the agent thread will register for the turn — the
+            // default registry for the current config plus `spawn_subagent`
+            // (which the thread always appends).
+            let registry = build_default_registry(&self.config, self.sidecar_info.as_ref());
+            let mut tools = registry.list();
+            tools.push((
+                "spawn_subagent".to_owned(),
+                crate::tools::subagent::DESCRIPTION.to_owned(),
+            ));
+            let prompt = system_prompt(&self.config, &tools);
             // The context size is captured at creation (it travels with the
             // state across turns); 0 = unset → no compression, no ring.
             let state = ConversationState::new(session_id, prompt)
@@ -2014,9 +2052,13 @@ impl App {
             // the same `Arc<Mutex<Receiver>>` (approval asks are strictly
             // sequential across parent and subagent).
             let mut gate = ChannelGate::from_shared(shared_receiver.clone());
+            // Honest prompt for the subagent (task 026): it lists the
+            // subagent's own tools — the default registry, without
+            // `spawn_subagent` (subagents cannot spawn further).
+            let subagent_tools = build_default_registry(&config, info.as_ref()).list();
             registry.register(Box::new(SpawnSubagentTool::new(Box::new(LoopRunner::new(
                 config.clone(),
-                system_prompt(&config),
+                system_prompt(&config, &subagent_tools),
                 policy,
                 Box::new(ChannelGate::from_shared(shared_receiver)),
                 make_transport,
