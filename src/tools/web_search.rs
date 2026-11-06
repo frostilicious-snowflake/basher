@@ -74,6 +74,17 @@ impl Tool for WebSearchTool {
             .send()
             .map_err(|err| map_transport_error(err, &self.base_url))?;
         let status = response.status();
+        // A 403 is the JSON-API trap (task 026): stock SearXNG refuses
+        // `format=json` unless its settings allow it. Name the exact fix so
+        // the model can relay it to the user (same wording as the setup
+        // probe, `crate::setup::searxng::JSON_BLOCKED_FIX`).
+        if status.as_u16() == 403 {
+            return Err(AppError::Tool(format!(
+                "SearXNG at {} refused the JSON API (403). Fix: {}",
+                self.base_url,
+                crate::setup::searxng::JSON_BLOCKED_FIX
+            )));
+        }
         let body = response
             .text()
             .map_err(|err| map_transport_error(err, &self.base_url))?;
@@ -143,6 +154,27 @@ fn map_transport_error(err: reqwest::Error, base_url: &str) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    /// A stub SearXNG: a TCP listener that answers every request with the
+    /// given HTTP response (same pattern as the sidecar client tests).
+    fn stub_server(response: &str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().expect("stub addr").port();
+        let response = response.to_owned();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        port
+    }
 
     #[test]
     fn format_results_numbered_block() {
@@ -210,5 +242,28 @@ mod tests {
             .expect("no query");
         assert!(!result.ok);
         assert!(result.output.contains("query"));
+    }
+
+    #[test]
+    fn web_search_403_names_the_formats_fix() {
+        let port =
+            stub_server("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let mut tool = WebSearchTool::new(format!("http://127.0.0.1:{port}"));
+        let ctx = ToolContext::new("conv-1", crate::config::Config::default());
+        let err = tool
+            .execute(&serde_json::json!({"query": "test"}), &ctx)
+            .expect_err("a 403 is an error");
+        match err {
+            AppError::Tool(message) => {
+                assert!(message.contains("403"), "message: {message}");
+                assert!(
+                    message.contains("search.formats: [html, json]"),
+                    "the fix must name the setting: {message}"
+                );
+                assert!(message.contains("settings.yml"), "message: {message}");
+                assert!(message.contains("restart"), "message: {message}");
+            }
+            other => panic!("expected a Tool error, got {other:?}"),
+        }
     }
 }
