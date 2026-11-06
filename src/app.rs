@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
 use crossterm::cursor::Show;
 use crossterm::event::{
@@ -832,13 +833,39 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                     }
                 }
                 Event::Mouse(mouse) if app.turn.is_none() => {
-                    // Topbar hover/click (no-op off row 0 and while the
-                    // choice owns the keyboard); then wheel scrolling.
-                    app.handle_topbar_mouse(&mouse);
-                    match input::from_mouse(mouse) {
-                        InputAction::ScrollUp(n) => app.scroll_up(n),
-                        InputAction::ScrollDown(n) => app.scroll_down(n),
-                        _ => {}
+                    // Mouse routing (task 009): the topbar row always
+                    // belongs to basher; over an app that tracks the
+                    // mouse, grid events are encoded in the app's
+                    // requested format and forwarded to the PTY (with
+                    // Shift+wheel kept as the viewport escape hatch);
+                    // without tracking, the wheel scrolls basher's own
+                    // viewport (today's behavior).
+                    let mode = app.state.mouse_mode();
+                    match route_mouse(mode, &mouse) {
+                        MouseRoute::Topbar => app.handle_topbar_mouse(&mouse),
+                        MouseRoute::Viewport => match input::from_mouse(mouse) {
+                            InputAction::ScrollUp(n) => app.scroll_up(n),
+                            InputAction::ScrollDown(n) => app.scroll_down(n),
+                            _ => {}
+                        },
+                        MouseRoute::Forward => {
+                            // Translate the pointer into grid coordinates
+                            // (the HUD owns row 0) and clamp to the grid
+                            // size.
+                            let (width, height) = app
+                                .terminal
+                                .size()
+                                .map(|s| (s.width, s.height))
+                                .unwrap_or((0, 0));
+                            let (cols, rows) = terminal_area(width, height);
+                            let x = mouse.column.min(cols.saturating_sub(1));
+                            let y = mouse.row.saturating_sub(1).min(rows.saturating_sub(1));
+                            let sgr = mode.contains(TermMode::SGR_MOUSE);
+                            if let Some(bytes) = input::encode_mouse_report(mouse, sgr, (x, y)) {
+                                writer.write(&bytes)?;
+                            }
+                        }
+                        MouseRoute::Ignore => {}
                     }
                 }
                 _ => {}
@@ -934,6 +961,63 @@ fn terminal_area(width: u16, height: u16) -> (u16, u16) {
     let cols = width.max(MIN_GRID_DIM);
     let rows = height.saturating_sub(1).max(MIN_GRID_DIM);
     (cols, rows)
+}
+
+/// Where a mouse event goes (task 009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseRoute {
+    /// The topbar row: hover/click a segment (basher's own UI — it keeps
+    /// working over full-screen apps).
+    Topbar,
+    /// Scroll basher's own viewport: the wheel when the app does not track
+    /// the mouse, or Shift+wheel over an app that does (the escape hatch).
+    Viewport,
+    /// Encode and forward to the shell app's PTY.
+    Forward,
+    /// Dropped (an event the app did not ask to receive).
+    Ignore,
+}
+
+/// Route one mouse event given the shell app's mouse-tracking mode
+/// (task 009).
+///
+/// The topbar row (row 0) always belongs to basher for clicks and hovers.
+/// When the app tracks the mouse (`MOUSE_MODE` bits: click/drag/motion),
+/// every other event in the terminal grid is forwarded to it — except
+/// Shift+wheel, which stays basher's viewport escape hatch. When the app
+/// does not track the mouse, only the wheel scrolls basher's viewport and
+/// everything else is dropped (today's behavior).
+#[must_use]
+fn route_mouse(mode: TermMode, event: &MouseEvent) -> MouseRoute {
+    let wheel = matches!(
+        event.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    );
+    let shift_wheel = wheel && event.modifiers.contains(KeyModifiers::SHIFT);
+    let tracking = mode.intersects(TermMode::MOUSE_MODE);
+    if event.row == 0 {
+        // The HUD row: clicks/hovers are basher's; the wheel is forwarded
+        // over a tracking app (the grid's first row, after clamping) and
+        // scrolls the viewport otherwise.
+        return if wheel && tracking && !shift_wheel {
+            MouseRoute::Forward
+        } else if wheel {
+            MouseRoute::Viewport
+        } else {
+            MouseRoute::Topbar
+        };
+    }
+    if tracking {
+        if shift_wheel {
+            MouseRoute::Viewport
+        } else {
+            MouseRoute::Forward
+        }
+    } else if wheel {
+        MouseRoute::Viewport
+    } else {
+        MouseRoute::Ignore
+    }
 }
 
 /// Apply one agent event to the running turn; returns `true` when the view
@@ -2231,6 +2315,193 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mouse_event(kind: MouseEventKind, row: u16, mods: KeyModifiers) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 10,
+            row,
+            modifiers: mods,
+        }
+    }
+
+    /// The full htop/nano/vim mouse setup: click + drag + motion + SGR.
+    fn tracking() -> TermMode {
+        TermMode::MOUSE_REPORT_CLICK
+            | TermMode::MOUSE_DRAG
+            | TermMode::MOUSE_MOTION
+            | TermMode::SGR_MOUSE
+    }
+
+    #[test]
+    fn the_mouse_routes_without_app_tracking() {
+        // Today's behavior: the wheel scrolls the viewport, the topbar row
+        // is basher's, everything else in the grid is dropped.
+        let off = TermMode::NONE;
+        assert_eq!(
+            route_mouse(
+                off,
+                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::NONE)
+            ),
+            MouseRoute::Viewport
+        );
+        assert_eq!(
+            route_mouse(
+                off,
+                &mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    KeyModifiers::NONE
+                )
+            ),
+            MouseRoute::Ignore
+        );
+        assert_eq!(
+            route_mouse(
+                off,
+                &mouse_event(MouseEventKind::Moved, 5, KeyModifiers::NONE)
+            ),
+            MouseRoute::Ignore
+        );
+        assert_eq!(
+            route_mouse(
+                off,
+                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::SHIFT)
+            ),
+            MouseRoute::Viewport
+        );
+        assert_eq!(
+            route_mouse(
+                off,
+                &mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    0,
+                    KeyModifiers::NONE
+                )
+            ),
+            MouseRoute::Topbar
+        );
+        assert_eq!(
+            route_mouse(
+                off,
+                &mouse_event(MouseEventKind::Moved, 0, KeyModifiers::NONE)
+            ),
+            MouseRoute::Topbar
+        );
+        // An encoding bit alone is not tracking: 1006 without 1000/1002/1003
+        // must not forward anything.
+        assert_eq!(
+            route_mouse(
+                TermMode::SGR_MOUSE,
+                &mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    KeyModifiers::NONE
+                )
+            ),
+            MouseRoute::Ignore
+        );
+    }
+
+    #[test]
+    fn the_mouse_routes_with_app_tracking() {
+        // Over a tracking app: grid events are forwarded, Shift+wheel is
+        // the viewport escape hatch, the topbar row stays basher's.
+        let on = tracking();
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::NONE)
+            ),
+            MouseRoute::Forward
+        );
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(MouseEventKind::ScrollDown, 5, KeyModifiers::NONE)
+            ),
+            MouseRoute::Forward
+        );
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::SHIFT)
+            ),
+            MouseRoute::Viewport
+        );
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    KeyModifiers::NONE
+                )
+            ),
+            MouseRoute::Forward
+        );
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(MouseEventKind::Moved, 5, KeyModifiers::NONE)
+            ),
+            MouseRoute::Forward
+        );
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    0,
+                    KeyModifiers::NONE
+                )
+            ),
+            MouseRoute::Topbar
+        );
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(MouseEventKind::Moved, 0, KeyModifiers::NONE)
+            ),
+            MouseRoute::Topbar
+        );
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(MouseEventKind::ScrollUp, 0, KeyModifiers::NONE)
+            ),
+            MouseRoute::Forward
+        );
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(MouseEventKind::ScrollUp, 0, KeyModifiers::SHIFT)
+            ),
+            MouseRoute::Viewport
+        );
+    }
+
+    #[test]
+    fn any_tracking_bit_forwards_grid_events() {
+        for mode in [
+            TermMode::MOUSE_REPORT_CLICK,
+            TermMode::MOUSE_DRAG,
+            TermMode::MOUSE_MOTION,
+        ] {
+            assert_eq!(
+                route_mouse(
+                    mode,
+                    &mouse_event(
+                        MouseEventKind::Down(MouseButton::Left),
+                        5,
+                        KeyModifiers::NONE
+                    )
+                ),
+                MouseRoute::Forward,
+                "{mode:?}"
+            );
+        }
+    }
 
     fn ai_row_text(spans: &[Span<'static>]) -> String {
         spans
