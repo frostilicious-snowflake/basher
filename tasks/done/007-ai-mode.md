@@ -73,9 +73,9 @@ the prompt.
 - [x] Code written and run (smoke test verified)
 - [x] All affected tests pass
 - [x] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
 - [x] ADR written if a decision was made or changed (DC-020/021 — done)
-- [ ] Task card moved to `tasks/done/`
+- [x] Task card moved to `tasks/done/`
 
 ## References
 
