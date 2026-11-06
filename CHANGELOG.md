@@ -7,6 +7,42 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Long-conversation hang + terminal garbage after exit (task 010).** Three
+  root causes, reproduced with a PTY stress driver (12 back-to-back AI turns,
+  mid-stream PTY resizes, SIGINT mid-turn):
+  - *Resize race → main-thread panic:* the tty winsize changes before crossterm
+    delivers `Event::Resize`, and ratatui's `draw` auto-resizes its buffers to
+    the live size — a draw in that window laid the old-size grid into the
+    new-size buffer and panicked in `Buffer::index`, killing the process
+    mid-turn (frozen frame, dead input). `App::draw` now re-queries the tty
+    size and converges the state machine + PTY to it before laying out.
+  - *No teardown on abnormal death:* a panic or external SIGINT/SIGTERM left
+    the real terminal in raw mode, with mouse capture on and on the alternate
+    screen over Basher's frozen frame (the "garbage" the shell painted over).
+    A panic hook (main thread) + SIGINT/SIGTERM handlers now restore the
+    terminal: escape bytes straight to fd 1, original termios via raw
+    `tcsetattr` (crossterm's `disable_raw_mode` deadlocks from a signal
+    handler), exit via `libc::_exit` (130/143).
+  - *Turn wedge on agent-thread death:* a thread that died without a
+    `Finished` event left the turn active forever (the panel owned the
+    keyboard, input dead). `drain_turn_events` now polls
+    `AgentThread::is_finished()` and ends the turn as an error.
+  - Defensive anchors: the overlay can never paint past the grid bottom
+    (out-of-range anchor draws nothing), the AI row skips an out-of-range row,
+    and the cursor is only positioned inside the area.
+
+### Session — 2026-11-06 (task 010: overlay hang + teardown)
+
+Investigate-first per the card. Built a PTY stress driver
+(`/tmp/opencode/stress_010.py`, kept there) against a mock LLM streaming 150
+chunks/turn: pre-fix it passed 9/21 (turn 3 died on the resize panic; SIGINT
+left no teardown bytes), post-fix 21/21. Root causes and fixes as above; 9
+new unit tests (buffer/overlay clamps, oversized-grid render, thread-death
+detection). 455 tests pass, clippy + fmt clean. No architectural decision
+made, so no ADR.
+
 ### Added
 
 - Project initialized with TUI vision: bash-like terminal with AI fallback
