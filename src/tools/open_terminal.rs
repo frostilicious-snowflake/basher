@@ -95,6 +95,24 @@ impl OpenTerminalClient {
             http: SidecarHttpClient::new(base_url, api_key),
         }
     }
+
+    /// Point the sidecar session's working directory at `path`.
+    ///
+    /// The sidecar keeps a per-session cwd (keyed by `X-Session-Id`) and
+    /// resolves every relative tool path against it; it does NOT track `cd`
+    /// run inside `execute`. The UI thread must re-sync it before each turn
+    /// so `run_command`/`read_file`/`list_dir` operate where the user's
+    /// prompt actually is (see the "harmonized locations" fix).
+    pub fn set_session_cwd(
+        &self,
+        session_id: &str,
+        path: &std::path::Path,
+    ) -> Result<(), AppError> {
+        let body = serde_json::json!({ "path": path.to_string_lossy() });
+        self.http
+            .post_json("/files/cwd", &body, Some(session_id))
+            .map(|_| ())
+    }
 }
 
 impl OpenTerminalApi for OpenTerminalClient {
@@ -595,6 +613,8 @@ impl Tool for SearchTool {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
 
     /// A scripted in-memory [`OpenTerminalApi`] for tool tests.
     #[derive(Default)]
@@ -637,6 +657,41 @@ mod tests {
 
     fn ctx() -> ToolContext {
         ToolContext::new("conv-42", Config::default())
+    }
+
+    /// An HTTP stub that answers `POST /files/cwd` with `200` and *anything
+    /// else* with `404`, so the client is verified against the exact endpoint
+    /// the sidecar exposes for re-syncing the session cwd.
+    fn cwd_endpoint_stub() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().expect("stub addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let request = String::from_utf8_lossy(&buffer);
+                let is_cwd_post = request.starts_with("POST /files/cwd ");
+                let response: &str = if is_cwd_post {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"cwd\":\"/tmp\"}"
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn set_session_cwd_posts_to_files_cwd() {
+        let port = cwd_endpoint_stub();
+        let client = OpenTerminalClient::new(format!("http://127.0.0.1:{port}"), "key");
+        client
+            .set_session_cwd("conv-42", std::path::Path::new("/home/u"))
+            .expect("POST /files/cwd must succeed");
     }
 
     // --- parse_execute_response ---

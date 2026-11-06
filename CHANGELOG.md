@@ -254,6 +254,69 @@ suppressed, inline `allow? [y/N]` approval, persistent error line, and the
 wizard bringing the sidecar up with visible progress. 349 tests pass; clippy
 and fmt clean.
 
+### Added
+
+- **Markdown answers (DC-019 polish)** — the model's answer is now rendered with
+  styling. `pulldown-cmark` (pure-Rust CommonMark, no system deps) is the single
+  parser; its event stream feeds two thin renderers kept in sync: ratatui
+  `Line`/`Span` for the live inline overlay and ANSI/SGR bytes for the committed
+  scrollback (the grid themes the indexed colours automatically). Headings
+  (bright, bold), inline code + fenced blocks (cyan), links (blue, underlined),
+  bold/italic/strikethrough, and list bullets are all styled. Because both paths
+  share one parse, the answer never "morphs" when a turn commits.
+
+### Changed
+
+- **Commit skips the blank line + extra prompt.** At turn end the transcript is
+  committed by moving the cursor up past the shell's stray `command not found`
+  newline and its fresh prompt, erasing down, and writing directly below the
+  user's command — no more blank line and no extra `~$` before the answer.
+- **Sidecar pre-warmed at startup.** When the Open Terminal tools are enabled
+  and AI is on, `run_inner` starts a background `ensure_running` on launch. The
+  process-wide `SIDECAR_LOCK` makes a first turn's later call reuse that instance
+  (it blocks briefly, then proceeds) instead of waiting on the uv/Python/package
+  download.
+
+### Session — 2026-11-05 (transcript polish: markdown + commit + sidecar)
+
+Three owner-reported defects fixed in one pass. (1) The committed transcript
+left a blank line and a stray shell prompt above the answer — the 127-line
+filter drops the `command not found` line's `\r`-terminated half but keeps the
+trailing `\n`, so the commit now walks up past blank rows and the prompt, erases
+down, and writes the transcript directly below the command. (2) The terminal
+service started only on the first turn — it is now pre-warmed in a background
+thread at app startup (the `SIDECAR_LOCK` serializes it with the turn's own
+`ensure_running`, which then reuses the instance). (3) The answer was raw
+markdown — `src/ai/markdown.rs` parses it once with `pulldown-cmark` and renders
+it to ratatui (overlay) and to SGR bytes (commit) identically. New dependency
+`pulldown-cmark` (`default-features = false`); `cargo build`, `cargo test` (360
+pass), and `cargo clippy --all-targets` all clean.
+
+### Session — 2026-11-06 (fix: instant AI feedback + harmonized working directory)
+
+Two owner-reported defects fixed. (1) **Instant AI feedback**: a running turn
+showed only the blank shell prompt for the first seconds (the overlay composed
+zero lines until the first agent event arrived), which looked like a failure.
+`ActiveTurn` now starts with the `> Reasoning…` marker already visible and —
+while the turn has produced nothing else yet (no answer text, no tool step, no
+approval prompt) — animates a braille spinner on that marker line
+(`SPINNER_FRAMES`, ticked every 100 ms in the main loop). There is nothing to
+uncollapse until reasoning deltas stream, so `Tab` during a turn now toggles
+the streamed reasoning text (wrapped, dim, collapsed by default; the commit
+always stays collapsed). (2) **Harmonized working directory**: the Open
+Terminal sidecar keeps a per-session cwd that its tools resolve relative paths
+against — and it is not updated by `cd` inside `execute`, nor does it survive a
+sidecar restart, so the model's "here" silently diverged from the shell
+prompt's location. Every turn now re-syncs it: `Pty::cwd()` reads the live
+shell's working directory from `/proc/<pid>/cwd` (procfs, Linux), the UI
+thread captures it before the agent thread starts, and the agent thread POSTs
+it to `/files/cwd` via the new `OpenTerminalClient::set_session_cwd`
+(best-effort; a failure shows a notice, the turn proceeds). Verified
+end-to-end in a PTY session: prompt `cd /tmp`, trigger the AI fallback, and the
+sidecar reports `{"cwd": "/tmp"}` for that session; the spinner frames are
+visible in the captured stream from the first frame after submit. `cargo test`
+(364 pass), `cargo clippy --all-targets`, and `cargo fmt` clean.
+
 ### Planned
 
 - Phase 1: Core TUI with ratatui

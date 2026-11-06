@@ -3,6 +3,7 @@
 //! (DC-016/DC-017), and conversation persistence (phase I).
 
 pub mod filter;
+pub mod markdown;
 pub mod persistence;
 pub mod seam;
 pub mod session;

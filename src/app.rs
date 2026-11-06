@@ -50,6 +50,7 @@ use crate::terminal::render;
 use crate::terminal::state::{pty_size, TerminalState};
 use crate::theme;
 use crate::tools::build_default_registry;
+use crate::tools::open_terminal::OpenTerminalClient;
 use crate::tools::subagent::SpawnSubagentTool;
 use crate::wizard::{self, WizardOutcome};
 
@@ -67,6 +68,11 @@ const KILL_LINE: &[u8] = &[0x15];
 const TURN_OUTCOME_TIMEOUT: Duration = Duration::from_secs(1);
 /// The transcript keeps at most this many tool steps (the oldest is dropped).
 const MAX_ACTIVITY: usize = 200;
+/// Spinner frames for the animated reasoning line (braille dots), cycled in
+/// order while the turn has produced nothing visible yet.
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// How often the spinner advances while the reasoning line is animating.
+const SPINNER_TICK: Duration = Duration::from_millis(100);
 
 /// Consume every crossterm event still queued (non-blocking).
 ///
@@ -117,8 +123,6 @@ enum TKind {
     ToolRun,
     /// An inline loop notice (dim).
     Notice,
-    /// A line of the model's answer (normal text).
-    Answer,
     /// A failed turn's final line (red).
     Error,
     /// The inline approval prompt (reverse video).
@@ -140,7 +144,8 @@ struct Overlay {
     /// overlay line is drawn.
     anchor_row: usize,
     /// The visible lines (the tail, capped to the space below the cursor).
-    lines: Vec<TLine>,
+    /// Already styled — the model's answer lines carry their markdown spans.
+    lines: Vec<Line<'static>>,
 }
 
 /// Drop the oldest tool steps so the transcript holds at most
@@ -155,19 +160,23 @@ fn trim_activity(activity: &mut Vec<ActivityEntry>) {
 /// core of the inline overlay and the end-of-turn commit).
 ///
 /// A reasoning delta marks the turn as having reasoned (the `> Reasoning…`
-/// marker); a tool start pushes an activity entry; a tool finish completes
-/// it (status); a notice is appended; content deltas extend the answer.
+/// marker) and accumulates the streamed text (shown when the marker is
+/// uncollapsed with Tab); a tool start pushes an activity entry; a tool
+/// finish completes it (status); a notice is appended; content deltas extend
+/// the answer.
 /// Approval and `Finished` events are handled on the turn itself, not here.
 fn apply_event_to_turn(
     answer: &mut String,
     reasoning: &mut bool,
+    reasoning_text: &mut String,
     activity: &mut Vec<ActivityEntry>,
     notes: &mut Vec<String>,
     event: AgentEvent,
 ) {
     match event {
-        AgentEvent::ReasoningDelta(_) => {
+        AgentEvent::ReasoningDelta(text) => {
             *reasoning = true;
+            reasoning_text.push_str(&text);
         }
         AgentEvent::ContentDelta(text) => {
             answer.push_str(&text);
@@ -196,19 +205,12 @@ fn apply_event_to_turn(
     }
 }
 
-/// Build the transcript lines (text + visual role) for a turn, in display
-/// order: the reasoning marker (if any), one line per tool step, one line
-/// per notice, the answer lines, and — on a failed turn — a final
-/// `> error: …` line. `answer_lines` is the answer pre-split into display
-/// lines (logical lines for the commit, wrapped lines for the overlay).
+/// The transcript's head lines, in display order: the reasoning marker (if
+/// any), one line per tool step, one line per notice. The model's answer is
+/// rendered separately as markdown (see [`crate::ai::markdown`]) and the error
+/// line comes after it (see [`tail_line`]).
 #[must_use]
-fn transcript(
-    reasoning: bool,
-    activity: &[ActivityEntry],
-    notes: &[String],
-    answer_lines: &[String],
-    error: Option<&str>,
-) -> Vec<TLine> {
+fn head_lines(reasoning: bool, activity: &[ActivityEntry], notes: &[String]) -> Vec<TLine> {
     let mut lines = Vec::new();
     if reasoning {
         lines.push(TLine {
@@ -233,19 +235,59 @@ fn transcript(
             kind: TKind::Notice,
         });
     }
-    for line in answer_lines {
-        lines.push(TLine {
-            text: line.clone(),
-            kind: TKind::Answer,
-        });
-    }
-    if let Some(err) = error {
-        lines.push(TLine {
-            text: format!("> error: {err}"),
-            kind: TKind::Error,
-        });
-    }
     lines
+}
+
+/// Whether the turn's reasoning line should animate the spinner: true while
+/// the turn has produced nothing visible yet — no streamed answer, no tool
+/// step (running or finished), no pending approval, and not finished. The
+/// moment any of those appears it has its own indicator, so the spinner stops.
+#[must_use]
+fn turn_spinner_pending(turn: &ActiveTurn) -> bool {
+    turn.reason.is_none()
+        && turn.answer.is_empty()
+        && turn.approval_pending.is_none()
+        && !turn.activity.iter().any(|step| step.ok.is_none())
+}
+
+/// The animated reasoning marker line: `> Reasoning <spinner frame>`. The
+/// frame index cycles modulo [`SPINNER_FRAMES`].
+#[must_use]
+fn reasoning_head_line(frame: usize) -> TLine {
+    TLine {
+        text: format!(
+            "> Reasoning {}",
+            SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]
+        ),
+        kind: TKind::Reasoning,
+    }
+}
+
+/// Greedy word-wrap `text` into lines of at most `width` display characters,
+/// honoring explicit line breaks. Used for the uncollapsed reasoning stream
+/// (Tab during a turn).
+fn wrapped_reasoning_lines(text: &str, width: usize) -> Vec<String> {
+    let max = width.max(1);
+    let mut out = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut current = String::new();
+        let mut current_len = 0usize;
+        for word in paragraph.split_whitespace() {
+            let word_len = word.chars().count();
+            if current_len > 0 && current_len + 1 + word_len > max {
+                out.push(std::mem::take(&mut current));
+                current_len = 0;
+            }
+            if current_len > 0 {
+                current.push(' ');
+                current_len += 1;
+            }
+            current.push_str(word);
+            current_len += word_len;
+        }
+        out.push(current);
+    }
+    out
 }
 
 /// The human-readable error message of a failed turn, if the reason is
@@ -259,21 +301,14 @@ fn error_of(reason: Option<&FinishReason>) -> Option<&str> {
     }
 }
 
-/// The plain-text transcript lines (the commit text), in display order. The
-/// answer is split into its logical lines (the VT wraps them visually).
+/// The transcript's tail line: the `> error: …` line of a failed turn (shown
+/// after the model's answer), if any.
 #[must_use]
-fn transcript_lines(
-    reasoning: bool,
-    activity: &[ActivityEntry],
-    notes: &[String],
-    answer: &str,
-    error: Option<&str>,
-) -> Vec<String> {
-    let answer_lines: Vec<String> = answer.lines().map(str::to_owned).collect();
-    transcript(reasoning, activity, notes, &answer_lines, error)
-        .into_iter()
-        .map(|line| line.text)
-        .collect()
+fn tail_line(error: Option<&str>) -> Option<TLine> {
+    error.map(|err| TLine {
+        text: format!("> error: {err}"),
+        kind: TKind::Error,
+    })
 }
 
 /// The overlay style for a transcript line (theme colors, no background
@@ -292,7 +327,6 @@ fn style_for(kind: TKind) -> Style {
         TKind::Notice => Style::default()
             .fg(theme::ANSI[8])
             .add_modifier(Modifier::DIM),
-        TKind::Answer => Style::default().fg(theme::ANSI[7]),
         TKind::Error => Style::default().fg(theme::ANSI[1]),
         TKind::Approval => Style::default()
             .fg(theme::FG)
@@ -314,12 +348,7 @@ fn draw_overlay(f: &mut ratatui::Frame, overlay: &Overlay, term_area: Rect) {
         term_area.width,
         overlay.lines.len() as u16,
     );
-    let lines: Vec<Line> = overlay
-        .lines
-        .iter()
-        .map(|line| Line::styled(line.text.as_str(), style_for(line.kind)))
-        .collect();
-    f.render_widget(Paragraph::new(lines), area);
+    f.render_widget(Paragraph::new(overlay.lines.as_slice()), area);
 }
 
 /// A running agent turn: the thread, its stop flag, and everything the
@@ -335,9 +364,17 @@ struct ActiveTurn {
     state_rx: Receiver<TurnOutcome>,
     /// Accumulated visible answer text (ContentDeltas).
     answer: String,
-    /// Whether any reasoning delta was received (shows the `> Reasoning…`
-    /// marker line).
+    /// Whether the `> Reasoning…` marker line shows. Initialized to `true` at
+    /// turn start (immediate visible feedback below the command) and stays
+    /// true once a reasoning delta arrives.
     reasoning: bool,
+    /// Accumulated streamed reasoning text (ReasoningDeltas), shown when the
+    /// marker is uncollapsed.
+    reasoning_text: String,
+    /// Whether the streamed reasoning text is currently shown (Tab toggles).
+    reasoning_expanded: bool,
+    /// The current spinner frame index (modulo [`SPINNER_FRAMES`]).
+    spinner_frame: usize,
     /// The tool steps, in event order (capped at [`MAX_ACTIVITY`]).
     activity: Vec<ActivityEntry>,
     /// The inline loop notices, in event order (e.g. `(compressing: …)`).
@@ -373,6 +410,8 @@ struct App {
     notice: Option<(String, Instant)>,
     dirty: bool,
     last_hud: Instant,
+    /// When the reasoning spinner last advanced (its animation tick clock).
+    spinner_at: Instant,
     /// The sticky AI conversation (DC-016); `None` = none active. It is
     /// moved into the agent thread for the duration of a turn and moved
     /// back when the turn ends.
@@ -466,6 +505,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         notice: None,
         dirty: true,
         last_hud: Instant::now(),
+        spinner_at: Instant::now(),
         ai: None,
         context_usage: None,
         turn: None,
@@ -475,6 +515,21 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         gate_sender: None,
         read_only: false,
     };
+
+    // Pre-warm the terminal-service sidecar at startup (so a first turn never
+    // waits on the uv/Python/package download). Only when the Open Terminal
+    // tools are enabled and AI is on. `ensure_running` is serialized by a
+    // process-wide lock, so the first turn's later call reuses this instance
+    // (it blocks briefly, then proceeds) instead of re-downloading.
+    if config.tools.open_terminal.enabled && AiAvailability::from_config(config).is_enabled() {
+        if let Some(sidecar) = Sidecar::new() {
+            app.sidecar = Some(sidecar.clone());
+            std::thread::spawn(move || {
+                let _ = sidecar.ensure_running();
+            });
+        }
+    }
+
     loop {
         // Drain all pending PTY output into the state machine and the AI
         // seam. Order matters (DC-012/DC-013): the seam sees the *raw* chunk
@@ -510,6 +565,17 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         if app.last_hud.elapsed() >= HUD_TICK {
             app.last_hud = Instant::now();
             app.dirty = true;
+        }
+
+        // Advance the reasoning spinner while the turn is still waiting for
+        // its first visible feedback (the animation is mid-loop, so no
+        // event-driven redraw would otherwise happen between frames).
+        if let Some(turn) = &mut app.turn {
+            if turn_spinner_pending(turn) && app.spinner_at.elapsed() >= SPINNER_TICK {
+                app.spinner_at = Instant::now();
+                turn.spinner_frame = (turn.spinner_frame + 1) % SPINNER_FRAMES.len();
+                app.dirty = true;
+            }
         }
 
         // A one-line notice stays up for a short while: keep redrawing while
@@ -709,43 +775,12 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
     apply_event_to_turn(
         &mut turn.answer,
         &mut turn.reasoning,
+        &mut turn.reasoning_text,
         &mut turn.activity,
         &mut turn.notes,
         event,
     );
     redraw
-}
-
-/// Word-wrap `text` into lines of at most `width` characters (newlines are
-/// preserved; a word longer than `width` is hard-broken). Used by the AI
-/// panel for the answer tail.
-#[must_use]
-fn wrap_lines(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut lines = Vec::new();
-    for raw in text.split('\n') {
-        let mut current = String::new();
-        for word in raw.split_inclusive(' ') {
-            // Hard-break a word longer than the width (flushing the current
-            // line first, so no line ever exceeds `width` characters).
-            let mut rest = word;
-            while rest.chars().count() > width {
-                if !current.is_empty() {
-                    lines.push(std::mem::take(&mut current));
-                }
-                let cut_len = rest.chars().take(width).map(char::len_utf8).sum();
-                let cut = rest.get(..cut_len).unwrap_or("");
-                lines.push(cut.to_owned());
-                rest = &rest[cut_len..];
-            }
-            if !current.is_empty() && current.chars().count() + rest.chars().count() > width {
-                lines.push(std::mem::take(&mut current));
-            }
-            current.push_str(rest);
-        }
-        lines.push(current);
-    }
-    lines
 }
 
 impl App {
@@ -833,6 +868,10 @@ impl App {
         }
         let sidecar = self.sidecar.clone();
         let config = self.config.clone();
+        // The shell prompt's current working directory, captured on the UI
+        // thread: the agent thread re-syncs the sidecar session's cwd to it
+        // so every Open Terminal tool runs where the user actually is.
+        let pty_cwd = self.pty.cwd();
         let read_only = session.read_only;
         let policy = session.policy;
         let started_at = session.started_at;
@@ -901,6 +940,24 @@ impl App {
             } else {
                 None
             };
+
+            // Harmonize locations (fixed bug): the sidecar keeps a per-session
+            // cwd that its tools resolve relative paths against, and it is NOT
+            // updated by `cd` inside `execute` — nor does it survive a sidecar
+            // restart. Every turn re-syncs it to the prompt's captured cwd so
+            // "here" always means where the user's shell is. Best-effort: a
+            // failure only shows a notice, the turn proceeds.
+            if let (Some(info), Some(cwd)) = (info.as_ref(), pty_cwd.as_deref()) {
+                let sidecar_client = OpenTerminalClient::new(
+                    format!("http://127.0.0.1:{}", info.port),
+                    info.api_key.clone(),
+                );
+                if let Err(err) = sidecar_client.set_session_cwd(&state.session_id, cwd) {
+                    notify(AgentEvent::notice(format!(
+                        "could not sync the agent's working directory: {err}"
+                    )));
+                }
+            }
 
             // The model key never leaves this thread except inside the
             // client.
@@ -974,7 +1031,10 @@ impl App {
             stop,
             state_rx: outcome_receiver,
             answer: String::new(),
-            reasoning: false,
+            reasoning: true,
+            reasoning_text: String::new(),
+            reasoning_expanded: false,
+            spinner_frame: 0,
             activity: Vec::new(),
             notes: Vec::new(),
             approval_pending: None,
@@ -992,7 +1052,8 @@ impl App {
     /// With the approval prompt up, `y`/`Y` allows, `n`/`N`/Enter/Esc
     /// deny (Enter defaults to no), and Esc is *not* a stop — it only
     /// denies the pending command. Without the prompt, Esc stops the run,
-    /// and every other key is ignored.
+    /// Tab toggles the streamed reasoning text (collapsed by default), and
+    /// every other key is ignored.
     fn handle_turn_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
@@ -1008,6 +1069,10 @@ impl App {
                 }
                 _ => None,
             }
+        } else if key.code == KeyCode::Tab {
+            turn.reasoning_expanded = !turn.reasoning_expanded;
+            self.dirty = true;
+            None
         } else if key.code == KeyCode::Esc {
             turn.stop.store(true, Ordering::Relaxed);
             self.dirty = true;
@@ -1095,22 +1160,78 @@ impl App {
     /// prompt below the transcript — keeping readline in sync.
     fn commit_transcript(&mut self, turn: &ActiveTurn, reason: Option<&FinishReason>) {
         let error = error_of(reason);
-        let lines = transcript_lines(
-            turn.reasoning,
-            &turn.activity,
-            &turn.notes,
-            &turn.answer,
-            error,
-        );
-        // The leading `\r\n` drops below the prompt; each line follows.
-        if !lines.is_empty() {
-            let mut commit = String::from("\r\n");
-            commit.push_str(&lines.join("\r\n"));
-            self.state.feed(commit.as_bytes());
+
+        // The committed transcript: the plain head (reasoning marker, tool
+        // steps, notices), the model's answer rendered as markdown (ANSI/SGR
+        // bytes the grid themes automatically), and — on a failed turn — the
+        // final error line.
+        let mut body: Vec<String> = head_lines(turn.reasoning, &turn.activity, &turn.notes)
+            .into_iter()
+            .map(|line| line.text)
+            .collect();
+        let answer_md = crate::ai::markdown::parse(&turn.answer);
+        body.extend(crate::ai::markdown::to_ansi_lines(&answer_md));
+        if let Some(tail) = tail_line(error) {
+            body.push(tail.text);
         }
+
+        // Skip the shell's blank line(s) and the extra prompt printed while
+        // the turn ran: move the cursor up past them, erase down, and write
+        // the transcript directly below the user's command (DC-019 polish).
+        let cursor_row = self.cursor_viewport_row();
+        let up = self.rows_to_erase_above(cursor_row);
+        let mut commit = String::new();
+        if up > 0 {
+            commit.push_str(&format!("\x1b[{up}A"));
+        }
+        commit.push_str("\r\x1b[J"); // column 0, then erase everything below
+        commit.push_str(&body.join("\r\n"));
+        self.state.feed(commit.as_bytes());
+
         // bash executes the empty line and prints a fresh prompt below the
         // transcript (validated: it writes sequentially at the real cursor).
         let _ = self.pty.writer().write(b"\n");
+    }
+
+    /// The shell cursor's screen row (viewport-relative), or 0 when it cannot
+    /// be mapped.
+    fn cursor_viewport_row(&mut self) -> usize {
+        let term = self.state.term();
+        let offset = term.grid().display_offset();
+        let cursor_point = term.renderable_content().cursor.point;
+        alacritty_terminal::term::point_to_viewport(offset, cursor_point)
+            .map(|viewport| viewport.line)
+            .unwrap_or(0)
+    }
+
+    /// Whether a viewport row is blank (every cell is a space).
+    fn is_blank_viewport_row(&mut self, viewport_row: usize) -> bool {
+        let term = self.state.term();
+        let offset = term.grid().display_offset();
+        for indexed in term.renderable_content().display_iter {
+            if let Some(viewport) =
+                alacritty_terminal::term::point_to_viewport(offset, indexed.point)
+            {
+                if viewport.line == viewport_row && indexed.cell.c != ' ' {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// How many rows to move the cursor up before committing: the blank rows
+    /// directly above the prompt. The shell's stray `command not found`
+    /// newline and the prompt row are erased together; the user's command (the
+    /// first non-blank row above) is never touched.
+    fn rows_to_erase_above(&mut self, cursor_row: usize) -> usize {
+        let mut up = 0;
+        let mut row = cursor_row;
+        while row > 0 && self.is_blank_viewport_row(row - 1) {
+            up += 1;
+            row -= 1;
+        }
+        up
     }
 
     /// Persist the current sticky conversation to the sessions directory
@@ -1239,23 +1360,45 @@ impl App {
             });
         }
 
-        // The answer, wrapped to the terminal width (so it does not clip).
+        // The transcript as ratatui lines: the styled head (reasoning marker,
+        // tool steps, notices), the model's answer rendered as markdown, and —
+        // on a failed turn — the final error line.
         let width = term_area.width as usize;
-        let answer_lines = wrap_lines(&turn.answer, width);
         let error = error_of(turn.reason.as_ref());
-        let mut lines = transcript(
-            turn.reasoning,
-            &turn.activity,
-            &turn.notes,
-            &answer_lines,
-            error,
-        );
+        let mut head = head_lines(turn.reasoning, &turn.activity, &turn.notes);
+        if let Some(marker) = head.first_mut() {
+            // While the turn has produced nothing visible yet, the reasoning
+            // marker animates a spinner so feedback is immediate.
+            if turn_spinner_pending(turn) {
+                *marker = reasoning_head_line(turn.spinner_frame);
+            }
+            // Uncollapsed reasoning (Tab): the streamed reasoning text
+            // (wrapped, dim) inserted right after the marker.
+            if turn.reasoning_expanded && !turn.reasoning_text.is_empty() {
+                let wrapped = wrapped_reasoning_lines(&turn.reasoning_text, width)
+                    .into_iter()
+                    .map(|text| TLine {
+                        text,
+                        kind: TKind::Reasoning,
+                    });
+                head.splice(1..1, wrapped);
+            }
+        }
+        let mut lines: Vec<Line<'static>> = head
+            .into_iter()
+            .map(|t| Line::styled(t.text, style_for(t.kind)))
+            .collect();
+        let answer_md = crate::ai::markdown::parse(&turn.answer);
+        lines.extend(crate::ai::markdown::to_ratatui_lines(&answer_md, width));
+        if let Some(tail) = tail_line(error) {
+            lines.push(Line::styled(tail.text, style_for(tail.kind)));
+        }
         // The inline approval prompt (always visible, at the bottom).
         if let Some((_, command)) = &turn.approval_pending {
-            lines.push(TLine {
-                text: format!("allow? [y/N] {command}"),
-                kind: TKind::Approval,
-            });
+            lines.push(Line::styled(
+                format!("allow? [y/N] {command}"),
+                style_for(TKind::Approval),
+            ));
         }
         // Show the tail (newest at the bottom) when there are more lines than
         // fit.
@@ -1392,14 +1535,16 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_delta_marks_the_turn_as_reasoning() {
+    fn reasoning_deltas_mark_the_turn_and_accumulate_the_text() {
         let mut answer = String::new();
         let mut reasoning = false;
+        let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             AgentEvent::ReasoningDelta("a".into()),
@@ -1407,12 +1552,16 @@ mod tests {
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             AgentEvent::ReasoningDelta("b".into()),
         );
-        // The reasoning content is not stored — only the marker flag.
+        // The reasoning content accumulates (shown when the marker is
+        // uncollapsed) but nothing else is touched.
         assert!(reasoning);
+        assert_eq!(reasoning_text, "ab");
+        assert!(answer.is_empty());
         assert!(activity.is_empty());
         assert!(notes.is_empty());
     }
@@ -1421,11 +1570,13 @@ mod tests {
     fn content_deltas_extend_the_answer_only() {
         let mut answer = String::new();
         let mut reasoning = false;
+        let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             AgentEvent::ContentDelta("he".into()),
@@ -1433,6 +1584,7 @@ mod tests {
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             AgentEvent::ContentDelta("llo".into()),
@@ -1447,11 +1599,13 @@ mod tests {
     fn tool_start_pushes_a_step_and_finish_completes_it() {
         let mut answer = String::new();
         let mut reasoning = false;
+        let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             tool_started("c1", "ran: ls -la"),
@@ -1467,6 +1621,7 @@ mod tests {
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             tool_finished("c1", true),
@@ -1478,11 +1633,13 @@ mod tests {
     fn tool_finish_matches_by_call_id() {
         let mut answer = String::new();
         let mut reasoning = false;
+        let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             tool_started("c1", "ran: ls"),
@@ -1490,6 +1647,7 @@ mod tests {
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             tool_started("c2", "reading src/main.rs"),
@@ -1497,6 +1655,7 @@ mod tests {
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             tool_finished("c2", false),
@@ -1509,11 +1668,13 @@ mod tests {
     fn notices_are_appended_in_order() {
         let mut answer = String::new();
         let mut reasoning = false;
+        let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             AgentEvent::Notice("starting the terminal service…".into()),
@@ -1521,6 +1682,7 @@ mod tests {
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             AgentEvent::Notice("(compressing: 3 messages)".into()),
@@ -1538,12 +1700,14 @@ mod tests {
     fn the_activity_list_is_capped() {
         let mut answer = String::new();
         let mut reasoning = false;
+        let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
         for i in 0..(MAX_ACTIVITY + 10) {
             apply_event_to_turn(
                 &mut answer,
                 &mut reasoning,
+                &mut reasoning_text,
                 &mut activity,
                 &mut notes,
                 tool_started(&format!("c{i}"), &format!("ran: cmd{i}")),
@@ -1559,11 +1723,13 @@ mod tests {
     fn approval_and_finished_events_do_not_touch_the_transcript() {
         let mut answer = String::new();
         let mut reasoning = false;
+        let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             AgentEvent::ApprovalRequested {
@@ -1574,6 +1740,7 @@ mod tests {
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
+            &mut reasoning_text,
             &mut activity,
             &mut notes,
             AgentEvent::finished(FinishReason::Stopped),
@@ -1597,19 +1764,38 @@ mod tests {
             .collect()
     }
 
+    /// Assemble the committed transcript body exactly as `commit_transcript`
+    /// does: the plain head, the markdown-rendered answer (ANSI/SGR), and the
+    /// error tail.
+    fn commit_body(
+        reasoning: bool,
+        activity: &[ActivityEntry],
+        notes: &[String],
+        answer: &str,
+        error: Option<&str>,
+    ) -> Vec<String> {
+        let mut body: Vec<String> = head_lines(reasoning, activity, notes)
+            .into_iter()
+            .map(|line| line.text)
+            .collect();
+        let md = crate::ai::markdown::parse(answer);
+        body.extend(crate::ai::markdown::to_ansi_lines(&md));
+        if let Some(tail) = tail_line(error) {
+            body.push(tail.text);
+        }
+        body
+    }
+
     #[test]
     fn empty_turn_gives_an_empty_transcript() {
-        assert_eq!(
-            transcript_lines(false, &[], &[], "", None),
-            Vec::<String>::new()
-        );
+        assert_eq!(commit_body(false, &[], &[], "", None), Vec::<String>::new());
     }
 
     #[test]
     fn the_reasoning_marker_is_present_iff_reasoning() {
-        let lines = transcript_lines(true, &[], &[], "", None);
+        let lines = commit_body(true, &[], &[], "", None);
         assert_eq!(lines, vec!["> Reasoning…".to_owned()]);
-        assert!(transcript_lines(false, &[], &[], "", None).is_empty());
+        assert!(commit_body(false, &[], &[], "", None).is_empty());
     }
 
     #[test]
@@ -1619,7 +1805,7 @@ mod tests {
             ("reading src/main.rs", Some(false)),
             ("ran: pwd", None),
         ]);
-        let lines = transcript_lines(true, &steps, &[], "", None);
+        let lines = commit_body(true, &steps, &[], "", None);
         assert_eq!(
             lines,
             vec![
@@ -1634,7 +1820,7 @@ mod tests {
     #[test]
     fn notices_and_answer_lines_are_included() {
         let notes = vec!["(compressing: 3 messages)".to_owned()];
-        let lines = transcript_lines(false, &[], &notes, "line one\nline two", None);
+        let lines = commit_body(false, &[], &notes, "line one\nline two", None);
         assert_eq!(
             lines,
             vec![
@@ -1649,7 +1835,7 @@ mod tests {
     fn the_error_line_is_last_on_a_failed_turn() {
         let steps = activity(&[("ran: ls", Some(true))]);
         let notes = vec!["(compressing: 3 messages)".to_owned()];
-        let lines = transcript_lines(true, &steps, &notes, "the answer", Some("boom"));
+        let lines = commit_body(true, &steps, &notes, "the answer", Some("boom"));
         assert_eq!(
             lines,
             vec![
@@ -1660,15 +1846,6 @@ mod tests {
                 "> error: boom".to_owned(),
             ]
         );
-    }
-
-    #[test]
-    fn the_commit_bytes_have_a_crlf_prefix_and_separators() {
-        // Mirrors `commit_transcript`'s byte assembly.
-        let lines = ["a".to_owned(), "b".to_owned()];
-        let mut commit = String::from("\r\n");
-        commit.push_str(&lines.join("\r\n"));
-        assert_eq!(commit, "\r\na\r\nb");
     }
 
     #[test]
@@ -1689,11 +1866,9 @@ mod tests {
         // so the commit text must be built from the threaded-through reason.
         // Mirrors `commit_transcript`'s byte assembly and derivation.
         let reason = FinishReason::Error("the model returned an empty response".to_owned());
-        let lines = transcript_lines(false, &[], &[], "partial answer", error_of(Some(&reason)));
-        let mut commit = String::from("\r\n");
-        commit.push_str(&lines.join("\r\n"));
+        let lines = commit_body(false, &[], &[], "partial answer", error_of(Some(&reason)));
         assert_eq!(
-            commit.lines().last(),
+            lines.last().map(String::as_str),
             Some("> error: the model returned an empty response")
         );
     }
@@ -1703,7 +1878,6 @@ mod tests {
         assert_eq!(style_for(TKind::ToolOk).fg, Some(theme::ANSI[2]));
         assert_eq!(style_for(TKind::ToolFail).fg, Some(theme::ANSI[1]));
         assert_eq!(style_for(TKind::Error).fg, Some(theme::ANSI[1]));
-        assert_eq!(style_for(TKind::Answer).fg, Some(theme::ANSI[7]));
         assert_eq!(style_for(TKind::Reasoning).fg, Some(theme::ANSI[8]));
         assert!(style_for(TKind::Approval)
             .add_modifier
@@ -1711,13 +1885,53 @@ mod tests {
     }
 
     #[test]
-    fn wrap_lines_keeps_newlines_and_hard_breaks_long_words() {
-        assert_eq!(
-            wrap_lines("a b\n c", 10),
-            vec!["a b".to_owned(), " c".to_owned()]
+    fn the_reasoning_head_line_animates_through_the_spinner_frames() {
+        // The frame index cycles (frames are distinct), so successive ticks
+        // produce visibly different lines.
+        let frames: Vec<String> = (0..SPINNER_FRAMES.len())
+            .map(|i| reasoning_head_line(i).text)
+            .collect();
+        assert_eq!(frames.len(), SPINNER_FRAMES.len());
+        assert!(
+            frames
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == SPINNER_FRAMES.len(),
+            "distinct frames required"
         );
-        let wrapped = wrap_lines(&"x".repeat(25), 10);
-        assert_eq!(wrapped.len(), 3);
-        assert!(wrapped.iter().all(|l| l.chars().count() <= 10));
+        for (line, frame) in frames.iter().zip(SPINNER_FRAMES.iter()) {
+            assert_eq!(line, &format!("> Reasoning {frame}"));
+        }
+        // An out-of-range index wraps modulo the frame count.
+        assert_eq!(
+            reasoning_head_line(SPINNER_FRAMES.len()).text,
+            reasoning_head_line(0).text
+        );
+    }
+
+    #[test]
+    fn wrapped_reasoning_lines_respect_the_width_and_breaks() {
+        // Words are packed greedily up to the width; explicit newlines are
+        // kept as separate paragraphs.
+        let wrapped = wrapped_reasoning_lines("alpha beta gamma delta", 11);
+        assert_eq!(wrapped, vec!["alpha beta", "gamma delta"]);
+        // A paragraph shorter than the width stays on one line.
+        assert_eq!(wrapped_reasoning_lines("short", 80), vec!["short"]);
+        // Explicit breaks survive; empty paragraphs become blank lines.
+        assert_eq!(
+            wrapped_reasoning_lines("one\ntwo\n\nthree", 80),
+            vec!["one", "two", "", "three"]
+        );
+        // A too-narrow width degenerates to one word per line.
+        assert_eq!(
+            wrapped_reasoning_lines("alpha beta", 1),
+            vec!["alpha", "beta"]
+        );
+        // Multi-byte characters count as single display characters.
+        assert_eq!(
+            wrapped_reasoning_lines("åäö åäö åäö", 7),
+            vec!["åäö åäö", "åäö"]
+        );
     }
 }
