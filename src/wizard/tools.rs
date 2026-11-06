@@ -8,12 +8,16 @@
 //! error in the transcript.
 //!
 //! The SearXNG setup is a sub-flow on this screen: "Set up SearXNG…" probes
-//! for a running instance (config value, then `localhost:8080`), offers to
-//! reuse one, and — when none is found — shows the exact install commands
-//! for a docker-compose or `uv`-venv install and runs them only after
-//! explicit consent (Enter). Success wires `tools.searxng` in the draft
-//! config (saved when the wizard finishes); every failure path shows a
-//! message and leaves the config untouched.
+//! for running instances (config value, then `localhost:8080` and
+//! `localhost:8888`, in parallel), reports a status per candidate — up
+//! (with its test search), JSON-blocked (with the exact 403 fix and a
+//! re-test action), or unreachable — and offers to reuse a usable one
+//! (task 026). When none is found it shows the exact install commands for a
+//! docker-compose or `uv`-venv install and runs them only after explicit
+//! consent (Enter). Accepting a typed Base URL (Enter on the URL row)
+//! probes it first, so a bad URL never silently "saves ok". Success wires
+//! `tools.searxng` in the draft config (saved when the wizard finishes);
+//! every failure path shows a message and leaves the config untouched.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -81,10 +85,17 @@ fn spinner_frame() -> &'static str {
 pub enum SetupPhase {
     /// Probing for a running instance in a background thread.
     Detecting,
-    /// A healthy instance was found: the user is offered reuse.
+    /// The probe results are in: one status row per candidate (task 026) —
+    /// Up (with its test-search sample), JSON-blocked (with the exact fix
+    /// and a re-test action), or unreachable. Enter reuses the focused
+    /// Up candidate; on a non-Up candidate it re-tests that candidate.
     Found {
-        base_url: String,
-        sample: String,
+        /// The per-candidate probe status, in candidate order.
+        results: Vec<(String, ProbeOutcome)>,
+        /// The focused candidate row.
+        focus: usize,
+        /// The candidate being re-probed (live row update); `None` = idle.
+        retesting: Option<usize>,
         docker_ok: bool,
         uv_ok: bool,
     },
@@ -123,6 +134,8 @@ enum SetupKeyAction {
     Close,
     /// Consent given: spawn the install thread for this path and directory.
     StartInstall(InstallChoice, PathBuf),
+    /// Re-test one candidate: spawn a single-candidate probe thread.
+    Retest(usize, String),
 }
 
 /// The decided effect of a setup-screen key, read out of the phase under a
@@ -134,8 +147,12 @@ enum SetupDecision {
     Close,
     /// Switch the install path (←/→ while both are available).
     Toggle,
+    /// Move the candidate-row focus (↑/↓ on the Found phase).
+    MoveFocus { delta: isize },
     /// Reuse the found instance: wire the draft config, show success.
     Reuse { base_url: String, sample: String },
+    /// Re-test one candidate (Enter on a non-Up row, or `r`).
+    Retest { index: usize, url: String },
     /// Decline reuse: offer a fresh install instead.
     DeclineReuse { docker_ok: bool, uv_ok: bool },
     /// Consent to install the chosen path in the shown directory.
@@ -213,14 +230,18 @@ impl Tools {
                 self.move_focus(1, on);
                 Flow::Stay
             }
-            // Enter toggles on the toggle row, starts the setup on the setup
-            // row, and advances anywhere else.
+            // Enter toggles on the toggle row, probes on the URL row
+            // (task 026: a typed URL is validated before it is accepted),
+            // starts the setup on the setup row, and advances anywhere else.
             KeyCode::Enter => {
                 if self.focus == 1 {
                     searxng.enabled = !searxng.enabled;
                     if !searxng.enabled && self.focus == 2 {
                         self.focus = 1;
                     }
+                    Flow::Stay
+                } else if on && self.focus == 2 {
+                    self.start_url_probe(shared);
                     Flow::Stay
                 } else if self.focus == Self::setup_row(on) {
                     self.start_setup(shared);
@@ -259,15 +280,37 @@ impl Tools {
     // --- SearXNG guided setup (task 015) ---
 
     /// Start the setup sub-flow: probe for a running instance in a
-    /// background thread (config value first, then `localhost:8080`).
+    /// background thread (config value first, then `localhost:8080` and
+    /// `localhost:8888`).
     fn start_setup(&mut self, shared: &WizardShared) {
-        let candidates = searxng::candidates(&shared.config);
+        self.start_setup_with(searxng::candidates(&shared.config));
+    }
+
+    /// Start the sub-flow probing exactly these candidates (the Base URL row
+    /// probe, task 026: a manually typed URL is probed before it is
+    /// accepted, so a bad URL never silently "saves ok").
+    fn start_setup_with(&mut self, candidates: Vec<String>) {
         let progress = Arc::new(Mutex::new(SetupProgress::default()));
         spawn_detection(candidates, progress.clone());
         self.setup = Some(SearxngSetup {
             phase: SetupPhase::Detecting,
             progress: Some(progress),
         });
+    }
+
+    /// Accepting the Base URL row (Enter) probes the typed URL first
+    /// (task 026): the sub-flow shows its status (up / JSON-blocked with
+    /// the fix / unreachable) instead of silently accepting it. Esc closes
+    /// the sub-flow; the typed URL stays in the draft, unvalidated.
+    fn start_url_probe(&mut self, shared: &WizardShared) {
+        let url = shared
+            .config
+            .tools
+            .searxng
+            .base_url
+            .clone()
+            .unwrap_or_else(|| DEFAULT_SEARXNG.to_owned());
+        self.start_setup_with(vec![searxng::normalize(&url)]);
     }
 
     /// Close the sub-flow (Esc / Enter on the terminal phases): focus lands
@@ -298,6 +341,21 @@ impl Tools {
                     setup.phase = SetupPhase::Running { choice };
                 }
             }
+            SetupKeyAction::Retest(index, url) => {
+                let progress = self
+                    .setup
+                    .as_ref()
+                    .and_then(|setup| setup.progress.clone())
+                    .unwrap_or_else(|| Arc::new(Mutex::new(SetupProgress::default())));
+                spawn_retest(url, progress.clone());
+                if let Some(setup) = self.setup.as_mut() {
+                    // The tick applies the re-test result to the row.
+                    setup.progress = Some(progress);
+                    if let SetupPhase::Found { retesting, .. } = &mut setup.phase {
+                        *retesting = Some(index);
+                    }
+                }
+            }
         }
         Flow::Stay
     }
@@ -312,23 +370,43 @@ impl Tools {
         let decision = match &setup.phase {
             SetupPhase::Detecting | SetupPhase::Running { .. } => None,
             SetupPhase::Found {
-                base_url,
-                sample,
+                results,
+                focus,
                 docker_ok,
                 uv_ok,
-            } => match key.code {
-                // Reuse the found instance.
-                KeyCode::Enter => Some(SetupDecision::Reuse {
-                    base_url: base_url.clone(),
-                    sample: sample.clone(),
-                }),
-                // Decline reuse: offer a fresh install instead.
-                KeyCode::Char('n') | KeyCode::Char('N') => Some(SetupDecision::DeclineReuse {
-                    docker_ok: *docker_ok,
-                    uv_ok: *uv_ok,
-                }),
-                _ => None,
-            },
+                ..
+            } => {
+                let count = results.len().max(1);
+                let (url, outcome) = results.get(focus.rem_euclid(count)).cloned().unwrap_or((
+                    String::new(),
+                    ProbeOutcome::Down {
+                        reason: "no candidate at this position".to_owned(),
+                    },
+                ));
+                match key.code {
+                    KeyCode::Up if count > 1 => Some(SetupDecision::MoveFocus { delta: -1 }),
+                    KeyCode::Down if count > 1 => Some(SetupDecision::MoveFocus { delta: 1 }),
+                    // Enter reuses the focused instance when it is up; on a
+                    // JSON-blocked/unreachable candidate it re-tests it.
+                    KeyCode::Enter => match outcome {
+                        ProbeOutcome::Up { sample } => Some(SetupDecision::Reuse {
+                            base_url: url,
+                            sample,
+                        }),
+                        _ => Some(SetupDecision::Retest { index: *focus, url }),
+                    },
+                    // Explicit re-test of the focused candidate.
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        Some(SetupDecision::Retest { index: *focus, url })
+                    }
+                    // Decline reuse: offer a fresh install instead.
+                    KeyCode::Char('n') | KeyCode::Char('N') => Some(SetupDecision::DeclineReuse {
+                        docker_ok: *docker_ok,
+                        uv_ok: *uv_ok,
+                    }),
+                    _ => None,
+                }
+            }
             SetupPhase::Choosing {
                 choice,
                 docker_ok,
@@ -358,6 +436,13 @@ impl Tools {
                 }
                 SetupKeyAction::None
             }
+            Some(SetupDecision::MoveFocus { delta }) => {
+                if let SetupPhase::Found { results, focus, .. } = &mut setup.phase {
+                    *focus = (*focus as isize + delta).rem_euclid(results.len() as isize) as usize;
+                }
+                SetupKeyAction::None
+            }
+            Some(SetupDecision::Retest { index, url }) => SetupKeyAction::Retest(index, url),
             Some(SetupDecision::Reuse { base_url, sample }) => {
                 // Reuse wires the draft config (the install-success path in
                 // [`Self::tick`] is the other one that does).
@@ -388,20 +473,59 @@ impl Tools {
             Ok(state) => state.clone(),
             Err(_) => return,
         };
+        // A finished re-test updates its candidate row live (task 026) and
+        // is consumed so the next re-test starts clean.
+        if let Some((url, outcome)) = report.retest {
+            if let SetupPhase::Found {
+                results, retesting, ..
+            } = &mut setup.phase
+            {
+                if let Some(pos) = results.iter().position(|(u, _)| *u == url) {
+                    results[pos] = (url, outcome);
+                    *retesting = None;
+                }
+            }
+            if let Ok(mut state) = progress.lock() {
+                state.retest = None;
+            }
+        }
         if !report.done {
             return;
         }
         match &setup.phase {
             SetupPhase::Detecting => {
-                if let Some((url, sample)) = report.found {
+                // Per-candidate results (task 026); `found` is the fallback
+                // for reports without per-candidate data.
+                let results = if report.results.is_empty() {
+                    report
+                        .found
+                        .as_ref()
+                        .map(|(url, sample)| {
+                            vec![(
+                                url.clone(),
+                                ProbeOutcome::Up {
+                                    sample: sample.clone(),
+                                },
+                            )]
+                        })
+                        .unwrap_or_default()
+                } else {
+                    report.results.clone()
+                };
+                if results.is_empty() {
+                    to_choosing(setup, report.docker_ok, report.uv_ok);
+                } else {
+                    let focus = results
+                        .iter()
+                        .position(|(_, outcome)| outcome.is_up())
+                        .unwrap_or(0);
                     setup.phase = SetupPhase::Found {
-                        base_url: url,
-                        sample,
+                        results,
+                        focus,
+                        retesting: None,
                         docker_ok: report.docker_ok,
                         uv_ok: report.uv_ok,
                     };
-                } else {
-                    to_choosing(setup, report.docker_ok, report.uv_ok);
                 }
             }
             SetupPhase::Running { .. } => {
@@ -425,19 +549,24 @@ impl Tools {
     }
 
     /// Whether the sub-flow is waiting on a background thread (the wizard
-    /// loop uses this to repaint at the install cadence).
+    /// loop uses this to repaint at the install cadence). Covers the
+    /// detection/install threads and a single-candidate re-test in flight.
     #[must_use]
     pub fn setup_in_flight(&self) -> bool {
         match &self.setup {
-            Some(setup) => {
-                matches!(
-                    setup.phase,
-                    SetupPhase::Detecting | SetupPhase::Running { .. }
-                ) && setup
+            Some(setup) => match &setup.phase {
+                SetupPhase::Detecting | SetupPhase::Running { .. } => setup
                     .progress
                     .as_ref()
-                    .is_some_and(|progress| progress.lock().is_ok_and(|state| !state.done))
-            }
+                    .is_some_and(|progress| progress.lock().is_ok_and(|state| !state.done)),
+                SetupPhase::Found { retesting, .. } => {
+                    retesting.is_some()
+                        && setup.progress.as_ref().is_some_and(|progress| {
+                            progress.lock().is_ok_and(|state| state.retest.is_none())
+                        })
+                }
+                _ => false,
+            },
             None => false,
         }
     }
@@ -559,22 +688,57 @@ impl Tools {
                 draw(f, 2, bottom, "Esc — cancel", dim_style());
             }
             SetupPhase::Found {
-                base_url, sample, ..
+                results,
+                focus,
+                retesting,
+                ..
             } => {
-                draw(
-                    f,
-                    2,
-                    4,
-                    &format!("✓ Found a running SearXNG at {base_url}"),
-                    Style::default().fg(theme::ANSI[2]),
-                );
-                draw(f, 4, 5, &format!("test search: {sample}"), dim_style());
-                draw(f, 2, 7, "Reuse this instance?", plain_style());
+                draw(f, 2, 4, "SearXNG candidates:", plain_style());
+                let mut y: u16 = 5;
+                for (i, (url, outcome)) in results.iter().enumerate() {
+                    let marker = if i == *focus { ">" } else { " " };
+                    let (status, detail, style) = match outcome {
+                        ProbeOutcome::Up { sample } => (
+                            format!("{marker} ✓ {url} — up"),
+                            format!("test search: {sample}"),
+                            Style::default().fg(theme::ANSI[2]),
+                        ),
+                        ProbeOutcome::JsonBlocked { fix } => (
+                            format!("{marker} ⚠ {url} — JSON API blocked (403)"),
+                            // `fix` already reads as the fix ("SearXNG refused
+                            // the JSON API (403). Fix: set `search.formats: …`")
+                            fix.clone(),
+                            Style::default().fg(theme::ANSI[3]),
+                        ),
+                        ProbeOutcome::Down { reason } => (
+                            format!("{marker} ✗ {url} — unreachable"),
+                            format!("detail: {reason}"),
+                            error_style(),
+                        ),
+                    };
+                    let retesting_this = retesting.is_some_and(|idx| idx == i);
+                    let (status, detail) = if retesting_this {
+                        (
+                            status.replace("✓", "⟳").replace("⚠", "⟳").replace("✗", "⟳"),
+                            "re-testing…".to_owned(),
+                        )
+                    } else {
+                        (status, detail)
+                    };
+                    draw(f, 2, y, &status, style);
+                    y += 1;
+                    for line in wrap_detail(&detail) {
+                        if y < bottom.saturating_sub(1) {
+                            draw(f, 4, y, &line, dim_style());
+                            y += 1;
+                        }
+                    }
+                }
                 draw(
                     f,
                     2,
                     bottom,
-                    "Enter — reuse · n — install a new one · Esc — cancel",
+                    "↑/↓ — select · Enter — reuse / re-test · r — re-test · n — install a new one · Esc — cancel",
                     dim_style(),
                 );
             }
@@ -702,26 +866,50 @@ impl Tools {
     }
 }
 
-/// Spawn the detection thread: probe the candidates in order, then report
-/// the result plus the available install paths (`docker`/`uv`). Probing and
-/// CLI checks are cheap; the thread never touches the terminal or stdout.
+/// Wrap a Found-phase detail line at 76 characters (the drawable width at
+/// x=4 on an 80-column terminal) into at most two lines, so the full 403
+/// fix text stays visible instead of being clipped (task 026).
+fn wrap_detail(text: &str) -> Vec<String> {
+    const WIDTH: usize = 76;
+    if text.len() <= WIDTH {
+        return vec![text.to_owned()];
+    }
+    let first: String = text.chars().take(WIDTH).collect();
+    let rest: String = text.chars().skip(WIDTH).collect();
+    let second: String = rest.chars().take(WIDTH).collect();
+    vec![first, second]
+}
+
+/// Spawn the detection thread: probe all candidates in parallel (task 026)
+/// and report the per-candidate results plus the available install paths
+/// (`docker`/`uv`). The thread never touches the terminal or stdout.
 fn spawn_detection(candidates: Vec<String>, progress: Arc<Mutex<SetupProgress>>) {
     std::thread::spawn(move || {
         if let Ok(mut current) = progress.lock() {
             current.detail = format!("probing {}…", candidates.join(", "));
         }
-        let mut found = None;
-        for url in &candidates {
-            if let ProbeOutcome::Up { sample } = searxng::probe(url) {
-                found = Some((searxng::normalize(url), sample));
-                break;
-            }
-        }
+        let results = searxng::probe_all(&candidates);
+        let found = results.iter().find_map(|(url, outcome)| match outcome {
+            ProbeOutcome::Up { sample } => Some((url.clone(), sample.clone())),
+            _ => None,
+        });
         if let Ok(mut current) = progress.lock() {
+            current.results = results;
             current.found = found;
             current.docker_ok = searxng::docker_available();
             current.uv_ok = searxng::uv_available();
             current.done = true;
+        }
+    });
+}
+
+/// Spawn a single-candidate re-test thread (task 026): re-probe one URL and
+/// report it through `progress.retest` for the tick to apply to the row.
+fn spawn_retest(url: String, progress: Arc<Mutex<SetupProgress>>) {
+    std::thread::spawn(move || {
+        let outcome = searxng::probe(&url);
+        if let Ok(mut current) = progress.lock() {
+            current.retest = Some((url, outcome));
         }
     });
 }
@@ -1038,8 +1226,45 @@ mod tests {
     fn setup_found() -> SearxngSetup {
         SearxngSetup {
             phase: SetupPhase::Found {
-                base_url: "http://localhost:8080".to_owned(),
-                sample: "SearXNG — https://searx.org".to_owned(),
+                results: vec![(
+                    "http://localhost:8080".to_owned(),
+                    ProbeOutcome::Up {
+                        sample: "SearXNG — https://searx.org".to_owned(),
+                    },
+                )],
+                focus: 0,
+                retesting: None,
+                docker_ok: true,
+                uv_ok: true,
+            },
+            progress: None,
+        }
+    }
+
+    /// A Found phase with one Up and one JSON-blocked candidate.
+    fn setup_found_mixed() -> SearxngSetup {
+        SearxngSetup {
+            phase: SetupPhase::Found {
+                results: vec![
+                    (
+                        "http://localhost:8888".to_owned(),
+                        ProbeOutcome::Up {
+                            sample: "SearXNG — https://searx.org".to_owned(),
+                        },
+                    ),
+                    (
+                        "http://localhost:8080".to_owned(),
+                        ProbeOutcome::JsonBlocked {
+                            fix: "SearXNG at http://localhost:8080 refused the JSON API (403) — \
+                                  its settings need `search.formats: [html, json]` to allow it: \
+                                  set `search.formats: [html, json]` in settings.yml (search \
+                                  section) and restart"
+                                .to_owned(),
+                        },
+                    ),
+                ],
+                focus: 0,
+                retesting: None,
                 docker_ok: true,
                 uv_ok: true,
             },
@@ -1193,6 +1418,7 @@ mod tests {
             found: None,
             error: None,
             done: true,
+            ..Default::default()
         }));
         let mut shared = shared_searxng(false);
         screen.setup = Some(SearxngSetup {
@@ -1221,6 +1447,7 @@ mod tests {
             found: None,
             error: None,
             done: true,
+            ..Default::default()
         }));
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
@@ -1235,6 +1462,233 @@ mod tests {
                 if message.contains("neither docker nor uv")
         ));
         assert!(!shared.config.tools.searxng.enabled);
+    }
+
+    // --- per-candidate Found phase (task 026) ---
+
+    #[test]
+    fn found_phase_renders_a_status_per_candidate() {
+        let screen = Tools {
+            focus: 0,
+            setup: Some(setup_found_mixed()),
+            install_fn: spawn_setup_install,
+        };
+        let shared = shared_searxng(false);
+        let backend = ratatui::backend::TestBackend::new(100, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|f| screen.render(f, &shared, None))
+            .expect("draw");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol().to_owned())
+            .collect::<String>();
+        assert!(
+            text.contains("http://localhost:8888 — up"),
+            "screen: {text}"
+        );
+        assert!(
+            text.contains("test search: SearXNG — https://searx.org"),
+            "screen: {text}"
+        );
+        assert!(
+            text.contains("http://localhost:8080 — JSON API blocked (403)"),
+            "screen: {text}"
+        );
+        assert!(
+            text.contains("search.formats: [html, json]"),
+            "the JSON-blocked row must show the fix: {text}"
+        );
+    }
+
+    #[test]
+    fn found_focus_moves_and_enter_reuses_the_focused_up_candidate() {
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.setup = Some(setup_found_mixed());
+        // Move the focus onto the JSON-blocked row: Enter re-tests it (the
+        // phase gets a retesting index; the config is untouched).
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        screen.handle_key(press(KeyCode::Enter), &mut shared);
+        match screen.setup.as_ref().map(|s| s.phase.clone()) {
+            Some(SetupPhase::Found { retesting, .. }) => {
+                assert_eq!(retesting, Some(1), "the blocked row is being re-tested");
+            }
+            other => panic!("expected a re-test, got {other:?}"),
+        }
+        assert!(
+            !shared.config.tools.searxng.enabled,
+            "re-test must not touch the config"
+        );
+    }
+
+    #[test]
+    fn found_r_retests_the_focused_candidate() {
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.setup = Some(setup_found_mixed());
+        screen.handle_key(press(KeyCode::Char('r')), &mut shared);
+        match screen.setup.as_ref().map(|s| s.phase.clone()) {
+            Some(SetupPhase::Found { retesting, .. }) => {
+                assert_eq!(retesting, Some(0));
+            }
+            other => panic!("expected a re-test, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn retest_report_updates_the_row_live() {
+        let progress = Arc::new(Mutex::new(SetupProgress {
+            detail: String::new(),
+            docker_ok: true,
+            uv_ok: true,
+            results: Vec::new(),
+            found: None,
+            retest: Some((
+                "http://localhost:8080".to_owned(),
+                ProbeOutcome::Up {
+                    sample: "SearXNG — https://searx.org".to_owned(),
+                },
+            )),
+            error: None,
+            done: true,
+        }));
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.setup = Some(SearxngSetup {
+            phase: SetupPhase::Found {
+                results: vec![
+                    (
+                        "http://localhost:8888".to_owned(),
+                        ProbeOutcome::Down {
+                            reason: "x".to_owned(),
+                        },
+                    ),
+                    (
+                        "http://localhost:8080".to_owned(),
+                        ProbeOutcome::JsonBlocked {
+                            fix: "x".to_owned(),
+                        },
+                    ),
+                ],
+                focus: 1,
+                retesting: Some(1),
+                docker_ok: true,
+                uv_ok: true,
+            },
+            progress: Some(progress),
+        });
+        screen.tick(&mut shared);
+        match screen.setup.as_ref().map(|s| s.phase.clone()) {
+            Some(SetupPhase::Found {
+                results, retesting, ..
+            }) => {
+                assert_eq!(retesting, None, "the re-test is consumed");
+                assert!(
+                    matches!(results[1].1, ProbeOutcome::Up { .. }),
+                    "the row must show the new status: {results:?}"
+                );
+            }
+            other => panic!("expected Found, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn detecting_tick_builds_the_found_phase_focused_on_the_first_up_candidate() {
+        let progress = Arc::new(Mutex::new(SetupProgress {
+            detail: String::new(),
+            docker_ok: true,
+            uv_ok: true,
+            results: vec![
+                (
+                    "http://a".to_owned(),
+                    ProbeOutcome::Down {
+                        reason: "x".to_owned(),
+                    },
+                ),
+                (
+                    "http://b".to_owned(),
+                    ProbeOutcome::Up {
+                        sample: "s".to_owned(),
+                    },
+                ),
+            ],
+            found: Some(("http://b".to_owned(), "s".to_owned())),
+            retest: None,
+            error: None,
+            done: true,
+        }));
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.setup = Some(SearxngSetup {
+            phase: SetupPhase::Detecting,
+            progress: Some(progress),
+        });
+        screen.tick(&mut shared);
+        match screen.setup.as_ref().map(|s| s.phase.clone()) {
+            Some(SetupPhase::Found { results, focus, .. }) => {
+                assert_eq!(results.len(), 2, "one row per candidate");
+                assert_eq!(focus, 1, "focus starts on the first up candidate");
+            }
+            other => panic!("expected Found, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn found_in_flight_while_a_retest_is_pending() {
+        let progress = Arc::new(Mutex::new(SetupProgress {
+            detail: String::new(),
+            docker_ok: true,
+            uv_ok: true,
+            results: Vec::new(),
+            found: None,
+            retest: None,
+            error: None,
+            done: true,
+        }));
+        let mut screen = Tools::new();
+        screen.setup = Some(SearxngSetup {
+            phase: SetupPhase::Found {
+                results: vec![(
+                    "http://a".to_owned(),
+                    ProbeOutcome::Down {
+                        reason: "x".to_owned(),
+                    },
+                )],
+                focus: 0,
+                retesting: Some(0),
+                docker_ok: true,
+                uv_ok: true,
+            },
+            progress: Some(progress),
+        });
+        assert!(
+            screen.setup_in_flight(),
+            "a pending re-test keeps the 10 Hz repaint cadence"
+        );
+    }
+
+    #[test]
+    fn enter_on_the_url_row_probes_the_typed_url_before_accepting() {
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(true);
+        shared.config.tools.searxng.base_url = Some("http://example.test:9999".to_owned());
+        screen.focus = 2;
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay,
+            "the URL row must open the probe sub-flow, not advance"
+        );
+        assert!(
+            matches!(
+                screen.setup.as_ref().map(|s| &s.phase),
+                Some(SetupPhase::Detecting)
+            ),
+            "setup must be open and detecting"
+        );
     }
 
     #[test]
@@ -1274,8 +1728,29 @@ mod tests {
         let phases = [
             SetupPhase::Detecting,
             SetupPhase::Found {
-                base_url: "http://localhost:8888".to_owned(),
-                sample: "SearXNG — https://searx.org".to_owned(),
+                results: vec![
+                    (
+                        "http://localhost:8888".to_owned(),
+                        ProbeOutcome::Up {
+                            sample: "SearXNG — https://searx.org".to_owned(),
+                        },
+                    ),
+                    (
+                        "http://localhost:8080".to_owned(),
+                        ProbeOutcome::JsonBlocked {
+                            fix: "set `search.formats: [html, json]` in settings.yml and restart"
+                                .to_owned(),
+                        },
+                    ),
+                    (
+                        "http://other:9999".to_owned(),
+                        ProbeOutcome::Down {
+                            reason: "nothing is listening".to_owned(),
+                        },
+                    ),
+                ],
+                focus: 0,
+                retesting: Some(1),
                 docker_ok: true,
                 uv_ok: true,
             },
