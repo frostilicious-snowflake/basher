@@ -52,6 +52,7 @@ use crate::error::AppError;
 use crate::hud::{self, TopbarAction};
 use crate::input::{self, builtins, editor::AiEditor, InputAction};
 use crate::llm::LlmClient;
+use crate::settings;
 use crate::sidecar::{Sidecar, SidecarInfo};
 use crate::terminal::pty::Pty;
 use crate::terminal::render;
@@ -60,7 +61,6 @@ use crate::theme;
 use crate::tools::build_default_registry;
 use crate::tools::open_terminal::OpenTerminalClient;
 use crate::tools::subagent::SpawnSubagentTool;
-use crate::wizard::{self, WizardOutcome};
 
 /// Crossterm poll timeout — approx. a 60fps cadence, but we never spin when idle.
 /// Idle poll cadence of the main loop.
@@ -895,8 +895,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // actions as the clickable segments, only at the
                         // prompt — a running turn or an open choice owns
                         // the keyboard (handled above).
-                        if app.activate_topbar_action(action)? {
-                            echo_pending = true;
+                        match app.activate_topbar_action(action)? {
+                            TopbarOutcome::Echo => echo_pending = true,
+                            TopbarOutcome::Quit => {
+                                app.cleanup();
+                                return Ok(());
+                            }
+                            TopbarOutcome::None => {}
                         }
                     } else if input::is_ai_mode_toggle(&key) {
                         // Ctrl+Space toggles AI mode (DC-021), only at the
@@ -924,7 +929,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             builtins::Builtin::Settings => {
                                 // The shared `:settings` path (also the
                                 // Settings segment / Alt+S).
-                                app.open_settings();
+                                if app.open_settings() {
+                                    app.cleanup();
+                                    return Ok(());
+                                }
                             }
                             builtins::Builtin::ReadOnly => {
                                 // The shared `:ro` path (also the RO
@@ -1022,7 +1030,12 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                     // viewport (today's behavior).
                     let mode = app.state.mouse_mode();
                     match route_mouse(mode, &mouse) {
-                        MouseRoute::Topbar => app.handle_topbar_mouse(&mouse),
+                        MouseRoute::Topbar => {
+                            if app.handle_topbar_mouse(&mouse) {
+                                app.cleanup();
+                                return Ok(());
+                            }
+                        }
                         MouseRoute::Viewport => match input::from_mouse(mouse) {
                             InputAction::ScrollUp(n) => app.scroll_up(n),
                             InputAction::ScrollDown(n) => app.scroll_down(n),
@@ -1158,6 +1171,28 @@ enum MouseRoute {
     Ignore,
 }
 
+/// What a topbar action did (the shared mapping of the clickable segments
+/// and the Alt-key hotkeys).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopbarOutcome {
+    /// Nothing the caller must react to.
+    None,
+    /// A PTY write happened (the caller must flag the echo as pending).
+    Echo,
+    /// The user asked to quit (Ctrl+Q in the settings panel).
+    Quit,
+}
+
+impl From<bool> for TopbarOutcome {
+    fn from(echo_pending: bool) -> Self {
+        if echo_pending {
+            TopbarOutcome::Echo
+        } else {
+            TopbarOutcome::None
+        }
+    }
+}
+
 /// Route one mouse event given the shell app's mouse-tracking mode
 /// (task 009).
 ///
@@ -1258,11 +1293,12 @@ impl App {
     /// frame is marked dirty only when the hovered segment *changes*, so
     /// mouse-move events never force idle redraws), and a left click
     /// activates it. Wheel scrolling is handled by the caller; events on
-    /// the terminal grid are no-ops.
-    fn handle_topbar_mouse(&mut self, mouse: &MouseEvent) {
+    /// the terminal grid are no-ops. Returns `true` when the user asked to
+    /// quit (Ctrl+Q in the settings panel opened from a click).
+    fn handle_topbar_mouse(&mut self, mouse: &MouseEvent) -> bool {
         if self.not_found.is_some() {
             // The choice owns the keyboard (DC-020); ignore the pointer.
-            return;
+            return false;
         }
         let action = if mouse.row == 0 {
             let state = self.topbar_state();
@@ -1281,26 +1317,31 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(action) = action {
-                    let _ = self.activate_topbar_action(action);
+                    if let Ok(TopbarOutcome::Quit) = self.activate_topbar_action(action) {
+                        return true;
+                    }
                 }
             }
             _ => {}
         }
+        false
     }
 
     /// Run a topbar action — the one mapping shared by the clickable
-    /// segments and the Alt-key hotkeys. Returns `true` when a PTY write
-    /// happened (the caller must flag the echo as pending).
-    fn activate_topbar_action(&mut self, action: TopbarAction) -> Result<bool, AppError> {
+    /// segments and the Alt-key hotkeys.
+    fn activate_topbar_action(&mut self, action: TopbarAction) -> Result<TopbarOutcome, AppError> {
         match action {
             TopbarAction::Settings => {
-                self.open_settings();
-                Ok(false)
+                if self.open_settings() {
+                    Ok(TopbarOutcome::Quit)
+                } else {
+                    Ok(TopbarOutcome::None)
+                }
             }
-            TopbarAction::ToggleAi => self.toggle_ai_mode(),
+            TopbarAction::ToggleAi => Ok(self.toggle_ai_mode()?.into()),
             TopbarAction::ToggleReadOnly => {
                 self.toggle_read_only();
-                Ok(false)
+                Ok(TopbarOutcome::None)
             }
         }
     }
@@ -1333,36 +1374,59 @@ impl App {
         Ok(true)
     }
 
-    /// Open the settings wizard on the app's terminal (the `:settings`
-    /// path, no terminal setup/teardown): prefill from a fresh config
-    /// load, falling back to the startup config on error.
-    fn open_settings(&mut self) {
+    /// Open the single-page settings panel on the app's terminal (the
+    /// `:settings` path, no terminal setup/teardown): prefill from a fresh
+    /// config load, falling back to the startup config on error. Returns
+    /// `true` when the user asked to quit (Ctrl+Q in the panel).
+    fn open_settings(&mut self) -> bool {
         let prefill = match Config::load() {
             Ok(loaded) => loaded,
             Err(err) => {
-                eprintln!("warning: could not reload config for the settings wizard: {err}");
+                eprintln!("warning: could not reload config for the settings panel: {err}");
                 self.config.clone()
             }
         };
-        match wizard::run_modal(&mut self.terminal, &prefill, false) {
-            Ok(WizardOutcome::Saved(saved)) => {
-                let saved_ok = saved.save().is_ok();
+        // The Open Terminal row shows "service running" while the sidecar
+        // is up.
+        let terminal_status = self.sidecar_info.as_ref().map(|info| info.port);
+        match settings::run_modal(
+            &mut self.terminal,
+            &prefill,
+            self.read_only,
+            self.context_usage,
+            terminal_status,
+        ) {
+            Ok(settings::SettingsOutcome::Saved { config, read_only }) => {
+                let saved_ok = config.save().is_ok();
                 // Hot-reload (task 026): the saved config becomes the live
                 // config — the next turn registers its tools, nothing needs
                 // a restart. A disk-save failure still applies the in-memory
                 // draft (with a warning) so the app state never lags the
                 // user's intent.
-                self.apply_config(*saved);
+                self.apply_config(config);
+                // The read-only toggle lives in the panel, not the config
+                // file: apply it without clobbering the save notice.
+                if read_only != self.read_only {
+                    self.read_only = read_only;
+                    if let Some(session) = &mut self.ai {
+                        session.read_only = self.read_only;
+                    }
+                }
                 if !saved_ok {
-                    eprintln!("warning: failed to save config after the settings wizard");
+                    eprintln!("warning: failed to save config after the settings panel");
                 }
             }
-            Ok(WizardOutcome::Aborted) => {}
+            Ok(settings::SettingsOutcome::Cancelled) => {}
+            Ok(settings::SettingsOutcome::Quit) => {
+                self.dirty = true;
+                return true;
+            }
             Err(err) => {
-                eprintln!("warning: settings wizard failed: {err}");
+                eprintln!("warning: settings panel failed: {err}");
             }
         }
         self.dirty = true;
+        false
     }
 
     /// Apply a saved config to the live app (task 026 hot-reload): the next
