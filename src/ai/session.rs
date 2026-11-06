@@ -36,6 +36,42 @@ impl AiAvailability {
     }
 }
 
+/// The maximum number of shell lines injected as context (the most recent).
+const MAX_CONTEXT_LINES: usize = 30;
+
+/// The AI input with the shell context injected (DC-021): the lines the
+/// user ran on the shell since the previous AI turn, plus the current
+/// working directory, prefixed to the input.
+///
+/// An empty log leaves the input byte-identical, so normal turns are
+/// unaffected.
+#[must_use]
+pub fn inject_shell_context(input: &str, log: &[String], cwd: Option<&std::path::Path>) -> String {
+    if log.is_empty() {
+        return input.to_owned();
+    }
+    let recent = if log.len() > MAX_CONTEXT_LINES {
+        &log[log.len() - MAX_CONTEXT_LINES..]
+    } else {
+        log
+    };
+    let mut out = String::from("(Since the previous turn, the user ran these shell commands:");
+    for command in recent {
+        out.push('\n');
+        out.push_str("$ ");
+        out.push_str(command);
+    }
+    if let Some(dir) = cwd {
+        out.push('\n');
+        out.push_str("Current shell directory: ");
+        out.push_str(&dir.display().to_string());
+    }
+    out.push(')');
+    out.push_str("\n\n");
+    out.push_str(input);
+    out
+}
+
 /// The sticky AI conversation (DC-016): it survives across turns until a
 /// real command is submitted (which clears it) — `None` in the app means no
 /// conversation is active.
@@ -217,5 +253,50 @@ mod tests {
         pending.submit("ls");
         assert_eq!(pending.take(), Some("ls".to_owned()));
         assert_eq!(pending.take(), None);
+    }
+
+    #[test]
+    fn an_empty_shell_log_leaves_the_input_unchanged() {
+        assert_eq!(inject_shell_context("hello", &[], None), "hello");
+        assert_eq!(
+            inject_shell_context("hello", &[], Some(std::path::Path::new("/x"))),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn the_shell_log_is_prefixed_with_the_cwd() {
+        let log = vec!["ls -la".to_owned(), "cd src".to_owned()];
+        let out = inject_shell_context(
+            "what is this?",
+            &log,
+            Some(std::path::Path::new("/home/u/src")),
+        );
+        assert_eq!(
+            out,
+            "(Since the previous turn, the user ran these shell commands:\n$ ls -la\n$ cd src\nCurrent shell directory: /home/u/src)\n\nwhat is this?"
+        );
+    }
+
+    #[test]
+    fn the_cwd_line_is_omitted_without_a_cwd() {
+        let log = vec!["pwd".to_owned()];
+        let out = inject_shell_context("next", &log, None);
+        assert_eq!(
+            out,
+            "(Since the previous turn, the user ran these shell commands:\n$ pwd)\n\nnext"
+        );
+    }
+
+    #[test]
+    fn only_the_last_30_shell_lines_are_injected() {
+        let log: Vec<String> = (0..50).map(|i| format!("cmd{i}")).collect();
+        let out = inject_shell_context("q", &log, None);
+        // The oldest 20 are dropped, the newest survive.
+        assert!(!out.contains("cmd9\n"));
+        assert!(!out.contains("$ cmd19\n"));
+        assert!(out.contains("$ cmd20\n"));
+        assert!(out.contains("$ cmd49)"));
+        assert_eq!(out.matches("$ ").count(), 30);
     }
 }
