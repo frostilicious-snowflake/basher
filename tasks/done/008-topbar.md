@@ -130,9 +130,10 @@ Acceptance criteria:
 - [x] Code written and run (smoke test verified)
 - [x] All affected tests pass
 - [x] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] ADR written if a decision was made or changed
-- [ ] Task card moved to `tasks/done/`
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] ADR written if a decision was made or changed (none needed — owner
+  decisions recorded in `plans/008-topbar.md`)
+- [x] Task card moved to `tasks/done/`
 
 ## References
 
