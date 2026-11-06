@@ -9,6 +9,25 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Guided SearXNG setup on the wizard's Tools page (task 015).** A
+  "Set up SearXNG…" action detects a running instance first (the
+  configured base URL, then `localhost:8080`) with a JSON-API health
+  probe (`GET /search?q=test&format=json`) and offers to reuse it.
+  When none is found, it shows the exact commands for a
+  docker-compose install (preferred when docker is available) or a
+  `uv`-venv install and runs them only after explicit consent.
+  Generated settings enable the `json` search format — SearXNG
+  refuses the JSON API with a 403 without it — and carry a random
+  non-default `server.secret_key` (current SearXNG refuses to start
+  with the placeholder key). Success wires `tools.searxng` in the
+  draft config and shows a one-line test search; the config is saved
+  when the wizard finishes, which registers the `web_search` tool on
+  the next agent turn. Every failure path (no docker/uv, port busy,
+  probe fails, command fails) shows a clear message and leaves the
+  config untouched; re-runs are idempotent — detection
+  short-circuits to the reuse offer. The install runs in a detached
+  background thread (the sidecar's pattern): cancelling mid-install
+  is safe because the next run re-detects.
 - **AI answers are now indented (task 011).** Markdown-rendered answer lines —
   in the live overlay and in the committed transcript — get a uniform
   two-space indent, so AI text reads as distinct from shell output at a
@@ -55,6 +74,29 @@ and this project adheres to semantic versioning.
   - Defensive anchors: the overlay can never paint past the grid bottom
     (out-of-range anchor draws nothing), the AI row skips an out-of-range row,
     and the cursor is only positioned inside the area.
+
+### Session — 2026-11-06 (task 015: guided SearXNG setup)
+
+New `src/setup/searxng.rs` (probe, install snippets, install runner —
+pure command generation kept separate from execution) plus a
+`SetupPhase` sub-flow on the wizard's Tools screen
+(`src/wizard/tools.rs`) following the sidecar's detached-thread +
+progress-report pattern. 34 new unit tests (probe against stub HTTP
+servers, snippet contents, config wiring, idempotent re-detection,
+wizard row + every sub-flow phase). 509 tests pass, clippy + fmt
+clean. E2E with a PTY driver: failure path (nothing running → the
+choosing screen shows both install paths and their exact commands,
+and cancelling leaves the config untouched, 12/12 checks) and happy
+path against a real `searxng/searxng:latest` docker instance —
+detection found it, reuse wired the config, and the saved config had
+`tools.searxng.enabled=true` (11/11 checks). The real instance
+surfaced a snippet bug the stubs couldn't: SearXNG 2026.11
+crash-loops when `server.secret_key` is the default placeholder, so
+the generated settings now carry a random 32-hex key. No
+architectural decision beyond the card's requirements, so no ADR.
+Portability: install paths use `sh`/`docker`/`git`/`uv` (Linux tier
+1, macOS tier 2); detection and config wiring are pure HTTP/JSON.
+Windows (tier 3) install remains out of scope, per DC-025.
 
 ### Session — 2026-11-06 (task 011: chat UX wrap + indent)
 

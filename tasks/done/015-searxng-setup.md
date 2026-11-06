@@ -23,12 +23,13 @@
 
 ## Definition of done
 
-- [ ] Code implemented and run end-to-end
-- [ ] All tests pass; clippy + fmt clean
-- [ ] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] ADR written if a decision was made or changed
-- [ ] Task card moved to `tasks/done/`
+- [x] Code implemented and run end-to-end
+- [x] All tests pass; clippy + fmt clean
+- [x] CONVENTIONS.md rules respected
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] ADR written if a decision was made or changed (none needed — no
+      contentious decision; see the 2026-11-06 session note)
+- [x] Task card moved to `tasks/done/`
 
 ## Files
 
