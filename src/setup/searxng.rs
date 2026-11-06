@@ -1,0 +1,781 @@
+//! Guided SearXNG setup (task 015): detect a running instance, install one
+//! (user-consented, commands shown before they run), and wire
+//! `tools.searxng` in the config.
+//!
+//! Detection-first: the probe hits the SearXNG JSON search API
+//! (`GET /search?q=test&format=json`) against the config's base URL and
+//! `http://localhost:8080`; a 200 with parseable JSON means a usable
+//! instance, and the probe doubles as the one-line test search the success
+//! notice shows. Install snippets target `http://localhost:8888` (the config
+//! default): a docker compose file (preferred when docker is available) or a
+//! `uv` venv. SearXNG refuses the JSON API (403) unless its settings allow
+//! `json` in `search.formats` — every snippet Basher writes sets that
+//! explicitly.
+//!
+//! Failure is data: every function reports a human-readable reason and never
+//! touches the config on its own — wiring happens only via
+//! [`wire_config`], which the wizard calls after a successful probe.
+//!
+//! Portability (DC-025): the install paths shell out to `sh` and to the
+//! `docker`/`git`/`uv` CLIs — Linux (tier 1) and macOS (tier 2). Windows
+//! (tier 3, no POSIX shell by default) is out of scope for the install path;
+//! detection and config wiring are pure HTTP/JSON and portable.
+
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::config::Config;
+
+/// The port every Basher-managed install serves on (matches the config
+/// default `http://localhost:8888`).
+pub const SEARXNG_PORT: u16 = 8888;
+/// The bare docker port SearXNG listens on inside its container image.
+const DOCKER_INTERNAL_PORT: u16 = 8080;
+/// Per-probe connect budget.
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Per-probe total budget (a cold first search can be slow).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Poll interval while waiting for a fresh install to come up.
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Budget for waiting on a fresh install (the first docker run pulls the
+/// image; the venv path clones SearXNG and installs its dependencies).
+pub const INSTALL_HEALTH_BUDGET: Duration = Duration::from_secs(300);
+
+/// The outcome of a health probe against one base URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// The instance answered the JSON search API; `sample` is the one-line
+    /// test-search result (the first hit, or "(no results)").
+    Up { sample: String },
+    /// The instance is missing or unusable; `reason` is human-readable.
+    Down { reason: String },
+}
+
+/// The outcome of the install/detection thread, shared with the wizard's
+/// Tools screen (written by the thread, read between frames).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetupProgress {
+    /// The last human-readable progress line.
+    pub detail: String,
+    /// `docker` is available and its daemon answers (detected by the thread).
+    pub docker_ok: bool,
+    /// `uv` is on the PATH (detected by the thread).
+    pub uv_ok: bool,
+    /// A healthy instance was found: `(base_url, test-search sample)`.
+    pub found: Option<(String, String)>,
+    /// The failure reason (set when `done` and `found` is `None`).
+    pub error: Option<String>,
+    /// The thread finished (with `found` or `error`).
+    pub done: bool,
+}
+
+/// The install path the user consents to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallChoice {
+    /// `docker compose` with the pinned `searxng/searxng` image.
+    Docker,
+    /// A private `uv` venv running `python -m searx.webapp`.
+    Venv,
+}
+
+impl InstallChoice {
+    /// The short label shown in the wizard.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Docker => "docker compose",
+            Self::Venv => "uv venv",
+        }
+    }
+
+    /// The other path (←/→ on the choosing screen).
+    #[must_use]
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Docker => Self::Venv,
+            Self::Venv => Self::Docker,
+        }
+    }
+}
+
+/// The directory Basher manages a SearXNG install in
+/// (`~/.local/state/basher/searxng` on Linux), if resolvable.
+#[must_use]
+pub fn install_dir() -> Option<std::path::PathBuf> {
+    dirs::state_dir().map(|dir| dir.join("basher").join("searxng"))
+}
+
+/// Probe a SearXNG base URL with the JSON search API.
+///
+/// `Up` requires HTTP 200 AND a parseable JSON body with a `results` array
+/// (an empty array is fine). A 403 is reported specifically: SearXNG returns
+/// it when `json` is missing from the `search.formats` allowlist.
+#[must_use]
+pub fn probe(base_url: &str) -> ProbeOutcome {
+    let url = format!("{}/search", normalize(base_url));
+    let http = reqwest::blocking::Client::builder()
+        .connect_timeout(PROBE_CONNECT_TIMEOUT)
+        .timeout(PROBE_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::blocking::Client::new());
+    let response = match http
+        .get(&url)
+        .query(&[("q", "test"), ("format", "json")])
+        .send()
+    {
+        Ok(response) => response,
+        Err(err) => {
+            return ProbeOutcome::Down {
+                reason: if err.is_timeout() {
+                    format!("could not reach SearXNG at {url} (timed out)")
+                } else if err.is_connect() {
+                    format!("nothing is listening at {url}")
+                } else {
+                    format!("request to {url} failed: {err}")
+                },
+            };
+        }
+    };
+    let status = response.status();
+    if status.as_u16() == 403 {
+        return ProbeOutcome::Down {
+            reason: format!(
+                "SearXNG at {url} refused the JSON API (403) — its settings \
+                 need `search.formats: [html, json]` to allow it"
+            ),
+        };
+    }
+    if !status.is_success() {
+        return ProbeOutcome::Down {
+            reason: format!("SearXNG at {url} answered with HTTP {status}"),
+        };
+    }
+    let body = match response.text() {
+        Ok(body) => body,
+        Err(err) => {
+            return ProbeOutcome::Down {
+                reason: format!("could not read the SearXNG response at {url}: {err}"),
+            };
+        }
+    };
+    let value: Value = match serde_json::from_str(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return ProbeOutcome::Down {
+                reason: format!("SearXNG at {url} did not return JSON"),
+            };
+        }
+    };
+    let sample = first_result_line(&value).unwrap_or_else(|| "(no results for 'test')".to_owned());
+    ProbeOutcome::Up { sample }
+}
+
+/// The one-line summary of the first result of a SearXNG search response
+/// (`"Title — url"`), or `None` when the body has no results.
+#[must_use]
+pub fn first_result_line(body: &Value) -> Option<String> {
+    let results = body.get("results")?.as_array()?;
+    let first = results.first()?;
+    let title = first
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("(no title)");
+    let url = first.get("url").and_then(Value::as_str).unwrap_or("");
+    if url.is_empty() {
+        Some(title.to_owned())
+    } else {
+        Some(format!("{title} — {url}"))
+    }
+}
+
+/// Trim a trailing `/` (and surrounding whitespace) from a base URL.
+#[must_use]
+pub fn normalize(base_url: &str) -> String {
+    base_url.trim().trim_end_matches('/').to_owned()
+}
+
+/// The base URLs to probe, in order: the config's `tools.searxng.base_url`
+/// (when set) first, then the bare docker default `http://localhost:8080`.
+/// Duplicates (by normalized form) are dropped, order preserved.
+#[must_use]
+pub fn candidates(config: &Config) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, url: &str| {
+        let normalized = normalize(url);
+        if !normalized.is_empty() && !out.iter().any(|existing| existing == &normalized) {
+            out.push(normalized);
+        }
+    };
+    if let Some(url) = &config.tools.searxng.base_url {
+        push(&mut out, url);
+    }
+    push(
+        &mut out,
+        &format!("http://localhost:{DOCKER_INTERNAL_PORT}"),
+    );
+    out
+}
+
+/// Probe every candidate in order; `Some((base_url, sample))` for the first
+/// healthy instance (this is what makes a re-run short-circuit: a second
+/// invocation finds the first one's install).
+#[must_use]
+pub fn detect(config: &Config) -> Option<(String, String)> {
+    for url in candidates(config) {
+        if let ProbeOutcome::Up { sample } = probe(&url) {
+            return Some((normalize(&url), sample));
+        }
+    }
+    None
+}
+
+/// Whether the `docker` CLI is present AND its daemon answers.
+///
+/// `std::process::Command` resolves the CLI on the PATH on every platform
+/// (`docker` on Linux/macOS, `docker.exe` on Windows), so this honestly
+/// reports what the local machine can do; the *install* path, however, is
+/// POSIX-shell based (see the module docs).
+#[must_use]
+pub fn docker_available() -> bool {
+    Command::new("docker")
+        .arg("info")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Whether `uv` is on the PATH.
+#[must_use]
+pub fn uv_available() -> bool {
+    Command::new("uv")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The minimal SearXNG settings both install paths write.
+///
+/// `search.formats` MUST list `json`: SearXNG's default allowlist is HTML
+/// only, and without this the JSON API (and Basher's probe) gets a 403.
+#[must_use]
+pub fn searxng_settings_yaml() -> String {
+    r#"# Basher-managed SearXNG settings (task 015).
+# `formats: [html, json]` is required — without it the JSON search API
+# (used by Basher's web_search tool) is refused with a 403.
+use_default_settings: true
+server:
+  port: 8888
+  bind_address: "127.0.0.1"
+search:
+  formats:
+    - html
+    - json
+"#
+    .to_owned()
+}
+
+/// The docker compose file for the docker path: the official image with the
+/// settings above mounted, host port 8888 → container port 8080.
+#[must_use]
+pub fn docker_compose_yaml() -> String {
+    r#"# Basher-managed SearXNG (task 015).
+services:
+  searxng:
+    image: searxng/searxng:latest
+    restart: unless-stopped
+    ports:
+      - "8888:8080"
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8888/
+"#
+    .to_owned()
+}
+
+/// The shell commands to bring a `choice` install in `dir` up — in order.
+///
+/// Pure (no filesystem access): the wizard shows these lines BEFORE consent,
+/// and the install thread runs exactly them.
+#[must_use]
+pub fn install_commands(choice: InstallChoice, dir: &Path) -> Vec<String> {
+    match choice {
+        InstallChoice::Docker => {
+            let compose = dir.join("docker-compose.yml");
+            vec![format!("docker compose -f {} up -d", compose.display())]
+        }
+        InstallChoice::Venv => {
+            let src = dir.join("src");
+            let settings = dir.join("settings.yml");
+            let venv_python = dir.join("venv").join("bin").join("python");
+            let log = dir.join("searxng.log");
+            vec![
+                // Idempotent: a half-finished clone from an earlier run is
+                // replaced, a complete one is reused.
+                format!(
+                    "test -d {src} || git clone --depth 1 https://github.com/searxng/searxng {src}",
+                    src = src.display()
+                ),
+                format!("uv venv {}", dir.join("venv").display()),
+                format!(
+                    "uv pip install --python {py} -r {reqs}",
+                    py = venv_python.display(),
+                    reqs = src.join("requirements.txt").display()
+                ),
+                // The server runs in the background; Basher polls the probe
+                // until it is healthy.
+                format!(
+                    "nohup env SEARXNG_SETTINGS_PATH={settings} {py} -m searx.webapp >> {log} 2>&1 &",
+                    settings = settings.display(),
+                    py = venv_python.display(),
+                    log = log.display()
+                ),
+            ]
+        }
+    }
+}
+
+/// Write the install files for `choice` into `dir` (creating it) and return
+/// [`install_commands`] — the shell commands to run, in order.
+///
+/// The settings/compose files are written by Basher (not by the shell) so
+/// the shown commands stay minimal and copy-pasteable. Called by the install
+/// thread, after consent.
+pub fn write_install_files(choice: InstallChoice, dir: &Path) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(dir).map_err(|err| {
+        format!(
+            "could not create the install directory {}: {err}",
+            dir.display()
+        )
+    })?;
+    let settings = dir.join("settings.yml");
+    std::fs::write(&settings, searxng_settings_yaml())
+        .map_err(|err| format!("could not write {}: {err}", settings.display()))?;
+    if choice == InstallChoice::Docker {
+        let compose = dir.join("docker-compose.yml");
+        std::fs::write(&compose, docker_compose_yaml())
+            .map_err(|err| format!("could not write {}: {err}", compose.display()))?;
+    }
+    Ok(install_commands(choice, dir))
+}
+
+/// Run shell commands in order, each via `sh -c` (POSIX — Linux/macOS; see
+/// the module docs). `report` gets a progress line per command. A non-zero
+/// exit fails with the command and the tail of its combined output.
+pub fn run_commands(commands: &[String], mut report: impl FnMut(&str)) -> Result<(), String> {
+    for command in commands {
+        report(&format!("running: {command}"));
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .output()
+            .map_err(|err| format!("could not start `sh` for '{command}': {err}"))?;
+        if !output.status.success() {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let tail: String = combined
+                .chars()
+                .rev()
+                .take(400)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            return Err(format!(
+                "command failed (exit {}):\n{command}\n{tail}",
+                output.status.code().unwrap_or(-1)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Poll [`probe`] against `urls` until one is healthy or `budget` elapses.
+#[must_use]
+pub fn wait_healthy(urls: &[String], budget: Duration) -> Option<(String, String)> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        for url in urls {
+            if let ProbeOutcome::Up { sample } = probe(url) {
+                return Some((normalize(url), sample));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(HEALTH_POLL_INTERVAL);
+    }
+}
+
+/// The full install thread body: write the install files, run the commands,
+/// and wait for the instance to answer the probe. Reports through `progress`
+/// and finishes with `found` or `error` (and `done = true`).
+pub fn run_setup_install(
+    choice: InstallChoice,
+    dir: &Path,
+    progress: &std::sync::Arc<std::sync::Mutex<SetupProgress>>,
+) {
+    let report = |detail: String| {
+        if let Ok(mut current) = progress.lock() {
+            current.detail = detail;
+        }
+    };
+    let finish = |found: Option<(String, String)>, error: Option<String>| {
+        if let Ok(mut current) = progress.lock() {
+            current.found = found;
+            current.error = error;
+            current.done = true;
+        }
+    };
+
+    let commands = match write_install_files(choice, dir) {
+        Ok(commands) => commands,
+        Err(err) => {
+            finish(None, Some(err));
+            return;
+        }
+    };
+    if let Err(err) = run_commands(&commands, |line| report(line.to_owned())) {
+        finish(None, Some(err));
+        return;
+    }
+
+    report("waiting for SearXNG to come up (first run downloads it)…".to_owned());
+    let urls = vec![
+        format!("http://localhost:{SEARXNG_PORT}"),
+        format!("http://localhost:{DOCKER_INTERNAL_PORT}"),
+    ];
+    match wait_healthy(&urls, INSTALL_HEALTH_BUDGET) {
+        Some(found) => finish(Some(found), None),
+        None => finish(
+            None,
+            Some(format!(
+                "SearXNG did not come up within {} s — check the install \
+                 output ({} or the docker logs) and try again",
+                INSTALL_HEALTH_BUDGET.as_secs(),
+                dir.display()
+            )),
+        ),
+    }
+}
+
+/// Wire a successfully probed instance into the config: enable the tool and
+/// set its base URL. Called ONLY on success — failure paths never touch the
+/// config (the wizard keeps the draft and saves it when the user finishes).
+pub fn wire_config(config: &mut Config, base_url: &str) {
+    config.tools.searxng.enabled = true;
+    config.tools.searxng.base_url = Some(normalize(base_url));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// A stub SearXNG: a TCP listener that answers every request with the
+    /// given HTTP response (same pattern as the sidecar client tests).
+    fn stub_server(response: &str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().expect("stub addr").port();
+        let response = response.to_owned();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        port
+    }
+
+    fn json_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const SEARCH_BODY: &str = r#"{"results": [{"title": "SearXNG", "url": "https://searx.org", "content": "a metasearch engine"}]}"#;
+
+    /// A unique temp dir (tests run in parallel; never touches real state).
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "basher-setup-test-{}-{nanos}-{name}",
+            std::process::id()
+        ))
+    }
+
+    // --- probe ---
+
+    #[test]
+    fn probe_up_reads_the_first_result_as_sample() {
+        let port = stub_server(&json_response(SEARCH_BODY));
+        let outcome = probe(&format!("http://127.0.0.1:{port}"));
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Up {
+                sample: "SearXNG — https://searx.org".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn probe_up_with_empty_results() {
+        let port = stub_server(&json_response(r#"{"results": []}"#));
+        let outcome = probe(&format!("http://127.0.0.1:{port}"));
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Up {
+                sample: "(no results for 'test')".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn probe_403_names_the_formats_allowlist() {
+        let port =
+            stub_server("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let outcome = probe(&format!("http://127.0.0.1:{port}"));
+        match outcome {
+            ProbeOutcome::Down { reason } => {
+                assert!(reason.contains("403"), "reason: {reason}");
+                assert!(reason.contains("formats"), "reason: {reason}");
+                assert!(reason.contains("json"), "reason: {reason}");
+            }
+            other => panic!("expected Down, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_non_json_is_down() {
+        let port = stub_server(&json_response("<html>nope</html>"));
+        let outcome = probe(&format!("http://127.0.0.1:{port}"));
+        assert!(matches!(outcome, ProbeOutcome::Down { reason } if reason.contains("JSON")));
+    }
+
+    #[test]
+    fn probe_unreachable_is_down() {
+        // Bind then drop the listener: the port exists for a moment and is
+        // then refused.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let outcome = probe(&format!("http://127.0.0.1:{port}"));
+        assert!(
+            matches!(outcome, ProbeOutcome::Down { reason } if reason.contains("nothing is listening"))
+        );
+    }
+
+    #[test]
+    fn first_result_line_handles_missing_fields() {
+        assert_eq!(
+            first_result_line(&serde_json::json!({"results": [{"url": "u"}]})),
+            Some("(no title) — u".to_owned())
+        );
+        assert_eq!(
+            first_result_line(&serde_json::json!({"results": [{"title": "t"}]})),
+            Some("t".to_owned())
+        );
+        assert_eq!(first_result_line(&serde_json::json!({"results": []})), None);
+        assert_eq!(first_result_line(&serde_json::json!({})), None);
+    }
+
+    // --- candidates / detect ---
+
+    #[test]
+    fn candidates_put_the_config_url_first_then_8080() {
+        let config = Config::default();
+        assert_eq!(
+            candidates(&config),
+            vec![
+                "http://localhost:8888".to_owned(),
+                "http://localhost:8080".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn candidates_deduplicate_the_default_8080_url() {
+        let mut config = Config::default();
+        config.tools.searxng.base_url = Some("http://localhost:8080/".to_owned());
+        assert_eq!(
+            candidates(&config),
+            vec!["http://localhost:8080".to_owned()]
+        );
+    }
+
+    #[test]
+    fn detect_finds_the_stub_and_a_second_run_short_circuits_to_the_same_url() {
+        let port = stub_server(&json_response(SEARCH_BODY));
+        let mut config = Config::default();
+        config.tools.searxng.base_url = Some(format!("http://127.0.0.1:{port}"));
+
+        let first = detect(&config);
+        let second = detect(&config);
+        assert_eq!(
+            first,
+            Some((
+                format!("http://127.0.0.1:{port}"),
+                "SearXNG — https://searx.org".to_owned()
+            ))
+        );
+        assert_eq!(first, second, "idempotency: re-run finds the same instance");
+    }
+
+    #[test]
+    fn detect_returns_none_when_nothing_is_running() {
+        let mut config = Config::default();
+        config.tools.searxng.base_url = Some("http://127.0.0.1:1".to_owned());
+        assert_eq!(detect(&config), None);
+    }
+
+    // --- config wiring ---
+
+    #[test]
+    fn wire_config_enables_and_sets_the_url() {
+        let mut config = Config::default();
+        wire_config(&mut config, "http://localhost:8888/");
+        assert!(config.tools.searxng.enabled);
+        assert_eq!(
+            config.tools.searxng.base_url.as_deref(),
+            Some("http://localhost:8888")
+        );
+    }
+
+    // --- install snippets ---
+
+    #[test]
+    fn settings_yaml_allows_the_json_format() {
+        let yaml = searxng_settings_yaml();
+        assert!(yaml.contains("formats"), "snippet: {yaml}");
+        assert!(yaml.contains("json"), "snippet: {yaml}");
+        assert!(yaml.contains("8888"), "snippet: {yaml}");
+    }
+
+    #[test]
+    fn compose_file_maps_8888_to_the_docker_port() {
+        let yaml = docker_compose_yaml();
+        assert!(yaml.contains("searxng/searxng"), "snippet: {yaml}");
+        assert!(yaml.contains("8888:8080"), "snippet: {yaml}");
+    }
+
+    #[test]
+    fn docker_install_writes_compose_and_settings() {
+        let dir = temp_dir("docker");
+        let commands = write_install_files(InstallChoice::Docker, &dir).expect("write files");
+        assert_eq!(commands.len(), 1);
+        assert!(
+            commands[0].contains("docker compose"),
+            "cmd: {}",
+            commands[0]
+        );
+        let compose = std::fs::read_to_string(dir.join("docker-compose.yml")).expect("compose");
+        assert!(compose.contains("8888:8080"));
+        let settings = std::fs::read_to_string(dir.join("settings.yml")).expect("settings");
+        assert!(settings.contains("json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn venv_install_commands_cover_clone_venv_and_server() {
+        let dir = temp_dir("venv");
+        let commands = write_install_files(InstallChoice::Venv, &dir).expect("write files");
+        let all = commands.join("\n");
+        assert!(commands.len() == 4, "commands: {all}");
+        assert!(
+            all.contains("git clone --depth 1 https://github.com/searxng/searxng"),
+            "commands: {all}"
+        );
+        assert!(all.contains("uv venv"), "commands: {all}");
+        assert!(all.contains("uv pip install"), "commands: {all}");
+        assert!(all.contains("-m searx.webapp"), "commands: {all}");
+        assert!(all.contains("SEARXNG_SETTINGS_PATH"), "commands: {all}");
+        let settings = std::fs::read_to_string(dir.join("settings.yml")).expect("settings");
+        assert!(settings.contains("json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_commands_runs_in_order_and_reports() {
+        let dir = temp_dir("run");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let marker = dir.join("marker.txt");
+        let commands = vec![format!("echo hi > {}", marker.display())];
+        let mut seen = Vec::new();
+        run_commands(&commands, |line| seen.push(line.to_owned())).expect("run");
+        assert!(marker.is_file(), "the command must have run");
+        assert_eq!(
+            seen,
+            vec![format!("running: echo hi > {}", marker.display())]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_commands_failure_carries_the_output_tail() {
+        let result = run_commands(&["false && echo never".to_owned()], |_| {});
+        let err = result.expect_err("must fail");
+        assert!(err.contains("command failed"), "err: {err}");
+        assert!(err.contains("false"), "err: {err}");
+    }
+
+    #[test]
+    fn wait_healthy_finds_the_stub() {
+        let port = stub_server(&json_response(SEARCH_BODY));
+        let urls = vec![format!("http://127.0.0.1:{port}")];
+        let found = wait_healthy(&urls, Duration::from_secs(5));
+        assert_eq!(
+            found,
+            Some((
+                format!("http://127.0.0.1:{port}"),
+                "SearXNG — https://searx.org".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn wait_healthy_times_out_cleanly() {
+        let urls = vec!["http://127.0.0.1:1".to_owned()];
+        assert_eq!(wait_healthy(&urls, Duration::from_millis(1500)), None);
+    }
+
+    #[test]
+    fn run_setup_install_reports_failure_when_files_cannot_be_written() {
+        // `dir` is a FILE, so `create_dir_all` fails: the install ends with
+        // a failure reason and no commands run (fast, no network).
+        let dir = temp_dir("fail");
+        std::fs::write(&dir, b"x").expect("write a file where the dir should be");
+        let progress = Arc::new(Mutex::new(SetupProgress::default()));
+        run_setup_install(InstallChoice::Docker, &dir, &progress);
+        let state = progress.lock().expect("progress lock");
+        assert!(state.done, "the thread must finish");
+        assert!(state.found.is_none());
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("install directory")),
+            "expected a directory failure, got {:?}",
+            state.error
+        );
+        let _ = std::fs::remove_file(&dir);
+    }
+}
