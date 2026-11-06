@@ -5,6 +5,7 @@
 //! the master through a shared, lockable writer handle.
 
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -149,6 +150,19 @@ impl Pty {
             .map_err(|err| AppError::Resize(err.to_string()))
     }
 
+    /// The shell process's current working directory, if retrievable.
+    ///
+    /// Read from the kernel via `/proc/<pid>/cwd` (Linux); also works after
+    /// the shell (or a foreground program) has `cd`-ed, which beats tracking
+    /// OSC 7 sequences that many programs never emit. Returns `None` when the
+    /// process id is unavailable, the shell has exited, or the platform has
+    /// no procfs.
+    #[must_use]
+    pub fn cwd(&self) -> Option<PathBuf> {
+        let pid = self.child.process_id()?;
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+
     /// Kill the shell child process.
     pub fn kill(&mut self) -> Result<(), AppError> {
         self.child
@@ -218,5 +232,35 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(collected > 0, "expected shell output, got none");
+    }
+
+    /// `cwd()` resolves the live shell's working directory through procfs,
+    /// and it *tracks* the shell: after a `cd` the resolution follows.
+    #[test]
+    fn cwd_resolves_and_tracks_the_shell_directory() {
+        let pty = Pty::spawn(24, 80).expect("spawn PTY in test");
+        // The freshly spawned login shell reports *a* directory. (Some login
+        // profiles cd to `$HOME`; the exact path doesn't matter, resolution
+        // does.) It appears as soon as the child process exists.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut first = None;
+        while first.is_none() && Instant::now() < deadline {
+            first = pty.cwd();
+            thread::sleep(Duration::from_millis(20));
+        }
+        let first = first.expect("cwd resolves");
+        assert!(
+            first.as_path().is_dir(),
+            "cwd {first:?} must be a directory"
+        );
+
+        // The resolution tracks the live shell: after `cd /tmp`, /proc
+        // follows (this is what the cwd-sync fix relies on).
+        pty.writer().write(b"cd /tmp\n").expect("write `cd /tmp`");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pty.cwd().as_deref() != Some(std::path::Path::new("/tmp")) {
+            assert!(Instant::now() < deadline, "cwd did not track `cd /tmp`");
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }
