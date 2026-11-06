@@ -145,6 +145,212 @@ impl AiEditor {
     }
 }
 
+/// The display width of `ch` in terminal cells: 2 for wide glyphs (CJK,
+/// Hangul, fullwidth forms, most emoji), 1 for everything else. This is the
+/// same model the grid's cell layout uses (a wide glyph occupies two cells,
+/// its second one a `WIDE_CHAR_SPACER`), so the wrapped layout agrees with
+/// what the screen actually shows.
+#[must_use]
+pub fn char_width(ch: char) -> usize {
+    if is_wide(ch) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Whether `ch` renders two cells wide. A conservative superset of the
+/// commonly wide Unicode ranges (keeping the module dependency-free).
+fn is_wide(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{115F}' // Hangul Jamo
+            | '\u{2E80}'..='\u{303E}' // CJK radicals, Kangxi, CJK symbols
+            | '\u{3041}'..='\u{33FF}' // Hiragana .. CJK compatibility
+            | '\u{3400}'..='\u{4DBF}' // CJK extension A
+            | '\u{4E00}'..='\u{9FFF}' // CJK unified
+            | '\u{A000}'..='\u{A4CF}' // Yi
+            | '\u{AC00}'..='\u{D7A3}' // Hangul syllables
+            | '\u{F900}'..='\u{FAFF}' // CJK compatibility ideographs
+            | '\u{FE30}'..='\u{FE4F}' // CJK compatibility forms
+            | '\u{FF00}'..='\u{FF60}' // Fullwidth forms
+            | '\u{FFE0}'..='\u{FFE6}' // Fullwidth symbols
+            | '\u{1F300}'..='\u{1FAFF}' // Emoji blocks
+            | '\u{20000}'..='\u{3FFFD}' // CJK extensions B+
+    )
+}
+
+/// The display width (in cells) of a char slice.
+#[must_use]
+pub fn str_width(chars: &[char]) -> usize {
+    chars.iter().map(|&ch| char_width(ch)).sum()
+}
+
+/// The word-wrapped layout of a buffer: one char range `(start, end)` per
+/// visual row, plus the caret's position in that layout.
+///
+/// `first_width` is the capacity of the first row (cells left of the buffer
+/// start on that row); `cont_width` the capacity of every later row. The
+/// wrap is greedy by word (a run of non-space chars); a word wider than the
+/// row capacity is hard-broken. When more rows exist than `max_rows`, the
+/// visible window is the last `max_rows` rows that still contain the cursor
+/// row (typing keeps the caret on the bottom row) — `window_start` is the
+/// index of the first visible row in the full layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedBuffer {
+    /// The visible rows as char ranges into the buffer.
+    pub rows: Vec<(usize, usize)>,
+    /// The index (in the full layout) of `rows[0]`.
+    pub window_start: usize,
+    /// The cursor's row within `rows` and its display column in that row
+    /// (wide chars count double; 0 = before the row's first char).
+    pub cursor_row: usize,
+    pub cursor_col: usize,
+}
+
+/// Word-wrap `buffer` (see [`WrappedBuffer`]). `cursor` is the caret's char
+/// index (0..=buffer length). An empty buffer yields no rows and a caret at
+/// (0, 0) — the compose step renders it as the prompt row with a trailing
+/// caret cell.
+#[must_use]
+pub fn wrap_buffer(
+    buffer: &str,
+    cursor: usize,
+    first_width: usize,
+    cont_width: usize,
+    max_rows: usize,
+) -> WrappedBuffer {
+    let buf: Vec<char> = buffer.chars().collect();
+    let cursor = cursor.min(buf.len());
+
+    let rows = wrap_rows(&buf, first_width, cont_width);
+
+    // The caret sits before char `cursor`. Its row is the last row that
+    // starts before it; if the caret is inside that row the column is the
+    // row's width up to the caret, and if the caret is in the gap after the
+    // row (the wrap dropped the trailing space) the caret renders at the
+    // *next* row's start (the next char, in reverse video) — the end of a
+    // full row would push the caret cell off the right edge.
+    let (cursor_row, cursor_col) = if cursor == 0 {
+        (0, 0)
+    } else if cursor == buf.len() {
+        // Caret at the buffer's end: the last row's end (the compose step
+        // renders a trailing reverse space there).
+        let row = rows.len() - 1;
+        let (start, end) = rows[row];
+        (row, str_width(&buf[start..end]))
+    } else {
+        let row = rows
+            .iter()
+            .rposition(|&(start, _)| start < cursor)
+            .unwrap_or(0);
+        let (start, end) = rows[row];
+        if cursor < end {
+            (row, str_width(&buf[start..cursor]))
+        } else {
+            // The gap after `row`: the caret belongs to the next row's start
+            // (the last row always ends at `buf.len()`, so a next row exists
+            // here).
+            (row + 1, 0)
+        }
+    };
+
+    // Window to `max_rows`, keeping the cursor row visible and preferring the
+    // tail (typing keeps the caret on the bottom row).
+    let max_rows = max_rows.max(1);
+    let window_start = if rows.len() > max_rows {
+        cursor_row.saturating_sub(max_rows - 1)
+    } else {
+        0
+    };
+    let window_end = (window_start + max_rows).min(rows.len());
+    let rows = rows[window_start..window_end].to_vec();
+    let cursor_row = cursor_row - window_start;
+
+    WrappedBuffer {
+        rows,
+        window_start,
+        cursor_row,
+        cursor_col,
+    }
+}
+
+/// The full (unwindowed) row list of a greedy word wrap of `buf` into rows of
+/// at most `first_width` (row 0) / `cont_width` (later rows) display cells.
+/// Words are runs of non-space chars; whitespace between words takes one
+/// cell; a word wider than its row is hard-broken.
+fn wrap_rows(buf: &[char], first_width: usize, cont_width: usize) -> Vec<(usize, usize)> {
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    if buf.is_empty() {
+        return rows;
+    }
+
+    // Words as (start, end) char ranges, in order.
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < buf.len() {
+        if buf[i] == ' ' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < buf.len() && buf[i] != ' ' {
+            i += 1;
+        }
+        words.push((start, i));
+    }
+
+    let mut word = 0usize;
+    let mut row_start = 0usize;
+    let mut used = 0usize; // display cells used on the current row
+    loop {
+        let cap = if rows.is_empty() {
+            first_width
+        } else {
+            cont_width
+        }
+        .max(1);
+        let (w_start, w_end) = words[word];
+        let w_width = str_width(&buf[w_start..w_end]);
+        let needed = used + usize::from(used > 0) + w_width;
+        if needed <= cap {
+            // The whole word fits: place it and advance.
+            used = needed;
+            word += 1;
+            if word == words.len() {
+                rows.push((row_start, w_end));
+                break;
+            }
+            continue;
+        }
+        if used == 0 {
+            // The word is wider than the row: hard-break. Take as many chars
+            // as fit (at least one); the remainder becomes the next word.
+            let mut take = 0usize;
+            let mut w = 0usize;
+            while take < w_end - w_start && w + char_width(buf[w_start + take]) <= cap {
+                take += 1;
+                w += char_width(buf[w_start + take - 1]);
+            }
+            let cut = w_start + take.max(1);
+            rows.push((row_start, cut));
+            // The row holds `w_start..cut`; the next row starts with the
+            // remainder of the word.
+            words[word] = (cut, w_end);
+            row_start = cut;
+            used = 0;
+            continue;
+        }
+        // The word does not fit next to what is already on the row: close
+        // the row (the row ends at the last placed char — no trailing space).
+        let (_, prev_end) = words[word - 1];
+        rows.push((row_start, prev_end));
+        row_start = w_start;
+        used = 0;
+    }
+    rows
+}
+
 /// The byte offset of the char at char index `index` (saturated to the
 /// buffer's length when out of range). `String` mutators take byte offsets,
 /// so every char-index operation routes through this.
@@ -324,5 +530,129 @@ mod tests {
         // Each newline run becomes a single space.
         assert_eq!(editor.buffer(), "x y zab");
         assert_eq!(editor.cursor(), 5);
+    }
+
+    // --- task 011: word wrap + caret layout ---
+
+    #[test]
+    fn char_width_models_wide_glyphs_as_two_cells() {
+        assert_eq!(char_width('a'), 1);
+        assert_eq!(char_width('å'), 1);
+        assert_eq!(char_width('中'), 2); // CJK unified
+        assert_eq!(char_width('한'), 2); // Hangul
+        assert_eq!(char_width('Ａ'), 2); // Fullwidth form
+        assert_eq!(char_width('😀'), 2); // Emoji
+        assert_eq!(str_width("a中b".chars().collect::<Vec<_>>().as_slice()), 4);
+    }
+
+    #[test]
+    fn wrap_empty_buffer_is_one_empty_row() {
+        let w = wrap_buffer("", 0, 10, 10, 4);
+        assert_eq!(w.rows, vec![]);
+        assert_eq!(w.window_start, 0);
+        assert_eq!(w.cursor_row, 0);
+        assert_eq!(w.cursor_col, 0);
+    }
+
+    #[test]
+    fn wrap_fits_in_one_row_when_the_buffer_is_short() {
+        let w = wrap_buffer("hello", 5, 10, 10, 4);
+        assert_eq!(w.rows, vec![(0, 5)]);
+        // Caret at the end: column = the row's full width.
+        assert_eq!((w.cursor_row, w.cursor_col), (0, 5));
+    }
+
+    #[test]
+    fn wrap_breaks_at_word_boundaries_with_exact_width() {
+        // "aaaa bbbb" = 9 cells: exactly the first row's width.
+        let w = wrap_buffer("aaaa bbbb cccc", 0, 9, 9, 10);
+        assert_eq!(w.rows, vec![(0, 9), (10, 14)]);
+        // A word ending exactly at the boundary stays; the next goes down.
+        let w = wrap_buffer("aaaa bbbb cccc dddd", 0, 9, 9, 10);
+        assert_eq!(w.rows, vec![(0, 9), (10, 19)]);
+    }
+
+    #[test]
+    fn wrap_counts_wide_chars_double() {
+        // "中文 中文" = 2+2+1+2+2 = 9 cells on a 9-wide row; the next wide
+        // word (2 cells) does not fit and wraps.
+        let w = wrap_buffer("中文 中文 中文", 0, 9, 9, 10);
+        assert_eq!(w.rows, vec![(0, 5), (6, 8)]);
+        // 5 wide chars (10 cells) on a 9-wide row wraps after 4 (8 cells).
+        let w = wrap_buffer("中中中中中", 0, 9, 9, 10);
+        assert_eq!(w.rows, vec![(0, 4), (4, 5)]);
+    }
+
+    #[test]
+    fn wrap_hard_breaks_a_word_longer_than_the_row() {
+        let w = wrap_buffer(&"x".repeat(25), 0, 10, 10, 10);
+        assert_eq!(w.rows, vec![(0, 10), (10, 20), (20, 25)]);
+    }
+
+    #[test]
+    fn wrap_caret_tracks_the_wrapped_layout() {
+        // "aaaa bbbb cccc dddd" (19 chars) wraps (width 9) into rows
+        // [0..9), [10..19) — the wrapping space (char 9) belongs to no row.
+        let buf = "aaaa bbbb cccc dddd";
+        // Caret at the end: last row, full row width.
+        let w = wrap_buffer(buf, 19, 9, 9, 10);
+        assert_eq!((w.cursor_row, w.cursor_col), (1, 9));
+        // Caret in the gap (char 9 = the wrapping space): it renders at the
+        // next row's start (a row-end caret would sit off the right edge).
+        let w = wrap_buffer(buf, 9, 9, 9, 10);
+        assert_eq!((w.cursor_row, w.cursor_col), (1, 0));
+        // Caret at row 1's start (char 10 = 'c'): row 1, column 0.
+        let w = wrap_buffer(buf, 10, 9, 9, 10);
+        assert_eq!((w.cursor_row, w.cursor_col), (1, 0));
+        // Caret mid row 1.
+        let w = wrap_buffer(buf, 13, 9, 9, 10);
+        assert_eq!((w.cursor_row, w.cursor_col), (1, 3));
+        // Home.
+        let w = wrap_buffer(buf, 0, 9, 9, 10);
+        assert_eq!((w.cursor_row, w.cursor_col), (0, 0));
+    }
+
+    #[test]
+    fn wrap_caret_col_counts_wide_chars_double() {
+        // "中中a" (5 cells) on 3/10-wide rows wraps after the first char:
+        // the caret after the second "中" (char 2) is on row 1, column 2.
+        let w = wrap_buffer("中中a", 2, 3, 10, 4);
+        assert_eq!((w.cursor_row, w.cursor_col), (1, 2));
+        // A caret between the two wide chars (char 1) is in the gap after
+        // the full first row: it renders at row 1's start.
+        let w = wrap_buffer("中中a", 1, 3, 10, 4);
+        assert_eq!((w.cursor_row, w.cursor_col), (1, 0));
+    }
+
+    #[test]
+    fn wrap_windows_to_max_rows_keeping_the_caret_visible() {
+        // 10 three-cell words, 9-wide rows: two words (7 cells) per row →
+        // 5 rows. With max_rows = 2 and the caret at the end, the two tail
+        // rows are visible and the caret row is the bottom one.
+        let buf = (0..10)
+            .map(|i| format!("w{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let full = w_full_rows(&buf, 9, 9);
+        assert_eq!(full.len(), 5, "expected 5 rows, got {full:?}");
+
+        let w = wrap_buffer(&buf, buf.len(), 9, 9, 2);
+        assert_eq!(w.rows.len(), 2);
+        assert_eq!(w.window_start, 3);
+        assert_eq!(w.cursor_row, 1); // the caret row is the bottom one
+        assert_eq!(w.rows, &full[3..]);
+
+        // The window never drops the caret row: a caret inside full row 1
+        // keeps rows 0..=1 visible, with the caret on the bottom row.
+        let caret_char = full[1].0 + 1;
+        let w = wrap_buffer(&buf, caret_char, 9, 9, 2);
+        assert_eq!(w.window_start, 0);
+        assert_eq!(w.cursor_row, 1);
+        assert_eq!(w.rows, &full[0..2]);
+    }
+
+    /// The unwindowed rows of a wrap (test helper).
+    fn w_full_rows(buf: &str, first: usize, cont: usize) -> Vec<(usize, usize)> {
+        wrap_buffer(buf, 0, first, cont, usize::MAX).rows
     }
 }

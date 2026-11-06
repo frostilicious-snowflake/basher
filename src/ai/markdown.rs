@@ -202,6 +202,60 @@ pub fn to_ansi_lines(md: &[MdLine]) -> Vec<String> {
         .collect()
 }
 
+/// The uniform indent prepended to every non-blank answer line (task 011),
+/// so the model's answer reads as a block distinct from shell output.
+///
+/// Two plain spaces, chosen over a glyph bar (e.g. `▎`): the bar's
+/// East-Asian width is ambiguous — it renders two cells wide on
+/// CJK-oriented terminals and one elsewhere, which would misalign the
+/// answer block between the live overlay, the scrollback copy, and the
+/// terminal's own wrap. Spaces are unambiguous in every locale and keep
+/// the overlay/commit agreement trivially exact.
+pub const ANSWER_INDENT: &str = "  ";
+
+/// Prepend [`ANSWER_INDENT`] to every non-blank line (ratatui target).
+/// Blank lines stay blank so the block's paragraph spacing is preserved.
+#[must_use]
+pub fn indent_ratatui_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|line| {
+            if line
+                .spans
+                .iter()
+                .all(|span| span.content.chars().next().is_none())
+            {
+                line
+            } else {
+                let mut spans = line.spans;
+                spans.insert(0, Span::raw(ANSWER_INDENT));
+                Line::from(spans)
+            }
+        })
+        .collect()
+}
+
+/// Prepend [`ANSWER_INDENT`] to every non-blank line (ANSI target). The
+/// indent is plain text: it takes no SGR of its own, so a styled line's
+/// codes start after the spaces and the reset at the line end covers only
+/// the styled part (as before).
+#[must_use]
+pub fn indent_ansi_lines(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|line| {
+            if line.is_empty() {
+                line
+            } else {
+                let mut out = String::with_capacity(line.len() + ANSWER_INDENT.len());
+                out.push_str(ANSWER_INDENT);
+                out.push_str(&line);
+                out
+            }
+        })
+        .collect()
+}
+
 /// The ratatui `Style` for a span (theme colours + emphasis modifiers).
 fn style_for_span(span: &MdSpan) -> Style {
     let mut style = match span.color {
@@ -669,6 +723,56 @@ mod tests {
             &partial,
             "the visible tail must be identical to the full-parse tail"
         );
+    }
+
+    // --- task 011: the answer block's uniform indent ---
+
+    #[test]
+    fn indent_ratatui_lines_prefixes_non_blank_lines_only() {
+        let lines = vec![
+            Line::from("hello"),
+            Line::default(),
+            Line::from(vec![Span::styled(
+                "bold",
+                Style::default().add_modifier(Modifier::BOLD),
+            )]),
+        ];
+        let indented = indent_ratatui_lines(lines);
+        let text = |i: usize| {
+            indented[i]
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(text(0), format!("{ANSWER_INDENT}hello"));
+        assert_eq!(text(1), ""); // blanks stay blank
+        assert_eq!(text(2), format!("{ANSWER_INDENT}bold"));
+        // The indent is plain text; the styled span's style is untouched.
+        assert_eq!(indented[2].spans[1].style.add_modifier, Modifier::BOLD);
+    }
+
+    #[test]
+    fn indent_ansi_lines_prefixes_non_blank_lines_only() {
+        let lines = vec![
+            "hello".to_owned(),
+            String::new(),
+            "a\x1b[1mbold\x1b[0m".to_owned(),
+        ];
+        let indented = indent_ansi_lines(lines);
+        assert_eq!(indented[0], format!("{ANSWER_INDENT}hello"));
+        assert_eq!(indented[1], "");
+        // The SGR codes start after the plain-space indent and the reset
+        // still closes the line.
+        assert_eq!(indented[2], format!("{ANSWER_INDENT}a\x1b[1mbold\x1b[0m"));
+    }
+
+    #[test]
+    fn indent_is_two_plain_spaces() {
+        // The choice is documented on `ANSWER_INDENT` (spaces over a glyph
+        // bar: the bar's East-Asian width is ambiguous across terminals).
+        assert_eq!(ANSWER_INDENT, "  ");
+        assert_eq!(ANSWER_INDENT.chars().count(), 2);
     }
 
     #[test]

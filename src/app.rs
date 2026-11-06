@@ -547,6 +547,14 @@ fn overlay_area(overlay: &Overlay, term_area: Rect) -> Option<Rect> {
     ))
 }
 
+/// The overlay's anchor screen row (task 011): one row below the shell
+/// cursor, plus the extra rows of a multi-row AI-mode editor so the
+/// transcript starts below the editor, never on top of it.
+#[must_use]
+fn overlay_anchor_row(cursor_row: usize, editor_extra_rows: usize) -> usize {
+    cursor_row.saturating_add(1 + editor_extra_rows)
+}
+
 /// A running agent turn: the thread, its stop flag, and everything the
 /// panel renders from the events received so far.
 struct ActiveTurn {
@@ -1618,26 +1626,39 @@ impl App {
         if !clean.trim_end().is_empty() {
             self.ai_prompt = clean.trim_end().to_owned();
         }
-        let (spans, cursor_col) = compose_ai_row(
+        // The editor starts on the shell cursor's row; the wrap is bounded
+        // by the terminal bottom (the rows below the start row).
+        let max_rows = term_area.height.saturating_sub(row as u16).max(1) as usize;
+        let (lines, cursor) = compose_ai_rows(
             &self.ai_prompt,
             self.editor.buffer(),
             self.editor.cursor(),
             term_area.width as usize,
+            max_rows,
         );
-        Some(AiRow {
-            row,
-            spans,
-            cursor_col,
-        })
+        Some(AiRow { row, lines, cursor })
     }
 }
 
-/// The composed AI-mode editor row (DC-021): the screen row to paint over,
-/// the styled content, and the editor cursor's column.
+/// The composed AI-mode editor (DC-021, task 011): the screen row the
+/// editor starts on, one styled row per visual line (the buffer word-wrapped
+/// across as many rows as fit), and the caret's (row offset, column) within
+/// the layout.
 struct AiRow {
     row: usize,
-    spans: Vec<Span<'static>>,
-    cursor_col: usize,
+    lines: Vec<Vec<Span<'static>>>,
+    /// The caret's row within `lines` and its column (0-based screen
+    /// column within that row).
+    cursor: (usize, usize),
+}
+
+/// The number of extra screen rows a composed editor occupies beyond its
+/// first row (0 for a single-row editor). The overlay's anchor shifts down
+/// by this much so a multi-row editor never underlaps the transcript.
+impl AiRow {
+    fn extra_rows(&self) -> usize {
+        self.lines.len().saturating_sub(1)
+    }
 }
 
 /// Push a line onto the shell log, keeping at most [`SHELL_LOG_MAX`]
@@ -1662,26 +1683,33 @@ fn ai_cursor_style() -> Style {
     Style::default().add_modifier(Modifier::REVERSED)
 }
 
-/// Compose the AI-mode editor row (DC-021): the dim-red `(AI active)`
-/// prefix, the captured shell prompt, and the editor buffer with the cursor
-/// cell in reverse video.
+/// Compose the AI-mode editor (DC-021, task 011): the dim-red `(AI active)`
+/// prefix and the captured shell prompt on the first row, and the editor
+/// buffer word-wrapped across as many rows as fit (`max_rows`, bounded by
+/// the terminal bottom). The cursor cell is in reverse video; a trailing
+/// caret (cursor at the buffer's end) adds a reverse space after the last
+/// char.
+///
+/// The first row starts with the prefix + prompt + one space; the wrapped
+/// continuation rows are aligned under the editor's start column (the prefix
+/// width — never column 0).
 ///
 /// The prompt is normalized before display: ANSI/SGR/OSC escape bytes are
-/// stripped (the row renders in one uniform default foreground — never the
+/// stripped (the rows render in one uniform default foreground — never the
 /// PS1's own styling) and trailing spaces are trimmed, with exactly one
 /// space re-added between the prompt and the input.
 ///
-/// Width policy: when the content exceeds `width`, the prompt degrades to
-/// `…` and the buffer is windowed around the cursor — the cursor cell is
-/// never lost (the user must always see where they are typing). Returns the
-/// styled spans and the cursor's column (0-based within the row).
+/// Degenerate widths: when the prefix itself does not fit, the editor degrades
+/// to a single row carrying only the cursor cell (the user must always see
+/// where they are typing).
 #[must_use]
-fn compose_ai_row(
+fn compose_ai_rows(
     prompt: &str,
     buffer: &str,
     cursor: usize,
     width: usize,
-) -> (Vec<Span<'static>>, usize) {
+    max_rows: usize,
+) -> (Vec<Vec<Span<'static>>>, (usize, usize)) {
     const PREFIX: &str = "(AI active) ";
     let prefix_len = PREFIX.chars().count();
     let buf: Vec<char> = buffer.chars().collect();
@@ -1689,105 +1717,124 @@ fn compose_ai_row(
     // The trailing cursor cell (a reverse space) exists only when the
     // cursor is at the end of the buffer.
     let trailing = cursor == buf.len();
-    let extra = usize::from(trailing);
+
     // Normalize the mirrored prompt (see the function docs): uniform style,
     // no escape bytes, no trailing spaces.
     let cleaned = crate::ai::seam::strip_ansi(prompt.as_bytes());
     let prompt = cleaned.trim_end();
     let prompt_len = prompt.chars().count();
-
-    // Degenerate widths: never lose the cursor cell.
-    if width == 0 {
-        return (Vec::new(), 0);
-    }
-    if width <= prefix_len + 1 {
-        return (vec![Span::styled(" ", ai_cursor_style())], 0);
-    }
-
-    let fits = |prompt_len: usize, keep: usize| prefix_len + prompt_len + keep + extra <= width;
-    let (prompt_show, start, keep): (String, usize, usize) =
-        if prompt_len > 0 && fits(prompt_len + 1, buf.len()) {
-            // The full prompt, with exactly one space before the input.
-            (format!("{prompt} "), 0, buf.len())
-        } else if prompt_len == 0 {
-            // No prompt captured yet: the prefix's own trailing space is the
-            // only one.
-            (String::new(), 0, buf.len())
-        } else if fits(1, buf.len()) {
-            ("…".to_owned(), 0, buf.len())
-        } else {
-            let keep = width - prefix_len - 1 - extra;
-            let start = cursor
-                .saturating_sub(keep.saturating_sub(1))
-                .min(buf.len().saturating_sub(keep));
-            ("…".to_owned(), start, keep)
-        };
-
-    let window_end = start + keep;
-    let cursor_in_window = cursor >= start && cursor < window_end;
+    let prompt_show = if prompt_len == 0 {
+        // No prompt captured yet: the prefix's own trailing space is the
+        // only one.
+        String::new()
+    } else if prefix_len + prompt_len + 1 > width {
+        // A prompt wider than the row degrades to `…` (the buffer wraps
+        // below, so only the prompt itself is squeezed).
+        "…".to_owned()
+    } else {
+        format!("{prompt} ")
+    };
     let prompt_show_len = prompt_show.chars().count();
 
-    let mut spans = Vec::new();
-    spans.push(Span::styled(PREFIX.to_owned(), ai_prefix_style()));
-    if !prompt_show.is_empty() {
-        spans.push(Span::raw(prompt_show));
-    }
-    // The visible buffer window, with the cursor cell in reverse video.
-    if keep > 0 {
-        if cursor_in_window {
-            let at = cursor - start;
-            for (i, ch) in buf[start..window_end].iter().enumerate() {
-                let style = if i == at {
-                    ai_cursor_style()
-                } else {
-                    Style::default()
-                };
-                spans.push(Span::styled(ch.to_string(), style));
-            }
-        } else {
-            for ch in &buf[start..window_end] {
-                spans.push(Span::raw(ch.to_string()));
-            }
-        }
-    }
-    if trailing {
-        spans.push(Span::styled(" ", ai_cursor_style()));
+    // Degenerate widths: never lose the cursor cell.
+    if width <= prefix_len + 1 {
+        return (vec![vec![Span::styled(" ", ai_cursor_style())]], (0, 0));
     }
 
-    let cursor_col = prefix_len + prompt_show_len + (cursor.min(window_end) - start);
-    (spans, cursor_col)
+    // The buffer's per-row capacity: the first row loses the prefix and the
+    // prompt, the continuation rows only the prefix (alignment column).
+    let first_width = width
+        .saturating_sub(prefix_len)
+        .saturating_sub(prompt_show_len)
+        .max(1);
+    let cont_width = width.saturating_sub(prefix_len).max(1);
+
+    let wrapped =
+        crate::input::editor::wrap_buffer(buffer, cursor, first_width, cont_width, max_rows.max(1));
+
+    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
+    for (i, &(start, end)) in wrapped.rows.iter().enumerate() {
+        let mut spans: Vec<Span<'static>> = if i == 0 && wrapped.window_start == 0 {
+            let mut s = Vec::new();
+            s.push(Span::styled(PREFIX.to_owned(), ai_prefix_style()));
+            if !prompt_show.is_empty() {
+                s.push(Span::raw(prompt_show.clone()));
+            }
+            s
+        } else {
+            // Continuation rows align under the editor's start column.
+            vec![Span::raw(" ".repeat(prefix_len))]
+        };
+        for (j, ch) in buf[start..end].iter().enumerate() {
+            let is_caret = !trailing && i == wrapped.cursor_row && j == cursor - start;
+            let style = if is_caret {
+                ai_cursor_style()
+            } else {
+                Style::default()
+            };
+            spans.push(Span::styled(ch.to_string(), style));
+        }
+        if trailing && i == wrapped.cursor_row {
+            spans.push(Span::styled(" ", ai_cursor_style()));
+        }
+        lines.push(spans);
+    }
+    // An empty buffer is one (prefix + prompt) row with the trailing caret.
+    if lines.is_empty() {
+        let mut spans = vec![Span::styled(PREFIX.to_owned(), ai_prefix_style())];
+        if !prompt_show.is_empty() {
+            spans.push(Span::raw(prompt_show));
+        }
+        spans.push(Span::styled(" ", ai_cursor_style()));
+        lines.push(spans);
+    }
+
+    // The caret's screen column: the buffer content starts after the prefix
+    // (and, on the true first row, after the prompt).
+    let first_content_row = wrapped.window_start == 0 && wrapped.cursor_row == 0;
+    let base = if first_content_row {
+        prefix_len + prompt_show_len
+    } else {
+        prefix_len
+    };
+    let cursor_col = base + wrapped.cursor_col;
+
+    (lines, (wrapped.cursor_row, cursor_col))
 }
 
-/// Paint the AI-mode editor row over the grid's cursor row (DC-021) and
-/// clear the rest of the row (leftover shell text).
+/// Paint the AI-mode editor over the grid's cursor row and the rows below it
+/// (DC-021, task 011: a word-wrapped multi-row editor), clearing the rest of
+/// each painted row (leftover shell text).
 fn paint_ai_row(f: &mut ratatui::Frame, row: &AiRow, term_area: Rect) {
     paint_ai_row_buf(f.buffer_mut(), row, term_area);
 }
 
 /// The buffer-level core of [`paint_ai_row`] (separated so the out-of-range
-/// clamp is unit-testable without a live terminal, task 010).
+/// clamp is unit-testable without a live terminal, task 010). Rows past the
+/// area's bottom are simply not painted (a grid/state desync must never
+/// panic the main thread).
 fn paint_ai_row_buf(buf: &mut Buffer, row: &AiRow, term_area: Rect) {
-    // An out-of-range row (a grid/state desync) must never panic the main
-    // thread: the row is simply not painted.
-    if row.row >= term_area.height as usize {
-        return;
-    }
-    let y = term_area.y + row.row as u16;
-    let mut x = 0u16;
-    for span in &row.spans {
-        for ch in span.content.chars() {
-            if x >= term_area.width {
-                return;
+    for (i, spans) in row.lines.iter().enumerate() {
+        let y = term_area.y + row.row as u16 + i as u16;
+        if y >= term_area.y + term_area.height {
+            break;
+        }
+        let mut x = 0u16;
+        for span in spans {
+            for ch in span.content.chars() {
+                if x >= term_area.width {
+                    break;
+                }
+                buf[(term_area.x + x, y)].set_char(ch).set_style(span.style);
+                x += 1;
             }
-            buf[(term_area.x + x, y)].set_char(ch).set_style(span.style);
+        }
+        while x < term_area.width {
+            buf[(term_area.x + x, y)]
+                .set_char(' ')
+                .set_style(Style::default().bg(theme::BG));
             x += 1;
         }
-    }
-    while x < term_area.width {
-        buf[(term_area.x + x, y)]
-            .set_char(' ')
-            .set_style(Style::default().bg(theme::BG));
-        x += 1;
     }
 }
 
@@ -2153,7 +2200,11 @@ impl App {
             .map(|line| line.text)
             .collect();
         let answer_md = crate::ai::markdown::parse(&turn.answer);
-        body.extend(crate::ai::markdown::to_ansi_lines(&answer_md));
+        // Task 011: the answer block is indented (the head's tool-step and
+        // reasoning markers are not — the indent marks the model's text).
+        body.extend(crate::ai::markdown::indent_ansi_lines(
+            crate::ai::markdown::to_ansi_lines(&answer_md),
+        ));
         if let Some(tail) = tail_line(error) {
             body.push(tail.text);
         }
@@ -2269,14 +2320,18 @@ impl App {
         let hud_area: Rect = areas[0];
         let term_area: Rect = areas[1];
 
-        // The inline transcript overlay (a turn is running), composed *before*
-        // the draw call so the closure never borrows `self` (the grid's `&mut`
-        // state borrow would conflict with it).
-        let overlay = self.compose_overlay(term_area);
-
-        // The AI-mode editor row (DC-021): Basher paints the prompt row
-        // itself while AI mode is on (and no turn / choice owns the view).
+        // The AI-mode editor (DC-021, task 011): Basher paints the prompt
+        // row itself while AI mode is on (and no turn / choice owns the
+        // view). Composed *before* the overlay so the anchor below can shift
+        // past a multi-row editor, and before the draw call so the closure
+        // never borrows `self` (the grid's `&mut` state borrow would conflict
+        // with it).
         let ai_row = self.compose_ai_row_view(term_area);
+        let editor_extra_rows = ai_row.as_ref().map_or(0, AiRow::extra_rows);
+
+        // The inline transcript overlay (a turn is running), composed
+        // *before* the draw call (as above).
+        let overlay = self.compose_overlay(term_area, editor_extra_rows);
 
         // The topbar's state and hover highlight, composed *before* the
         // draw call so the closure never borrows `self` (as above). The
@@ -2308,12 +2363,15 @@ impl App {
                 let offset = term.grid().display_offset();
                 if let Some(row) = &ai_row {
                     paint_ai_row(f, row, term_area);
-                    if row.row < term_area.height as usize {
+                    // The caret's screen row: the editor's start row plus its
+                    // offset within the wrapped layout.
+                    let caret_row = row.row.saturating_add(row.cursor.0);
+                    if caret_row < term_area.height as usize {
                         let x = term_area.x
-                            + (row.cursor_col as u16).min(term_area.width.saturating_sub(1));
+                            + (row.cursor.1 as u16).min(term_area.width.saturating_sub(1));
                         f.set_cursor_position(ratatui::layout::Position {
                             x,
-                            y: term_area.y + row.row as u16,
+                            y: term_area.y + caret_row as u16,
                         });
                     }
                 } else if content.cursor.shape != CursorShape::Hidden {
@@ -2369,9 +2427,11 @@ impl App {
 
     /// Compose the inline transcript overlay for the running turn, or `None`
     /// when no turn is active. The anchor is one screen row below the shell
-    /// cursor; the lines are the transcript's tail, capped to the space
+    /// cursor, shifted down by the extra rows of a multi-row AI-mode editor
+    /// (`editor_extra_rows`, task 011) so the transcript never underlaps the
+    /// editor; the lines are the transcript's tail, capped to the space
     /// between the anchor and the bottom of the terminal area.
-    fn compose_overlay(&mut self, term_area: Rect) -> Option<Overlay> {
+    fn compose_overlay(&mut self, term_area: Rect, editor_extra_rows: usize) -> Option<Overlay> {
         if self.turn.is_none() && self.not_found.is_none() {
             return None;
         }
@@ -2384,7 +2444,7 @@ impl App {
             .map(|viewport| viewport.line)
             .unwrap_or(0);
 
-        let anchor_row = cursor_row + 1;
+        let anchor_row = overlay_anchor_row(cursor_row, editor_extra_rows);
         // Rows available between the anchor and the bottom of the terminal area.
         let capacity = term_area.height.saturating_sub(anchor_row as u16) as usize;
         if capacity == 0 {
@@ -2445,7 +2505,13 @@ impl App {
         let answer_tail =
             crate::ai::markdown::overlay_tail(&turn.answer, capacity.saturating_add(4));
         let answer_md = crate::ai::markdown::parse(answer_tail);
-        lines.extend(crate::ai::markdown::to_ratatui_lines(&answer_md, width));
+        // Task 011: the answer block is indented (the head's tool-step and
+        // reasoning markers are not — the indent marks the model's text). The
+        // wrap is done at the reduced width so the indented lines still fit.
+        let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
+        lines.extend(crate::ai::markdown::indent_ratatui_lines(
+            crate::ai::markdown::to_ratatui_lines(&answer_md, width.saturating_sub(indent)),
+        ));
         if let Some(tail) = tail_line(error) {
             lines.push(Line::styled(tail.text, style_for(tail.kind)));
         }
@@ -2745,11 +2811,11 @@ mod tests {
 
     #[test]
     fn the_ai_row_shows_prefix_prompt_and_buffer() {
-        let (spans, col) = compose_ai_row("PROMPT> ", "hi", 2, 80);
-        assert_eq!(ai_row_text(&spans), "(AI active) PROMPT> hi ");
+        let (lines, cursor) = compose_ai_rows("PROMPT> ", "hi", 2, 80, 10);
+        assert_eq!(ai_row_text(&lines[0]), "(AI active) PROMPT> hi ");
         // The cursor is at the end: the trailing (reverse) space cell.
-        assert_eq!(col, 12 + 8 + 2);
-        assert!(ai_row_style_at(&spans, col)
+        assert_eq!(cursor, (0, 12 + 8 + 2));
+        assert!(ai_row_style_at(&lines[0], cursor.1)
             .expect("cursor cell")
             .add_modifier
             .contains(Modifier::REVERSED));
@@ -2757,12 +2823,12 @@ mod tests {
 
     #[test]
     fn the_ai_row_cursor_char_is_reversed() {
-        let (spans, col) = compose_ai_row("P> ", "abc", 1, 80);
-        assert_eq!(col, 12 + 3 + 1);
-        let style = ai_row_style_at(&spans, col).expect("cursor cell");
+        let (lines, cursor) = compose_ai_rows("P> ", "abc", 1, 80, 10);
+        assert_eq!(cursor, (0, 12 + 3 + 1));
+        let style = ai_row_style_at(&lines[0], cursor.1).expect("cursor cell");
         assert!(style.add_modifier.contains(Modifier::REVERSED));
         // The neighboring cells are not reversed.
-        assert!(!ai_row_style_at(&spans, col - 1)
+        assert!(!ai_row_style_at(&lines[0], cursor.1 - 1)
             .expect("cell")
             .add_modifier
             .contains(Modifier::REVERSED));
@@ -2770,8 +2836,8 @@ mod tests {
 
     #[test]
     fn the_ai_row_prefix_is_dim_red() {
-        let (spans, _) = compose_ai_row("P> ", "", 0, 80);
-        let style = ai_row_style_at(&spans, 0).expect("prefix cell");
+        let (lines, _) = compose_ai_rows("P> ", "", 0, 80, 10);
+        let style = ai_row_style_at(&lines[0], 0).expect("prefix cell");
         assert_eq!(style.fg, Some(theme::ANSI[1]));
         assert!(style.add_modifier.contains(Modifier::DIM));
     }
@@ -2780,52 +2846,49 @@ mod tests {
     fn the_ai_row_keeps_exactly_one_space_after_the_prompt() {
         // A prompt without a trailing space gets exactly one space before the
         // input (the last cell is the reverse cursor cell at the buffer end)…
-        let (spans, _) = compose_ai_row("P>", "hi", 2, 80);
-        assert_eq!(ai_row_text(&spans), "(AI active) P> hi ");
+        let (lines, _) = compose_ai_rows("P>", "hi", 2, 80, 10);
+        assert_eq!(ai_row_text(&lines[0]), "(AI active) P> hi ");
         // …and a prompt with trailing spaces is collapsed to the same row.
-        let (spans, _) = compose_ai_row("P>   ", "hi", 2, 80);
-        assert_eq!(ai_row_text(&spans), "(AI active) P> hi ");
+        let (lines, _) = compose_ai_rows("P>   ", "hi", 2, 80, 10);
+        assert_eq!(ai_row_text(&lines[0]), "(AI active) P> hi ");
         // The space sits between the prompt and the buffer, not at the cursor.
-        let (spans, col) = compose_ai_row("P>", "hi", 1, 80);
-        assert_eq!(ai_row_text(&spans), "(AI active) P> hi");
-        assert_eq!(col, 12 + 3 + 1);
+        let (lines, cursor) = compose_ai_rows("P>", "hi", 1, 80, 10);
+        assert_eq!(ai_row_text(&lines[0]), "(AI active) P> hi");
+        assert_eq!(cursor, (0, 12 + 3 + 1));
     }
 
     #[test]
     fn the_ai_row_has_no_extra_space_after_an_empty_prompt() {
-        let (spans, _) = compose_ai_row("", "hi", 0, 80);
-        assert_eq!(ai_row_text(&spans), "(AI active) hi");
+        let (lines, _) = compose_ai_rows("", "hi", 0, 80, 10);
+        assert_eq!(ai_row_text(&lines[0]), "(AI active) hi");
     }
 
     #[test]
     fn the_ai_row_strips_ansi_and_osc_from_the_prompt() {
         // SGR styling and OSC sequences must not leak into the visible row —
         // the prompt renders in one uniform default foreground.
-        let (spans, _) = compose_ai_row("a\x1b[1;32mb\x1b]0;title\x07c", "x", 1, 80);
-        assert_eq!(ai_row_text(&spans), "(AI active) abc x ");
-    }
-
-    #[test]
-    fn the_ai_row_degrades_the_prompt_when_too_wide() {
-        let (spans, col) = compose_ai_row("a very long prompt text", "ab", 1, 30);
-        let text = ai_row_text(&spans);
-        assert!(text.starts_with("(AI active) …"), "{text}");
-        assert!(text.contains("ab"), "{text}");
-        assert_eq!(col, 12 + 1 + 1);
+        let (lines, _) = compose_ai_rows("a\x1b[1;32mb\x1b]0;title\x07c", "x", 1, 80, 10);
+        assert_eq!(ai_row_text(&lines[0]), "(AI active) abc x ");
     }
 
     #[test]
     fn the_ai_row_never_loses_the_cursor_cell() {
         let buffer: String = (0..20).map(|i| char::from(b'a' + i as u8)).collect();
         for cursor in 0..=20 {
-            let (spans, col) = compose_ai_row("P> ", &buffer, cursor, 24);
-            let text = ai_row_text(&spans);
-            assert!(
-                text.chars().count() <= 24,
-                "cursor {cursor}: row wider than the area: {text}"
-            );
+            let (lines, caret) = compose_ai_rows("P> ", &buffer, cursor, 24, 10);
+            // Every row (first and wrapped) fits the width…
+            for line in &lines {
+                let text = ai_row_text(line);
+                assert!(
+                    text.chars().count() <= 24,
+                    "cursor {cursor}: row wider than the area: {text}"
+                );
+            }
+            // …and the caret is on its own row, inside the width.
+            let (row, col) = caret;
             assert!(col < 24, "cursor {cursor}: column {col} outside the row");
-            let style = ai_row_style_at(&spans, col)
+            let text = ai_row_text(&lines[row]);
+            let style = ai_row_style_at(&lines[row], col)
                 .unwrap_or_else(|| panic!("cursor {cursor}: no cell at column {col} in {text:?}"));
             assert!(
                 style.add_modifier.contains(Modifier::REVERSED),
@@ -2837,27 +2900,30 @@ mod tests {
     #[test]
     fn the_ai_row_windows_the_buffer_around_the_cursor() {
         let buffer: String = (0..20).map(|i| char::from(b'a' + i as u8)).collect();
-        // The cursor near the end of a long buffer: the window is centered
-        // on it and the row starts with the degraded prompt.
-        let (spans, col) = compose_ai_row("P> ", &buffer, 15, 24);
-        let text = ai_row_text(&spans);
-        assert!(text.starts_with("(AI active) …"), "{text}");
-        // The visible window is 11 chars: f..p, the cursor cell last.
-        assert_eq!(col, 12 + 1 + 10);
-        assert!(text.contains("fghijklmnop"), "{text}");
-        assert!(!text.contains("ab"), "{text}");
+        // max_rows = 1: only the caret's row is visible, aligned under the
+        // editor's start column (the prompt lives on the true first row).
+        let (lines, caret) = compose_ai_rows("P> ", &buffer, 15, 24, 1);
+        assert_eq!(lines.len(), 1);
+        let text = ai_row_text(&lines[0]);
+        // The full layout is [0..9), [9..20) (first row 9 cells: 24 - 12
+        // prefix - 3 "P> "); the caret (char 15) sits in the second run, so
+        // the single visible row is 12 spaces + "jklmnopqrst".
+        assert_eq!(text, " ".repeat(12) + "jklmnopqrst");
+        assert_eq!(caret, (0, 12 + 6));
     }
 
     #[test]
     fn the_ai_row_survives_degenerate_widths() {
-        let (spans, col) = compose_ai_row("P> ", "abc", 1, 0);
-        assert!(spans.is_empty());
-        assert_eq!(col, 0);
-        let (spans, col) = compose_ai_row("P> ", "abc", 1, 13);
+        let (lines, caret) = compose_ai_rows("P> ", "abc", 1, 0, 10);
+        // A zero-width area: the single (unpainted) row carries the caret.
+        assert_eq!(lines.len(), 1);
+        assert_eq!(ai_row_text(&lines[0]), " ");
+        assert_eq!(caret, (0, 0));
+        let (lines, caret) = compose_ai_rows("P> ", "abc", 1, 13, 10);
         // Only room for the prefix plus the cursor cell.
-        assert_eq!(ai_row_text(&spans).chars().count(), 1);
-        assert_eq!(col, 0);
-        assert!(ai_row_style_at(&spans, 0)
+        assert_eq!(ai_row_text(&lines[0]).chars().count(), 1);
+        assert_eq!(caret, (0, 0));
+        assert!(ai_row_style_at(&lines[0], 0)
             .expect("cursor cell")
             .add_modifier
             .contains(Modifier::REVERSED));
@@ -3175,11 +3241,45 @@ mod tests {
             .map(|line| line.text)
             .collect();
         let md = crate::ai::markdown::parse(answer);
-        body.extend(crate::ai::markdown::to_ansi_lines(&md));
+        // Task 011: the answer block is indented (as in `commit_transcript`).
+        body.extend(crate::ai::markdown::indent_ansi_lines(
+            crate::ai::markdown::to_ansi_lines(&md),
+        ));
         if let Some(tail) = tail_line(error) {
             body.push(tail.text);
         }
         body
+    }
+
+    /// Task 011: the committed answer lines carry the indent; the head's
+    /// tool-step/reasoning markers and the tail do not.
+    #[test]
+    fn the_committed_answer_lines_are_indented_and_the_head_is_not() {
+        let body = commit_body(
+            true,
+            &activity(&[("read f", Some(true))]),
+            &[],
+            "hello\n\n**world**",
+            None,
+        );
+        // Head lines (reasoning marker + tool step) are unindented…
+        assert!(
+            !body[0].starts_with(' '),
+            "head line must not be indented: {:?}",
+            body[0]
+        );
+        for line in body.iter().skip(2).take_while(|l| l.starts_with(' ')) {
+            assert!(line.starts_with("  "), "answer line not indented: {line:?}");
+        }
+        // …and the answer lines are (blank answer lines stay blank).
+        let flat: Vec<&str> = body.iter().map(|s| s.as_str()).collect();
+        let hello = flat.iter().find(|l| l.contains("hello"));
+        let world = flat.iter().find(|l| l.contains("world"));
+        assert!(hello.is_some_and(|l| l.starts_with("  hello")), "{flat:?}");
+        assert!(
+            world.is_some_and(|l| l.starts_with("  ") && !l.contains("**")),
+            "{flat:?}"
+        );
     }
 
     #[test]
@@ -3217,12 +3317,13 @@ mod tests {
     fn notices_and_answer_lines_are_included() {
         let notes = vec!["(compressing: 3 messages)".to_owned()];
         let lines = commit_body(false, &[], &notes, "line one\nline two", None);
+        // Task 011: the answer lines carry the indent; the notice does not.
         assert_eq!(
             lines,
             vec![
                 "· (compressing: 3 messages)".to_owned(),
-                "line one".to_owned(),
-                "line two".to_owned(),
+                "  line one".to_owned(),
+                "  line two".to_owned(),
             ]
         );
     }
@@ -3232,13 +3333,14 @@ mod tests {
         let steps = activity(&[("ran: ls", Some(true))]);
         let notes = vec!["(compressing: 3 messages)".to_owned()];
         let lines = commit_body(true, &steps, &notes, "the answer", Some("boom"));
+        // Task 011: only the answer line is indented.
         assert_eq!(
             lines,
             vec![
                 "> Reasoning…".to_owned(),
                 "> ran: ls ✓".to_owned(),
                 "· (compressing: 3 messages)".to_owned(),
-                "the answer".to_owned(),
+                "  the answer".to_owned(),
                 "> error: boom".to_owned(),
             ]
         );
@@ -3357,8 +3459,8 @@ mod tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
         let row = AiRow {
             row: 18,
-            spans: vec![Span::raw("hello")],
-            cursor_col: 0,
+            lines: vec![vec![Span::raw("hello")]],
+            cursor: (0, 0),
         };
         paint_ai_row_buf(&mut buf, &row, grid_area_60x10());
         assert_eq!(buf[(0, 1)].symbol(), " ");
@@ -3370,14 +3472,140 @@ mod tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
         let row = AiRow {
             row: 5,
-            spans: vec![Span::raw("hi")],
-            cursor_col: 2,
+            lines: vec![vec![Span::raw("hi")]],
+            cursor: (0, 2),
         };
         paint_ai_row_buf(&mut buf, &row, grid_area_60x10());
         assert_eq!(buf[(0, 6)].symbol(), "h");
         assert_eq!(buf[(1, 6)].symbol(), "i");
         // The rest of the row is cleared.
         assert_eq!(buf[(2, 6)].symbol(), " ");
+    }
+
+    /// Task 011: a multi-row editor paints every wrapped row on consecutive
+    /// screen rows, and rows past the area's bottom are skipped (no panic).
+    #[test]
+    fn paint_ai_row_paints_wrapped_rows_and_skips_past_the_bottom() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
+        let row = AiRow {
+            row: 7,
+            lines: vec![
+                vec![Span::raw("first")],
+                vec![Span::raw("second")],
+                vec![Span::raw("third")],
+            ],
+            cursor: (1, 2),
+        };
+        paint_ai_row_buf(&mut buf, &row, grid_area_60x10());
+        // The area is rows 1..=9: the editor lands on buffer rows 8 and 9.
+        assert_eq!(buf[(0, 8)].symbol(), "f"); // "first"
+        assert_eq!(buf[(4, 8)].symbol(), "t");
+        assert_eq!(buf[(0, 9)].symbol(), "s"); // "second"
+        assert_eq!(buf[(5, 9)].symbol(), "d");
+        // The third row is past the grid's bottom: not painted (row 9 holds
+        // "second" only, nothing after it).
+        assert_eq!(buf[(6, 9)].symbol(), " ");
+    }
+
+    /// Task 011: the anchor shifts one row per extra editor row, so a
+    /// multi-row editor above the transcript never underlaps it.
+    #[test]
+    fn overlay_anchor_row_shifts_past_a_multi_row_editor() {
+        assert_eq!(overlay_anchor_row(5, 0), 6);
+        assert_eq!(overlay_anchor_row(5, 2), 8);
+        assert_eq!(overlay_anchor_row(0, 3), 4);
+    }
+
+    /// Concatenate a composed row's spans into plain text (test helper).
+    fn row_text(line: &[Span<'static>]) -> String {
+        line.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    /// Task 011: a long buffer word-wraps; the first row carries the prefix
+    /// and prompt, the continuation rows align under the editor's start
+    /// column (the prefix width), and the trailing caret lands on the last
+    /// row.
+    #[test]
+    fn compose_ai_rows_wraps_a_long_buffer_with_aligned_continuation() {
+        // 80 cols: prefix 12 + prompt "p $" + 1 space → first row 64 cells
+        // of buffer; continuation rows 68.
+        let buffer = "a".repeat(70); // one long word → hard-broken
+        let (lines, cursor) = compose_ai_rows("p $", &buffer, 70, 80, 10);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            row_text(&lines[0]),
+            format!("(AI active) p $ {}", "a".repeat(64))
+        );
+        // Continuation: 12 alignment spaces + 6 chars + the trailing caret
+        // cell (a reverse space).
+        assert_eq!(
+            row_text(&lines[1]),
+            format!("{}{} ", " ".repeat(12), "a".repeat(6))
+        );
+        assert_eq!(cursor, (1, 12 + 6));
+    }
+
+    /// Task 011: the prompt stays on the first row only; wrapped rows are
+    /// plain text aligned under the prefix.
+    #[test]
+    fn compose_ai_rows_keeps_the_prompt_on_the_first_row_only() {
+        // 20 cols: first row 20 - 12 - 4 = 4 cells of buffer.
+        let (lines, cursor) = compose_ai_rows("p $", "hello world foo bar", 0, 20, 10);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(row_text(&lines[0]), "(AI active) p $ hell");
+        assert_eq!(row_text(&lines[1]), " ".repeat(12) + "o world");
+        assert_eq!(row_text(&lines[2]), " ".repeat(12) + "foo bar");
+        // Home: the caret is at the buffer's start, on the first row.
+        assert_eq!(cursor, (0, 12 + 4));
+    }
+
+    /// Task 011: wide (two-cell) glyphs count double in the wrap.
+    #[test]
+    fn compose_ai_rows_counts_wide_chars_double() {
+        // 20 cols, no prompt: first row 8 cells → four wide chars.
+        let buffer = "中中中中中"; // 10 cells
+        let (lines, cursor) = compose_ai_rows("", buffer, 5, 20, 10);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(row_text(&lines[0]), "(AI active) 中中中中");
+        assert_eq!(row_text(&lines[1]), " ".repeat(12) + "中 ");
+        // Trailing caret: last row, column 12 + 2.
+        assert_eq!(cursor, (1, 14));
+    }
+
+    /// Task 011: a width too small for the prefix degrades to a single row
+    /// carrying only the cursor cell — the caret is never lost.
+    #[test]
+    fn compose_ai_rows_degrades_to_a_cursor_cell_on_a_tiny_width() {
+        let (lines, cursor) = compose_ai_rows("p $", "hello", 3, 5, 10);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(row_text(&lines[0]), " ");
+        assert_eq!(cursor, (0, 0));
+    }
+
+    /// Task 011: a prompt wider than the row degrades to `…` and the buffer
+    /// still renders (wrapped below).
+    #[test]
+    fn compose_ai_rows_degrades_an_over_wide_prompt() {
+        let (lines, cursor) = compose_ai_rows("a very long prompt text", "ab", 1, 30, 10);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            row_text(&lines[0]).starts_with("(AI active) …"),
+            "{:?}",
+            lines[0]
+        );
+        assert!(row_text(&lines[0]).contains("ab"));
+        assert_eq!(cursor, (0, 12 + 1 + 1));
+    }
+
+    /// Task 011: an empty buffer is one row (prefix + prompt + trailing
+    /// caret cell).
+    #[test]
+    fn compose_ai_rows_empty_buffer_is_one_row() {
+        let (lines, cursor) = compose_ai_rows("p $", "", 0, 80, 10);
+        assert_eq!(lines.len(), 1);
+        // Prefix + prompt + space + the trailing caret cell (a reverse space).
+        assert_eq!(row_text(&lines[0]), "(AI active) p $  ");
+        assert_eq!(cursor, (0, 12 + 4));
     }
 
     /// Task 010: the overlay's lines are capped to the space between the
