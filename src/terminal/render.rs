@@ -143,8 +143,10 @@ fn cell_style(cell: &Cell) -> (ratatui::style::Color, ratatui::style::Color, Sty
 /// Draw the visible terminal grid into the buffer at `area`.
 ///
 /// This writes cells directly (rather than a widget) for minimal per-frame cost.
-pub fn draw(f: &mut ratatui::Frame, term: &Term<VoidListener>, area: Rect) {
-    let buf = f.buffer_mut();
+/// The grid is always rendered into the *buffer's* bounds: cells outside
+/// `area` are skipped (a grid/state desync must never panic the main
+/// thread — task 010).
+pub fn draw(buf: &mut ratatui::buffer::Buffer, term: &Term<VoidListener>, area: Rect) {
     let display_offset = term.grid().display_offset();
 
     for indexed in term.renderable_content().display_iter {
@@ -214,6 +216,30 @@ mod tests {
     #[test]
     fn fg_and_bg_differ() {
         assert_ne!(theme::FG, theme::BG);
+    }
+
+    /// Task 010 regression: a grid larger than the draw area (a resize that
+    /// changed the buffer before the state machine caught up) must render
+    /// into the buffer without panicking — the out-of-area rows are skipped.
+    #[test]
+    fn draw_skips_rows_outside_a_small_area() {
+        use crate::terminal::state::TerminalState;
+
+        // A 20-row grid (the pre-resize state) rendered into a 9-row area
+        // (the post-resize buffer) with content on every row.
+        let mut state = TerminalState::new(20, 60);
+        for row in 0..20 {
+            state.feed(format!("row {row:02}\r\n").as_bytes());
+        }
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 60, 10));
+        let area = Rect::new(0, 1, 60, 9);
+        draw(&mut buf, state.term(), area);
+        // The 21st line's \r\n scrolled the grid by one: the viewport top
+        // is "row 01"; everything above the area was skipped (no panic).
+        let top_row: String = (0..60)
+            .map(|x| buf[(x, area.y)].symbol().chars().next().unwrap_or(' '))
+            .collect();
+        assert!(top_row.contains("row 01"), "tail row missing: {top_row:?}");
     }
 
     /// End-to-end: feed a real 80x24 MOTD byte stream (as observed from bash on

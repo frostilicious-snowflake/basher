@@ -30,6 +30,7 @@ use crossterm::execute;
 use crossterm::style::{Attribute, ResetColor, SetAttribute};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -112,6 +113,133 @@ fn flush_stdin() {
     #[cfg(unix)]
     unsafe {
         libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+    }
+}
+
+/// The termios attributes as found at startup, restored by
+/// [`restore_terminal`] on an abnormal exit.
+#[cfg(unix)]
+static ORIGINAL_TERMIOS: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+
+/// Capture the tty's termios attributes (called before raw mode is enabled).
+#[cfg(unix)]
+fn capture_terminal_state() {
+    // SAFETY: `termios` is a plain C struct; zeroed is a valid initial
+    // state for `tcgetattr` to fill.
+    let mut original: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: fd 0 is the tty; `tcgetattr` fills the struct.
+    if unsafe { libc::tcgetattr(0, &mut original) } == 0 {
+        let _ = ORIGINAL_TERMIOS.set(original);
+    }
+}
+
+/// Restore the user's terminal after an abnormal exit (a main-thread panic
+/// or an external SIGINT/SIGTERM — task 010): show the cursor, reset colors,
+/// release the mouse capture, leave the alternate screen, and restore the
+/// original termios attributes (raw mode off).
+///
+/// Best-effort and idempotent: every step ignores errors, the escape bytes
+/// go straight to fd 1 (no stdout lock), and the termios restore uses raw
+/// `tcsetattr` (no crossterm lock — crossterm's `disable_raw_mode` deadlocks
+/// here, because the main thread may hold crossterm's tty lock in
+/// `event::poll` when the signal arrives). Safe to call from a panic hook
+/// or a signal handler. The sequences mirror the normal exit path in
+/// [`run`], so a crash leaves the terminal in the same state a clean quit
+/// does (the parent shell must never paint over Basher's frozen frame).
+fn restore_terminal() {
+    #[cfg(unix)]
+    {
+        const SEQUENCES: &[u8] = b"\x1b[?25h\x1b[0m\x1b[0m\x1b[?1000l\x1b[?1049l";
+        let mut offset = 0;
+        while offset < SEQUENCES.len() {
+            // SAFETY: fd 1 is open for the process's lifetime; `write` is
+            // async-signal-safe.
+            let written = unsafe {
+                libc::write(
+                    1,
+                    SEQUENCES[offset..].as_ptr() as *const libc::c_void,
+                    SEQUENCES.len() - offset,
+                )
+            };
+            if written <= 0 {
+                break;
+            }
+            offset += written as usize;
+        }
+        if let Some(original) = ORIGINAL_TERMIOS.get() {
+            // SAFETY: `original` was captured with `tcgetattr` at startup.
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, original);
+            }
+        }
+    }
+}
+
+/// Install the abnormal-exit guard (task 010): a main-thread panic or an
+/// external SIGINT/SIGTERM restores the user's terminal (see
+/// [`restore_terminal`]) before the process dies.
+///
+/// Raw mode disables ISIG, so an in-terminal Ctrl+C is a key event, not a
+/// signal — the handlers only see external signals (`kill`, the window
+/// manager, a terminal close).
+fn install_abnormal_exit_guard() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Only the main thread's death leaves the terminal broken: a
+        // background thread's (agent, sidecar) panic is caught by its
+        // JoinHandle and the UI keeps running.
+        let is_main = std::thread::current()
+            .name()
+            .is_some_and(|name| name == "main");
+        if is_main {
+            restore_terminal();
+        }
+        default_hook(info);
+        if is_main {
+            // The terminal is already restored; do not continue unwinding
+            // (a `catch_unwind` anywhere would resume a broken UI on an
+            // already-restored terminal).
+            std::process::exit(101);
+        }
+    }));
+    #[cfg(unix)]
+    {
+        install_signal_handler(libc::SIGINT, sigint_handler);
+        install_signal_handler(libc::SIGTERM, sigterm_handler);
+    }
+}
+
+/// Install a C signal handler (`std::signal` is not available in this
+/// toolchain).
+#[cfg(unix)]
+fn install_signal_handler(signal: i32, handler: extern "C" fn(i32)) {
+    // SAFETY: `handler` is a valid C signal handler; the call is the
+    // standard `signal(2)` wrapper (this libc spells the handler as its
+    // address).
+    unsafe {
+        libc::signal(signal, handler as usize);
+    }
+}
+
+/// SIGINT handler: restore the terminal, then exit with the conventional
+/// 128+SIGINT code. `_exit` (not `exit`): the exit-handler path can block on
+/// a lock held by another thread (the agent/stream threads mid-turn), and a
+/// signal handler must not.
+#[cfg(unix)]
+extern "C" fn sigint_handler(_signal: i32) {
+    restore_terminal();
+    unsafe {
+        libc::_exit(130);
+    }
+}
+
+/// SIGTERM handler: restore the terminal, then exit with the conventional
+/// 128+SIGTERM code (see [`sigint_handler`] for why `_exit`).
+#[cfg(unix)]
+extern "C" fn sigterm_handler(_signal: i32) {
+    restore_terminal();
+    unsafe {
+        libc::_exit(143);
     }
 }
 
@@ -374,21 +502,49 @@ fn style_for(kind: TKind) -> Style {
     }
 }
 
+/// The terminal reason to synthesize when the agent thread died without
+/// delivering a `Finished` event, or `None` when the thread is still alive
+/// (or the turn already has a reason). A dead thread would otherwise wedge
+/// the turn forever: the panel keeps owning the keyboard with no way out
+/// (task 010).
+#[must_use]
+fn death_reason(thread_finished: bool, has_reason: bool) -> Option<FinishReason> {
+    (thread_finished && !has_reason)
+        .then(|| FinishReason::Error("the agent thread died before finishing the turn".to_owned()))
+}
+
 /// Draw the inline transcript overlay (plain lines, no borders) into `f`,
-/// starting at the anchor row. The lines are already capped to fit, so they
-/// are rendered as-is (newest at the bottom).
+/// starting at the anchor row. The lines are already capped to fit by
+/// [`App::compose_overlay`], and [`overlay_area`] re-clamps them to the
+/// grid's bottom as a defense (task 010).
 fn draw_overlay(f: &mut ratatui::Frame, overlay: &Overlay, term_area: Rect) {
-    if overlay.lines.is_empty() {
+    let Some(area) = overlay_area(overlay, term_area) else {
         return;
+    };
+    f.render_widget(Paragraph::new(&overlay.lines[..area.height as usize]), area);
+}
+
+/// The area the overlay renders into, or `None` when nothing should be
+/// drawn: an out-of-range anchor draws nothing, and the lines are capped to
+/// the space between the anchor and the bottom of the grid, so the overlay
+/// can never paint past the grid's bottom (task 010).
+#[must_use]
+fn overlay_area(overlay: &Overlay, term_area: Rect) -> Option<Rect> {
+    if overlay.lines.is_empty() {
+        return None;
     }
-    let start_row = term_area.y + overlay.anchor_row as u16;
-    let area = Rect::new(
+    let anchor = overlay.anchor_row as u16;
+    let height = term_area.height.checked_sub(anchor)?;
+    if height == 0 {
+        return None;
+    }
+    let height = (overlay.lines.len() as u16).min(height);
+    Some(Rect::new(
         term_area.x,
-        start_row,
+        term_area.y + anchor,
         term_area.width,
-        overlay.lines.len() as u16,
-    );
-    f.render_widget(Paragraph::new(overlay.lines.as_slice()), area);
+        height,
+    ))
 }
 
 /// A running agent turn: the thread, its stop flag, and everything the
@@ -435,6 +591,12 @@ struct ActiveTurn {
 /// The running application state.
 struct App {
     terminal: Terminal<CrosstermBackend<std::io::Stdout>>,
+    /// The terminal's last known `(width, height)` in cells. The tty winsize
+    /// is the source of truth; `draw` re-queries it and converges the state
+    /// machine to it (see [`App::draw`]) because `terminal.draw` auto-resizes
+    /// its buffers to the live size — a desync between the two panicked in
+    /// `Buffer::index` (task 010).
+    size: (u16, u16),
     pty: Pty,
     state: TerminalState,
     seam: CommandNotFoundDetector,
@@ -504,6 +666,11 @@ struct App {
 /// `config` is the loaded config, used as the `:settings` prefill fallback
 /// and for the AI agent turns.
 pub fn run(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
+    // Before the terminal is taken over: capture its original state and
+    // install the guard so a panic or an external signal can restore it
+    // (task 010).
+    capture_terminal_state();
+    install_abnormal_exit_guard();
     let mut stdout = std::io::stdout();
     terminal::enable_raw_mode().map_err(AppError::Io)?;
     execute!(stdout, EnterAlternateScreen, Show, EnableMouseCapture).map_err(AppError::Io)?;
@@ -558,6 +725,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
 
     let mut app = App {
         terminal,
+        size: (size.width, size.height),
         pty,
         state,
         seam,
@@ -690,6 +858,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         if let Some(evt) = event {
             match evt {
                 Event::Resize(w, h) => {
+                    // The size is updated together with the state machine so
+                    // a draw never mixes a fresh tty size with a stale grid
+                    // (task 010).
+                    app.size = (w, h);
                     app.terminal
                         .resize(ratatui::layout::Rect::new(0, 0, w, h))
                         .map_err(AppError::Io)?;
@@ -1589,7 +1761,17 @@ fn compose_ai_row(
 /// Paint the AI-mode editor row over the grid's cursor row (DC-021) and
 /// clear the rest of the row (leftover shell text).
 fn paint_ai_row(f: &mut ratatui::Frame, row: &AiRow, term_area: Rect) {
-    let buf = f.buffer_mut();
+    paint_ai_row_buf(f.buffer_mut(), row, term_area);
+}
+
+/// The buffer-level core of [`paint_ai_row`] (separated so the out-of-range
+/// clamp is unit-testable without a live terminal, task 010).
+fn paint_ai_row_buf(buf: &mut Buffer, row: &AiRow, term_area: Rect) {
+    // An out-of-range row (a grid/state desync) must never panic the main
+    // thread: the row is simply not painted.
+    if row.row >= term_area.height as usize {
+        return;
+    }
     let y = term_area.y + row.row as u16;
     let mut x = 0u16;
     for span in &row.spans {
@@ -1881,7 +2063,9 @@ impl App {
     }
 
     /// Drain all queued agent events (non-blocking) and apply them to the
-    /// turn; ends the turn when the `Finished` event arrives.
+    /// turn; ends the turn when the `Finished` event arrives — or when the
+    /// agent thread dies without sending one (task 010: a wedged turn would
+    /// keep the panel owning the keyboard forever).
     fn drain_turn_events(&mut self) {
         let finished = {
             let Some(turn) = &mut self.turn else {
@@ -1895,6 +2079,9 @@ impl App {
                     break;
                 }
             }
+            if let Some(reason) = death_reason(turn.thread.is_finished(), turn.reason.is_some()) {
+                turn.reason = Some(reason);
+            }
             turn.reason.take()
         };
         if finished.is_some() {
@@ -1906,6 +2093,11 @@ impl App {
     /// in the scrollback, DC-019), drop the approval channel, and reclaim the
     /// conversation state (dropping the conversation on failure).
     fn end_turn(&mut self, reason: Option<FinishReason>) {
+        // (Task 010) `reason` may be a synthesized `Error` from a dead agent
+        // thread (see [`death_reason`]); `end_turn` handles it like any other
+        // failure: the outcome channel times out, the join reaps the thread
+        // (its panic surfaces as an `AppError`, ignored here), and the
+        // conversation is dropped.
         let Some(turn) = self.turn.take() else {
             return;
         };
@@ -2055,8 +2247,23 @@ impl App {
     /// AI transcript is drawn inline — plain lines directly below the shell's
     /// cursor (DC-019) — in the same view.
     fn draw(&mut self) -> Result<(), AppError> {
-        let full = self.terminal.size().map_err(AppError::Io)?;
-        let full_rect = Rect::new(0, 0, full.width, full.height);
+        // The tty winsize is the source of truth, and `terminal.draw`
+        // auto-resizes its buffers to the *live* backend size before the
+        // render callback runs. The layout and the state machine must
+        // therefore converge to that same size first: a resize that changed
+        // the tty between event polls would otherwise desync the buffer (new
+        // size) from the grid (old size), and an out-of-bounds `Buffer`
+        // index panics the main thread (task 010).
+        let size = self.terminal.size().map_err(AppError::Io)?;
+        let (width, height) = (size.width, size.height);
+        if (width, height) != self.size {
+            self.size = (width, height);
+            let (cols, rows) = terminal_area(width, height);
+            self.state.resize(rows as usize, cols as usize);
+            let (pr, pc) = pty_size(rows as usize, cols as usize);
+            self.pty.resize(pr, pc)?;
+        }
+        let full_rect = Rect::new(0, 0, width, height);
         let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]);
         let areas = chunks.split(full_rect);
         let hud_area: Rect = areas[0];
@@ -2090,25 +2297,36 @@ impl App {
 
                 // The terminal grid (always rendered).
                 let term = self.state.term();
-                render::draw(f, term, term_area);
+                render::draw(f.buffer_mut(), term, term_area);
 
                 // Position the hardware cursor: at the AI-mode editor cursor
                 // (the row is painted below), else at the shell's cursor.
+                // Every position is clamped to the area: an out-of-range
+                // cursor (a grid/state desync) must never panic the main
+                // thread (task 010).
                 let content = term.renderable_content();
                 let offset = term.grid().display_offset();
                 if let Some(row) = &ai_row {
                     paint_ai_row(f, row, term_area);
-                    f.set_cursor_position(ratatui::layout::Position {
-                        x: term_area.x + row.cursor_col as u16,
-                        y: term_area.y + row.row as u16,
-                    });
+                    if row.row < term_area.height as usize {
+                        let x = term_area.x
+                            + (row.cursor_col as u16).min(term_area.width.saturating_sub(1));
+                        f.set_cursor_position(ratatui::layout::Position {
+                            x,
+                            y: term_area.y + row.row as u16,
+                        });
+                    }
                 } else if content.cursor.shape != CursorShape::Hidden {
                     if let Some(viewport) =
                         alacritty_terminal::term::point_to_viewport(offset, content.cursor.point)
                     {
-                        let x = term_area.x + viewport.column.0 as u16;
-                        let y = term_area.y + viewport.line as u16;
-                        f.set_cursor_position(ratatui::layout::Position { x, y });
+                        if viewport.line < term_area.height as usize
+                            && viewport.column.0 < term_area.width as usize
+                        {
+                            let x = term_area.x + viewport.column.0 as u16;
+                            let y = term_area.y + viewport.line as u16;
+                            f.set_cursor_position(ratatui::layout::Position { x, y });
+                        }
                     }
                 }
 
@@ -2315,6 +2533,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::widgets::Widget;
 
     fn mouse_event(kind: MouseEventKind, row: u16, mods: KeyModifiers) -> MouseEvent {
         MouseEvent {
@@ -3122,5 +3341,112 @@ mod tests {
         assert_eq!(last_raw_lines("", 3), "");
         // Exactly `n` lines: the whole text (no cut).
         assert_eq!(last_raw_lines("x\ny", 2), "x\ny");
+    }
+
+    /// The grid area `draw` computes for a 60x10 terminal: a 1-row HUD plus
+    /// the 9-row grid below it.
+    fn grid_area_60x10() -> Rect {
+        Rect::new(0, 1, 60, 9)
+    }
+
+    /// Task 010 regression: the resize race left a 20-row grid (stale state)
+    /// being drawn into a 10-row buffer; the AI row captured from that grid
+    /// (row 18) must not panic `Buffer::index` — it is simply not painted.
+    #[test]
+    fn paint_ai_row_skips_an_out_of_range_row() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
+        let row = AiRow {
+            row: 18,
+            spans: vec![Span::raw("hello")],
+            cursor_col: 0,
+        };
+        paint_ai_row_buf(&mut buf, &row, grid_area_60x10());
+        assert_eq!(buf[(0, 1)].symbol(), " ");
+        assert_eq!(buf[(0, 9)].symbol(), " ");
+    }
+
+    #[test]
+    fn paint_ai_row_paints_a_row_inside_the_area() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
+        let row = AiRow {
+            row: 5,
+            spans: vec![Span::raw("hi")],
+            cursor_col: 2,
+        };
+        paint_ai_row_buf(&mut buf, &row, grid_area_60x10());
+        assert_eq!(buf[(0, 6)].symbol(), "h");
+        assert_eq!(buf[(1, 6)].symbol(), "i");
+        // The rest of the row is cleared.
+        assert_eq!(buf[(2, 6)].symbol(), " ");
+    }
+
+    /// Task 010: the overlay's lines are capped to the space between the
+    /// anchor and the bottom of the grid, so it can never paint past it.
+    #[test]
+    fn overlay_area_clamps_lines_to_the_grid_bottom() {
+        let overlay = Overlay {
+            anchor_row: 5,
+            lines: (0..20).map(|i| Line::from(format!("line {i}"))).collect(),
+        };
+        let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
+        assert_eq!(area.y, 6); // grid_area.y + anchor
+        assert_eq!(area.height, 4); // rows 5..=8
+        assert_eq!(area.y + area.height, 10); // never past the grid's bottom
+    }
+
+    #[test]
+    fn overlay_area_draws_nothing_for_an_out_of_range_anchor() {
+        for anchor in [9usize, 10, 100] {
+            let overlay = Overlay {
+                anchor_row: anchor,
+                lines: vec![Line::from("x")],
+            };
+            assert!(
+                overlay_area(&overlay, grid_area_60x10()).is_none(),
+                "anchor {anchor} must draw nothing"
+            );
+        }
+    }
+
+    /// Task 010: rendering the clamped overlay into a buffer smaller than the
+    /// anchor's grid never panics (the resize race, end-to-end at the widget
+    /// level).
+    #[test]
+    fn clamped_overlay_renders_into_a_small_buffer_without_panicking() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
+        let overlay = Overlay {
+            anchor_row: 5,
+            lines: (0..20).map(|i| Line::from(format!("answer {i}"))).collect(),
+        };
+        let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
+        // `compose_overlay` tail-caps to the capacity before drawing:
+        let skip = overlay.lines.len() - area.height as usize;
+        Paragraph::new(&overlay.lines[skip..]).render(area, &mut buf);
+        // The clamped tail fits the area.
+        let mut text = String::new();
+        for dy in 0..area.height {
+            for dx in 0..area.width {
+                text.push_str(buf[(area.x + dx, area.y + dy)].symbol());
+            }
+        }
+        assert!(
+            text.contains("answer 19"),
+            "the newest line must be visible"
+        );
+    }
+
+    /// Task 010: a dead agent thread (no `Finished` event) ends the turn as
+    /// an error — it must never wedge the keyboard.
+    #[test]
+    fn death_reason_only_for_a_dead_thread_without_a_reason() {
+        assert!(
+            death_reason(false, false).is_none(),
+            "alive thread: no reason"
+        );
+        assert!(death_reason(true, true).is_none(), "existing reason wins");
+        assert!(matches!(
+            death_reason(true, false),
+            Some(FinishReason::Error(_))
+        ));
     }
 }
