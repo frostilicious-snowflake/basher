@@ -92,6 +92,19 @@ fn blob_path(snapshots_dir: &Path, hash: &str) -> PathBuf {
     snapshots_dir.join(&hash[..2]).join(&hash[2..])
 }
 
+/// Read a stored blob by its sha256 (the restore path, task 014). The hash
+/// must be 64 lowercase hex chars — anything else is rejected before it
+/// touches the filesystem.
+pub fn read_blob(snapshots_dir: &Path, hash: &str) -> std::io::Result<Vec<u8>> {
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "malformed blob hash",
+        ));
+    }
+    std::fs::read(blob_path(snapshots_dir, hash))
+}
+
 /// Total size (bytes) of all blobs under `dir` (temp files excluded).
 #[must_use]
 pub fn dir_size(dir: &Path) -> u64 {

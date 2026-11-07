@@ -91,6 +91,19 @@ pub fn display_for_tool(name: &str, args: &Value) -> String {
         "web_search" => arg_str(args, "query")
             .map(|query| format!("searching the web: {query}"))
             .unwrap_or_else(|| name.to_owned()),
+        "undo" => match arg_str(args, "op") {
+            Some("restore") => {
+                let target = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|i| format!("#{i}"))
+                    .or_else(|| arg_str(args, "id").map(str::to_owned))
+                    .unwrap_or_default();
+                format!("undo restore {target}")
+            }
+            Some(_) => "undo list".to_owned(),
+            None => name.to_owned(),
+        },
         "spawn_subagent" => arg_str(args, "task")
             .map(|task| format!("subagent: {}", truncate_chars(task, 80)))
             .unwrap_or_else(|| name.to_owned()),
