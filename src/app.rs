@@ -1794,8 +1794,13 @@ impl App {
                 }
                 Err(err) => {
                     // A failed suggestion is invisible to the user: no
-                    // notice, just a log (failures are data).
+                    // notice, just a log (failures are data). The ghost
+                    // goes back to idle — an error must not leave the
+                    // spinner spinning.
                     eprintln!("warning: ghost suggestion failed: {err}");
+                    self.ghost.dismiss();
+                    self.ghost_pending_at = None;
+                    self.dirty = true;
                 }
             }
         }
@@ -4670,7 +4675,9 @@ mod tests {
         let mut watcher = builtins::LineWatcher::new();
         let mut ghost = ghost::Ghost::new();
         for c in "what is this".chars() {
-            watcher.observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            assert!(watcher
+                .observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                .is_none());
         }
         ghost.begin();
         ghost.on_result(0, "ls -la");
@@ -4693,7 +4700,9 @@ mod tests {
         let mut watcher = builtins::LineWatcher::new();
         let mut ghost = ghost::Ghost::new();
         for c in "what is this".chars() {
-            watcher.observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            assert!(watcher
+                .observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                .is_none());
         }
         ghost.begin();
         ghost.on_result(0, "ls -la");
