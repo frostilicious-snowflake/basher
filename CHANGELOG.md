@@ -9,6 +9,24 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Skills folder: AI-available recipes (task 012).** Basher now ships a
+  `skills/` config folder: each `*.toml` file is a recipe (name, one-line
+  description, prompt text, optional tool allowlist) made available
+  **to the AI**, not to the user — the compact index (`name —
+  description`) is injected into the system prompt at turn start, and a
+  new `load_skill` tool returns the recipe's full prompt + expected
+  tools when the model decides one applies. Skills are re-read every
+  turn, so a new file is picked up without a restart; invalid files
+  degrade to a notice, never a crash. `:skills` lists installed skills
+  for human inspection only — it never invokes anything. First run
+  seeds three editable recipes (`explain`, `commit`, `summarize`) and a
+  `plugins/` folder with a placeholder README (reserved for a future
+  extension; not yet a plugin system — DC-023). **v1 semantics: a
+  skill's tool allowlist is advisory, not enforced** — the
+  conversation's tool set is fixed at registry build, so `load_skill`
+  surfaces the allowlist as information and the model is told to say so
+  when a recipe expects a tool that is missing; a skill can never grant
+  new tools mid-turn.
 - **Per-candidate SearXNG detection (task 026).** The wizard's setup flow
   now probes the configured base URL **plus** `localhost:8080` and
   `localhost:8888` in parallel, and its Found phase shows a status per

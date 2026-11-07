@@ -47,12 +47,12 @@ tools = ["files/read", "execute"]   # allowlist; default: read-only set
 
 ## Definition of done
 
-- [ ] Code implemented and run end-to-end
-- [ ] All tests pass; clippy + fmt clean
-- [ ] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Code implemented and run end-to-end
+- [x] All tests pass; clippy + fmt clean
+- [x] CONVENTIONS.md rules respected
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
 - [x] ADR written (DC-023)
-- [ ] Task card moved to `tasks/done/`
+- [x] Task card moved to `tasks/done/`
 
 ## Files
 
