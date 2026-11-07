@@ -4,121 +4,148 @@ A modern, AI-powered terminal that looks and feels like bash — but with superp
 
 ## Overview
 
-Basher is a TUI (Terminal User Interface) application designed to be a drop-in replacement for your shell. It replicates the familiar `user@device:$PATH` prompt and behaves exactly like a real terminal for known commands. When input isn't recognized as a valid command, it's seamlessly passed to an LLM that can execute tools, search the web, fetch content, and do so much more.
+Basher is a TUI (Terminal User Interface) application designed to be a drop-in replacement for your shell. It replicates the familiar `user@device:~/path $` prompt and behaves exactly like a real terminal for known commands. When input isn't recognized as a valid command, it's handed to an LLM agent that can execute tools, search the web, and explain itself — with your approval for anything risky.
 
 ```
 $ what is the current load average on this machine
-┌──────────────────────────────────────────────┐
-│ 🤖 Basher AI                               │
-├──────────────────────────────────────────────┤
-│ The current system load averages are:       │
-│   1 minute:  0.52                          │
-│   5 minutes: 0.38                          │
-│   15 minutes: 0.41                          │
-│                                           │
-│ These values indicate a light load on the   │
-│ system.                                   │
-└──────────────────────────────────────────────┘
+  > Reasoning…
+  > ran: uptime · load average shown  ✓
+  The current system load averages are: 1 min: 0.52,
+  5 min: 0.38, 15 min: 0.41 — a light load.
 ```
+
+The transcript streams **inline, right above your prompt** — no chat window, no
+alt-screen. When the turn ends it is committed to your scrollback like any other
+terminal output, and a fresh prompt appears below it.
 
 ## Architecture
 
-Basher uses a **shell-first** approach — every input is attempted against the underlying shell first. If the command exits with an error or isn't recognized, it falls back to the AI agent. This means:
+Basher uses a **shell-first** approach — every input is attempted against the
+underlying shell first. The AI gets input by explicit choice: on an
+unrecognized command (`command not found`) or an unterminated quote, Basher
+asks `talk to the assistant? [y/N]` before an AI turn starts. And when you
+want full AI control, **AI-mode** (`Ctrl+Space`) sends every line to the agent
+instead.
 
 - `ls -la` → runs natively, instant response
 - `git status` → runs natively, full git output
-- `what's the weather in Reykjavik?` → routed to the LLM with tools
+- `what's the weather in Reykjavik?` → not a command → *ask the assistant?*
+- `Ctrl+Space` → AI-mode: everything goes to the agent, which runs real
+  commands through its tools
 
-### Core Components
+### Core components
 
-```
-┌──────────────────────────────────────────────┐
-│              Basher TUI (Rust)               │
-│  ┌────────────┐   ┌──────────────────────┐  │
-│  │ Prompt     │   │ AI Response View     │  │
-│  │ Renderer   │   │ (markdown/ansi)      │  │
-│  └────────────┘   └──────────────────────┘  │
-│  ┌────────────────────────────────────────┐ │
-│  │ Input Pipeline: Shell → LLM Fallback   │ │
-│  └────────────────────────────────────────┘ │
-└──────────┬──────────────────────────────────┘
-           │
-    ┌──────┴───────┐     ┌──────────────┐     ┌──────────────────┐
-    │ Shell        │     │   LLM API    │     │ MCP Tools        │
-    │ (local)      │     │  (OpenAI     │     │                  │
-    └──────────────┘     │   endpoints)  │     │ • Open Terminal  │
-                         └──────┬───────┘     │ • SearXNG        │
-                                │             │ • Crawl4AI       │
-                    ┌───────────┴───────┐      │ • Basher (self)  │
-                    │   AI Agent Loop   │◀─────┤                  │
-                    │   reasoning +     │      └──────────────────┘
-                    │   tool execution│               │
-                    └─────────────────┘          ┌────┴────┐
-                                                 │ Open    │
-                                                 │ Terminal│
-                                                 │ (shell  │
-                                                 │ exec)   │
-                                                 └─────────┘
-```
+- **Terminal emulation**: Basher is a real terminal — it spawns your `$SHELL -i -l`
+  in a PTY (`portable-pty`), feeds the bytes into an `alacritty_terminal` state
+  machine, and renders the live cell grid with `ratatui`. Full-screen apps
+  (`less`, `htop`, `vim`) work, including mouse-forwarding to apps that request it.
+- **AI agent loop**: native tool-calling with streamed reasoning, tool steps,
+  and markdown answers; approval gates; sticky conversations.
+- **Open Terminal sidecar**: a Basher-managed service (pinned version, private
+  `uv` tool environment, random API key on a local port, torn down on exit)
+  providing the shell/filesystem tools.
+- **Session store**: every conversation is saved under `~/.config/basher/sessions/`.
 
 ### Tools
 
-Basher uses an MCP-style tool system. The LLM agent has access to:
-
 | Tool | Description |
 |------|-------------|
-| **Open Terminal** | Shell + filesystem tools (`run_command`, `read_file`, `write_file`, `list_dir`, `search`) — a Basher-managed bare-metal sidecar, installed and pinned automatically |
-| **SearXNG** | Web search (`web_search`), optional, only when enabled |
-| **spawn_subagent** | Offloads a self-contained sub-task to a fresh-context agent run and returns a summary |
-
-## AI agent
-
-When you type something the shell does not recognize (exit 127), Basher hands
-it to the AI agent, which works in a live **trace panel**: a `thinking…`
-block, one block per tool step (command + duration + ✓/✗), and the streaming
-answer. `Tab` collapses the trace to one line, `Esc` stops the run. A
-conversation is **sticky** — further unrecognized inputs continue it, and the
-first real command you run ends it and clears the context.
-
-Safety: `:ro` toggles **read-only mode** (inspect only, mutating calls are
-blocked; an `RO` badge appears in the HUD), and heuristically destructive
-commands ask `allow? [y/N]` before running. The agent's shell — the
-**Open Terminal** service — is installed and managed automatically by Basher
-(pinned version, Basher-private `uv`, random API key on a local port,
-terminated on exit). Each conversation is saved to
-`~/.config/basher/sessions/` for later review.
+| **Open Terminal** | `run_command`, `read_file`, `write_file`, `list_dir`, `search` — the Basher-managed sidecar, installed and pinned automatically. The agent's cwd is re-synced to your prompt's cwd every turn |
+| **web_search** | SearXNG metasearch — optional, guided setup in the settings |
+| **load_skill** | Returns a skill's full recipe (see Skills below) |
+| **undo** | List and restore journaled destructive operations (see Undo below) |
+| **spawn_subagent** | Offloads a self-contained sub-task to a fresh-context agent run |
 
 ## Features
 
-- **🎨 Bash-like TUI** — Familiar `user@device:$PATH` prompt with native terminal rendering
-- **⚡ Shell-first execution** — Known commands run natively via the local shell, zero latency
-- **🤖 AI fallback** — Unrecognized input is handled by an LLM with tool-calling capabilities
-- **🔧 MCP-style tools** — Extensible tool system for shell access, web search, content fetching, and more
-- **⚙️ Onboarding wizard** — Guided setup for first-time users
-- **📝 Settings page** — Full configuration directly in the TUI
-- **🛡️ Safety controls** — read-only mode (`:ro`) and destructive-command approval
-- **💾 Conversation persistence** — every AI conversation is saved to `~/.config/basher/sessions/`
-- **🐍 Basher-managed services** — the Open Terminal sidecar is installed, pinned, and torn down automatically (SearXNG is optional)
-- **🌍 Cross-platform** — Linux (first), Windows and macOS planned
+### Shell experience
 
-## Tech Stack
+- **🎨 Bash-like TUI** — your real shell (`$SHELL -i -l`) in a real terminal: native
+  rendering, scrollback (10k lines, mouse wheel + `Ctrl+Alt+↑/↓`), full-screen apps.
+- **⚡ Ghost-text** — type natural language at the real prompt and Basher suggests a
+  shell command as a dim ghost suffix (`Tab`/`→` accepts, any other key dismisses).
+  Accepted pairs are **remembered locally**: similar phrases get an instant
+  `· remembered` suggestion with no model call.
+- **📜 Fuzzy history** — `Ctrl+R` opens a fuzzy picker over everything you and the
+  AI have run (journal-backed), with scope cycling (`Tab`: global → this directory →
+  this session). `Enter` inserts editable, `Alt+Enter` runs immediately.
+- **🔍 Explain last output** — `Ctrl+X` (or `:explain`) sends the last ~40 lines of
+  on-screen output plus your cwd to the AI. No more copy-pasting errors.
+- **↻ Session resume** — `:resume` lists past conversations (time, cwd, title, turns)
+  and restores one — messages, read-only state, and the sidecar cwd.
+- **📤 Export** — `:export` writes the current session as clean, shareable Markdown;
+  `:export clip` copies it via OSC 52.
 
-| Layer | Technology |
-|-------|------------|
-| Language | Rust |
-| TUI Framework | [ratatui](https://github.com/ratatui-org/ratatui) |
-| Terminal I/O | crossterm |
-| LLM Integration | OpenAI API (other providers planned) |
-| Config Format | JSON |
-| Shell Execution | Embedded `bash` in a PTY (`portable-pty` + `alacritty_terminal` state machine) |
+### Safety and trust
+
+- **🛡️ Graduated approvals** — destructive commands ask
+  `allow? [y/N/d/a]`: **d**escribe (a small model call explains what the command
+  does), **a**lways-allow (session trust prefix, auto-runs future matching commands
+  with an `⚙ auto-approved` tag). Dangerous tokens render red; the hard-deny list
+  always re-prompts. `:trust` lists and clears session rules.
+- **😴 AFK mode** — `:afk` shows an explicit amber banner: read-only commands
+  auto-run (`⚙ auto:`), writes still need `y`. An audited autonomy window —
+  never opt-out magic.
+- **⊥ Read-only mode** — `:ro` blocks all mutating tool calls; an `RO` badge shows
+  in the topbar.
+- **⎄ Terminal undo** — every destructive command (`rm`, `mv`, editors, redirects)
+  is journaled with its pre-change content snapshotted under
+  `~/.config/basher/journal/` + `snapshots/`. `:undo` lists, previews, and restores
+  — restores of externally-modified files warn first (`⚠ edited outside basher`).
+  Undo is itself undoable.
+- **Context compaction** — at ~70% context usage the conversation folds older
+  turns into a summary (auto, between turns; visible collapsible line;
+  `Ctrl+K` to steer manually). Full history stays on disk.
+
+### AI-mode and conversations
+
+- **🤖 AI-mode** (`Ctrl+Space`) — Basher owns the prompt row (`(AI active)`), every
+  line goes to the agent (real commands run through its tools, results stream as
+  transcript steps), the conversation never expires, and the shell lines you ran
+  between turns are injected as context. `Esc`/`Ctrl+Space` returns to the shell.
+- **Choice flows** — `command not found: 'foo' — talk to the assistant? [y/N]` and
+  unterminated-quote interception (no more silent `PS2` hangs). Declining reveals
+  the error in red exactly like a plain shell.
+- **💰 Visible context meter** — the bottom status strip shows mode, context usage
+  (amber >70%, red >90%), token totals, and cwd.
+- **💾 Sticky conversations** — conversations persist across turns and are saved to
+  `~/.config/basher/sessions/`.
+
+### Configuration and services
+
+- **⚙️ Settings panel** — `:settings` (or click **Settings** in the topbar) opens a
+  single-page panel (AI / Tools / Behavior) with mouse + keyboard parity and
+  explicit Save (hot-reload) / Cancel. First launch keeps the step-by-step wizard.
+- **🖱️ Interactive topbar** — `Settings(S)  AI(A)  RO(R)` clickable segments with
+  hover feedback, plus `Alt+S`/`Alt+A`/`Alt+R` hotkeys. Uniform full-width bar.
+- **🧠 Skills** — `~/.config/basher/skills/*.toml` recipes (name, description,
+  prompt, tool allowlist) made available **to the AI**: the agent sees a compact
+  index and pulls the full recipe with `load_skill`. `:skills` lists them for
+  humans. Seeded with `explain`, `commit`, `summarize`.
+- **🐍 Managed services** — the Open Terminal sidecar installs, pins, and tears
+  itself down; SearXNG gets a guided setup (existing-instance detection, docker or
+  uv install paths, always showing the commands before running them).
+
+## Keyboard reference
+
+| Key | Action |
+|-----|--------|
+| `Ctrl+Space` | Toggle AI-mode |
+| `Tab` / `→` (on ghost) | Accept the ghost suggestion |
+| `Ctrl+R` / `Alt+Enter` | Fuzzy history picker / insert + run |
+| `Ctrl+X` | Explain the last output |
+| `Ctrl+K` | Compact the conversation now (steering prompt) |
+| `Tab` (in a turn) | Expand/collapse reasoning |
+| `Esc` | Stop a running turn / dismiss pickers |
+| `Alt+S` / `Alt+A` / `Alt+R` | Settings / AI toggle / read-only |
+| `:ro` `:undo` `:resume` `:export` `:memory` `:skills` `:trust` `:journal` `:afk` | Built-in commands |
+| `Ctrl+Q` | Quit Basher |
 
 ## Configuration
 
 Basher uses a JSON configuration file stored in `~/.config/basher/config.json`.
 On first launch the file does not exist, Basher starts with built-in defaults,
-and the onboarding wizard writes the file when you finish (or skip). The
-config directory also serves as the base for future features like the skills
-subfolder.
+and the onboarding wizard writes the file when you finish (or skip).
 
 ```json
 {
@@ -130,26 +157,32 @@ subfolder.
     "context_size": 0
   },
   "tools": {
-    "open_terminal": {
-      "enabled": true,
-      "base_url": null
-    },
-    "searxng": {
-      "enabled": false,
-      "base_url": "http://localhost:8888"
-    }
+    "open_terminal": { "enabled": true, "base_url": null },
+    "searxng": { "enabled": false, "base_url": "http://localhost:8888" },
+    "journal": { "enabled": true, "retention_days": 14, "verify_external": true }
   },
-  "ui": {
-    "theme": "dark",
-    "splash": "first_launch"
-  }
+  "ui": { "theme": "dark", "splash": "first_launch" }
 }
 ```
 
-- `llm.mode` — `openai_compatible` (any OpenAI-compatible endpoint), `native`,
-  or `disabled` (no AI).
-- `ui.splash` — `first_launch`, `always`, or `never`; controls when the
-  animated splash plays (`--splash` always forces it).
+- `llm.mode` — `openai_compatible` (any OpenAI-compatible endpoint), `native`, or
+  `disabled` (no AI).
+- `llm.context_size` — token budget for the context ring; `0` = unset (no ring, no
+  compaction).
+- `tools.journal` — the terminal-undo journal (see Safety above).
+- `ui.splash` — `first_launch`, `always`, or `never`; `--splash` always forces it.
+
+Data layout under `~/.config/basher/`:
+
+```
+config.json            settings
+sessions/              saved AI conversations
+skills/                AI-available recipes (TOML)
+plugins/               reserved (no plugin system yet)
+journal/commands.jsonl command audit (human + AI)
+journal/memory.jsonl   ghost-text memory (phrase → command)
+snapshots/             content-addressed pre-change backups
+```
 
 ## Getting Started
 
@@ -178,12 +211,6 @@ stale, and passes all arguments through:
 ./basher.sh --wizard   # open the onboarding wizard (pre-filled)
 ```
 
-Or run via cargo directly:
-
-```bash
-cargo run --release
-```
-
 ### First Launch
 
 On first launch (no config file yet), Basher runs an onboarding wizard with
@@ -201,38 +228,23 @@ settings keep their defaults) and saves the config, so the wizard does not run
 again. Aborting (Esc / Ctrl+C / Ctrl+Q) saves nothing, and the next launch
 re-runs the wizard.
 
-You can reopen the wizard any time with `./basher.sh --wizard`, or from inside
-the shell by typing `:settings` at the prompt — it reopens pre-filled with
-your current config, and saving overwrites the config file.
+You can reopen the wizard any time with `./basher.sh --wizard`, or — after
+setup — use the single-page settings panel via `:settings` (hot-reloads on
+Save).
 
 ## Roadmap
 
-### Phase 1 — Core
-- [x] TUI shell-like interface
-- [x] Shell-first command execution
-- [x] LLM fallback for unrecognized input
-- [x] OpenAI endpoint support
-- [x] Onboarding wizard
-- [x] Settings page
-- [x] JSON config file
-
-### Phase 2 — Tooling
-- [x] Open Terminal integration (Basher-managed sidecar)
-- [x] SearXNG integration (external/optional)
+- [x] TUI shell-like interface, shell-first execution, AI choice flows
+- [x] Onboarding wizard + single-page settings panel (hot-reload)
+- [x] Open Terminal sidecar + SearXNG (guided setup)
+- [x] AI-mode with sticky conversations, ghost-text memory, compaction
+- [x] Skills, journal + snapshots, `:undo`, fuzzy history, `:resume`, `:export`
+- [x] Trust prefixes + AFK mode, status strip, interactive topbar, mouse support
 - [ ] Crawl4AI integration (external/optional)
 - [ ] MCP tool server protocol support
-
-### Phase 3 — Polish
-- [x] Streaming AI responses in terminal
-- [ ] Session history / scrollback
-- [ ] Custom themes
-- [ ] Keyboard shortcuts and bindings
-
-### Phase 4 — Advanced
-- [ ] Skills system (configurable skill definitions)
+- [ ] Shell integration for human exit codes (journal + explain)
+- [ ] macOS and Windows support (portable core in place; see DC-025)
 - [ ] Multi-provider LLM support
-- [ ] Windows and macOS support
-- [ ] Web-based config management
 
 ## License
 
