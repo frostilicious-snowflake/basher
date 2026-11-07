@@ -36,6 +36,48 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Storage hygiene: memory compaction + a reference-aware snapshot budget (task 030).**
+  Two append-only stores could grow without bound. **Memory compaction**:
+  `journal/memory.jsonl` is rewritten compacted once it passes **10 000
+  records** (the chosen threshold — a pure line count, so the load path
+  never parses the file twice; 10k typical phrase→command pairs are ≈1 MiB
+  of JSONL) or after appends cross the threshold. The rewrite keeps one
+  `remember` line per live entry (last-record-wins already applied to the
+  in-memory index, sorted by seq, `last_failed` preserved as a `fail`
+  line) and drops delete-tombstones and overwritten records; it writes
+  `memory.jsonl.tmp`, `fsync`s, and renames over the original, never on the
+  keystroke path (startup + the `basher-memory` append thread, serialized
+  by a write lock). **Snapshot-dir budget**:
+  `tools.journal.retention_bytes` (default **200 MiB**, the field already
+  existed; the card's `retention_mb` name was not duplicated) is now
+  enforced at startup and after every async journal append. The budget is
+  **reference-aware**: live hashes come from every `commands.jsonl` record
+  still inside the retention window, referenced blobs are never deleted
+  (that would break `:undo`), unreferenced blobs are evicted oldest-first
+  by mtime, and blobs younger than a 60 s grace are skipped so an in-flight
+  snapshot cannot be raced between the sync write and its async record.
+  When the live set alone exceeds the budget it is kept intact and
+  `:journal` says so honestly: `snapshots 4.2 KiB (3.2 KiB over budget —
+  referenced by recent history)`. **Huge files**: the 1 MiB synchronous
+  hash/snapshot bound is unchanged; the per-command cap
+  `tools.journal.max_snapshot_bytes` (default **100 MiB**) stays
+  configurable. Churn note: dedup helps only identical content — repeated
+  *distinct* huge-file writes each cost up to the per-command cap, so a
+  few such commands can dominate the 200 MiB budget; the per-file cap is
+  the lever to lower, and referenced blobs inside 14 days are protected
+  even when that overshoots. **Disk-full hygiene**: every blob write
+  failure (create/write/rename) degrades to journal-only — the command
+  record is still written with an untracked path, verified by a test that
+  makes `snapshots/` a regular file and asserts the record survives.
+  Tests: 10 new unit tests (compaction round-trip/tombstones/threshold/
+  atomic stale-tmp cleanup/append trigger; prune ordering/referenced/grace;
+  overage; disk-full degrade); E2E (no LLM):
+  `scripts/smoke_storage.py` — 10 052 seeded memory records compact to the
+  two live entries at startup and `:memory` still lists them; seeded blob
+  churn is pruned to the single referenced blob under a 1 KiB budget,
+  `:journal` reports the overage, and `:undo` still restores the
+  referenced content byte-for-byte; 17/17.
+
 - **Undo external-change guard: never silently clobber edits made outside basher (task 029).**
   A file basher snapshotted can be edited by something else before `:undo`
   restores it; the restore used to overwrite those changes without asking.
