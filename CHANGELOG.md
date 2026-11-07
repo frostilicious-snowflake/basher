@@ -9,6 +9,31 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **`:undo` — terminal undo + AI-usable undo tool (task 014, DC-024).**
+  `:undo` opens an inline list of the recent destructive ops from the
+  journal, grouped per command, newest first (`1. nano /etc/app.conf
+  14:02  (3 saves)`); AI-authored ops are marked ⚙, ops with no
+  snapshot are greyed "no snapshot", partial ones flagged. Enter
+  toggles a bounded before-vs-current preview (line diff, at most 20
+  changed lines; for deletions the file list that would be recreated),
+  and `r` restores: a **fresh safety snapshot of the current state is
+  always taken first** (the undo is itself undoable), then `rm` ops
+  recreate files including parents — a path that exists *again* with
+  different content is reported as a conflict and never clobbered — and
+  editor/mv/cp ops write the pre-change content back (mv-undo restores
+  the source's content and deliberately leaves the mv-created target
+  in place). Every restore is journaled as `undo: <original line>`
+  with the fresh pre-undo snapshots, so undo chains are auditable and
+  an undo-of-undo restores exactly the pre-undo state. The AI gets a
+  native `undo` tool (`list` + `restore` by index or op id): restores
+  are treated as mutating, so they go through the normal y/N approval
+  gate and are refused in read-only mode. **Sync snapshots:** the
+  pre-command snapshot is now a bounded synchronous half (files ≤ 1
+  MiB; larger files are omitted from the record) that runs *before*
+  the line executes — the only moment the pre-change state is
+  observable — while the record append stays on a background thread.
+  Keys: ↑/↓/j/k, Enter = preview, `r` = restore, Esc/q = close;
+  restore failures show an error line under the list and never crash.
 - **Command journal + snapshots (task 013, DC-024).** Every command line
   that reaches the shell — typed at the prompt *or* run by the AI via
   `run_command` — is appended as one JSON record to
