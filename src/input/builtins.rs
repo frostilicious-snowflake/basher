@@ -21,6 +21,9 @@ pub enum Builtin {
     Settings,
     /// `:ro` (alias `:readonly`) — toggle read-only mode (DC-017).
     ReadOnly,
+    /// `:skills` — list the installed skills (DC-023). Human inspection
+    /// only: it lists, it never invokes.
+    Skills,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -109,6 +112,10 @@ impl LineWatcher {
                         } else if rest == "ro" || rest == "readonly" {
                             // `:ro` is canonical; `:readonly` is an alias.
                             Some(Builtin::ReadOnly)
+                        } else if rest == "skills" {
+                            // Human inspection only (DC-023): a listing,
+                            // never an invocation.
+                            Some(Builtin::Skills)
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -300,6 +307,26 @@ mod tests {
         assert_eq!(
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn skills_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":skills");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Skills)
+        );
+    }
+
+    #[test]
+    fn skills_match_is_case_sensitive() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":Skills");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("Skills".to_owned()))
         );
     }
 

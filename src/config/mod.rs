@@ -127,10 +127,20 @@ pub struct Config {
     pub ui: UiConfig,
 }
 
+/// The Basher config directory (`~/.config/basher`), if resolvable.
+///
+/// The single path seam (DC-025): every per-feature folder (skills/,
+/// plugins/, sessions/, …) derives from this — never inline `~/.config`
+/// (or any other path convention) elsewhere.
+#[must_use]
+pub fn config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("basher"))
+}
+
 /// Path of the config file (`~/.config/basher/config.json`), if resolvable.
 #[must_use]
 pub fn config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("basher").join("config.json"))
+    config_dir().map(|dir| dir.join("config.json"))
 }
 
 /// Whether this is the first launch (no config file exists yet).

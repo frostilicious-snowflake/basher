@@ -21,6 +21,7 @@ mod llm;
 mod settings;
 mod setup;
 mod sidecar;
+mod skills;
 mod splash;
 mod terminal;
 mod theme;
@@ -138,6 +139,11 @@ fn main() -> Result<(), AppError> {
             }
         }
     }
+
+    // Seed the skills/ and plugins/ config folders (task 012): built-in
+    // skill files (never overwriting user edits) and the plugins
+    // placeholder. Best-effort — a missing config dir skips it.
+    let _ = skills::seed();
 
     // Keep main-thread stderr off the TUI screen for the app's lifetime.
     #[cfg(unix)]
