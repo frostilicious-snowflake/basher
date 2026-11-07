@@ -46,6 +46,12 @@ pub struct OpFile {
     /// sha256 of the stored pre-change blob; `None` = absent at command
     /// time or privacy-redacted (never restorable).
     pub hash: Option<String>,
+    /// The post-command fingerprint (task 029): sha256 of the content the
+    /// last time basher could observe it after the command ran. `None` on
+    /// records written before task 029 (and for files that could not be
+    /// observed within the bound) — the restore guard then degrades to
+    /// preview-only visibility.
+    pub post_hash: Option<String>,
     /// True when the content was privacy-redacted (the name was journaled,
     /// zero bytes were stored).
     pub redacted: bool,
@@ -154,6 +160,7 @@ fn tracked_to_op_file(t: &TrackedFile, redacted: &[String]) -> OpFile {
     OpFile {
         path: t.path.clone(),
         hash: t.hash.clone(),
+        post_hash: t.post_hash.clone(),
         redacted: redacted.iter().any(|p| p == &t.path),
     }
 }
@@ -437,6 +444,135 @@ fn push_change(out: &mut Vec<(PreviewKind, String)>, in_run: &mut bool, line: (P
     out.push((line.0, line.1.to_owned()));
 }
 
+/// The maximum file size the fingerprint observes (the same bound as the
+/// synchronous snapshot half: a larger file cannot be compared honestly,
+/// so it degrades to preview-only).
+const FINGERPRINT_MAX_BYTES: u64 = snapshots::SYNC_SNAPSHOT_MAX_BYTES;
+
+/// The result of comparing an op's tracked files against the record's
+/// post-command fingerprints (task 029, DC-024).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriftReport {
+    /// Files whose current content differs from the fingerprint.
+    pub drifted: Vec<String>,
+    /// Files with a fingerprint that are now missing.
+    pub missing: Vec<String>,
+    /// Files with no fingerprint (records written before task 029, or
+    /// files too large to observe): degraded to preview-only visibility,
+    /// never a warning.
+    pub unverified: Vec<String>,
+}
+
+impl DriftReport {
+    /// True when basher observed no external change (the silent path).
+    #[must_use]
+    pub fn clean(&self) -> bool {
+        self.drifted.is_empty() && self.missing.is_empty()
+    }
+
+    /// A one-line summary for notices and tool output.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.drifted.is_empty() {
+            parts.push(format!(
+                "changed outside basher: {}",
+                self.drifted.join(", ")
+            ));
+        }
+        if !self.missing.is_empty() {
+            parts.push(format!(
+                "deleted outside basher: {}",
+                self.missing.join(", ")
+            ));
+        }
+        parts.join("; ")
+    }
+}
+
+/// Compare every tracked file of `op` against its post-command
+/// fingerprint. The fingerprint means "what the file looked like when we
+/// last could observe it", so an edit that landed before the observation
+/// is part of the baseline and is *not* drift.
+#[must_use]
+pub fn check_drift(op: &Op) -> DriftReport {
+    let mut report = DriftReport::default();
+    for file in &op.files {
+        // Redacted content was never observed by design.
+        if file.redacted {
+            report.unverified.push(file.path.clone());
+            continue;
+        }
+        let Some(post) = &file.post_hash else {
+            report.unverified.push(file.path.clone());
+            continue;
+        };
+        let path = Path::new(&file.path);
+        match snapshots::hash_bounded(path, FINGERPRINT_MAX_BYTES) {
+            Some(hash) if &hash == post => {}
+            Some(_) => report.drifted.push(file.path.clone()),
+            // Exists but cannot be hashed within the bound (it grew past
+            // it): the content certainly changed since the fingerprint.
+            None if path.exists() => report.drifted.push(file.path.clone()),
+            None => report.missing.push(file.path.clone()),
+        }
+    }
+    report
+}
+
+/// The restore gate (task 029): what an `r` press should do for an op.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    /// No observed external change (or verification is off): restore now,
+    /// silently — the common case.
+    Proceed,
+    /// The current content differs from the post-command fingerprint:
+    /// show the hard warning; a second explicit confirmation is required.
+    Warn(DriftReport),
+}
+
+/// Gate one restore: with verification off (the config escape hatch) the
+/// old behavior is preserved; otherwise a drifted op requires the warning
+/// + double-confirm, while a clean op restores silently.
+#[must_use]
+pub fn gate(op: &Op, verify_external: bool) -> Gate {
+    if !verify_external {
+        return Gate::Proceed;
+    }
+    let drift = check_drift(op);
+    if drift.clean() {
+        Gate::Proceed
+    } else {
+        Gate::Warn(drift)
+    }
+}
+
+/// The hard warning line (task 029), verbatim per the card:
+/// `⚠ edited outside basher since 14:02 — restoring discards those changes`.
+#[must_use]
+pub fn warning_line(op: &Op) -> String {
+    let time = if op.time.is_empty() {
+        op.ts.as_str()
+    } else {
+        op.time.as_str()
+    };
+    format!("⚠ edited outside basher since {time} — restoring discards those changes")
+}
+
+/// One dim line per drifted/missing file, naming the drift (the warning
+/// view's detail).
+#[must_use]
+pub fn drift_details(drift: &DriftReport) -> Vec<String> {
+    let mut out = Vec::new();
+    for path in &drift.drifted {
+        out.push(format!("  {path} — changed outside basher"));
+    }
+    for path in &drift.missing {
+        out.push(format!("  {path} — deleted outside basher"));
+    }
+    out
+}
+
 /// The outcome of a restore: every file's fate is reported as data. The
 /// op is "ok" when nothing failed and nothing conflicted.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -530,6 +666,7 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
             fresh.push(TrackedFile {
                 path: file.path.clone(),
                 hash: None,
+                post_hash: None,
             });
             continue;
         }
@@ -539,6 +676,7 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
                 fresh.push(TrackedFile {
                     path: file.path.clone(),
                     hash: Some(outcome.hash),
+                    post_hash: None,
                 });
             }
             // Absent (e.g. an `rm` target that is still gone) or snapshot
@@ -546,6 +684,7 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
             Ok(None) | Err(_) => fresh.push(TrackedFile {
                 path: file.path.clone(),
                 hash: None,
+                post_hash: None,
             }),
         }
     }
@@ -605,6 +744,18 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
                     .failed
                     .push((file.path.clone(), format!("write failed: {err}"))),
             },
+        }
+    }
+
+    // (2b) Post-restore fingerprint (task 029): the undo record's
+    //      `post_hash` is the state this restore just produced, so undoing
+    //      the undo is compared clean (no spurious warning).
+    for tracked in &mut fresh {
+        if tracked.hash.is_some() {
+            tracked.post_hash = snapshots::hash_bounded(
+                Path::new(&tracked.path),
+                snapshots::SYNC_SNAPSHOT_MAX_BYTES,
+            );
         }
     }
 
@@ -680,6 +831,7 @@ mod tests {
                 .map(|path| TrackedFile {
                     path: (*path).to_owned(),
                     hash: hash.map(str::to_owned),
+                    post_hash: None,
                 })
                 .collect(),
             partial: false,
@@ -901,6 +1053,7 @@ mod tests {
             files: vec![OpFile {
                 path: file.display().to_string(),
                 hash: Some("00".repeat(32)),
+                post_hash: None,
                 redacted: false,
             }],
             partial: false,
@@ -946,6 +1099,7 @@ mod tests {
             files: vec![OpFile {
                 path: "/w/f.txt".to_owned(),
                 hash: Some("h".to_owned()),
+                post_hash: None,
                 redacted: false,
             }],
             partial: false,
@@ -983,6 +1137,7 @@ mod tests {
             files: vec![OpFile {
                 path: base.join("current.txt").display().to_string(),
                 hash: Some(outcome.hash),
+                post_hash: None,
                 redacted: false,
             }],
             partial: false,
@@ -1032,6 +1187,7 @@ mod tests {
             files: vec![OpFile {
                 path: base.join("current.txt").display().to_string(),
                 hash: Some(outcome.hash),
+                post_hash: None,
                 redacted: false,
             }],
             partial: false,
@@ -1069,6 +1225,7 @@ mod tests {
             tracked: vec![TrackedFile {
                 path: "x".to_owned(),
                 hash: Some("h".to_owned()),
+                post_hash: None,
             }],
             partial: false,
             redacted: Vec::new(),
@@ -1082,6 +1239,174 @@ mod tests {
         let records = load_records(&jdir);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].line, "rm x");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // --- task 029: restore gate ----------------------------------------
+
+    /// sha256 of `content`, independent of the module under test.
+    fn sha(content: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(content);
+        let mut out = String::with_capacity(64);
+        for byte in digest.iter() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+
+    fn gate_base(name: &str) -> PathBuf {
+        let base = temp_dir(name);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn gate_op(path: &Path, post_hash: Option<String>) -> Op {
+        Op {
+            id: "id".to_owned(),
+            line: "echo v2 > f.txt".to_owned(),
+            ts: "2026-11-07T14:02:00Z".to_owned(),
+            time: "14:02".to_owned(),
+            author: Author::Human,
+            cwd: None,
+            files: vec![OpFile {
+                path: path.display().to_string(),
+                hash: Some("blob".to_owned()),
+                post_hash,
+                redacted: false,
+            }],
+            partial: false,
+            class: OpClass::Modify,
+            count: 1,
+        }
+    }
+
+    /// The common case: current content matches the post-command
+    /// fingerprint → silent restore, no warning.
+    #[test]
+    fn gate_proceeds_when_the_fingerprint_matches() {
+        let base = gate_base("gate-match");
+        let file = base.join("f.txt");
+        std::fs::write(&file, b"v2\n").unwrap();
+        let op = gate_op(&file, Some(sha(b"v2\n")));
+        assert_eq!(gate(&op, true), Gate::Proceed);
+        assert!(check_drift(&op).clean());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A changed file opens the warning, names the drift, and carries the
+    /// card's verbatim warning line.
+    #[test]
+    fn gate_warns_when_the_file_changed_after_the_fingerprint() {
+        let base = gate_base("gate-drift");
+        let file = base.join("f.txt");
+        std::fs::write(&file, b"v1.5\n").unwrap();
+        let op = gate_op(&file, Some(sha(b"v2\n")));
+        match gate(&op, true) {
+            Gate::Warn(drift) => {
+                assert_eq!(drift.drifted, vec![file.display().to_string()]);
+                assert!(drift.missing.is_empty());
+                assert!(!drift.clean());
+                assert_eq!(
+                    drift.summary(),
+                    format!("changed outside basher: {}", file.display())
+                );
+            }
+            Gate::Proceed => panic!("drift must warn"),
+        }
+        assert_eq!(
+            warning_line(&op),
+            "⚠ edited outside basher since 14:02 — restoring discards those changes"
+        );
+        assert_eq!(
+            drift_details(&check_drift(&op)),
+            vec![format!("  {} — changed outside basher", file.display())]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A file deleted outside basher warns too (with its own wording).
+    #[test]
+    fn gate_warns_when_the_file_is_missing() {
+        let base = temp_dir("gate-missing");
+        let file = base.join("f.txt");
+        let op = gate_op(&file, Some(sha(b"v2\n")));
+        match gate(&op, true) {
+            Gate::Warn(drift) => {
+                assert_eq!(drift.missing, vec![file.display().to_string()]);
+                assert!(drift.drifted.is_empty());
+            }
+            Gate::Proceed => panic!("a missing fingerprinted file must warn"),
+        }
+        assert_eq!(
+            drift_details(&check_drift(&op)),
+            vec![format!("  {} — deleted outside basher", file.display())]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Old records (no `post_hash`) degrade to preview-only visibility:
+    /// the op restores silently, no warning, and the file is listed as
+    /// unverified.
+    #[test]
+    fn gate_degrades_without_a_fingerprint() {
+        let base = gate_base("gate-none");
+        let file = base.join("f.txt");
+        std::fs::write(&file, b"whatever").unwrap();
+        let op = gate_op(&file, None);
+        let drift = check_drift(&op);
+        assert_eq!(drift.unverified, vec![file.display().to_string()]);
+        assert_eq!(gate(&op, true), Gate::Proceed);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Config off = the old behavior: drift is not even checked.
+    #[test]
+    fn gate_off_restores_the_old_behavior() {
+        let base = gate_base("gate-off");
+        let file = base.join("f.txt");
+        std::fs::write(&file, b"v1.5\n").unwrap();
+        let op = gate_op(&file, Some(sha(b"v2\n")));
+        assert!(!check_drift(&op).clean(), "the drift is real");
+        assert_eq!(gate(&op, false), Gate::Proceed);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 029: the journaled undo record carries the post-restore
+    /// fingerprint, so undoing the undo is compared clean (no spurious
+    /// warning) and the chain is guarded end to end.
+    #[test]
+    fn restore_undo_record_fingerprints_the_restored_state() {
+        let (journal, base, work) = setup("undo-fingerprint");
+        let file = work.join("f.txt");
+        std::fs::write(&file, b"v1").unwrap();
+        journal.process("echo v2 > f.txt", Some(work.clone()), Author::Human);
+        std::fs::write(&file, b"v2").unwrap();
+        journal.fingerprint_previous();
+
+        let records = load_records(journal.journal_dir());
+        let ops = build_ops(&records, 10);
+        assert_eq!(gate(&ops[0], true), Gate::Proceed, "observed, no drift");
+
+        let report = restore(&journal, &ops[0], Author::Human).unwrap();
+        assert!(report.ok());
+
+        let records = load_records(journal.journal_dir());
+        let undo = records
+            .iter()
+            .find(|r| r.line == "undo: echo v2 > f.txt")
+            .expect("the undo is journaled");
+        assert_eq!(
+            undo.tracked[0].post_hash.as_deref(),
+            Some(sha(b"v1").as_str()),
+            "the undo record's fingerprint is the state the restore produced"
+        );
+
+        let chain = build_ops(&records, 10);
+        assert_eq!(gate(&chain[0], true), Gate::Proceed);
+        let report = restore(&journal, &chain[0], Author::Human).unwrap();
+        assert!(report.ok());
+        assert_eq!(std::fs::read(&file).unwrap(), b"v2");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

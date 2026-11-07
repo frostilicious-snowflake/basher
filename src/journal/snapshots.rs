@@ -94,6 +94,23 @@ fn hash_prefix(file: &Path, n: u64) -> std::io::Result<String> {
     Ok(hex(&hasher.finalize()))
 }
 
+/// The sha256 hex of `file`'s whole content, or `None` when it cannot be
+/// observed within the bound: the file is missing, unreadable, not a
+/// regular file, or larger than `cap` bytes.
+///
+/// This is the post-command fingerprint (task 029): the same content hash
+/// as [`snapshot`] produces for a file of that size, computed without
+/// writing a blob. Callers pass [`SYNC_SNAPSHOT_MAX_BYTES`] to keep the
+/// cost bounded.
+#[must_use]
+pub fn hash_bounded(file: &Path, cap: u64) -> Option<String> {
+    let meta = std::fs::metadata(file).ok()?;
+    if !meta.is_file() || meta.len() > cap {
+        return None;
+    }
+    hash_prefix(file, meta.len()).ok()
+}
+
 /// `snapshots/ab/ab12…ef` for a 64-hex-char sha256.
 fn blob_path(snapshots_dir: &Path, hash: &str) -> PathBuf {
     snapshots_dir.join(&hash[..2]).join(&hash[2..])
@@ -237,6 +254,34 @@ mod tests {
         let base = temp_dir("missing");
         std::fs::create_dir_all(&base).unwrap();
         assert!(snapshot(&base, &base.join("nope"), 1024).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 029: the fingerprint hash matches the snapshot hash of the
+    /// same content, and is honestly `None` when the file is missing, not
+    /// a regular file, or over the bound.
+    #[test]
+    fn hash_bounded_matches_the_blob_address_and_respects_the_bound() {
+        let base = temp_dir("hash-bounded");
+        let src = base.join("src.txt");
+        let snaps = base.join("snaps");
+        std::fs::create_dir_all(&snaps).unwrap();
+        std::fs::write(&src, b"observed").unwrap();
+
+        let snapshot_hash = snapshot(&snaps, &src, 1024).unwrap().unwrap().hash;
+        assert_eq!(
+            hash_bounded(&src, 1024).as_deref(),
+            Some(snapshot_hash.as_str())
+        );
+        assert_eq!(
+            hash_bounded(&src, 1024).as_deref(),
+            hash_bounded(&src, 4096).as_deref()
+        );
+
+        // Missing, directory, and over-bound files are not observable.
+        assert!(hash_bounded(&base.join("nope"), 1024).is_none());
+        assert!(hash_bounded(&base, 1024).is_none());
+        assert!(hash_bounded(&src, 7).is_none(), "8 bytes > 7-byte cap");
         let _ = std::fs::remove_dir_all(&base);
     }
 

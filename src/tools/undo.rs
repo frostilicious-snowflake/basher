@@ -114,6 +114,20 @@ fn restore_one(journal: &Journal, args: &Value, ctx: &ToolContext) -> ToolResult
         },
         _ => return ToolResult::fail("restore needs 'index' (1-based, as in 'list') or 'id'"),
     };
+    // Task 029: never silently clobber an edit made outside basher. The
+    // tool cannot offer the UI's second confirmation, so it refuses and
+    // points the user at `:undo` (which shows the warning + diff).
+    if ctx.config.tools.journal.verify_external {
+        if let restore::Gate::Warn(drift) = restore::gate(&op, true) {
+            return ToolResult::fail(format!(
+                "restore refused: {} (since {}). The current content no longer \
+                 matches what basher last observed — ask the user to review the \
+                 change with :undo and confirm the restore there.",
+                drift.summary(),
+                op.time
+            ));
+        }
+    }
     match restore::restore(journal, &op, Author::Ai) {
         Ok(report) => {
             if report.ok() {
@@ -352,5 +366,84 @@ mod tests {
             &ctx(false),
         );
         assert!(!r.ok && r.output.contains("no operation #99"));
+    }
+
+    /// Task 029: the AI tool cannot offer the UI's second confirmation, so
+    /// a drifted restore is refused and points the user at `:undo`.
+    #[test]
+    fn restore_refuses_a_file_edited_outside_basher() {
+        let base = temp_dir("drift");
+        let journal = Journal::open(
+            base.join("journal"),
+            base.join("snapshots"),
+            JournalConfig::default(),
+        )
+        .unwrap();
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let file = work.join("f.txt");
+        std::fs::write(&file, b"v1").unwrap();
+        journal.process("echo v2 > f.txt", Some(work), Author::Human);
+        std::fs::write(&file, b"v2").unwrap();
+        journal.fingerprint_previous();
+        // An edit outside basher, after the observation.
+        std::fs::write(&file, b"v1.5").unwrap();
+
+        let result = UndoTool::run(
+            Some(&journal),
+            &serde_json::json!({"op": "restore", "index": 1}),
+            &ctx(false),
+        );
+        assert!(!result.ok, "output: {}", result.output);
+        assert!(
+            result.output.contains("refused"),
+            "output: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("changed outside basher"),
+            "output: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains(":undo"),
+            "points at the UI: {}",
+            result.output
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"v1.5", "nothing written");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 029: with verification off the tool keeps the old behavior.
+    #[test]
+    fn restore_with_verify_external_off_ignores_drift() {
+        let base = temp_dir("drift-off");
+        let journal = Journal::open(
+            base.join("journal"),
+            base.join("snapshots"),
+            JournalConfig::default(),
+        )
+        .unwrap();
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let file = work.join("f.txt");
+        std::fs::write(&file, b"v1").unwrap();
+        journal.process("echo v2 > f.txt", Some(work), Author::Human);
+        std::fs::write(&file, b"v2").unwrap();
+        journal.fingerprint_previous();
+        std::fs::write(&file, b"v1.5").unwrap();
+
+        let mut config = Config::default();
+        config.tools.journal.verify_external = false;
+        let mut ctx = ToolContext::new("conv-1", config);
+        ctx.read_only = false;
+        let result = UndoTool::run(
+            Some(&journal),
+            &serde_json::json!({"op": "restore", "index": 1}),
+            &ctx,
+        );
+        assert!(result.ok, "output: {}", result.output);
+        assert_eq!(std::fs::read(&file).unwrap(), b"v1");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
