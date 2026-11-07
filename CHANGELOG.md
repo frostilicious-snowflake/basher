@@ -9,6 +9,33 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Memory drift guard: remembered commands are validated against reality (task 028).**
+  A remembered pair can outlive the filesystem — if the directories a
+  remembered command depends on were moved or deleted outside basher, a new
+  session no longer confidently suggests the stale command. Before a
+  remembered ghost is rendered, the suggestion thread (post-debounce — the
+  render loop only runs the cheap cwd-scoped lookup, no filesystem access,
+  so the keystroke path is untouched) probes the record's cwd and every
+  absolute path embedded in its command (the journal's tokenizer; relative
+  paths are not probed — the cwd probe covers them): cwd missing, or *all*
+  embedded paths missing → a miss (the model call is consulted or nothing);
+  *some* missing → the ghost renders tagged dim `⚠ stale?` and ranks below
+  healthy entries. **Failure feedback**: when an accepted memory command
+  fails with a *known* exit code (today: AI-run commands; human exit codes
+  are unknown and are never recorded), the entry carries `last_failed` and
+  renders `⚠ stale?`, ranked below non-failed entries, for 7 days. Nothing
+  is ever auto-deleted — `:memory rm` remains the only deletion path — and
+  re-accepting an identical pair clears the mark. **Strict scoping**:
+  `tools.memory.same_cwd_only` (default **true** — deliberately stricter
+  than the card's literal `default false`; the owner is drift-averse) makes
+  memory hits fire only for entries whose cwd matches the current PTY cwd
+  exactly (normalized). `:memory` lists drifted entries with the
+  `⚠ stale?` mark. See DC-027 (consequences appended). E2E (no LLM):
+  `scripts/smoke_memory.py` — a dead LLM endpoint, a seeded pair whose
+  target dir the driver deletes (no instant ghost), a healthy pair (instant
+  `· remembered` ghost, Tab+Enter runs it), and the `:memory` listing with
+  exactly one stale mark; 12/12.
+
 - **AFK mode: walk away from a running turn (task 025).**
   `:afk` turns on AFK — an approval-policy overlay, visible as a dim-amber
   `⚠ AFK: read-only auto-run, writes need y` segment in the status strip.

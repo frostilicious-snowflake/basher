@@ -41,12 +41,12 @@
 
 ## Definition of done
 
-- [ ] Code implemented and run end-to-end
-- [ ] All tests pass; clippy + fmt clean
-- [ ] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] ADR: DC-027 consequences appended (strict-scoping flag + failure semantics)
-- [ ] Task card moved to `tasks/done/`
+- [x] Code implemented and run end-to-end
+- [x] All tests pass; clippy + fmt clean
+- [x] CONVENTIONS.md rules respected
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] ADR: DC-027 consequences appended (strict-scoping flag + failure semantics)
+- [x] Task card moved to `tasks/done/`
 
 ## Files
 
