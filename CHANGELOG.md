@@ -9,6 +9,37 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Transcript export: `:export` and `:export clip` (task 024).**
+  `:export` renders the current session as a shareable Markdown file at
+  `~/basher-session-<yyyymmdd-hhmmss>.md` (home via the `dirs` seam) and
+  notices the full path; `:export clip` copies the same content to the
+  clipboard via an OSC 52 escape written to the app's own stdout (no
+  external binary — the PTY master is the shell's stdin, never the
+  clipboard). The transcript is the session header (title, model, start),
+  a `## HH:MM ask: "…"` heading per AI turn, tool steps (`$ <command>` +
+  `⚙ approved/declined/read-only/stopped` + `✓/✗` first output line), the
+  AI answer paragraphs as-is, and human shell commands interleaved
+  chronologically from the journal (`Before`/`After the conversation`
+  sections; with the journal off the export is honestly the AI turns
+  only). Long tool outputs are trimmed to 20 lines with a `… N more
+  lines` note. **Privacy (DC-024):** tool outputs whose command touches a
+  journal-redacted path are replaced with `(redacted)`, and journal lines
+  that carried redacted files are noted — the artifact never leaks
+  privacy-excluded contents. **Time-anchor choice:** messages carry no
+  per-turn timestamps, so every turn heading uses the conversation's
+  start time (one honest anchor rather than invented per-turn times).
+  **Clipboard cap:** OSC 52 payloads over 100 KiB are refused with a
+  notice pointing at the file export (terminals silently drop oversized
+  sets). Failure markers honor the `run_command` outcome format
+  (`status: … (exit N)`), and the process/status header lines stay out of
+  the artifact. The `run_command`/journal pairing needed a read half for
+  the journal (`Journal::read_records_for`, torn-line tolerant) and the
+  `load_latest` persistence entry (previously reserved) became the
+  file-fallback source. E2E (`scripts/smoke_export.py`, real PTY, no LLM
+  turns): fixture session record + two journal shell commands → the file
+  exists with the header and the command lines in chronological order,
+  and `:export clip` notices and emits the escape (6/6 checks).
+
 - **One-key "explain the last output": `Ctrl+X` / `:explain` (task 017).**
   From the shell prompt, `Ctrl+X` (or `:explain`) starts an AI turn whose
   input is `Explain the last command output` plus the captured context: the
