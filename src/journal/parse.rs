@@ -1,0 +1,602 @@
+//! Heuristic command-line analysis for snapshot tracking (task card 013).
+//!
+//! v1 is a *heuristic by command class*: a quote-aware tokenizer extracts
+//! the arguments of a small set of destructive command classes (rm, mv,
+//! cp, truncate, shred, `ln -sf`, nano/vim/vi/joe/micro/`emacs -nw`) plus
+//! `>` / `>>` redirect targets. Nothing is ever executed to figure out what
+//! a command does.
+//!
+//! Honesty rules (documented, not failures):
+//! - Pipes, `&&`, `;`, subshells, and command substitution *outside quotes*
+//!   make the whole line **untracked** (`tracked: []`) — the line is still
+//!   journaled.
+//! - Unquoted glob characters (`* ? [`) in a path token make that token
+//!   untracked.
+//! - `$VARS` are expanded from the process environment only when *every*
+//!   reference resolves; anything exotic (`$?`, `$$`, `$(`, unset vars)
+//!   makes the token untracked.
+//! - `~` expands to `$HOME`; `~user` is untracked.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+/// A file a command may destroy or overwrite (path resolved against the
+/// working directory), with its privacy classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tracked {
+    pub path: PathBuf,
+    /// Privacy exclusion: the name is journaled, the content is never stored.
+    pub redact: bool,
+}
+
+/// The outcome of analyzing one command line.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Plan {
+    pub tracked: Vec<Tracked>,
+    /// True when unsafe constructs (pipes, `&&`, subshells, …) made the
+    /// whole line untrackable.
+    pub untracked: bool,
+}
+
+/// Analyze `line` (running in `cwd`, if known) and report which files to
+/// snapshot.
+#[must_use]
+pub fn plan(line: &str, cwd: Option<&Path>) -> Plan {
+    let (tokens, unsafe_line) = tokenize(line);
+    if unsafe_line || tokens.is_empty() {
+        return Plan {
+            tracked: Vec::new(),
+            untracked: unsafe_line,
+        };
+    }
+
+    let mut out: Vec<Tracked> = Vec::new();
+
+    // Redirect targets are tracked regardless of the command class
+    // (`echo hi > f.txt` truncates f.txt just like `rm f.txt`).
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok == ">" || tok == ">>" {
+            if let Some(next) = tokens.get(i + 1) {
+                if next == "<" || next == ">" || next == ">>" {
+                    continue;
+                }
+                if let Some(expanded) = expand(next) {
+                    out.push(resolve(expanded, cwd));
+                }
+            }
+        }
+    }
+
+    // Command class: only simple (non-option) arguments count.
+    let command = Path::new(&tokens[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let mut saw_force = false;
+    let mut saw_nw = false;
+    let mut args = Vec::new();
+    let mut skip_next = false;
+    for tok in &tokens[1..] {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if tok == ">" || tok == ">>" || tok == "<" {
+            continue; // redirects handled above
+        }
+        if let Some(stripped) = tok.strip_prefix('-') {
+            if !stripped.is_empty() {
+                if stripped.contains('f') {
+                    saw_force = true;
+                }
+                if stripped.contains("nw") {
+                    saw_nw = true;
+                }
+                // `truncate -s SIZE file`: the size value is not a path.
+                if command == "truncate" && (stripped == "s" || stripped.starts_with('s')) {
+                    skip_next = true;
+                }
+            }
+            continue;
+        }
+        args.push(tok.clone());
+    }
+
+    let tracks_args = match command {
+        "rm" | "shred" | "mv" | "cp" => true,
+        "truncate" => true,
+        // `ln` only when the link is forced (`ln -sf`); a plain `ln` that
+        // refuses to overwrite destroys nothing.
+        "ln" => saw_force,
+        "nano" | "vim" | "vi" | "joe" | "micro" => true,
+        // Plain `emacs` writes backup/autosave files around the target, so
+        // only `emacs -nw` is tracked.
+        "emacs" => saw_nw,
+        _ => false,
+    };
+
+    if tracks_args {
+        for tok in args {
+            if let Some(expanded) = expand(&tok) {
+                out.push(resolve(expanded, cwd));
+            }
+        }
+    }
+
+    // Dedupe, keep first-seen order.
+    let mut seen = HashSet::new();
+    out.retain(|t| seen.insert(t.path.clone()));
+
+    Plan {
+        tracked: out,
+        untracked: false,
+    }
+}
+
+/// Quote-aware tokenizer.
+///
+/// Returns (tokens, unsafe_line). Outside quotes, `| & ; ( )` and backticks
+/// mark the whole line unsafe; `>` / `>>` become standalone marker tokens
+/// (so `2>err.log` tokenizes to `2`, `>`, `err.log` and `echo >f.txt` to
+/// `echo`, `>`, `f.txt`); `<` is a marker whose target is never tracked.
+fn tokenize(line: &str) -> (Vec<String>, bool) {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut unsafe_line = false;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                current.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            match c {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        // Inside double quotes only `"` and `\` are special
+                        // after a backslash; `$` keeps its meaning, which
+                        // the expander will treat as a variable reference.
+                        if next == '"' || next == '\\' {
+                            current.push(next);
+                        } else {
+                            current.push('\\');
+                            current.push(next);
+                        }
+                    }
+                }
+                _ => current.push(c),
+            }
+            continue;
+        }
+        match c {
+            ' ' | '\t' => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            '|' | '&' | ';' | '(' | ')' | '`' => {
+                unsafe_line = true;
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            '>' => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+                let marker = if chars.peek() == Some(&'>') {
+                    chars.next();
+                    ">>"
+                } else {
+                    ">"
+                };
+                tokens.push(marker.to_owned());
+            }
+            '<' => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+                tokens.push("<".to_owned());
+            }
+            _ => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    (tokens, unsafe_line)
+}
+
+/// Expand `~` and `$VARS` in a token. `None` means "untrackable": globs,
+/// unresolvable variables, `~user`, or shell specials.
+fn expand(token: &str) -> Option<String> {
+    // Globs make the target set unknowable without a shell.
+    if token.contains(['*', '?', '[', ']']) {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut rest = token;
+    while let Some(dollar) = rest.find('$') {
+        out.push_str(&rest[..dollar]);
+        let after = &rest[dollar + 1..];
+        let (name, consumed) = if let Some(body) = after.strip_prefix('{') {
+            let close = body.find('}')?;
+            (body[..close].to_owned(), 1 + close + 1)
+        } else {
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.is_empty() {
+                // `$?`, `$$`, `$!`, `$(`, bare `$` …: not trackable.
+                return None;
+            }
+            let consumed = name.len();
+            (name, consumed)
+        };
+        if name.is_empty() {
+            return None;
+        }
+        let value = std::env::var(&name).ok()?;
+        out.push_str(&value);
+        rest = &after[consumed..];
+    }
+    out.push_str(rest);
+
+    // A variable may have expanded into glob characters.
+    if out.contains(['*', '?', '[', ']']) {
+        return None;
+    }
+
+    // Home-directory expansion (only plain `~` and `~/…`).
+    if out == "~" {
+        return std::env::var("HOME").ok();
+    }
+    if let Some(stripped) = out.strip_prefix("~/") {
+        return Some(format!("{}/{}", std::env::var("HOME").ok()?, stripped));
+    }
+    if out.starts_with("~") {
+        // `~user/…`: not our home, untrackable.
+        return None;
+    }
+    Some(out)
+}
+
+/// Resolve a (possibly relative) path against the working directory and
+/// classify its privacy.
+fn resolve(expanded: String, cwd: Option<&Path>) -> Tracked {
+    let path = match cwd {
+        Some(dir) if !Path::new(&expanded).is_absolute() => dir.join(&expanded),
+        _ => PathBuf::from(expanded),
+    };
+    let redact = is_privacy_excluded(&path);
+    Tracked { path, redact }
+}
+
+/// Privacy exclusions (task card 013): the *name* of these files is
+/// journaled, but zero bytes of their content are ever stored.
+#[must_use]
+pub fn is_privacy_excluded(path: &Path) -> bool {
+    // Any `.ssh` directory component (id_rsa, known_hosts, …).
+    if path.components().any(|c| c.as_os_str() == ".ssh") {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if name == ".env" || name.starts_with(".env.") {
+        return true;
+    }
+    if lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".kdbx")
+        || lower.ends_with(".gpg")
+        || name == ".netrc"
+    {
+        return true;
+    }
+    // SSH/OpenSSH key files.
+    if lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || lower.starts_with("id_ecdsa")
+        || lower.starts_with("id_dsa")
+    {
+        return true;
+    }
+    // Credential-ish names.
+    lower.contains("credential")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("token")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cwd() -> PathBuf {
+        std::env::temp_dir().join("basher-parse-test-cwd")
+    }
+
+    fn paths(plan: &Plan) -> Vec<String> {
+        plan.tracked
+            .iter()
+            .map(|t| t.path.display().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn rm_simple_target() {
+        let p = plan("rm file.txt", Some(cwd().as_path()));
+        assert!(!p.untracked);
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("file.txt").display().to_string()]
+        );
+    }
+
+    #[test]
+    fn rm_options_ignored() {
+        let p = plan("rm -rf build", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("build").display().to_string()]);
+    }
+
+    #[test]
+    fn mv_snapshots_both_ends() {
+        let p = plan("mv a.txt b.txt", Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![
+                cwd().join("a.txt").display().to_string(),
+                cwd().join("b.txt").display().to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn cp_snapshots_both_ends() {
+        let p = plan("cp -f x y", Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![
+                cwd().join("x").display().to_string(),
+                cwd().join("y").display().to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn truncate_skips_size_value() {
+        let p = plan("truncate -s 0 log.txt", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("log.txt").display().to_string()]);
+    }
+
+    #[test]
+    fn ln_only_when_forced() {
+        assert!(plan("ln a b", Some(cwd().as_path())).tracked.is_empty());
+        let p = plan("ln -sf target link", Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![
+                cwd().join("target").display().to_string(),
+                cwd().join("link").display().to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn editors_track_targets() {
+        for cmd in ["nano", "vim", "vi", "joe", "micro"] {
+            let p = plan(&format!("{cmd} notes.md"), Some(cwd().as_path()));
+            assert_eq!(
+                paths(&p),
+                vec![cwd().join("notes.md").display().to_string()]
+            );
+        }
+        // Plain emacs writes backups: untracked; `emacs -nw` is tracked.
+        assert!(plan("emacs notes.md", Some(cwd().as_path()))
+            .tracked
+            .is_empty());
+        let p = plan("emacs -nw notes.md", Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("notes.md").display().to_string()]
+        );
+    }
+
+    #[test]
+    fn redirect_targets_tracked_regardless_of_command() {
+        let p = plan("echo hi > f.txt", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("f.txt").display().to_string()]);
+
+        let p = plan("echo hi >> f.txt", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("f.txt").display().to_string()]);
+
+        // Attached redirect: `echo >f.txt`.
+        let p = plan("echo >f.txt", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("f.txt").display().to_string()]);
+
+        // File-descriptor redirect: `cmd 2>err.log`.
+        let p = plan("make 2>err.log", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("err.log").display().to_string()]);
+
+        // Input redirect is never a write target.
+        assert!(plan("wc < in.txt", Some(cwd().as_path()))
+            .tracked
+            .is_empty());
+    }
+
+    #[test]
+    fn pipes_and_subshells_make_the_line_untracked() {
+        for line in [
+            "rm a.txt | tee b.txt",
+            "rm a.txt && rm b.txt",
+            "rm a.txt; rm b.txt",
+            "(rm a.txt)",
+            "rm `ls`",
+            "rm $(ls)",
+        ] {
+            let p = plan(line, Some(cwd().as_path()));
+            assert!(p.untracked, "line {line:?} should be untracked");
+            assert!(p.tracked.is_empty());
+        }
+    }
+
+    #[test]
+    fn quoted_pipeline_is_not_unsafe() {
+        // `rm 'a | b'` is one literal filename, not a pipeline.
+        let p = plan(r"rm 'a | b.txt'", Some(cwd().as_path()));
+        assert!(!p.untracked);
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("a | b.txt").display().to_string()]
+        );
+    }
+
+    #[test]
+    fn quoted_paths_keep_spaces() {
+        let p = plan("rm 'other file.txt'", Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("other file.txt").display().to_string()]
+        );
+
+        let p = plan(r#"rm "dual file.txt""#, Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("dual file.txt").display().to_string()]
+        );
+
+        // Escaped quotes outside quotes are literal quote characters in the
+        // filename (bash semantics); whitespace still splits words.
+        let p = plan(r#"rm \"plain.txt\""#, Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("\"plain.txt\"").display().to_string()]
+        );
+    }
+
+    #[test]
+    fn globs_are_untracked() {
+        for line in ["rm *", "rm src/*.rs", "rm f?.txt", "rm [ab].txt"] {
+            let p = plan(line, Some(cwd().as_path()));
+            assert!(!p.untracked, "a glob token untracks itself, not the line");
+            assert!(p.tracked.is_empty(), "line {line:?}");
+        }
+    }
+
+    #[test]
+    fn var_expansion_when_resolvable() {
+        std::env::set_var("BASHER_TEST_FILE", "vars_target.txt");
+        let p = plan("rm $BASHER_TEST_FILE", Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("vars_target.txt").display().to_string()]
+        );
+
+        let p = plan("rm ${BASHER_TEST_FILE}", Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("vars_target.txt").display().to_string()]
+        );
+
+        // Unset variable → untracked (not unsafe, not tracked).
+        let p = plan("rm $BASHER_UNSET_VAR_XYZ", Some(cwd().as_path()));
+        assert!(p.tracked.is_empty());
+        assert!(!p.untracked);
+
+        // Shell specials → untracked.
+        let p = plan("rm $?", Some(cwd().as_path()));
+        assert!(p.tracked.is_empty());
+        std::env::remove_var("BASHER_TEST_FILE");
+    }
+
+    #[test]
+    fn tilde_expansion() {
+        let p = plan("rm ~/scratch.txt", Some(cwd().as_path()));
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert_eq!(
+            paths(&p),
+            vec![Path::new(&home).join("scratch.txt").display().to_string()]
+        );
+        // `~user` is not our home.
+        assert!(plan("rm ~alice/x", Some(cwd().as_path()))
+            .tracked
+            .is_empty());
+    }
+
+    #[test]
+    fn unknown_command_tracks_nothing_but_redirects_still_count() {
+        assert!(plan("ls -la", Some(cwd().as_path())).tracked.is_empty());
+        let p = plan("git status > out.txt", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("out.txt").display().to_string()]);
+    }
+
+    #[test]
+    fn dedupe_repeated_paths() {
+        let p = plan("mv a.txt a.txt", Some(cwd().as_path()));
+        assert_eq!(paths(&p).len(), 1);
+    }
+
+    #[test]
+    fn no_cwd_keeps_relative_paths_as_given() {
+        let p = plan("rm file.txt", None);
+        assert_eq!(paths(&p), vec!["file.txt".to_owned()]);
+    }
+
+    #[test]
+    fn privacy_classification() {
+        let base = Path::new("/home/u");
+        assert!(is_privacy_excluded(&base.join(".env")));
+        assert!(is_privacy_excluded(&base.join(".env.production")));
+        assert!(is_privacy_excluded(&base.join("keys/server.pem")));
+        assert!(is_privacy_excluded(&base.join(".ssh/id_rsa")));
+        assert!(is_privacy_excluded(&base.join(".ssh/known_hosts")));
+        assert!(is_privacy_excluded(&base.join("my-credentials.json")));
+        assert!(is_privacy_excluded(&base.join("db_password.txt")));
+        assert!(!is_privacy_excluded(&base.join("notes.txt")));
+        assert!(!is_privacy_excluded(&base.join("README.md")));
+    }
+
+    #[test]
+    fn redacted_flag_set_on_plan() {
+        let p = plan("rm .env", Some(cwd().as_path()));
+        assert_eq!(p.tracked.len(), 1);
+        assert!(p.tracked[0].redact);
+    }
+
+    #[test]
+    fn empty_and_blank_lines() {
+        assert!(plan("", None).tracked.is_empty());
+        assert!(plan("   ", None).tracked.is_empty());
+    }
+
+    #[test]
+    fn escape_characters_outside_quotes() {
+        let p = plan(r"rm my\ file.txt", Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("my file.txt").display().to_string()]
+        );
+    }
+}

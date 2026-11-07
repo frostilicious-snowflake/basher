@@ -13,6 +13,10 @@ mod config;
 mod error;
 mod hud;
 mod input;
+// `journal` exposes the record hooks consumed by `app` (human path) and
+// `tools` (AI path); the binary initializes it at startup.
+#[allow(dead_code)]
+mod journal;
 // `llm`, `sidecar` and `tools` expose public API surface (and test helpers)
 // that later chunks consume; the binary does not use all of it yet.
 #[allow(dead_code)]
@@ -144,6 +148,12 @@ fn main() -> Result<(), AppError> {
     // skill files (never overwriting user edits) and the plugins
     // placeholder. Best-effort — a missing config dir skips it.
     let _ = skills::seed();
+
+    // Arm the command journal + snapshots (DC-024, task 013): create the
+    // 0700 journal/ and snapshots/ trees and apply startup retention
+    // pruning. Best-effort — a failure means "no journaling", never a
+    // crash. Must run after the wizard, which may replace the config.
+    journal::init(&config);
 
     // Keep main-thread stderr off the TUI screen for the app's lifetime.
     #[cfg(unix)]

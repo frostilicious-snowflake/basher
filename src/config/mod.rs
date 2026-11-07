@@ -78,12 +78,45 @@ pub struct ToolConfig {
     pub base_url: Option<String>,
 }
 
+/// Journal + snapshot settings (DC-024, task card 013).
+///
+/// The journal records every command line that reaches the shell (human or
+/// AI) in an append-only `journal/commands.jsonl`; destructively-affected
+/// files are snapshot into content-addressed `snapshots/` blobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct JournalConfig {
+    /// Master switch. Off means no journaling, no snapshots, no pruning.
+    pub enabled: bool,
+    /// Age (days) beyond which journal entries are pruned at startup.
+    pub retention_days: u32,
+    /// Total size cap (bytes) for the snapshots directory; pruned at startup.
+    pub retention_bytes: u64,
+    /// Per-file snapshot cap (bytes); larger files are stored as a
+    /// `partial` snapshot of the first N bytes.
+    pub max_snapshot_bytes: u64,
+}
+
+impl Default for JournalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention_days: 14,
+            // 200 MiB
+            retention_bytes: 200 * 1024 * 1024,
+            // 100 MiB
+            max_snapshot_bytes: 100 * 1024 * 1024,
+        }
+    }
+}
+
 /// Per-tool toggles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct ToolsConfig {
     pub open_terminal: ToolConfig,
     pub searxng: ToolConfig,
+    pub journal: JournalConfig,
 }
 
 impl Default for ToolsConfig {
@@ -97,6 +130,7 @@ impl Default for ToolsConfig {
                 enabled: false,
                 base_url: Some("http://localhost:8888".to_owned()),
             },
+            journal: JournalConfig::default(),
         }
     }
 }
