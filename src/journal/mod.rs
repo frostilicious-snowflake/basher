@@ -514,9 +514,10 @@ pub fn init(config: &Config) {
         return;
     };
     // Startup pruning (DC-024): rebuild the index, dropping torn lines, and
-    // cap the snapshots directory size.
+    // cap the snapshots directory size with reference-aware eviction
+    // (task 030): a blob a live record references is never deleted.
     let _ = retention::prune_journal(&journal, SystemTime::now());
-    let _ = snapshots::prune(journal.snapshots_dir(), journal.config().retention_bytes);
+    let _ = retention::enforce_snapshot_budget(&journal, SystemTime::now());
     let _ = JOURNAL.set(Some(journal));
 }
 
@@ -535,7 +536,7 @@ pub fn init_at(base: &Path, cfg: JournalConfig) {
         return;
     };
     let _ = retention::prune_journal(&journal, SystemTime::now());
-    let _ = snapshots::prune(journal.snapshots_dir(), journal.config().retention_bytes);
+    let _ = retention::enforce_snapshot_budget(&journal, SystemTime::now());
     let _ = JOURNAL.set(Some(journal));
 }
 
@@ -603,6 +604,10 @@ fn record(author: Author, line: &str, cwd: Option<PathBuf>, snap: Option<Tracked
                 None => journal.process_at(ts, &line, cwd, author),
             }
             appended.store(true, Ordering::Release);
+            // Snapshot budget (task 030): the append is the async half, so
+            // enforcing here is off the keystroke path. Reference-aware:
+            // only blobs no live record points at may be evicted.
+            let _ = retention::enforce_snapshot_budget(&journal, SystemTime::now());
         });
     // A spawn failure only means this one line is not journaled.
     let _ = spawned;
@@ -649,6 +654,12 @@ pub struct Stats {
     pub entries: u64,
     pub journal_bytes: u64,
     pub snapshot_bytes: u64,
+    /// Bytes of snapshot blobs referenced by journal records still inside
+    /// the retention window (task 030). These are never pruned.
+    pub referenced_bytes: u64,
+    /// `referenced_bytes` beyond the budget: kept anyway (deleting them
+    /// would break `:undo`) and surfaced honestly in the notice.
+    pub overage_bytes: u64,
     pub retention_days: u32,
     pub retention_bytes: u64,
 }
@@ -661,11 +672,15 @@ pub fn stats() -> Option<Stats> {
     let (entries, journal_bytes) = count_entries(&file);
     let snapshot_bytes = snapshots::dir_size(journal.snapshots_dir());
     let cfg = journal.config();
+    let referenced = retention::live_hashes(journal, SystemTime::now());
+    let referenced_bytes = snapshots::referenced_size(journal.snapshots_dir(), &referenced);
     Some(Stats {
         enabled: enabled(),
         entries,
         journal_bytes,
         snapshot_bytes,
+        referenced_bytes,
+        overage_bytes: referenced_bytes.saturating_sub(cfg.retention_bytes),
         retention_days: cfg.retention_days,
         retention_bytes: cfg.retention_bytes,
     })
@@ -674,18 +689,32 @@ pub fn stats() -> Option<Stats> {
 /// A single-line human-readable summary for the `:journal` notice.
 #[must_use]
 pub fn stats_line() -> Option<String> {
-    let s = stats()?;
+    Some(format_stats(&stats()?))
+}
+
+/// Format [`Stats`] (split out so the overage line is unit-testable).
+fn format_stats(s: &Stats) -> String {
     if !s.enabled {
-        return Some("journal: disabled".to_owned());
+        return "journal: disabled".to_owned();
     }
-    Some(format!(
-        "journal: {} entries · journal {} · snapshots {} · retention {} d / {}",
+    let mut line = format!(
+        "journal: {} entries · journal {} · snapshots {}",
         s.entries,
         human_size(s.journal_bytes),
         human_size(s.snapshot_bytes),
+    );
+    if s.overage_bytes > 0 {
+        line.push_str(&format!(
+            " ({} over budget — referenced by recent history)",
+            human_size(s.overage_bytes)
+        ));
+    }
+    line.push_str(&format!(
+        " · retention {} d / {}",
         s.retention_days,
         human_size(s.retention_bytes),
-    ))
+    ));
+    line
 }
 
 /// Count complete lines in the journal file, tolerating a torn last line
@@ -1022,6 +1051,73 @@ mod tests {
         assert_eq!(human_size(2048), "2.0 KiB");
         assert_eq!(human_size(3 * 1024 * 1024), "3.0 MiB");
         assert_eq!(human_size(5 * 1024 * 1024 * 1024), "5.0 GiB");
+    }
+
+    // --- task 030: storage hygiene ---------------------------------------
+
+    /// Disk-full hygiene: when a blob write cannot land (here the
+    /// snapshots tree is a regular file, so the fan-out mkdir fails), the
+    /// journal record is still written — degraded to journal-only, with an
+    /// honest `hash: None`.
+    #[test]
+    fn snapshot_write_failure_degrades_to_journal_only() {
+        let (journal, base, jdir) = open_journal("disk-full");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("keep.txt"), b"precious").unwrap();
+        std::fs::remove_dir_all(base.join("snapshots")).unwrap();
+        std::fs::write(base.join("snapshots"), b"not a directory").unwrap();
+
+        journal.process("rm keep.txt", Some(cwd), Author::Human);
+
+        let raw = std::fs::read_to_string(jdir.join("commands.jsonl")).unwrap();
+        let record: Record = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        assert_eq!(record.line, "rm keep.txt");
+        assert_eq!(record.tracked.len(), 1, "the tracked path is still named");
+        assert!(
+            record.tracked[0].hash.is_none(),
+            "a failed blob write degrades the record, never drops it"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The `:journal` overage line appears only when the live-referenced
+    /// set alone exceeds the budget.
+    #[test]
+    fn stats_line_reports_snapshot_overage() {
+        let fits = Stats {
+            enabled: true,
+            entries: 3,
+            journal_bytes: 10,
+            snapshot_bytes: 1024,
+            referenced_bytes: 512,
+            overage_bytes: 0,
+            retention_days: 14,
+            retention_bytes: 1024,
+        };
+        let line = format_stats(&fits);
+        assert!(!line.contains("over budget"), "{line}");
+        assert!(line.contains("snapshots 1.0 KiB"), "{line}");
+
+        let over = Stats {
+            snapshot_bytes: 640 * 1024 * 1024,
+            referenced_bytes: 640 * 1024 * 1024,
+            overage_bytes: 440 * 1024 * 1024,
+            ..fits
+        };
+        let line = format_stats(&over);
+        assert!(
+            line.contains("640.0 MiB (440.0 MiB over budget — referenced by recent history)"),
+            "{line}"
+        );
+
+        assert_eq!(
+            format_stats(&Stats {
+                enabled: false,
+                ..fits
+            }),
+            "journal: disabled"
+        );
     }
 
     // --- task 029: post_state fingerprints -----------------------------

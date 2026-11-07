@@ -155,15 +155,58 @@ pub fn dir_size(dir: &Path) -> u64 {
     total
 }
 
-/// Remove the oldest blobs (by mtime) until the tree is at most
-/// `max_bytes` total. Stale temp files are removed unconditionally.
-/// Returns the number of blobs removed.
-pub fn prune(dir: &Path, max_bytes: u64) -> std::io::Result<u64> {
-    let mut blobs: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
+/// A blob written less than this long ago is never deleted by a prune
+/// (task 030). The snapshot half of a journal op runs before the command
+/// and the record is appended on a later thread, so a fresh blob can be
+/// unreferenced for a moment; the grace window makes "unreferenced" safe
+/// to act on without racing the in-flight record.
+pub const PRUNE_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Temp files (`{hash}.tmp-{pid}`) older than this are crash leftovers and
+/// are removed by a prune. Younger ones may belong to a concurrent writer
+/// and are left alone.
+const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3_600);
+
+/// What a reference-aware prune did (task 030).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PruneReport {
+    /// Blobs removed.
+    pub removed: u64,
+    /// Blob bytes remaining under the tree.
+    pub total_bytes: u64,
+    /// Bytes of the blobs still referenced by a live journal record.
+    pub referenced_bytes: u64,
+}
+
+/// Remove **unreferenced** blobs oldest-first (by mtime) until the tree is
+/// at most `max_bytes` total, then report the live-referenced bytes so an
+/// overage can be surfaced honestly.
+///
+/// `referenced` is the set of sha256 hashes referenced by journal records
+/// still inside the retention window: those blobs are **never** deleted
+/// (`:undo` would break), even when they alone exceed the budget. Blobs
+/// younger than `grace` are also left alone (an in-flight snapshot whose
+/// record has not been appended yet). Stale temp files are cleaned.
+pub fn prune_referenced(
+    dir: &Path,
+    max_bytes: u64,
+    referenced: &std::collections::HashSet<String>,
+    grace: std::time::Duration,
+) -> std::io::Result<PruneReport> {
+    struct Blob {
+        path: PathBuf,
+        mtime: std::time::SystemTime,
+        len: u64,
+        referenced: bool,
+    }
+
+    let now = std::time::SystemTime::now();
+    let mut blobs: Vec<Blob> = Vec::new();
     let mut total = 0u64;
+    let mut referenced_bytes = 0u64;
     let subs = match std::fs::read_dir(dir) {
         Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PruneReport::default()),
         Err(e) => return Err(e),
     };
     for sub in subs {
@@ -174,38 +217,116 @@ pub fn prune(dir: &Path, max_bytes: u64) -> std::io::Result<u64> {
         for entry in entries.filter_map(|e| e.ok()) {
             let name = entry.file_name();
             let name = name.to_string_lossy().into_owned();
-            if name.contains(".tmp-") {
-                let _ = std::fs::remove_file(entry.path());
-                continue;
-            }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
+            if name.contains(".tmp-") {
+                // A crash leftover, not an in-flight write: these are the
+                // only temp files old enough to remove safely.
+                let young = meta.modified().ok().is_none_or(|mtime| {
+                    now.duration_since(mtime).unwrap_or_default() < STALE_TEMP_AGE
+                });
+                if !young {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+                continue;
+            }
             if !meta.is_file() {
                 continue;
             }
+            // Reconstruct the blob hash from its `ab/ab12…` path.
+            let hash = if name.len() == 62 {
+                match sub.path().file_name().and_then(|n| n.to_str()) {
+                    Some(prefix) if prefix.len() == 2 => format!("{prefix}{name}"),
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
             let mtime = meta.modified().ok().unwrap_or(std::time::UNIX_EPOCH);
+            let is_referenced = referenced.contains(&hash);
             total = total.saturating_add(meta.len());
-            blobs.push((entry.path(), mtime, meta.len()));
+            if is_referenced {
+                referenced_bytes = referenced_bytes.saturating_add(meta.len());
+            }
+            blobs.push(Blob {
+                path: entry.path(),
+                mtime,
+                len: meta.len(),
+                referenced: is_referenced,
+            });
         }
     }
 
-    if total <= max_bytes {
-        return Ok(0);
-    }
-    // Oldest first.
-    blobs.sort_by_key(|b| b.1);
     let mut removed = 0u64;
-    for (path, _, len) in &blobs {
-        if total <= max_bytes {
-            break;
-        }
-        if std::fs::remove_file(path).is_ok() {
-            total = total.saturating_sub(*len);
-            removed += 1;
+    if total > max_bytes {
+        // Oldest first: the dead weight from history goes before anything
+        // recent, and a referenced or young blob is skipped, not counted.
+        blobs.sort_by_key(|b| b.mtime);
+        for blob in &blobs {
+            if total <= max_bytes {
+                break;
+            }
+            if blob.referenced {
+                continue;
+            }
+            let young = now.duration_since(blob.mtime).unwrap_or_default() < grace;
+            if young {
+                continue;
+            }
+            if std::fs::remove_file(&blob.path).is_ok() {
+                total = total.saturating_sub(blob.len);
+                removed += 1;
+            }
         }
     }
-    Ok(removed)
+    Ok(PruneReport {
+        removed,
+        total_bytes: total,
+        referenced_bytes,
+    })
+}
+
+/// Bytes of `dir`'s blobs whose hash is in `referenced` (the `:journal`
+/// overage line; no deletion).
+#[must_use]
+pub fn referenced_size(dir: &Path, referenced: &std::collections::HashSet<String>) -> u64 {
+    let mut total = 0u64;
+    let Ok(subs) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for sub in subs.filter_map(|e| e.ok()) {
+        let Some(prefix) = sub
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str().map(str::to_owned))
+        else {
+            continue;
+        };
+        if prefix.len() != 2 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(sub.path()) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.len() != 62 {
+                continue;
+            }
+            let hash = format!("{prefix}{name}");
+            if !referenced.contains(&hash) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -339,8 +460,10 @@ mod tests {
         filetime_set(&p1, old);
         filetime_set(&p2, std::time::SystemTime::now());
 
-        let removed = prune(&snaps, 150).unwrap();
-        assert_eq!(removed, 1);
+        let report =
+            prune_referenced(&snaps, 150, &std::collections::HashSet::new(), PRUNE_GRACE).unwrap();
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.total_bytes, 100);
         assert!(!p1.exists());
         assert!(p2.exists());
         assert_eq!(dir_size(&snaps), 100);
@@ -353,8 +476,51 @@ mod tests {
         let snaps = base.join("snaps");
         std::fs::create_dir_all(&snaps).unwrap();
         snapshot(&snaps, &write_file(&base, "f1", &[1u8; 10]), 1024).unwrap();
-        assert_eq!(prune(&snaps, 1000).unwrap(), 0);
+        assert_eq!(
+            prune_referenced(&snaps, 1000, &std::collections::HashSet::new(), PRUNE_GRACE)
+                .unwrap()
+                .removed,
+            0
+        );
         assert_eq!(dir_size(&snaps), 10);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 030: a referenced blob is never deleted, even when it alone
+    /// exceeds the budget, and a *fresh* unreferenced blob is protected by
+    /// the grace window (an in-flight snapshot).
+    #[test]
+    fn prune_keeps_referenced_and_young_blobs() {
+        let base = temp_dir("prune-refs");
+        let snaps = base.join("snaps");
+        std::fs::create_dir_all(&snaps).unwrap();
+        let old = snapshot(&snaps, &write_file(&base, "old", &[7u8; 300]), 1024)
+            .unwrap()
+            .unwrap();
+        let referenced = snapshot(&snaps, &write_file(&base, "ref", &[8u8; 300]), 1024)
+            .unwrap()
+            .unwrap();
+        let path = snaps.join(&old.hash[..2]).join(&old.hash[2..]);
+        filetime_set(
+            &path,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+        );
+        let ref_path = snaps
+            .join(&referenced.hash[..2])
+            .join(&referenced.hash[2..]);
+
+        let refs: std::collections::HashSet<String> =
+            [referenced.hash.clone()].into_iter().collect();
+        let report = prune_referenced(&snaps, 100, &refs, PRUNE_GRACE).unwrap();
+        // The old unreferenced blob goes; the referenced one stays despite
+        // the overage (and the fresh unreferenced one is inside grace, but
+        // there is none here).
+        assert_eq!(report.removed, 1);
+        assert!(!path.exists());
+        assert!(ref_path.exists());
+        assert_eq!(report.referenced_bytes, 300);
+        assert_eq!(report.total_bytes, 300);
+        assert_eq!(referenced_size(&snaps, &refs), 300);
         let _ = std::fs::remove_dir_all(&base);
     }
 
