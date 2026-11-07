@@ -18,32 +18,47 @@ pub const SOFT_PERCENT: usize = 60;
 /// and the ring gets the `!` marker.
 pub const HARD_PERCENT: usize = 80;
 
-/// Compose the ring gauge for `used` of `total` tokens.
-///
-/// Returns the gauge text (≤ 12 characters, e.g. `▮▮▮▯▯  60%` or
-/// `▮▮▮▮▮ 100%!`) and a color index into [`crate::theme::ANSI`]
-/// (green < 60%, yellow 60–80%, red ≥ 80%). `total == 0` is 0% (green) —
-/// an unset context size never compresses, and the ring says so.
+/// The context usage as a percentage 0..=100 (`total == 0` is 0% — an
+/// unset context size never compresses).
 #[must_use]
-pub fn ring_parts(used: usize, total: usize) -> (String, usize) {
-    let percent = if total == 0 {
+pub fn percent(used: usize, total: usize) -> usize {
+    if total == 0 {
         0
     } else {
         // u128 math so a huge `used` cannot overflow; saturate at 100.
         let ratio = (used as u128 * 100) / (total as u128);
         ratio.min(100) as usize
-    };
+    }
+}
+
+/// The plain gauge text without the `!` marker: five `▮`/`▯` blocks plus
+/// a percent (e.g. `▮▮▮▯▯  60%`). Shared by the topbar ring and the
+/// bottom status strip (task 016).
+#[must_use]
+pub fn gauge(used: usize, total: usize) -> String {
+    let percent = percent(used, total);
     let filled = (percent + 10) / 20; // rounded, 0..=5
     let blocks = "▮".repeat(filled) + &"▯".repeat(BLOCKS - filled);
-    let bang = if percent >= HARD_PERCENT { "!" } else { "" };
-    let color = if percent < SOFT_PERCENT {
+    format!("{blocks}  {percent:>3}%")
+}
+
+/// Compose the ring gauge for `used` of `total` tokens.
+///
+/// Returns the gauge text (≤ 12 characters, e.g. `▮▮▮▯▯  60%` or
+/// `▮▮▮▮▮ 100%!`) and a color index into [`crate::theme::ANSI`]
+/// (green < 60%, yellow 60–80%, red ≥ 80%).
+#[must_use]
+pub fn ring_parts(used: usize, total: usize) -> (String, usize) {
+    let p = percent(used, total);
+    let bang = if p >= HARD_PERCENT { "!" } else { "" };
+    let color = if p < SOFT_PERCENT {
         2 // green
-    } else if percent < HARD_PERCENT {
+    } else if p < HARD_PERCENT {
         3 // yellow
     } else {
         1 // red
     };
-    (format!("{blocks}  {percent:>3}%{bang}"), color)
+    (format!("{}{bang}", gauge(used, total)), color)
 }
 
 /// The ring as a styled HUD span fragment, or `None` when there is no
@@ -119,6 +134,34 @@ mod tests {
         assert_eq!(filled(60, 100), 3);
         assert_eq!(filled(80, 100), 4);
         assert_eq!(filled(100, 100), 5);
+    }
+
+    #[test]
+    fn gauge_matches_the_ring_without_the_bang() {
+        for (used, total) in [
+            (0, 0),
+            (34, 100),
+            (79, 100),
+            (80, 100),
+            (100, 100),
+            (250, 100),
+        ] {
+            let gauge = gauge(used, total);
+            let (ring, _) = ring_parts(used, total);
+            assert!(
+                ring.starts_with(&gauge),
+                "{used}/{total}: {ring} vs {gauge}"
+            );
+            assert!(!gauge.contains('!'), "{gauge}");
+        }
+        assert_eq!(gauge(34, 100), "▮▮▯▯▯   34%");
+    }
+
+    #[test]
+    fn percent_saturates_and_handles_zero_total() {
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(50, 100), 50);
+        assert_eq!(percent(150, 100), 100);
     }
 
     #[test]
