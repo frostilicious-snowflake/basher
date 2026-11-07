@@ -244,6 +244,14 @@ impl SettingsPanel {
                 None,
                 search_on,
             ),
+            SettingsRow::new(
+                "Journal",
+                RowKind::Toggle,
+                Some(RowAction::ToggleJournal),
+                "",
+                Some("audit + snapshots (DC-024)".to_owned()),
+                self.draft.tools.journal.enabled,
+            ),
         ];
         if self.search_probe.is_some() || self.search_status.is_some() {
             tools_rows.push(SettingsRow::new(
@@ -511,6 +519,10 @@ impl SettingsPanel {
                         format!("http://localhost:{}", searxng::SEARXNG_PORT)
                     });
                 }
+                None
+            }
+            Some(RowAction::ToggleJournal) => {
+                self.draft.tools.journal.enabled = !self.draft.tools.journal.enabled;
                 None
             }
             Some(RowAction::SetupSearxng) => {

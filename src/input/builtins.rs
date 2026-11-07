@@ -24,6 +24,8 @@ pub enum Builtin {
     /// `:skills` — list the installed skills (DC-023). Human inspection
     /// only: it lists, it never invokes.
     Skills,
+    /// `:journal` — show journal/snapshot stats (DC-024).
+    Journal,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -116,6 +118,10 @@ impl LineWatcher {
                             // Human inspection only (DC-023): a listing,
                             // never an invocation.
                             Some(Builtin::Skills)
+                        } else if rest == "journal" {
+                            // Journal stats (DC-024): a notice, not a
+                            // modification.
+                            Some(Builtin::Journal)
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -317,6 +323,26 @@ mod tests {
         assert_eq!(
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Skills)
+        );
+    }
+
+    #[test]
+    fn journal_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":journal");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Journal)
+        );
+    }
+
+    #[test]
+    fn journal_match_is_case_sensitive() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":Journal");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("Journal".to_owned()))
         );
     }
 

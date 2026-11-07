@@ -441,6 +441,12 @@ impl Tool for RunCommandTool {
             .get("wait_seconds")
             .and_then(Value::as_f64)
             .filter(|w| *w >= 0.0 && *w <= 300.0);
+        // Journal + snapshots (DC-024): record the AI-issued command
+        // *before* it runs, resolving relative paths against the
+        // conversation's working directory (the PTY cwd captured at turn
+        // start — the sidecar keeps the session cwd in sync with it).
+        // Spawns a background thread only; never blocks the tool call.
+        crate::journal::record_ai(command, ctx.cwd.clone());
         let outcome = self.api.execute(&ctx.session_id, command, wait)?;
         Ok(ToolResult::ok(format_outcome(&outcome)))
     }
@@ -713,6 +719,76 @@ mod tests {
         client
             .set_session_cwd("conv-42", std::path::Path::new("/home/u"))
             .expect("POST /files/cwd must succeed");
+    }
+
+    // --- journal hook (DC-024, task 013) ---
+
+    #[test]
+    fn run_command_records_the_ai_line_in_the_journal() {
+        use crate::config::JournalConfig;
+        use crate::journal::{self, Author, Record};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base =
+            std::env::temp_dir().join(format!("basher-ai-journal-{}-{nanos}", std::process::id()));
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).expect("make cwd");
+        let target = cwd.join("ai-target.txt");
+        std::fs::write(&target, b"ai content").expect("seed target");
+
+        // Arms the process-wide journal at an explicit temp root. A second
+        // call (from other tests) is a no-op — `OnceLock`.
+        journal::init_at(&base, JournalConfig::default());
+        journal::set_enabled(true);
+
+        let mut tool = RunCommandTool::new(Box::new(MockApi {
+            outcome: Some(ExecuteOutcome {
+                process_id: "p-1".to_owned(),
+                status: "completed".to_owned(),
+                exit_code: Some(0),
+                output: String::new(),
+                next_offset: 0,
+                log_path: None,
+            }),
+            ..Default::default()
+        }));
+        let mut ctx = ctx();
+        ctx.cwd = Some(cwd.clone());
+
+        let result = tool
+            .execute(&serde_json::json!({"command": "rm ai-target.txt"}), &ctx)
+            .expect("execute");
+        assert!(result.ok);
+
+        // The record lands on a background thread: poll briefly.
+        let file = base.join("journal/commands.jsonl");
+        let mut line = None;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&file) {
+                if let Some(l) = raw.lines().find(|l| l.contains("ai-target.txt")) {
+                    line = Some(l.to_owned());
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let Some(line) = line else {
+            let _ = std::fs::remove_dir_all(&base);
+            panic!("no AI journal record within 5 s");
+        };
+        let record: Record = serde_json::from_str(&line).expect("record json");
+        assert_eq!(record.author, Author::Ai);
+        assert_eq!(record.line, "rm ai-target.txt");
+        assert_eq!(record.cwd, Some(cwd.display().to_string()));
+        assert_eq!(record.tracked.len(), 1);
+        assert_eq!(record.tracked[0].path, target.display().to_string());
+        let hash = record.tracked[0].hash.clone().expect("snapshot stored");
+        let blob = base.join("snapshots").join(&hash[..2]).join(&hash[2..]);
+        assert_eq!(std::fs::read(&blob).expect("blob"), b"ai content");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // --- parse_execute_response ---

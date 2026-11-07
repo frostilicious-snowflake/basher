@@ -34,6 +34,8 @@ pub enum RowAction {
     EditContext,
     /// Flip the Web search chip.
     ToggleSearch,
+    /// Flip the Journal chip (DC-024: command journal + snapshots).
+    ToggleJournal,
     /// Open the SearXNG sub-flow (detect · fix · install).
     SetupSearxng,
     /// Flip the Read-only chip.
