@@ -99,6 +99,15 @@ const MAX_ACTIVITY: usize = 200;
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// How often the spinner advances while the reasoning line is animating.
 const SPINNER_TICK: Duration = Duration::from_millis(100);
+/// The prompt-capture stability window: a capture (and its cursor column)
+/// must be seen unchanged on two consecutive draws before it is trusted, and
+/// an implausible capture is accepted after this long so a pathological
+/// prompt never leaves the AI-mode row without its prompt.
+const PROMPT_SETTLE_LIMIT: Duration = Duration::from_secs(1);
+/// The post-turn-commit prompt-capture freeze: the shell is redrawing its
+/// prompt right then, and a mid-redraw capture would garble the AI-mode
+/// editor row with an erased cell (`khas hayar@host:~ $`).
+const PROMPT_FREEZE: Duration = Duration::from_millis(500);
 /// The "shell exited" screen's input-poll slice: short enough to notice a
 /// vanished driving terminal quickly (see [`liveness`]) without burning CPU.
 const SHELL_EXITED_POLL: Duration = Duration::from_millis(100);
@@ -1028,6 +1037,22 @@ fn wrap_ansi_line(line: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// Remove ANSI escape sequences while preserving non-ASCII text (the
+/// `seam::strip_ansi` helper keeps ASCII bytes only, which would drop
+/// non-ASCII prompt characters).
+fn strip_ansi_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            let _ = consume_escape(&mut it);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The visible character count of a line (ANSI escapes are zero-width,
 /// non-ASCII characters count once — unlike `seam::strip_ansi`, which keeps
 /// only ASCII bytes).
@@ -1053,7 +1078,7 @@ fn consume_escape(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<S
     match it.next()? {
         '[' => {
             seq.push('[');
-            while let Some(f) = it.next() {
+            for f in it.by_ref() {
                 seq.push(f);
                 if ('@'..='~').contains(&f) {
                     break;
@@ -1457,6 +1482,16 @@ struct App {
     /// The shell's prompt text captured from the grid's cursor row (used to
     /// compose the AI-mode editor row); empty until captured.
     ai_prompt: String,
+    /// The prompt-capture stability gate (the capture races the shell's
+    /// post-commit prompt redraw): a capture is only promoted into
+    /// [`App::ai_prompt`] once it is consistent — the grid cursor ends the
+    /// captured row and the same capture was seen on two consecutive draws.
+    prompt_capture: PromptCapture,
+    /// A short window after a turn commit during which the prompt capture is
+    /// frozen: the shell is redrawing its prompt right then, and a mid-redraw
+    /// capture would garble the AI-mode editor row. The pre-turn prompt is
+    /// still correct (the shell receives no input while AI mode is on).
+    ai_prompt_frozen_until: Option<Instant>,
     /// The AI-mode line editor (the Basher-owned input line).
     editor: AiEditor,
     /// The shell lines run since the previous AI turn (the context
@@ -1653,6 +1688,8 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         afk: false,
         ai_mode: false,
         ai_prompt: String::new(),
+        prompt_capture: PromptCapture::default(),
+        ai_prompt_frozen_until: None,
         editor: AiEditor::new(),
         shell_log: Vec::new(),
         hovered: None,
@@ -1799,7 +1836,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // measured as a ~33 ms typed-character latency.
         if app.dirty {
             match app.draw() {
-                Ok(()) => app.dirty = false,
+                Ok(()) => app.dirty = app.prompt_capture.settling(),
                 Err(err) => {
                     // A frame write can fail because the driving terminal
                     // vanished mid-iteration (EIO): that is a clean shutdown,
@@ -2708,6 +2745,10 @@ impl App {
         self.ai_mode = true;
         self.editor.clear();
         self.ai_prompt.clear();
+        // The toggle writes kill-line, so bash redraws its prompt: recapture
+        // from scratch through the stability gate.
+        self.prompt_capture = PromptCapture::default();
+        self.ai_prompt_frozen_until = None;
         self.notice = Some((
             "AI mode on — type a message for the assistant, Ctrl+Space or Esc to exit".to_owned(),
             Instant::now(),
@@ -3874,17 +3915,28 @@ impl App {
     /// draw).
     fn compose_ai_row_view(&mut self, term_area: Rect) -> Option<AiRow> {
         if !self.ai_mode || self.turn.is_some() || self.not_found.is_some() {
+            // The row is not painted: stop forcing settle frames (the last
+            // settled prompt is kept for when the row returns).
+            self.prompt_capture.pause();
             return None;
         }
         let (row, text) = self.grid_cursor_row();
-        // Normalize the capture: any escape bytes (they cannot survive the
-        // grid, but this keeps the mirror clean no matter the source) are
-        // stripped and the trailing spaces trimmed (the compose step re-adds
-        // exactly one space before the input).
-        let clean = crate::ai::seam::strip_ansi(text.as_bytes());
-        if !clean.trim_end().is_empty() {
-            self.ai_prompt = clean.trim_end().to_owned();
-        }
+        // Normalize the capture: escape bytes cannot survive the grid (this
+        // keeps the mirror clean no matter the source) and the cells after
+        // the prompt are spaces. Non-ASCII prompt text is preserved.
+        let clean = strip_ansi_text(&text);
+        let column = self.state.term().renderable_content().cursor.point.column.0;
+        let frozen = self
+            .ai_prompt_frozen_until
+            .is_some_and(|until| Instant::now() < until);
+        // Stability rule (defect: the capture raced the shell's post-commit
+        // prompt redraw and grabbed a partially erased row): only promote a
+        // capture that ends at the grid cursor and was seen identically on
+        // two consecutive draws. The extra frames are requested by the draw
+        // loop while `settling()` is true.
+        self.prompt_capture
+            .observe(clean.trim_end(), column, frozen);
+        self.ai_prompt = self.prompt_capture.settled.clone();
         // The editor starts on the shell cursor's row; the wrap is bounded
         // by the terminal bottom (the rows below the start row).
         let max_rows = term_area.height.saturating_sub(row as u16).max(1) as usize;
@@ -3897,6 +3949,84 @@ impl App {
         );
         Some(AiRow { row, lines, cursor })
     }
+}
+
+/// The prompt-capture stability gate for the AI-mode editor row.
+///
+/// The shell prompt is captured from the grid's cursor row on every draw.
+/// Around a turn commit the shell redraws its prompt, and on a slow link a
+/// draw can land mid-redraw: the captured row then carries an erased cell
+/// (`khas hayar@host:~ $`). Two rules keep that out of [`App::ai_prompt`]:
+/// a capture is plausible only when the grid cursor sits at the trimmed
+/// row's end (a partially redrawn row has old text beyond the cursor), and
+/// only an identical capture at the same cursor column on two consecutive
+/// draws is promoted. The caller also freezes the capture for a short window
+/// right after a commit, when the redraw is known to be in flight.
+#[derive(Debug, Default)]
+struct PromptCapture {
+    /// The trusted prompt text.
+    settled: String,
+    /// The last observed capture `(text, cursor column)`, awaiting a second
+    /// identical observation.
+    candidate: Option<(String, usize)>,
+    /// When the current candidate was first observed (the settle deadline
+    /// clock); `None` while settled or paused.
+    since: Option<Instant>,
+}
+
+impl PromptCapture {
+    /// Observe one draw's capture; returns `true` while another draw is
+    /// needed to settle (the caller keeps redrawing).
+    ///
+    /// `text` is the trimmed prompt row, `column` the grid cursor's column.
+    /// A frozen observation (the post-commit redraw window) and an empty
+    /// capture never change the settled prompt.
+    fn observe(&mut self, text: &str, column: usize, frozen: bool) -> bool {
+        if frozen {
+            self.pause();
+            return false;
+        }
+        if text.is_empty() {
+            return self.settling();
+        }
+        let capture = (text.to_owned(), column);
+        let plausible = prompt_capture_plausible(text, column);
+        let repeated = self.candidate.as_ref() == Some(&capture);
+        let expired = self
+            .since
+            .is_some_and(|since| since.elapsed() >= PROMPT_SETTLE_LIMIT);
+        if (repeated && plausible) || expired {
+            self.settled = text.to_owned();
+            self.candidate = Some(capture);
+            self.since = None;
+            return false;
+        }
+        if !repeated {
+            self.since = Some(Instant::now());
+        }
+        self.candidate = Some(capture);
+        true
+    }
+
+    /// Whether a candidate is waiting for its confirming draw.
+    fn settling(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// Drop an unconfirmed candidate (the row is not being painted, or the
+    /// capture is frozen). The last settled prompt is kept.
+    fn pause(&mut self) {
+        self.candidate = None;
+        self.since = None;
+    }
+}
+
+/// Whether a captured prompt row lines up with the grid cursor: the cursor
+/// sits at the trimmed row's end, or one column past it when the prompt ends
+/// with the space that `trim_end` removed.
+fn prompt_capture_plausible(text: &str, column: usize) -> bool {
+    let length = text.chars().count();
+    column == length || column == length + 1
 }
 
 /// The composed AI-mode editor (DC-021, task 011): the screen row the
@@ -3979,7 +4109,7 @@ fn compose_ai_rows(
 
     // Normalize the mirrored prompt (see the function docs): uniform style,
     // no escape bytes, no trailing spaces.
-    let cleaned = crate::ai::seam::strip_ansi(prompt.as_bytes());
+    let cleaned = strip_ansi_text(prompt);
     let prompt = cleaned.trim_end();
     let prompt_len = prompt.chars().count();
     let prompt_show = if prompt_len == 0 {
@@ -5006,6 +5136,13 @@ impl App {
         // mirror would leak the next `:settings` to bash (the post-turn
         // `bash: :settings: command not found` defect).
         self.watcher.rearm_at_prompt();
+
+        // The shell redraws its prompt right now: freeze the AI-mode prompt
+        // capture for a short window so a mid-redraw row (a partially erased
+        // `khas hayar@host:~ $`) can never become the painted prompt. The
+        // pre-turn prompt stays correct (the shell received no input).
+        self.ai_prompt_frozen_until = Some(Instant::now() + PROMPT_FREEZE);
+        self.prompt_capture.pause();
     }
 
     /// The shell cursor's screen row (viewport-relative), or 0 when it cannot
@@ -7025,6 +7162,75 @@ mod tests {
     /// Concatenate a composed row's spans into plain text (test helper).
     fn row_text(line: &[Span<'static>]) -> String {
         line.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    /// The owner's garbled AI-mode row: a capture that raced the shell's
+    /// prompt redraw must never be promoted; two identical, cursor-aligned
+    /// captures are.
+    #[test]
+    fn the_prompt_capture_requires_two_matching_draws() {
+        let mut capture = PromptCapture::default();
+        // A mid-redraw row (one erased cell) is plausible but only seen once:
+        // it must not settle.
+        assert!(capture.observe("khas hayar@host:~ $", 22, false));
+        assert_eq!(capture.settled, "");
+        assert!(capture.settling());
+        // The redraw completes: the clean capture differs → still waiting.
+        assert!(capture.observe("user@host:~ $", 21, false));
+        assert_eq!(capture.settled, "");
+        // A second identical clean capture settles it.
+        assert!(!capture.observe("user@host:~ $", 21, false));
+        assert_eq!(capture.settled, "user@host:~ $");
+        assert!(!capture.settling());
+    }
+
+    /// A capture is plausible only when the grid cursor ends the trimmed row
+    /// (or one column past a prompt's trailing space).
+    #[test]
+    fn the_prompt_capture_plausibility_follows_the_cursor() {
+        assert!(prompt_capture_plausible("PROMPT>", 8));
+        assert!(prompt_capture_plausible("prompt $", 9));
+        // A partially redrawn row: the cursor is mid-row, old text beyond it.
+        assert!(!prompt_capture_plausible("PROMPT> old-prompt", 8));
+    }
+
+    /// The post-commit freeze keeps the pre-turn prompt (the shell redraws
+    /// right then); after the window, the capture settles again.
+    #[test]
+    fn the_prompt_capture_is_frozen_after_a_commit() {
+        let mut capture = PromptCapture::default();
+        capture.observe("PROMPT>", 8, false);
+        capture.observe("PROMPT>", 8, false);
+        assert_eq!(capture.settled, "PROMPT>");
+        // Frozen: a mid-redraw capture changes nothing and asks for no extra
+        // frame.
+        assert!(!capture.observe("P PT>", 6, true));
+        assert_eq!(capture.settled, "PROMPT>");
+        assert!(!capture.settling());
+        // The redraw finished; two draws later it settles.
+        assert!(capture.observe("bash-5.2$ ", 10, false));
+        assert!(!capture.observe("bash-5.2$ ", 10, false));
+        assert_eq!(capture.settled, "bash-5.2$ ");
+    }
+
+    /// A redraw that never settles (a pathological prompt) is accepted after
+    /// the deadline instead of leaving the row promptless forever.
+    #[test]
+    fn the_prompt_capture_settles_at_the_deadline() {
+        let mut capture = PromptCapture::default();
+        capture.observe("part", 4, false);
+        capture.since = Some(Instant::now() - PROMPT_SETTLE_LIMIT);
+        assert!(!capture.observe("different", 9, false));
+        assert_eq!(capture.settled, "different");
+        assert!(!capture.settling());
+    }
+
+    /// A non-ASCII prompt survives the capture (the ASCII-only seam helper
+    /// would have dropped it).
+    #[test]
+    fn the_prompt_capture_keeps_non_ascii_prompt_text() {
+        let clean = strip_ansi_text("\x1b[1måäö@host:~ $\x1b[0m");
+        assert_eq!(clean, "åäö@host:~ $");
     }
 
     /// Task 011: a long buffer word-wraps; the first row carries the prefix
