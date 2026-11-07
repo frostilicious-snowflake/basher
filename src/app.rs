@@ -421,6 +421,104 @@ fn undo_view_lines(view: &UndoView, capacity: usize) -> Vec<Line<'static>> {
     lines
 }
 
+/// The open fuzzy history picker (`Ctrl+R`, task 019): the journal's
+/// entries (newest first), the typed query, the current scope, and the
+/// selected row.
+#[derive(Debug)]
+struct HistoryView {
+    /// All loaded entries (newest first).
+    all: Vec<crate::history::HistoryEntry>,
+    /// The entries visible after scope + query filtering.
+    entries: Vec<crate::history::HistoryEntry>,
+    /// The typed query (fuzzy).
+    query: String,
+    /// The current scope (Tab cycles it).
+    scope: crate::history::Scope,
+    /// The selected row's index.
+    selected: usize,
+}
+
+impl HistoryView {
+    /// Re-apply the scope + query filter, clamping the selection.
+    fn refilter(&mut self, cwd: Option<&str>, session: &str) {
+        self.entries = crate::history::filter(&self.all, &self.query, self.scope, cwd, session);
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+    }
+}
+
+/// Compose the history picker's overlay lines (task 019): the header
+/// (scope + legend), one row per entry — `time  cwd  command` with the
+/// AI-author mark (`⚙`) and the known exit mark (`✓`/`✗`) — and the
+/// "no history yet" notice when the scoped history is empty. Rows are
+/// truncated (no wrap) and head-capped to `capacity` (the newest rows win).
+fn history_view_lines(view: &HistoryView, width: usize, capacity: usize) -> Vec<Line<'static>> {
+    let home = std::env::home_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let mut lines: Vec<Line<'static>> = vec![Line::styled(
+        format!(
+            "history ({}) — {} of {} · Tab scope · Enter insert · Alt+Enter run · Esc close",
+            view.scope.label(),
+            view.entries.len(),
+            view.all.len()
+        ),
+        Style::default().add_modifier(Modifier::DIM),
+    )];
+    if view.entries.is_empty() {
+        lines.push(Line::styled(
+            "no history yet",
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    } else {
+        for (i, entry) in view.entries.iter().enumerate() {
+            let base = if i == view.selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            let dim = base.add_modifier(Modifier::DIM);
+            let cwd = entry
+                .cwd
+                .as_deref()
+                .map(|c| crate::history::shorten_cwd(c, &home, 24))
+                .unwrap_or_else(|| "—".to_owned());
+            let marks_len = (entry.author == crate::journal::Author::Ai) as usize
+                + entry.exit.is_some() as usize;
+            // Room left for the command: header parts + marks + one cell of
+            // slack. Truncated with an ellipsis (head kept), never wrapped.
+            let room = width.saturating_sub(
+                entry.time.chars().count() + 2 + cwd.chars().count() + 2 + marks_len * 2 + 1,
+            );
+            let cmd = if entry.line.chars().count() > room {
+                let head: String = entry.line.chars().take(room.saturating_sub(1)).collect();
+                format!("{head}…")
+            } else {
+                entry.line.clone()
+            };
+            let mut spans = vec![
+                Span::styled(entry.time.clone(), dim),
+                Span::styled("  ", base),
+                Span::styled(cwd, dim),
+                Span::styled("  ", base),
+                Span::styled(cmd, base),
+            ];
+            if entry.author == crate::journal::Author::Ai {
+                spans.push(Span::styled(" ⚙", dim));
+            }
+            match entry.exit {
+                Some(true) => spans.push(Span::styled(" ✓", base.fg(theme::ANSI[2]))),
+                Some(false) => spans.push(Span::styled(" ✗", base.fg(theme::ANSI[1]))),
+                None => {}
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    if lines.len() > capacity {
+        lines.truncate(capacity);
+    }
+    lines
+}
+
 /// Drop the oldest tool steps so the transcript holds at most
 /// [`MAX_ACTIVITY`] of them.
 fn trim_activity(activity: &mut Vec<ActivityEntry>) {
@@ -815,6 +913,8 @@ struct App {
     hovered: Option<TopbarAction>,
     /// The open undo list (`:undo`, DC-024); `None` = closed.
     undo_view: Option<UndoView>,
+    /// The open fuzzy history picker (`Ctrl+R`, task 019); `None` = closed.
+    history_view: Option<HistoryView>,
     /// The shell's current working directory for the status strip (task
     /// 016), refreshed on the HUD tick; `None` when the PTY cwd is
     /// unreadable.
@@ -943,6 +1043,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         shell_log: Vec::new(),
         hovered: None,
         undo_view: None,
+        history_view: None,
         strip_cwd,
         ghost: ghost::Ghost::new(),
         ghost_cache: ghost::SuggestionCache::new(),
@@ -1094,6 +1195,18 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                     // Esc/q close, ↑/↓/j/k move, Enter previews, r restores.
                     if app.undo_view.is_some() {
                         app.handle_undo_key(key);
+                    } else if app.history_view.is_some() {
+                        // The history picker owns the keyboard (task 019):
+                        // typing narrows the list, Enter inserts (editable),
+                        // Alt+Enter inserts and runs, Tab cycles the scope,
+                        // Esc/q/Ctrl+R close — on close nothing was
+                        // forwarded, so the shell's line is exactly what it
+                        // was when the picker opened (the picker is opened
+                        // *before* the watcher, so the mirror is not
+                        // disarmed by it).
+                        if app.handle_history_key(key) {
+                            echo_pending = true;
+                        }
                     } else if app.not_found.is_some() {
                         app.handle_not_found_key(key);
                     } else if app.turn.is_some() {
@@ -1101,6 +1214,15 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // reaches the PTY (the shell would execute it behind
                         // the panel).
                         app.handle_turn_key(key);
+                    } else if !app.ai_mode && input::is_history_key(&key) {
+                        // Ctrl+R: the fuzzy history picker (task 019) — the
+                        // same gate as the topbar hotkeys (no turn, no
+                        // modal). In AI mode the key is *reserved* (does
+                        // nothing): the AI editor has no history of its
+                        // own, and the picker inserts into the shell
+                        // prompt, which AI mode does not show (task 020/023
+                        // may revisit it).
+                        app.open_history();
                     } else if let Some(action) = input::topbar_action(&key) {
                         // Topbar hotkeys (Alt+S/A/R): the same shared
                         // actions as the clickable segments, only at the
@@ -1771,7 +1893,7 @@ impl App {
             AiAvailability::from_config(&self.config).is_enabled(),
             self.turn.is_some(),
             self.ai_mode,
-            self.not_found.is_some() || self.undo_view.is_some(),
+            self.not_found.is_some() || self.undo_view.is_some() || self.history_view.is_some(),
         );
 
         // Results from the suggestion thread (non-blocking). A result is
@@ -2180,6 +2302,156 @@ impl App {
         if let Some(view) = self.undo_view.as_mut() {
             view.error = Some(message.into());
         }
+        self.dirty = true;
+    }
+
+    /// Open the fuzzy history picker (`Ctrl+R`, task 019): the journal's
+    /// entries (all sessions, newest first), exit marks for AI-run commands
+    /// from the persisted conversations. A notice for the degenerate case
+    /// (no journal). The picker reads the file on open — it is pruned at
+    /// startup (DC-024) and re-opened per keystroke is wasteful.
+    fn open_history(&mut self) {
+        let Some(journal) = crate::journal::get() else {
+            self.notice = Some((
+                "journal: not initialized — no history".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        };
+        let all = crate::history::load(
+            journal.journal_dir(),
+            crate::ai::persistence::sessions_dir().as_deref(),
+        );
+        let session = journal.session().to_owned();
+        let cwd = self.strip_cwd.as_ref().map(|p| p.display().to_string());
+        let mut view = HistoryView {
+            all,
+            entries: Vec::new(),
+            query: String::new(),
+            scope: crate::history::Scope::Global,
+            selected: 0,
+        };
+        view.refilter(cwd.as_deref(), &session);
+        self.history_view = Some(view);
+        self.dirty = true;
+    }
+
+    /// Re-apply the open picker's scope + query filter (the cwd and session
+    /// come from the live PTY and the journal).
+    fn refilter_history(&mut self) {
+        let (cwd, session) = match crate::journal::get() {
+            Some(journal) => (
+                self.strip_cwd.as_ref().map(|p| p.display().to_string()),
+                journal.session().to_owned(),
+            ),
+            None => return,
+        };
+        if let Some(view) = self.history_view.as_mut() {
+            view.refilter(cwd.as_deref(), &session);
+        }
+        self.dirty = true;
+    }
+
+    /// Handle one key while the history picker is open (task 019): the
+    /// picker owns the keyboard. Esc/q/Ctrl+R close (nothing is forwarded —
+    /// the shell's line is untouched), Tab cycles the scope, ↑/↓/k/j move
+    /// (wrapping), Backspace/chars edit the query, Enter inserts the
+    /// selection **editable** (kill-line + the line's bytes), Alt+Enter
+    /// inserts **and runs** (a trailing CR). Returns `true` when bytes were
+    /// written to the PTY (the echo poll shortens).
+    fn handle_history_key(&mut self, key: KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        if self.history_view.is_none() {
+            return false;
+        }
+        // Close: Esc, q, or Ctrl+R again.
+        let close = key.code == KeyCode::Esc
+            || (key.modifiers == KeyModifiers::NONE
+                && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')))
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R')));
+        if close {
+            self.history_view = None;
+            self.dirty = true;
+            return false;
+        }
+        // Insert: Enter = editable at the prompt, Alt+Enter = run it.
+        if key.code == KeyCode::Enter {
+            let run = key.modifiers.contains(KeyModifiers::ALT);
+            let line = self
+                .history_view
+                .as_ref()
+                .and_then(|view| view.entries.get(view.selected))
+                .map(|entry| entry.line.clone());
+            if let Some(line) = line {
+                self.history_insert(&line, run);
+                return true;
+            }
+            return false;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            // Every other control/alt key is swallowed (it must not reach
+            // the shell while the picker is open).
+            return false;
+        }
+        match key.code {
+            KeyCode::Tab => {
+                if let Some(view) = self.history_view.as_mut() {
+                    view.scope = view.scope.next();
+                }
+                self.refilter_history();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(view) = self.history_view.as_mut() {
+                    if !view.entries.is_empty() {
+                        let len = view.entries.len();
+                        view.selected = (view.selected + len - 1) % len;
+                        self.dirty = true;
+                    }
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(view) = self.history_view.as_mut() {
+                    if !view.entries.is_empty() {
+                        view.selected = (view.selected + 1) % view.entries.len();
+                        self.dirty = true;
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(view) = self.history_view.as_mut() {
+                    view.query.pop();
+                }
+                self.refilter_history();
+            }
+            KeyCode::Char(c) => {
+                if let Some(view) = self.history_view.as_mut() {
+                    view.query.push(c);
+                }
+                self.refilter_history();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Insert the picked history line at the shell prompt (task 019):
+    /// readline's kill-line wipes the current line, the line's bytes are
+    /// written (editable — no CR — or with a CR to run it), and the line
+    /// mirror re-syncs to the inserted line (the task 018 ghost-acceptance
+    /// pattern). The picker closes either way.
+    fn history_insert(&mut self, line: &str, run: bool) {
+        let bytes = crate::history::insert_bytes(line, run);
+        if self.pty.writer().write(&bytes).is_ok() {
+            self.watcher.sync(line);
+        }
+        self.history_view = None;
         self.dirty = true;
     }
 
@@ -3270,12 +3542,15 @@ impl App {
         // hover only applies when the pointer may interact (no turn, no
         // open choice).
         let topbar_state = self.topbar_state();
-        let topbar_hover =
-            if self.turn.is_none() && self.not_found.is_none() && self.undo_view.is_none() {
-                self.hovered
-            } else {
-                None
-            };
+        let topbar_hover = if self.turn.is_none()
+            && self.not_found.is_none()
+            && self.undo_view.is_none()
+            && self.history_view.is_none()
+        {
+            self.hovered
+        } else {
+            None
+        };
 
         // The status strip's state, composed *before* the draw call (as
         // above).
@@ -3382,6 +3657,7 @@ impl App {
             || self.turn.is_some()
             || self.not_found.is_some()
             || self.undo_view.is_some()
+            || self.history_view.is_some()
         {
             return None;
         }
@@ -3425,7 +3701,11 @@ impl App {
     /// editor; the lines are the transcript's tail, capped to the space
     /// between the anchor and the bottom of the terminal area.
     fn compose_overlay(&mut self, term_area: Rect, editor_extra_rows: usize) -> Option<Overlay> {
-        if self.turn.is_none() && self.not_found.is_none() && self.undo_view.is_none() {
+        if self.turn.is_none()
+            && self.not_found.is_none()
+            && self.undo_view.is_none()
+            && self.history_view.is_none()
+        {
             return None;
         }
         // The shell cursor's screen row (the same source the cursor-positioning
@@ -3454,6 +3734,12 @@ impl App {
         // other overlays, clamped to the terminal bottom by the caller.
         if let Some(view) = &self.undo_view {
             let lines = undo_view_lines(view, capacity);
+            return Some(Overlay { anchor_row, lines });
+        }
+
+        // The history picker (task 019): the same anchor pattern.
+        if let Some(view) = &self.history_view {
+            let lines = history_view_lines(view, term_area.width as usize, capacity);
             return Some(Overlay { anchor_row, lines });
         }
 
@@ -5065,6 +5351,124 @@ mod tests {
         };
         let lines = undo_view_lines(&view, 5);
         assert_eq!(lines.len(), 5);
+    }
+
+    fn history_entry(
+        line: &str,
+        cwd: Option<&str>,
+        author: crate::journal::Author,
+        exit: Option<bool>,
+    ) -> crate::history::HistoryEntry {
+        crate::history::HistoryEntry {
+            ts: "2026-11-07T12:04:00Z".to_owned(),
+            time: "12:04".to_owned(),
+            session: "basher-1".to_owned(),
+            cwd: cwd.map(str::to_owned),
+            line: line.to_owned(),
+            author,
+            exit,
+        }
+    }
+
+    /// Task 019: the picker rows carry the time, the shortened cwd, the
+    /// command, and the AI-author and exit marks; the selection is reversed.
+    #[test]
+    fn history_view_lines_marks_author_exit_and_selection() {
+        let all = vec![
+            history_entry(
+                "docker compose up -d",
+                Some("/home/u/dev/api"),
+                crate::journal::Author::Human,
+                None,
+            ),
+            history_entry(
+                "make test",
+                Some("/home/u/dev/api"),
+                crate::journal::Author::Ai,
+                Some(false),
+            ),
+        ];
+        let view = HistoryView {
+            all: all.clone(),
+            entries: all,
+            query: String::new(),
+            scope: crate::history::Scope::Global,
+            selected: 1,
+        };
+        let lines = history_view_lines(&view, 80, 10);
+        assert_eq!(lines.len(), 3, "header + 2 rows");
+        let texts: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        assert!(texts[0].contains("history (global)"));
+        assert!(texts[0].contains("Enter insert"));
+        assert!(texts[1].contains("12:04"));
+        assert!(texts[1].contains("docker compose up -d"));
+        assert!(texts[2].contains("make test"));
+        assert!(
+            texts[2].contains("⚙"),
+            "AI-authored row is marked: {texts:?}"
+        );
+        assert!(
+            texts[2].contains("✗"),
+            "known-failed row is marked: {texts:?}"
+        );
+        assert!(!lines[1]
+            .spans
+            .iter()
+            .any(|s| s.style.add_modifier.contains(Modifier::REVERSED)));
+        assert!(lines[2]
+            .spans
+            .iter()
+            .any(|s| s.style.add_modifier.contains(Modifier::REVERSED)));
+    }
+
+    /// Task 019: long commands are truncated with an ellipsis (no wrap) and
+    /// the list is head-capped to the capacity (the newest rows win).
+    #[test]
+    fn history_view_lines_truncates_and_head_caps() {
+        let all: Vec<crate::history::HistoryEntry> = (0..12)
+            .map(|_i| {
+                history_entry(
+                    &format!("echo {}", "x".repeat(80)),
+                    Some("/home/u/a"),
+                    crate::journal::Author::Human,
+                    None,
+                )
+            })
+            .collect();
+        let view = HistoryView {
+            all: all.clone(),
+            entries: all,
+            query: String::new(),
+            scope: crate::history::Scope::Global,
+            selected: 0,
+        };
+        let lines = history_view_lines(&view, 40, 6);
+        assert_eq!(lines.len(), 6, "header + 5 rows");
+        for line in &lines[1..] {
+            let text = line.to_string();
+            assert!(text.ends_with('…'), "truncated row: {text:?}");
+            assert!(text.chars().count() <= 40, "row fits the width: {text:?}");
+        }
+    }
+
+    /// Task 019: an empty scoped history shows the "no history yet" notice.
+    #[test]
+    fn history_view_lines_empty_scope_is_a_notice() {
+        let view = HistoryView {
+            all: vec![history_entry(
+                "ls",
+                Some("/elsewhere"),
+                crate::journal::Author::Human,
+                None,
+            )],
+            entries: Vec::new(),
+            query: "nope".to_owned(),
+            scope: crate::history::Scope::ThisSession,
+            selected: 0,
+        };
+        let lines = history_view_lines(&view, 80, 10);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].to_string().contains("no history yet"));
     }
 
     /// Task 010: rendering the clamped overlay into a buffer smaller than the
