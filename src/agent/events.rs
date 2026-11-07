@@ -49,6 +49,15 @@ pub enum AgentEvent {
     ApprovalRequested { id: u64, command: String },
     /// A short, non-answer line (e.g. "(compressing: …)", loop notices).
     Notice(String),
+    /// The conversation was compacted before this run started (task
+    /// 022, DC-029): the oldest turns were folded into `summary`
+    /// (`before` → `after` estimated tokens). The UI renders the
+    /// collapsible `┆ context compacted …` line.
+    Compacted {
+        before: usize,
+        after: usize,
+        summary: String,
+    },
     /// A fragment of the model's visible answer, in stream order.
     ContentDelta(String),
     /// The run is over. The last event of every run.

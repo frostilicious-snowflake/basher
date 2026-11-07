@@ -89,6 +89,17 @@ impl ConversationBuffer {
         Self::default()
     }
 
+    /// A buffer built from existing wire messages, each with its token
+    /// count computed. Compaction (task 022, DC-029) rebuilds the buffer
+    /// from the kept tail this way — the only place a buffer is ever
+    /// "rewound" (the discarded span lives on in the full-history
+    /// sidecar, not in the buffer).
+    #[must_use]
+    pub fn from_messages(messages: Vec<ChatMessage>) -> Self {
+        let counts = messages.iter().map(estimate_message_tokens).collect();
+        Self { messages, counts }
+    }
+
     /// Append a message built from its parts. Returns the computed token
     /// count.
     // Exercised by the tests (the loop pushes through the message

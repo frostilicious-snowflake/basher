@@ -20,6 +20,7 @@
 //! - **Single assembly point.** [`assemble`] builds the request messages;
 //!   the context-management chunk (phase G) refines it in one place.
 
+pub mod compaction;
 pub mod context;
 pub mod events;
 pub mod gate;
@@ -326,6 +327,11 @@ pub struct ConversationState {
     pub used_prompt_tokens: u64,
     /// Completion tokens reported by the provider across all rounds so far.
     pub used_completion_tokens: u64,
+    /// The full token total at the last successful compaction (task 022,
+    /// DC-029): the auto-trigger's hysteresis marker — the next
+    /// compaction only fires once usage strictly exceeds this again
+    /// (`0` until the first compaction).
+    pub last_compacted_tokens: u64,
     /// The append-only message history with per-message token counts.
     buffer: context::ConversationBuffer,
 }
@@ -342,6 +348,7 @@ impl ConversationState {
             last_view_tokens: 0,
             used_prompt_tokens: 0,
             used_completion_tokens: 0,
+            last_compacted_tokens: 0,
             buffer: context::ConversationBuffer::new(),
         }
     }
@@ -939,6 +946,11 @@ mod tests {
                 }
                 AgentEvent::Notice(t) => format!("notice:{t}"),
                 AgentEvent::ContentDelta(t) => format!("content:{t}"),
+                AgentEvent::Compacted {
+                    before,
+                    after,
+                    summary,
+                } => format!("compacted:{before}:{after}:{summary}"),
                 AgentEvent::Finished { reason } => format!("finished:{reason:?}"),
             })
             .collect()

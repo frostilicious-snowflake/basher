@@ -14,6 +14,7 @@
 //! logs a warning (and continues) when a save fails.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -331,6 +332,44 @@ pub fn state_from_record(
         state.push_message(message.clone());
     }
     state
+}
+
+/// The full-history sidecar of conversation `id` in `dir`:
+/// `<id>-full.jsonl` (task 022, DC-029).
+///
+/// The live record (`<id>.json`) carries the *current* (post-compaction)
+/// buffer, so the sidecar accumulates every message ever compacted away:
+/// the conversation's full history is the sidecar plus the live record.
+/// The `.jsonl` extension keeps the file invisible to [`list`],
+/// [`load_latest`] and [`list_sessions`], which only read `*.json`.
+#[must_use]
+pub fn full_history_path(id: &str, dir: &Path) -> PathBuf {
+    dir.join(format!("{id}-full.jsonl"))
+}
+
+/// Append `messages` to the conversation's full-history sidecar (one
+/// JSON line per message), creating `dir` if needed. A no-op for an
+/// empty slice. Callers treat a failure as best-effort (log, continue).
+pub fn append_full_history(dir: &Path, id: &str, messages: &[ChatMessage]) -> Result<(), AppError> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut lines = String::new();
+    for message in messages {
+        lines.push_str(
+            &serde_json::to_string(message).map_err(|err| {
+                AppError::Config(format!("failed to serialize the message: {err}"))
+            })?,
+        );
+        lines.push('\n');
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(full_history_path(id, dir))?;
+    file.write_all(lines.as_bytes())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -718,6 +757,83 @@ mod tests {
         let restored = state_from_record(&record, "sp", 64);
         assert_eq!(restored.session_id, "conv-empty");
         assert!(restored.messages().is_empty());
+    }
+
+    #[test]
+    fn full_history_sidecar_round_trips() {
+        let dir = temp_dir("sidecar");
+        let span = vec![
+            ChatMessage::user("old question"),
+            ChatMessage::assistant_with_tool_calls(
+                "",
+                vec![ToolCallRecord::function(
+                    "c1",
+                    "run_command",
+                    r#"{"command":"ls"}"#,
+                )],
+            ),
+            ChatMessage::tool("c1", "total 0"),
+        ];
+        append_full_history(&dir, "conv-1", &span).unwrap();
+        // A second compaction appends to the same file.
+        append_full_history(&dir, "conv-1", &[ChatMessage::user("older question")]).unwrap();
+        // Read the sidecar back line by line, in append order.
+        let raw = std::fs::read_to_string(full_history_path("conv-1", &dir)).unwrap();
+        let back: Vec<ChatMessage> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            back,
+            vec![
+                ChatMessage::user("old question"),
+                span[1].clone(),
+                span[2].clone(),
+                ChatMessage::user("older question"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_history_is_invisible_to_the_session_lists() {
+        let dir = temp_dir("sidecar-invisible");
+        save(&record("conv-1", "t", "2026-11-04T10:00:00Z"), &dir).unwrap();
+        append_full_history(&dir, "conv-1", &[ChatMessage::user("x")]).unwrap();
+        let mut listed = list(&dir);
+        listed.sort();
+        assert_eq!(listed, vec![("conv-1".to_owned(), "t".to_owned())]);
+        let items = list_sessions(&dir);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].record.id, "conv-1");
+        let latest = load_latest(&dir).expect("the record");
+        assert_eq!(latest.id, "conv-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_full_history_writes_one_json_line_per_message() {
+        let dir = temp_dir("sidecar-lines");
+        append_full_history(
+            &dir,
+            "conv-1",
+            &[ChatMessage::user("first"), ChatMessage::assistant("second")],
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(full_history_path("conv-1", &dir)).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first: ChatMessage = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first, ChatMessage::user("first"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_full_history_empty_slice_is_a_noop() {
+        let dir = temp_dir("sidecar-noop");
+        append_full_history(&dir, "conv-1", &[]).unwrap();
+        assert!(!full_history_path("conv-1", &dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
