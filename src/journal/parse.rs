@@ -133,6 +133,33 @@ pub fn plan(line: &str, cwd: Option<&Path>) -> Plan {
     }
 }
 
+/// The absolute paths embedded in `line` (task 028's drift guard): the
+/// quote-aware tokens (this module's tokenizer) that expand to absolute
+/// paths. The command itself, options, and redirect markers are skipped;
+/// **relative** paths are deliberately not returned — they would resolve
+/// against a cwd that may no longer be the one the command ran in (the
+/// record's cwd probe covers that case).
+#[must_use]
+pub fn embedded_absolute_paths(line: &str) -> Vec<PathBuf> {
+    let (tokens, _) = tokenize(line);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        if i == 0 {
+            continue; // the command itself
+        }
+        if tok == ">" || tok == ">>" || tok == "<" || tok.starts_with('-') {
+            continue;
+        }
+        if let Some(expanded) = expand(tok) {
+            let path = PathBuf::from(&expanded);
+            if path.is_absolute() && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
 /// Quote-aware tokenizer.
 ///
 /// Returns (tokens, unsafe_line). Outside quotes, `| & ; ( )` and backticks
@@ -562,6 +589,52 @@ mod tests {
     fn no_cwd_keeps_relative_paths_as_given() {
         let p = plan("rm file.txt", None);
         assert_eq!(paths(&p), vec!["file.txt".to_owned()]);
+    }
+
+    // --- embedded absolute paths (task 028) --------------------------------
+
+    #[test]
+    fn embedded_absolute_paths_extracts_absolute_tokens_only() {
+        let p = embedded_absolute_paths("ls /tmp/a /var/log/b.txt");
+        assert_eq!(
+            p,
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/var/log/b.txt")]
+        );
+        // Relative paths are not returned: they would resolve against a
+        // possibly-different cwd (the record's cwd probe covers that).
+        assert!(embedded_absolute_paths("rm file.txt").is_empty());
+        // The command itself, options, and redirect markers are skipped.
+        assert_eq!(
+            embedded_absolute_paths("cp -rf /tmp/a /tmp/b"),
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+        );
+        assert_eq!(
+            embedded_absolute_paths("echo hi > /tmp/out.txt"),
+            vec![PathBuf::from("/tmp/out.txt")]
+        );
+        assert!(embedded_absolute_paths("pwd").is_empty());
+    }
+
+    #[test]
+    fn embedded_absolute_paths_keeps_quoted_paths_and_skips_globs() {
+        assert_eq!(
+            embedded_absolute_paths(r"cat '/tmp/my file.txt'"),
+            vec![PathBuf::from("/tmp/my file.txt")]
+        );
+        // A glob makes the token unexpandable: not returned.
+        assert!(embedded_absolute_paths("ls /tmp/*").is_empty());
+        // `$VARS` expand (the process environment); a `~` path expands to
+        // $HOME and is absolute.
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert_eq!(
+            embedded_absolute_paths("cat ~/x.txt"),
+            vec![PathBuf::from(format!("{home}/x.txt"))]
+        );
+        // Dedupe, first-seen order.
+        assert_eq!(
+            embedded_absolute_paths("mv /tmp/a /tmp/a"),
+            vec![PathBuf::from("/tmp/a")]
+        );
     }
 
     #[test]

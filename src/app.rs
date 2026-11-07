@@ -1141,6 +1141,10 @@ struct ActiveTurn {
     /// The AFK episodes of this conversation (task 025), carried through the
     /// turn and stored back into the sticky session when it ends.
     afk_windows: Vec<crate::ai::session::AfkWindow>,
+    /// The in-flight `run_command` commands by call_id (task 028, req 2):
+    /// a finish with a known non-zero exit marks the remembered pair
+    /// failed (`memory.record_failure`).
+    running_commands: std::collections::HashMap<String, String>,
 }
 
 /// The running application state.
@@ -1242,8 +1246,8 @@ struct App {
     ghost_cache: ghost::SuggestionCache,
     /// Ghost text (task 018): the suggestion thread's result channel,
     /// carrying `(generation, request line, result)`.
-    ghost_tx: Sender<(u64, String, Result<String, AppError>)>,
-    ghost_rx: Receiver<(u64, String, Result<String, AppError>)>,
+    ghost_tx: Sender<(u64, String, Result<ghost::GhostPayload, AppError>)>,
+    ghost_rx: Receiver<(u64, String, Result<ghost::GhostPayload, AppError>)>,
     /// Ghost text (task 018): when the last ghost-relevant keystroke
     /// happened (the debounce clock); `None` until the first one or after a
     /// request has been issued.
@@ -1260,6 +1264,9 @@ struct App {
     /// Ghost text (task 023): whether the current ready suggestion is a
     /// memory hit (rendered with the `· remembered` tag).
     ghost_remembered: bool,
+    /// The drift guard (task 028) flagged the ready memory hit: rendered
+    /// with the `⚠ stale?` tag after `· remembered`.
+    ghost_stale: bool,
     /// Describe call (task 021): the result channel of the in-flight
     /// "what will this command do?" model call, carrying
     /// `(generation, sanitized description result)`.
@@ -1413,6 +1420,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             .map(|j| journal::memory::Memory::load(j.journal_dir()))
             .unwrap_or_else(journal::memory::Memory::disabled),
         ghost_remembered: false,
+        ghost_stale: false,
         describe_tx,
         describe_rx,
         compact_open: false,
@@ -1683,6 +1691,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         app.ghost_input_at = None;
                         app.ghost_pending_at = None;
                         app.ghost_remembered = false;
+                        app.ghost_stale = false;
                         match builtin {
                             builtins::Builtin::Settings => {
                                 // The shared `:settings` path (also the
@@ -2214,9 +2223,39 @@ fn drain_events(
     turn: &mut ActiveTurn,
     gate: Option<&Sender<ApprovalDecision>>,
     describe_rx: &Receiver<(u64, Result<String, AppError>)>,
+    memory: &journal::memory::Memory,
 ) -> (Option<FinishReason>, bool) {
     let mut dirty = false;
     while let Ok(event) = turn.thread.try_recv() {
+        // Failure feedback (task 028, req 2): pair each `run_command`
+        // start (the command is in the `ran: …` display) with its finish;
+        // a known non-zero exit marks the remembered pair failed — the
+        // entry is kept, never auto-deleted (`:memory rm` is the
+        // human's call). Human exit codes are unknown: only AI runs land
+        // here.
+        match &event {
+            AgentEvent::ToolStarted {
+                call_id,
+                name,
+                display,
+                ..
+            } if name == "run_command" => {
+                if let Some(command) = display.strip_prefix("ran: ") {
+                    turn.running_commands
+                        .insert(call_id.clone(), command.to_owned());
+                }
+            }
+            AgentEvent::ToolFinished {
+                call_id, name, ok, ..
+            } if name == "run_command" => {
+                if let Some(command) = turn.running_commands.remove(call_id) {
+                    if !ok {
+                        memory.record_failure(&command);
+                    }
+                }
+            }
+            _ => {}
+        }
         if let AgentEvent::ApprovalRequested { command, .. } = &event {
             if turn.trust.auto_approves(command) {
                 turn.auto_approved.push(command.clone());
@@ -2393,6 +2432,7 @@ impl App {
         self.ghost_input_at = None;
         self.ghost_pending_at = None;
         self.ghost_remembered = false;
+        self.ghost_stale = false;
         self.dirty = true;
         Ok(true)
     }
@@ -2417,6 +2457,7 @@ impl App {
             KeyCode::Esc if self.ghost.is_ready() || self.ghost.is_pending() => {
                 self.ghost.dismiss();
                 self.ghost_remembered = false;
+                self.ghost_stale = false;
                 self.dirty = true;
                 Some(GhostKeyAction::Dismiss)
             }
@@ -2433,6 +2474,7 @@ impl App {
                 // remembered pair re-accepted is never stored twice).
                 self.memory.remember(&typed, &new_line, self.pty.cwd());
                 self.ghost_remembered = false;
+                self.ghost_stale = false;
                 self.ghost_input_at = Some(Instant::now());
                 self.dirty = true;
                 Some(GhostKeyAction::Accept(bytes))
@@ -2449,6 +2491,7 @@ impl App {
         if self.ghost.is_ready() || self.ghost.is_pending() {
             self.ghost.on_new_input();
             self.ghost_remembered = false;
+            self.ghost_stale = false;
             self.dirty = true;
         }
         self.ghost_input_at = Some(Instant::now());
@@ -2457,8 +2500,10 @@ impl App {
     /// Drive the ghost-text suggestion pipeline (task 018): apply the
     /// suggestion thread's results (only while the ghost is allowed), and —
     /// after the debounce has elapsed on a natural-language line with no
-    /// active suggestion — serve a cache hit instantly or spawn a fresh
-    /// non-streaming translation call on a background thread.
+    /// active suggestion — serve a validated memory hit (task 028: the
+    /// drift guard's path probes run on the suggestion thread, never on
+    /// the keystroke path), a cache hit, or a fresh non-streaming
+    /// translation call on a background thread.
     fn pump_ghost(&mut self) {
         let guard = ghost::allowed(
             AiAvailability::from_config(&self.config).is_enabled(),
@@ -2473,12 +2518,13 @@ impl App {
         // Results from the suggestion thread (non-blocking). A result is
         // applied only while the ghost is allowed; a stale generation is
         // dropped inside `on_result`.
+        let mut memory_missed = false;
         while let Ok((gen, line, result)) = self.ghost_rx.try_recv() {
             if !guard {
                 continue;
             }
             match result {
-                Ok(raw) => {
+                Ok(ghost::GhostPayload::Model(raw)) => {
                     let suggestion = ghost::sanitize_suggestion(&raw);
                     if suggestion.is_empty() {
                         continue;
@@ -2487,8 +2533,26 @@ impl App {
                     if self.ghost.on_result(gen, &suggestion) {
                         // A model suggestion replaces any memory tag.
                         self.ghost_remembered = false;
+                        self.ghost_stale = false;
                         self.dirty = true;
                     }
+                }
+                Ok(ghost::GhostPayload::Memory { command, stale }) => {
+                    // A validated memory hit (task 028): the `· remembered`
+                    // tag, plus `⚠ stale?` when the drift guard flagged
+                    // the pair.
+                    if self.ghost.on_result(gen, &command) {
+                        self.ghost_remembered = true;
+                        self.ghost_stale = stale;
+                        self.dirty = true;
+                    }
+                }
+                Ok(ghost::GhostPayload::MemoryMiss) => {
+                    // The drift guard found no usable hit: fall through to
+                    // the cache/model request below (same frame — the flag
+                    // stops the memory tier re-spawning for this line).
+                    memory_missed = true;
+                    self.ghost.dismiss();
                 }
                 Err(err) => {
                     // A failed suggestion is invisible to the user: no
@@ -2499,27 +2563,7 @@ impl App {
                     self.ghost.dismiss();
                     self.ghost_pending_at = None;
                     self.ghost_remembered = false;
-                    self.dirty = true;
-                }
-            }
-        }
-
-        // NL→command memory (task 023): a remembered pair is served
-        // instantly — before the debounce, before the model — with the
-        // `· remembered` tag. The same guard as a model suggestion.
-        if guard
-            && !self.ghost.is_ready()
-            && !self.ghost.is_pending()
-            && self.watcher.armed()
-            && ghost::should_request(self.watcher.line(), &self.executable_names)
-        {
-            let cwd = self.pty.cwd().map(|p| p.display().to_string());
-            if let Some(entry) = self.memory.lookup(self.watcher.line(), cwd.as_deref()) {
-                self.ghost_remembered = true;
-                if self
-                    .ghost
-                    .on_result(self.ghost.generation(), &entry.command)
-                {
+                    self.ghost_stale = false;
                     self.dirty = true;
                 }
             }
@@ -2542,15 +2586,60 @@ impl App {
         if last_key.elapsed() < Duration::from_millis(ghost::GHOST_DEBOUNCE_MS) {
             return;
         }
-        self.ghost_input_at = None;
 
         let line = self.watcher.line().to_owned();
+
+        // NL→command memory (task 023/028): a remembered pair is still
+        // served instantly (no model call), with the `· remembered` tag —
+        // but the drift guard's path probes run on the suggestion thread,
+        // post-debounce: the filesystem checks never touch the keystroke
+        // path. The cheap candidate lookup (no I/O) gates the spawn; a
+        // `MemoryMiss` falls through to the cache/model below.
+        if !memory_missed {
+            let cwd = self.pty.cwd().map(|p| p.display().to_string());
+            let same_cwd_only = self.config.tools.memory.same_cwd_only;
+            if self
+                .memory
+                .scoped_lookup(&line, cwd.as_deref(), same_cwd_only)
+                .is_some()
+            {
+                let memory = self.memory.clone();
+                self.ghost.begin();
+                // No spinner: the local validation resolves in
+                // milliseconds (no `ghost_pending_at`).
+                let gen = self.ghost.generation();
+                let tx = self.ghost_tx.clone();
+                std::thread::spawn(move || {
+                    let payload = memory
+                        .validated_lookup(&line, cwd.as_deref(), same_cwd_only)
+                        .map(|(entry, freshness)| match freshness {
+                            journal::memory::Freshness::Fresh => ghost::GhostPayload::Memory {
+                                command: entry.command,
+                                stale: false,
+                            },
+                            journal::memory::Freshness::Stale => ghost::GhostPayload::Memory {
+                                command: entry.command,
+                                stale: true,
+                            },
+                            journal::memory::Freshness::Gone => ghost::GhostPayload::MemoryMiss,
+                        })
+                        .unwrap_or(ghost::GhostPayload::MemoryMiss);
+                    let _ = tx.send((gen, line, Ok(payload)));
+                });
+                self.dirty = true;
+                return;
+            }
+        }
+
+        self.ghost_input_at = None;
+
         // A cache hit is instant: no call, no spinner.
         if let Some(cached) = self.ghost_cache.get(&line) {
             let cached = cached.to_owned();
             if self.ghost.on_result(self.ghost.generation(), &cached) {
                 // A cached model suggestion replaces any memory tag.
                 self.ghost_remembered = false;
+                self.ghost_stale = false;
                 self.dirty = true;
             }
             return;
@@ -2576,7 +2665,7 @@ impl App {
                 100,
                 0.0,
             );
-            let _ = tx.send((gen, line, result));
+            let _ = tx.send((gen, line, result.map(ghost::GhostPayload::Model)));
         });
         self.dirty = true;
     }
@@ -3757,6 +3846,7 @@ impl App {
         self.ghost_input_at = None;
         self.ghost_pending_at = None;
         self.ghost_remembered = false;
+        self.ghost_stale = false;
         // The shell prompt's current working directory, captured on the UI
         // thread: it feeds the context injection below and the sidecar
         // session cwd re-sync on the agent thread.
@@ -4069,6 +4159,7 @@ impl App {
             compaction: None,
             afk,
             afk_windows,
+            running_commands: std::collections::HashMap::new(),
         });
         self.gate_sender = Some(gate_sender);
         self.dirty = true;
@@ -4418,7 +4509,12 @@ impl App {
             let Some(turn) = &mut self.turn else {
                 return;
             };
-            drain_events(turn, self.gate_sender.as_ref(), &self.describe_rx)
+            drain_events(
+                turn,
+                self.gate_sender.as_ref(),
+                &self.describe_rx,
+                &self.memory,
+            )
         };
         if dirty {
             self.dirty = true;
@@ -4954,6 +5050,11 @@ impl App {
             if self.ghost_remembered {
                 // The remembered tag (task 023): dim, after the command.
                 text.push_str(" · remembered");
+                if self.ghost_stale {
+                    // The drift guard (task 028): the pair has drifted
+                    // from reality (missing paths, or a recent failure).
+                    text.push_str(" ⚠ stale?");
+                }
             }
             return Some(GhostView {
                 row,
@@ -7063,6 +7164,7 @@ mod tests {
                 compaction: None,
                 afk: false,
                 afk_windows: Vec::new(),
+                running_commands: std::collections::HashMap::new(),
             },
             ready_rx,
         )
@@ -7093,7 +7195,12 @@ mod tests {
         ]);
         ready.recv().expect("thread ran");
         turn.trust.add("git status");
-        let (reason, dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        let (reason, dirty) = drain_events(
+            &mut turn,
+            Some(&gate_tx),
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
         assert!(dirty);
         assert_eq!(reason, Some(FinishReason::FinalAnswer));
         assert_eq!(gate_rx.try_recv(), Ok(ApprovalDecision::Allow));
@@ -7120,7 +7227,12 @@ mod tests {
         // and it must not auto-approve the destructive git command.
         turn.trust
             .push_rule(crate::ai::trust::TrustRule::new(vec!["git".into()]));
-        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        let (reason, _dirty) = drain_events(
+            &mut turn,
+            Some(&gate_tx),
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
         assert!(reason.is_none());
         assert_eq!(
             turn.approval_pending,
@@ -7132,6 +7244,76 @@ mod tests {
             "no decision was sent: the prompt stays up"
         );
         assert!(turn.auto_approved.is_empty());
+    }
+
+    #[test]
+    fn drain_events_records_a_failed_run_command_on_memory() {
+        let (gate_tx, _gate_rx) = channel();
+        let (_describe_tx, describe_rx) = channel();
+        let dir = std::env::temp_dir().join(format!("basher-mem-fail-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let memory = journal::memory::Memory::load(&dir);
+        memory.remember("clean the build dir", "make clean", Some(dir.clone()));
+        let (mut turn, ready) = scripted_turn(vec![
+            AgentEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                display: "ran: make clean".into(),
+            },
+            AgentEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                ok: false,
+                output: "no rule to make target".into(),
+                duration_ms: 5,
+            },
+        ]);
+        ready.recv().expect("thread ran");
+        drain_events(&mut turn, Some(&gate_tx), &describe_rx, &memory);
+        let entry = memory
+            .lookup("clean the build dir", Some(dir.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(
+            memory.validate(&entry),
+            journal::memory::Freshness::Stale,
+            "a known non-zero exit marks the pair stale"
+        );
+        assert!(
+            turn.running_commands.is_empty(),
+            "the start/finish pairing is consumed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drain_events_a_successful_run_command_keeps_memory_fresh() {
+        let (gate_tx, _gate_rx) = channel();
+        let (_describe_tx, describe_rx) = channel();
+        let dir = std::env::temp_dir().join(format!("basher-mem-ok-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let memory = journal::memory::Memory::load(&dir);
+        memory.remember("clean the build dir", "make clean", Some(dir.clone()));
+        let (mut turn, ready) = scripted_turn(vec![
+            AgentEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                display: "ran: make clean".into(),
+            },
+            AgentEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                ok: true,
+                output: "clean".into(),
+                duration_ms: 5,
+            },
+        ]);
+        ready.recv().expect("thread ran");
+        drain_events(&mut turn, Some(&gate_tx), &describe_rx, &memory);
+        let entry = memory
+            .lookup("clean the build dir", Some(dir.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(memory.validate(&entry), journal::memory::Freshness::Fresh);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7157,7 +7339,12 @@ mod tests {
         ]);
         ready.recv().expect("thread ran");
         turn.afk = true;
-        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        let (reason, _dirty) = drain_events(
+            &mut turn,
+            Some(&gate_tx),
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
         assert_eq!(reason, Some(FinishReason::FinalAnswer));
         assert_eq!(
             gate_rx.try_recv(),
@@ -7190,7 +7377,12 @@ mod tests {
             AgentEvent::finished(FinishReason::FinalAnswer),
         ]);
         ready.recv().expect("thread ran");
-        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        let (reason, _dirty) = drain_events(
+            &mut turn,
+            Some(&gate_tx),
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
         assert_eq!(reason, Some(FinishReason::FinalAnswer));
         assert!(!turn.activity[0].afk_auto, "no tag without AFK");
         assert!(!turn.activity[0].auto);
@@ -7208,7 +7400,12 @@ mod tests {
         }]);
         ready.recv().expect("thread ran");
         turn.afk = true;
-        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        let (reason, _dirty) = drain_events(
+            &mut turn,
+            Some(&gate_tx),
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
         assert!(reason.is_none());
         assert_eq!(
             turn.approval_pending,
@@ -7253,7 +7450,12 @@ mod tests {
         ready.recv().expect("thread ran");
         turn.afk = true;
         turn.trust.add("docker compose");
-        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        let (reason, _dirty) = drain_events(
+            &mut turn,
+            Some(&gate_tx),
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
         assert_eq!(reason, Some(FinishReason::FinalAnswer));
         assert_eq!(gate_rx.try_recv(), Ok(ApprovalDecision::Allow));
         assert!(turn.approval_pending.is_none(), "no prompt was shown");
@@ -7275,7 +7477,12 @@ mod tests {
         turn.afk = true;
         turn.trust
             .push_rule(crate::ai::trust::TrustRule::new(vec!["git".into()]));
-        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        let (reason, _dirty) = drain_events(
+            &mut turn,
+            Some(&gate_tx),
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
         assert!(reason.is_none());
         assert_eq!(
             turn.approval_pending,
@@ -7325,7 +7532,12 @@ mod tests {
             AgentEvent::finished(FinishReason::FinalAnswer),
         ]);
         ready.recv().expect("thread ran");
-        let (reason, dirty) = drain_events(&mut turn, None, &describe_rx);
+        let (reason, dirty) = drain_events(
+            &mut turn,
+            None,
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
         assert!(dirty);
         assert_eq!(reason, Some(FinishReason::FinalAnswer));
         let note = turn.compaction.as_ref().expect("the note is recorded");
@@ -7396,7 +7608,12 @@ mod tests {
         describe_tx
             .send((2, Ok("removes the tree".to_owned())))
             .expect("send");
-        let (reason, dirty) = drain_events(&mut turn, None, &describe_rx);
+        let (reason, dirty) = drain_events(
+            &mut turn,
+            None,
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
         assert!(reason.is_none());
         assert!(dirty);
         assert_eq!(
@@ -7414,7 +7631,12 @@ mod tests {
         turn.describe_gen = 1;
         // No pending approval: the result arrives too late and is dropped.
         describe_tx.send((1, Ok("late".to_owned()))).expect("send");
-        let (_reason, _dirty) = drain_events(&mut turn, None, &describe_rx);
+        let (_reason, _dirty) = drain_events(
+            &mut turn,
+            None,
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
         assert_eq!(turn.describe, DescribeState::Idle);
     }
 

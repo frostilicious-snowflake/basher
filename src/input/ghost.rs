@@ -14,6 +14,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 
+/// The suggestion thread's result (task 018; widened by task 028): a
+/// model translation, a validated memory hit (`stale` = the drift guard
+/// flagged the pair), or a memory miss (the caller falls through to the
+/// cache and the model).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GhostPayload {
+    /// A model translation (to be sanitized).
+    Model(String),
+    /// A validated remembered pair.
+    Memory { command: String, stale: bool },
+    /// The drift guard found no usable memory hit.
+    MemoryMiss,
+}
+
 /// A suggestion is only requested this long after the last keystroke.
 pub const GHOST_DEBOUNCE_MS: u64 = 350;
 /// A line shorter than this (in characters) never triggers a suggestion.
