@@ -9,6 +9,32 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Steerable, visible context compaction (task 022).**
+  When a conversation's usage crosses 70% of `llm.context_size`, the
+  *next* turn start (never mid-turn) folds the oldest turns into an LLM
+  summary before the run begins: the most recent 4 exchanges stay
+  verbatim (cut at a user-message boundary, so the kept tail is a valid
+  conversation), the summary takes the rolling-summary slot, and a
+  hysteresis marker (the usage at the last compaction) stops it re-firing
+  every turn. `context_size: 0` (unset) never compacts, and a failed
+  summary call only posts a notice — the turn proceeds and the next
+  crossing retries. The result is a collapsible transcript line,
+  `┆ context compacted 14k→1.2k tokens — "gist"` (gist = the summary's
+  first line; Tab expands the full summary, the reasoning-collapse
+  mechanism), committed to the scrollback at turn end — and the
+  status-strip meter drops at once. **Ctrl+K** opens a one-line steering
+  prompt, `compact ▸ …`: Enter compacts *now* with the typed focus
+  appended to the summary instruction (empty = the default summary),
+  Esc cancels; during a turn it is a no-op, without a conversation a
+  notice. Persistence: the session record stores the post-compaction
+  state — kept span plus a new `summary` field, so `:resume` restores a
+  conversation that knows its own past — while everything ever folded
+  away is appended to a sidecar `sessions/<id>-full.jsonl` (invisible to
+  the `*.json` session lists): the full history stays on disk. See DC-029.
+  E2E (no LLM): `scripts/smoke_compaction.py` — a stub OpenAI-compatible
+  server, a seeded session over the threshold, one turn: the line, the
+  meter drop, the sidecar and the shrunken record; 12/12.
+
 - **Trust-aware approvals: describe, always-allow prefixes, danger highlighting (task 021).**
   The approval prompt is now `allow? [y/N/d/a] <command>` and renders
   destructive tokens (`rm`, `sudo`, `dd`, `chmod -R`, `--force`, redirects to
