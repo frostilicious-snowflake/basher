@@ -973,6 +973,139 @@ fn wrapped_reasoning_lines(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// Word-wrap one possibly ANSI-styled line into lines of at most `width`
+/// visible characters, breaking at spaces. Escape sequences count as zero
+/// width and are kept in place; a line that already fits is returned
+/// unchanged (byte-exact). A word longer than the width overflows alone
+/// (the VT hard-wraps it — nothing is lost).
+fn wrap_ansi_line(line: &str, width: usize) -> Vec<String> {
+    let max = width.max(1);
+    if display_len(line) <= max {
+        return vec![line.to_owned()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+    let mut word = String::new();
+    let mut word_len = 0usize;
+    let mut it = line.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            // An escape sequence is zero-width and never a word break: keep
+            // it attached to the current word so its styling survives the
+            // wrap. Only SGR/CSI and OSC-shaped sequences are produced by
+            // the markdown renderer; anything else degrades to ESC + one
+            // char, which is harmless in the VT stream.
+            word.push(c);
+            if let Some(seq) = consume_escape(&mut it) {
+                word.push_str(&seq);
+            }
+            continue;
+        }
+        if c == ' ' || c == '\t' {
+            flush_wrapped_word(
+                &mut word,
+                &mut word_len,
+                &mut current,
+                &mut current_len,
+                &mut out,
+                max,
+            );
+        } else {
+            word.push(c);
+            word_len += 1;
+        }
+    }
+    flush_wrapped_word(
+        &mut word,
+        &mut word_len,
+        &mut current,
+        &mut current_len,
+        &mut out,
+        max,
+    );
+    out.push(current);
+    out
+}
+
+/// The visible character count of a line (ANSI escapes are zero-width,
+/// non-ASCII characters count once — unlike `seam::strip_ansi`, which keeps
+/// only ASCII bytes).
+fn display_len(line: &str) -> usize {
+    let mut n = 0usize;
+    let mut it = line.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            let _ = consume_escape(&mut it);
+        } else {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Consume one escape sequence (the leading ESC already consumed) and
+/// return its text, or `None` at the end of the line. Handles CSI (`ESC [`,
+/// up to a final byte `@`..=`~`), OSC (`ESC ]`, up to BEL or ST) and any
+/// other one-character escape.
+fn consume_escape(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    let mut seq = String::new();
+    match it.next()? {
+        '[' => {
+            seq.push('[');
+            while let Some(f) = it.next() {
+                seq.push(f);
+                if ('@'..='~').contains(&f) {
+                    break;
+                }
+            }
+        }
+        ']' => {
+            seq.push(']');
+            while let Some(f) = it.next() {
+                seq.push(f);
+                if f == '\x07' {
+                    break;
+                }
+                if f == '\x1b' && it.peek() == Some(&'\\') {
+                    seq.push('\\');
+                    it.next();
+                    break;
+                }
+            }
+        }
+        f => seq.push(f),
+    }
+    Some(seq)
+}
+
+/// Append the pending word to the current wrapped row, starting a new row
+/// when it no longer fits (a single space joins words on a row).
+fn flush_wrapped_word(
+    word: &mut String,
+    word_len: &mut usize,
+    current: &mut String,
+    current_len: &mut usize,
+    out: &mut Vec<String>,
+    max: usize,
+) {
+    if word.is_empty() {
+        return;
+    }
+    if *current_len > 0 && *current_len + 1 + *word_len > max {
+        out.push(std::mem::take(current));
+        *current_len = 0;
+    }
+    if *current_len > 0 {
+        current.push(' ');
+        *current_len += 1;
+    }
+    current.push_str(word);
+    *current_len += *word_len;
+    word.clear();
+    *word_len = 0;
+}
+
 /// The human-readable error message of a failed turn, if the reason is
 /// [`FinishReason::Error`]. The pure derivation shared by the overlay and the
 /// committed transcript, so both always agree on what the error line is.
@@ -4813,6 +4946,7 @@ impl App {
         // steps, notices), the model's answer rendered as markdown (ANSI/SGR
         // bytes the grid themes automatically), and — on a failed turn — the
         // final error line.
+        let width = usize::from(self.terminal.size().map(|s| s.width).unwrap_or(80)).max(1);
         let mut body: Vec<String> = head_lines(turn.reasoning, &turn.activity, &turn.notes)
             .into_iter()
             .map(|line| line.text)
@@ -4824,13 +4958,30 @@ impl App {
         }
         let answer_md = crate::ai::markdown::parse(&turn.answer);
         // Task 011: the answer block is indented (the head's tool-step and
-        // reasoning markers are not — the indent marks the model's text).
-        body.extend(crate::ai::markdown::indent_ansi_lines(
-            crate::ai::markdown::to_ansi_lines(&answer_md),
-        ));
+        // reasoning markers are not — the indent marks the model's text). The
+        // wrap happens at the reduced width first, so every indented line
+        // (continuations included) still fits the row — the same agreement
+        // the overlay keeps.
+        let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
+        let answer_wrapped: Vec<String> = crate::ai::markdown::to_ansi_lines(&answer_md)
+            .into_iter()
+            .flat_map(|line| wrap_ansi_line(&line, width.saturating_sub(indent)))
+            .collect();
+        body.extend(crate::ai::markdown::indent_ansi_lines(answer_wrapped));
         if let Some(tail) = tail_line(error) {
             body.push(tail.text);
         }
+        // Word-wrap every committed line at the *current* terminal width
+        // before injection (generalizing the task-011 reasoning wrap): the
+        // VT's own hard wrap breaks mid-word at the column edge, which the
+        // owner saw as `your home dire / ctory).` at ~44 columns. Only the
+        // injected transcript is wrapped — shell output keeps its own
+        // natural hard wrap. The final pass is a no-op for the answer lines
+        // (already fitted above).
+        let body: Vec<String> = body
+            .into_iter()
+            .flat_map(|line| wrap_ansi_line(&line, width))
+            .collect();
 
         // Skip the shell's blank line(s) and the extra prompt printed while
         // the turn ran: move the cursor up past them, erase down, and write
@@ -6323,19 +6474,39 @@ mod tests {
         answer: &str,
         error: Option<&str>,
     ) -> Vec<String> {
+        commit_body_at(reasoning, activity, notes, answer, error, 80)
+    }
+
+    /// The width-parameterized mirror of `commit_transcript`'s body assembly
+    /// (wrap included), for the 44/80-column tests.
+    fn commit_body_at(
+        reasoning: bool,
+        activity: &[ActivityEntry],
+        notes: &[String],
+        answer: &str,
+        error: Option<&str>,
+        width: usize,
+    ) -> Vec<String> {
         let mut body: Vec<String> = head_lines(reasoning, activity, notes)
             .into_iter()
             .map(|line| line.text)
             .collect();
         let md = crate::ai::markdown::parse(answer);
-        // Task 011: the answer block is indented (as in `commit_transcript`).
-        body.extend(crate::ai::markdown::indent_ansi_lines(
-            crate::ai::markdown::to_ansi_lines(&md),
-        ));
+        // Task 011: the answer block is indented, wrapped at the reduced
+        // width first (as in `commit_transcript`).
+        let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
+        let answer_wrapped: Vec<String> = crate::ai::markdown::to_ansi_lines(&md)
+            .into_iter()
+            .flat_map(|line| wrap_ansi_line(&line, width.saturating_sub(indent)))
+            .collect();
+        body.extend(crate::ai::markdown::indent_ansi_lines(answer_wrapped));
         if let Some(tail) = tail_line(error) {
             body.push(tail.text);
         }
-        body
+        // The final width-driven pass (the commit does this too).
+        body.into_iter()
+            .flat_map(|line| wrap_ansi_line(&line, width))
+            .collect()
     }
 
     /// Task 011: the committed answer lines carry the indent; the head's
@@ -6518,6 +6689,95 @@ mod tests {
             wrapped_reasoning_lines("åäö åäö åäö", 7),
             vec!["åäö åäö", "åäö"]
         );
+    }
+
+    /// The owner's 44-column defect: committed lines must break at word
+    /// boundaries, never mid-word (`your home dire` / `ctory).`).
+    #[test]
+    fn wrap_ansi_line_breaks_at_words_at_both_widths() {
+        let text =
+            "Your home directory is /home/user and it contains your configuration files.";
+        for width in [44usize, 80] {
+            let lines = wrap_ansi_line(text, width);
+            // Every visible row fits the width…
+            for line in &lines {
+                assert!(
+                    display_len(line) <= width,
+                    "width {width}: {:?} is {} cells",
+                    line,
+                    display_len(line)
+                );
+            }
+            // …and every word survives whole, in order.
+            let joined: Vec<String> = lines
+                .iter()
+                .map(|line| crate::ai::seam::strip_ansi(line.as_bytes()))
+                .collect();
+            let words: Vec<&str> = joined.iter().flat_map(|l| l.split_whitespace()).collect();
+            let expected: Vec<&str> = text.split_whitespace().collect();
+            assert_eq!(words, expected, "width {width}");
+            // No mid-word split: `directory` is intact on one row.
+            assert!(
+                joined.iter().any(|l| l.contains("directory")),
+                "width {width}: {joined:?}"
+            );
+            // And the lines actually wrap at 44 (more than one row).
+            assert_eq!(lines.len() > 1, width == 44, "width {width}: {lines:?}");
+        }
+    }
+
+    /// ANSI styling survives the wrap: escapes are zero-width, stay attached
+    /// to their word, and a fitting line is returned byte-exact.
+    #[test]
+    fn wrap_ansi_line_keeps_escape_sequences() {
+        let styled = "\x1b[1malpha beta gamma\x1b[0m";
+        let lines = wrap_ansi_line(styled, 10);
+        assert_eq!(
+            lines,
+            vec!["\x1b[1malpha beta".to_owned(), "gamma\x1b[0m".to_owned()]
+        );
+        // A fitting line is untouched (byte-exact, no re-encoding).
+        assert_eq!(wrap_ansi_line(styled, 80), vec![styled.to_owned()]);
+        // Multi-byte characters count as one cell.
+        assert_eq!(
+            wrap_ansi_line("åäö åäö åäö", 7),
+            vec!["åäö åäö".to_owned(), "åäö".to_owned()]
+        );
+        // A single over-long word overflows alone instead of being cut.
+        assert_eq!(
+            wrap_ansi_line("supercalifragilistic", 5),
+            vec!["supercalifragilistic".to_owned()]
+        );
+    }
+
+    /// The committed transcript wraps at the *current* width: the same answer
+    /// text produces word-aligned rows at 44 and 80 columns, with the answer
+    /// block's indent kept on continuation rows.
+    #[test]
+    fn the_committed_transcript_wraps_at_both_widths() {
+        let answer =
+            "Your home directory is /home/user and it contains your configuration files.";
+        for width in [44usize, 80] {
+            let body = commit_body_at(false, &[], &[], answer, None, width);
+            for line in &body {
+                assert!(
+                    display_len(line) <= width,
+                    "width {width}: {:?} is {} cells",
+                    line,
+                    display_len(line)
+                );
+            }
+            let answer_rows: Vec<&String> = body.iter().filter(|l| l.starts_with("  ")).collect();
+            assert!(!answer_rows.is_empty(), "width {width}: {body:?}");
+            for row in &answer_rows {
+                assert!(row.starts_with("  "), "width {width}: {row:?}");
+            }
+            let words: Vec<&str> = answer_rows
+                .iter()
+                .flat_map(|l| l.split_whitespace())
+                .collect();
+            assert_eq!(words, answer.split_whitespace().collect::<Vec<_>>());
+        }
     }
 
     #[test]
