@@ -783,6 +783,10 @@ struct App {
     hovered: Option<TopbarAction>,
     /// The open undo list (`:undo`, DC-024); `None` = closed.
     undo_view: Option<UndoView>,
+    /// The shell's current working directory for the status strip (task
+    /// 016), refreshed on the HUD tick; `None` when the PTY cwd is
+    /// unreadable.
+    strip_cwd: Option<std::path::PathBuf>,
 }
 
 /// Run the Basher terminal application until the user quits.
@@ -834,6 +838,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
 
     let pty = Pty::spawn(rows, cols)?;
     let writer = pty.writer();
+    // The status strip's cwd (task 016), read once at spawn and refreshed
+    // on the HUD tick.
+    let strip_cwd = pty.cwd();
     // Set when raw bytes were just forwarded to the shell: the next poll waits
     // [`ECHO_POLL_TIMEOUT`] so the readline echo is drained right away.
     let mut echo_pending = false;
@@ -877,6 +884,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         shell_log: Vec::new(),
         hovered: None,
         undo_view: None,
+        strip_cwd,
     };
 
     // Pre-warm the terminal-service sidecar at startup (so a first turn never
@@ -929,9 +937,11 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             app.drain_turn_events();
         }
 
-        // Refresh the HUD once per second.
+        // Refresh the HUD once per second (the clock, and the status
+        // strip's cwd, which follows the shell as it moves around).
         if app.last_hud.elapsed() >= HUD_TICK {
             app.last_hud = Instant::now();
+            app.strip_cwd = app.pty.cwd();
             app.dirty = true;
         }
 
@@ -1189,7 +1199,8 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                     // without tracking, the wheel scrolls basher's own
                     // viewport (today's behavior).
                     let mode = app.state.mouse_mode();
-                    match route_mouse(mode, &mouse) {
+                    let terminal_height = app.terminal.size().map(|s| s.height).unwrap_or(0);
+                    match route_mouse(mode, &mouse, terminal_height) {
                         MouseRoute::Topbar => {
                             if app.handle_topbar_mouse(&mouse) {
                                 app.cleanup();
@@ -1303,16 +1314,19 @@ pub enum NotFoundDecision {
     Keep,
 }
 
-/// Compute the terminal-grid area from the full terminal size (minus the HUD row).
+/// Compute the terminal-grid area from the full terminal size (minus the
+/// HUD row and the status strip row).
 ///
-/// The HUD owns the top row, so the shell grid gets `height - 1` rows and the
-/// full width. Every step saturates and the result is clamped to at least
-/// [`MIN_GRID_DIM`] on both axes, so a degenerate outer size can never reach the
-/// grid (see [`MIN_GRID_DIM`]) and a tiny/absurd size is passed through.
+/// The HUD owns the top row and the status strip (task 016) the bottom
+/// row, so the shell grid gets `height - 2` rows and the full width. Both
+/// rows are reserved from the first frame — the grid never shifts
+/// mid-session. Every step saturates and the result is clamped to at least
+/// [`MIN_GRID_DIM`] on both axes, so a degenerate outer size can never reach
+/// the grid (see [`MIN_GRID_DIM`]) and a tiny/absurd size is passed through.
 #[must_use]
 fn terminal_area(width: u16, height: u16) -> (u16, u16) {
     let cols = width.max(MIN_GRID_DIM);
-    let rows = height.saturating_sub(1).max(MIN_GRID_DIM);
+    let rows = height.saturating_sub(2).max(MIN_GRID_DIM);
     (cols, rows)
 }
 
@@ -1356,20 +1370,31 @@ impl From<bool> for TopbarOutcome {
 /// Route one mouse event given the shell app's mouse-tracking mode
 /// (task 009).
 ///
-/// The topbar row (row 0) always belongs to basher for clicks and hovers.
-/// When the app tracks the mouse (`MOUSE_MODE` bits: click/drag/motion),
-/// every other event in the terminal grid is forwarded to it — except
-/// Shift+wheel, which stays basher's viewport escape hatch. When the app
-/// does not track the mouse, only the wheel scrolls basher's viewport and
-/// everything else is dropped (today's behavior).
+/// The topbar row (row 0) always belongs to basher for clicks and hovers,
+/// and the bottom status strip row (`height - 1`, task 016) never
+/// forwards: it is a read-only display. When the app tracks the mouse
+/// (`MOUSE_MODE` bits: click/drag/motion), every other event in the
+/// terminal grid is forwarded to it — except Shift+wheel, which stays
+/// basher's viewport escape hatch. When the app does not track the mouse,
+/// only the wheel scrolls basher's viewport and everything else is dropped
+/// (today's behavior).
 #[must_use]
-fn route_mouse(mode: TermMode, event: &MouseEvent) -> MouseRoute {
+fn route_mouse(mode: TermMode, event: &MouseEvent, height: u16) -> MouseRoute {
     let wheel = matches!(
         event.kind,
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
     );
     let shift_wheel = wheel && event.modifiers.contains(KeyModifiers::SHIFT);
     let tracking = mode.intersects(TermMode::MOUSE_MODE);
+    if event.row == height.saturating_sub(1) && height > 1 {
+        // The status strip row: read-only. The wheel keeps scrolling the
+        // viewport; clicks and hovers are dropped.
+        return if wheel {
+            MouseRoute::Viewport
+        } else {
+            MouseRoute::Ignore
+        };
+    }
     if event.row == 0 {
         // The HUD row: clicks/hovers are basher's; the wheel is forwarded
         // over a tracking app (the grid's first row, after clamping) and
@@ -1446,6 +1471,25 @@ impl App {
             ai_active: self.turn.is_some() || self.ai_mode,
             ai_enabled: AiAvailability::from_config(&self.config).is_enabled(),
             context: self.context_usage,
+        }
+    }
+
+    /// The status strip's state (task 016) — the single input to its
+    /// layout and renderer. Mode, context and usage are per-event (they
+    /// change with turns and AI-mode toggles); the cwd is per-tick.
+    fn strip_state(&self) -> hud::strip::StripState {
+        hud::strip::StripState {
+            ai_active: self.turn.is_some() || self.ai_mode,
+            context: self.context_usage,
+            used_tokens: self
+                .ai
+                .as_ref()
+                .map(|session| session.state.used_total_tokens())
+                .filter(|&total| total > 0),
+            cwd: self
+                .strip_cwd
+                .as_ref()
+                .map(|path| hud::strip::shorten_path(path, dirs::home_dir().as_deref())),
         }
     }
 
@@ -2739,10 +2783,18 @@ impl App {
             self.pty.resize(pr, pc)?;
         }
         let full_rect = Rect::new(0, 0, width, height);
-        let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]);
+        // Top HUD row, the shell grid, and the bottom status strip (task
+        // 016). Both reserved rows are painted every frame from the first
+        // one, so the grid never shifts mid-session.
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ]);
         let areas = chunks.split(full_rect);
         let hud_area: Rect = areas[0];
         let term_area: Rect = areas[1];
+        let strip_area: Rect = areas[2];
 
         // The AI-mode editor (DC-021, task 011): Basher paints the prompt
         // row itself while AI mode is on (and no turn / choice owns the
@@ -2768,6 +2820,10 @@ impl App {
             } else {
                 None
             };
+
+        // The status strip's state, composed *before* the draw call (as
+        // above).
+        let strip_state = self.strip_state();
 
         self.terminal
             .draw(|f| {
@@ -2823,6 +2879,10 @@ impl App {
                 // has a context size and the `(AI active)` badge while a
                 // turn runs or AI mode is on.
                 hud::draw(f, hud_area, &topbar_state, topbar_hover);
+
+                // The bottom status strip (task 016): a read-only summary
+                // of mode, context, usage and cwd.
+                hud::strip::draw(f, strip_area, &strip_state);
 
                 // Short-lived one-line notice, bottom-left (e.g. an unknown
                 // built-in `:`-command).
@@ -3058,7 +3118,8 @@ mod tests {
         assert_eq!(
             route_mouse(
                 off,
-                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::NONE)
+                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::NONE),
+                24,
             ),
             MouseRoute::Viewport
         );
@@ -3069,21 +3130,24 @@ mod tests {
                     MouseEventKind::Down(MouseButton::Left),
                     5,
                     KeyModifiers::NONE
-                )
+                ),
+                24,
             ),
             MouseRoute::Ignore
         );
         assert_eq!(
             route_mouse(
                 off,
-                &mouse_event(MouseEventKind::Moved, 5, KeyModifiers::NONE)
+                &mouse_event(MouseEventKind::Moved, 5, KeyModifiers::NONE),
+                24,
             ),
             MouseRoute::Ignore
         );
         assert_eq!(
             route_mouse(
                 off,
-                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::SHIFT)
+                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::SHIFT),
+                24,
             ),
             MouseRoute::Viewport
         );
@@ -3094,14 +3158,16 @@ mod tests {
                     MouseEventKind::Down(MouseButton::Left),
                     0,
                     KeyModifiers::NONE
-                )
+                ),
+                24,
             ),
             MouseRoute::Topbar
         );
         assert_eq!(
             route_mouse(
                 off,
-                &mouse_event(MouseEventKind::Moved, 0, KeyModifiers::NONE)
+                &mouse_event(MouseEventKind::Moved, 0, KeyModifiers::NONE),
+                24,
             ),
             MouseRoute::Topbar
         );
@@ -3114,7 +3180,8 @@ mod tests {
                     MouseEventKind::Down(MouseButton::Left),
                     5,
                     KeyModifiers::NONE
-                )
+                ),
+                24,
             ),
             MouseRoute::Ignore
         );
@@ -3128,21 +3195,24 @@ mod tests {
         assert_eq!(
             route_mouse(
                 on,
-                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::NONE)
+                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::NONE),
+                24,
             ),
             MouseRoute::Forward
         );
         assert_eq!(
             route_mouse(
                 on,
-                &mouse_event(MouseEventKind::ScrollDown, 5, KeyModifiers::NONE)
+                &mouse_event(MouseEventKind::ScrollDown, 5, KeyModifiers::NONE),
+                24,
             ),
             MouseRoute::Forward
         );
         assert_eq!(
             route_mouse(
                 on,
-                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::SHIFT)
+                &mouse_event(MouseEventKind::ScrollUp, 5, KeyModifiers::SHIFT),
+                24,
             ),
             MouseRoute::Viewport
         );
@@ -3153,14 +3223,16 @@ mod tests {
                     MouseEventKind::Down(MouseButton::Left),
                     5,
                     KeyModifiers::NONE
-                )
+                ),
+                24,
             ),
             MouseRoute::Forward
         );
         assert_eq!(
             route_mouse(
                 on,
-                &mouse_event(MouseEventKind::Moved, 5, KeyModifiers::NONE)
+                &mouse_event(MouseEventKind::Moved, 5, KeyModifiers::NONE),
+                24,
             ),
             MouseRoute::Forward
         );
@@ -3171,28 +3243,32 @@ mod tests {
                     MouseEventKind::Down(MouseButton::Left),
                     0,
                     KeyModifiers::NONE
-                )
+                ),
+                24,
             ),
             MouseRoute::Topbar
         );
         assert_eq!(
             route_mouse(
                 on,
-                &mouse_event(MouseEventKind::Moved, 0, KeyModifiers::NONE)
+                &mouse_event(MouseEventKind::Moved, 0, KeyModifiers::NONE),
+                24,
             ),
             MouseRoute::Topbar
         );
         assert_eq!(
             route_mouse(
                 on,
-                &mouse_event(MouseEventKind::ScrollUp, 0, KeyModifiers::NONE)
+                &mouse_event(MouseEventKind::ScrollUp, 0, KeyModifiers::NONE),
+                24,
             ),
             MouseRoute::Forward
         );
         assert_eq!(
             route_mouse(
                 on,
-                &mouse_event(MouseEventKind::ScrollUp, 0, KeyModifiers::SHIFT)
+                &mouse_event(MouseEventKind::ScrollUp, 0, KeyModifiers::SHIFT),
+                24,
             ),
             MouseRoute::Viewport
         );
@@ -3212,12 +3288,84 @@ mod tests {
                         MouseEventKind::Down(MouseButton::Left),
                         5,
                         KeyModifiers::NONE
-                    )
+                    ),
+                    24,
                 ),
                 MouseRoute::Forward,
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_strip_row_never_forwards() {
+        // The bottom row (height - 1) is the read-only status strip (task
+        // 016): clicks and hovers are dropped, the wheel keeps scrolling the
+        // viewport — even over a mouse-tracking app.
+        let on = tracking();
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    23,
+                    KeyModifiers::NONE
+                ),
+                24,
+            ),
+            MouseRoute::Ignore
+        );
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(MouseEventKind::Moved, 23, KeyModifiers::NONE),
+                24,
+            ),
+            MouseRoute::Ignore
+        );
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(MouseEventKind::ScrollUp, 23, KeyModifiers::NONE),
+                24,
+            ),
+            MouseRoute::Viewport
+        );
+        // Without tracking, the same rows behave as before.
+        let off = TermMode::NONE;
+        assert_eq!(
+            route_mouse(
+                off,
+                &mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    23,
+                    KeyModifiers::NONE
+                ),
+                24,
+            ),
+            MouseRoute::Ignore
+        );
+        assert_eq!(
+            route_mouse(
+                off,
+                &mouse_event(MouseEventKind::ScrollDown, 23, KeyModifiers::NONE),
+                24,
+            ),
+            MouseRoute::Viewport
+        );
+        // The grid row just above the strip is still the app's.
+        assert_eq!(
+            route_mouse(
+                on,
+                &mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    22,
+                    KeyModifiers::NONE
+                ),
+                24,
+            ),
+            MouseRoute::Forward
+        );
     }
 
     fn ai_row_text(spans: &[Span<'static>]) -> String {
@@ -3392,17 +3540,19 @@ mod tests {
 
     #[test]
     fn terminal_area_clamps_degenerate_sizes() {
-        // The function's rule: the HUD owns the top row, so
-        // `rows = height.saturating_sub(1)`; `cols` is the full width. Both axes
-        // are then floored at `MIN_GRID_DIM` (2), and nothing is clamped at the
-        // top end. Cases are (width, height) -> (expected cols, expected rows).
+        // The function's rule: the HUD owns the top row and the status
+        // strip (task 016) the bottom row, so `rows =
+        // height.saturating_sub(2)`; `cols` is the full width. Both axes are
+        // then floored at `MIN_GRID_DIM` (2), and nothing is clamped at the
+        // top end. Cases are (width, height) -> (expected cols, expected
+        // rows).
         let cases = [
             ((0, 0), (2, 2)),         // degenerate pty winsize: fully floored
-            ((1, 1), (2, 2)),         // HUD subtraction underflows, then floored
-            ((1, 80), (2, 79)),       // width floored; rows = 80 - 1
-            ((3, 24), (3, 23)),       // sane small; rows = 24 - 1
-            ((80, 24), (80, 23)),     // typical terminal; rows = 24 - 1
-            ((500, 200), (500, 199)), // large: no upper clamp
+            ((1, 1), (2, 2)),         // both subtractions underflow, then floored
+            ((1, 80), (2, 78)),       // width floored; rows = 80 - 2
+            ((3, 24), (3, 22)),       // sane small; rows = 24 - 2
+            ((80, 24), (80, 22)),     // typical terminal; rows = 24 - 2
+            ((500, 200), (500, 198)), // large: no upper clamp
         ];
         for ((width, height), expected) in cases {
             let (cols, rows) = terminal_area(width, height);
