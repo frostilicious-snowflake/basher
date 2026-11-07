@@ -1135,10 +1135,16 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 // `Ctrl+X` path as a typed command.
                                 app.explain_last_output();
                             }
+                            builtins::Builtin::Export { clip } => {
+                                // Transcript export (task 024): a Markdown
+                                // file in the home directory, or the
+                                // clipboard via OSC 52.
+                                app.export_session(clip);
+                            }
                             builtins::Builtin::Unknown(name) => {
                                 app.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export"
                                     ),
                                     Instant::now(),
                                 ));
@@ -2839,6 +2845,93 @@ impl App {
                 eprintln!("warning: no config directory: the conversation was not saved");
             }
         }
+    }
+
+    /// Render the current session as a Markdown transcript (task 024) and
+    /// write it to `~/basher-session-<timestamp>.md` (`clip == false`) or
+    /// to the clipboard via an OSC 52 escape on the app's own stdout
+    /// (`clip == true`). The live conversation is exported when one is
+    /// active, otherwise the most recent persisted record; the journal
+    /// lines of this launch are interleaved chronologically (with it). The
+    /// export never carries privacy-redacted contents (DC-024). The result
+    /// is reported as a notice.
+    fn export_session(&mut self, clip: bool) {
+        let source = match &self.ai {
+            Some(session) => Some(crate::export::ExportSource::from_state(
+                &session.state,
+                &session.started_at,
+                &self.config.llm.model,
+                session.read_only,
+            )),
+            None => crate::ai::persistence::sessions_dir()
+                .and_then(|dir| crate::ai::persistence::load_latest(&dir))
+                .map(|record| crate::export::ExportSource::from_record(&record)),
+        };
+        let Some(source) = source else {
+            self.notice = Some((
+                "no session to export (start an AI conversation first)".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        };
+
+        // The journal of this launch: the human shell lines that interleave
+        // with the transcript (empty when journaling is off — the export is
+        // then the AI turns only).
+        let journal = crate::journal::get()
+            .map(|j| j.read_records_for(j.session()))
+            .unwrap_or_default();
+
+        let markdown = crate::export::transcript_markdown(&source, &journal);
+
+        if clip {
+            match crate::export::osc52_clipboard(&markdown) {
+                Some(payload) => {
+                    // The OSC 52 escape goes to the app's own stdout (the
+                    // terminal that owns the clipboard) — never to the PTY
+                    // master (that is the shell's stdin).
+                    use std::io::Write as _;
+                    let mut stdout = std::io::stdout();
+                    let written = stdout
+                        .write_all(payload.as_bytes())
+                        .and_then(|_| stdout.flush());
+                    self.notice = Some((
+                        match written {
+                            Ok(()) => format!(
+                                "exported {} line(s) to the clipboard",
+                                markdown.lines().count()
+                            ),
+                            Err(err) => format!("clipboard write failed: {err}"),
+                        },
+                        Instant::now(),
+                    ));
+                }
+                None => {
+                    self.notice = Some((
+                        "too large for the clipboard — use :export file".to_owned(),
+                        Instant::now(),
+                    ));
+                }
+            }
+        } else {
+            let Some(path) = crate::export::export_path(chrono::Local::now()) else {
+                self.notice = Some((
+                    "export failed: no home directory".to_owned(),
+                    Instant::now(),
+                ));
+                self.dirty = true;
+                return;
+            };
+            self.notice = Some((
+                match crate::export::write_file(&path, &markdown) {
+                    Ok(()) => format!("exported to {}", path.display()),
+                    Err(err) => format!("export failed: {err}"),
+                },
+                Instant::now(),
+            ));
+        }
+        self.dirty = true;
     }
 
     /// Draw the terminal grid (below the HUD) plus the HUD row, and position

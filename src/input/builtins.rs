@@ -32,6 +32,10 @@ pub enum Builtin {
     /// `:explain` — explain the last command output (task 017): starts an
     /// AI turn with the rolling output capture attached (the `Ctrl+X` path).
     Explain,
+    /// `:export` (task 024) — render the current session as a Markdown
+    /// transcript. `clip: false` writes `~/basher-session-<timestamp>.md`;
+    /// `clip: true` (`:export clip`) copies it to the clipboard via OSC 52.
+    Export { clip: bool },
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -136,6 +140,13 @@ impl LineWatcher {
                             // Explain the last output (task 017): the
                             // Ctrl+X path as a typed command.
                             Some(Builtin::Explain)
+                        } else if rest == "export" {
+                            // Transcript export (task 024): a file in the
+                            // home directory.
+                            Some(Builtin::Export { clip: false })
+                        } else if rest == "export clip" {
+                            // The same content to the clipboard via OSC 52.
+                            Some(Builtin::Export { clip: true })
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -364,6 +375,36 @@ mod tests {
         assert_eq!(
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Explain)
+        );
+    }
+
+    #[test]
+    fn export_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":export");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Export { clip: false })
+        );
+    }
+
+    #[test]
+    fn export_clip_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":export clip");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Export { clip: true })
+        );
+    }
+
+    #[test]
+    fn export_match_is_case_sensitive() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":Export");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("Export".to_owned()))
         );
     }
 

@@ -32,8 +32,6 @@ pub const CLIPBOARD_MAX_BYTES: usize = 100 * 1024;
 /// and full message history (a live state or a persisted record).
 #[derive(Debug, Clone)]
 pub struct ExportSource {
-    /// The conversation id.
-    pub id: String,
     /// A short title (the first user message, cleaned).
     pub title: String,
     /// When the conversation started (UTC, RFC 3339). The single time
@@ -58,7 +56,6 @@ impl ExportSource {
         read_only: bool,
     ) -> Self {
         Self {
-            id: state.session_id.clone(),
             title: crate::ai::persistence::auto_title(state),
             started_at: started_at.to_owned(),
             model: model.to_owned(),
@@ -72,7 +69,6 @@ impl ExportSource {
     #[must_use]
     pub fn from_record(record: &SessionRecord) -> Self {
         Self {
-            id: record.id.clone(),
             title: record.title.clone(),
             started_at: record.started_at.clone(),
             model: record.model.clone(),
@@ -297,9 +293,9 @@ fn push_turns(out: &mut String, source: &ExportSource, redacted: &[&str]) {
                     }
                 }
                 if !message.content.trim().is_empty() {
-                    out.push_str("\n");
+                    out.push('\n');
                     out.push_str(message.content.trim());
-                    out.push_str("\n");
+                    out.push('\n');
                 }
             }
             ChatRole::System | ChatRole::Tool => {}
@@ -363,7 +359,7 @@ const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst
 /// Encode bytes as base64 (RFC 4648, with padding) — a tiny encoder so the
 /// OSC 52 path needs no external dependency.
 fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = u32::from(chunk[0]);
         let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
@@ -419,7 +415,6 @@ mod tests {
 
     fn source(messages: Vec<ChatMessage>) -> ExportSource {
         ExportSource {
-            id: "conv-test".to_owned(),
             title: "fix flaky test".to_owned(),
             started_at: "2026-11-07T14:02:00Z".to_owned(),
             model: "gpt-4o".to_owned(),
@@ -490,7 +485,7 @@ mod tests {
                     r#"{"command":"make test"}"#,
                 )],
             ),
-            ChatMessage::tool("c1", &output.join("\n")),
+            ChatMessage::tool("c1", output.join("\n")),
         ]);
 
         let md = transcript_markdown(&source, &[]);
@@ -556,7 +551,7 @@ mod tests {
                 ),
                 ChatMessage::tool(
                     "c1",
-                    &format!("process: 3\nstatus: completed (exit {exit})\n\nbody-line"),
+                    format!("process: 3\nstatus: completed (exit {exit})\n\nbody-line"),
                 ),
             ])
         };
@@ -727,7 +722,6 @@ mod tests {
         state.push_user("hello");
         state.push_assistant("hi");
         let from_state = ExportSource::from_state(&state, "2026-11-07T14:02:00Z", "m", false);
-        assert_eq!(from_state.id, "conv-x");
         assert_eq!(from_state.messages.len(), 2);
         assert_eq!(from_state.title, "hello");
 
@@ -742,7 +736,6 @@ mod tests {
             commands: Vec::new(),
         };
         let from_record = ExportSource::from_record(&rec);
-        assert_eq!(from_record.id, "conv-y");
         assert!(from_record.read_only);
         assert_eq!(from_record.messages.len(), 1);
     }
