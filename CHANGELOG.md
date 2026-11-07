@@ -9,6 +9,38 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Undo external-change guard: never silently clobber edits made outside basher (task 029).**
+  A file basher snapshotted can be edited by something else before `:undo`
+  restores it; the restore used to overwrite those changes without asking.
+  Journal records now carry a per-path **`post_hash`** — the sha256 of the
+  file's content the last time basher could observe it after the command's
+  effects (≤ 1 MiB; larger files honestly record none, as do old journal
+  lines, which degrade to preview-only visibility). Observation points:
+  `run_command` completion for AI commands, and the **next Enter** (or the
+  `:undo` open, whichever comes first) for human commands — the previous op
+  has finished by then; hashing runs on the journal thread, never on the
+  keystroke path, and the record line is patched with an atomic rewrite
+  under the journal lock. At restore, a matching fingerprint restores
+  silently (the common case); a mismatch or a missing file shows a hard
+  warning in the preview — `⚠ edited outside basher since 14:02 — restoring
+  discards those changes`, with the before-vs-current diff and the drifted
+  files named — and restoring requires a **second explicit `r`**. The fresh
+  safety snapshot always still runs first, so nothing is lost either way;
+  a subsequent `:undo` can recover the discarded state. The AI `undo` tool
+  (which has no second confirmation) refuses a drifted restore and points
+  at `:undo`. `tools.journal.verify_external` (default **on**) turns the
+  guard off for the old one-key behavior. Fingerprint semantics follow
+  "what the file looked like when we last could observe it": an edit that
+  landed before the observation is part of the baseline, not drift — see
+  DC-024 (consequences appended). Tests: 20 new unit tests (fingerprint
+  timing incl. the edit-before-observation ordering, redacted/absent/
+  oversized degradation, gate match/drift/missing/off, double-confirm
+  state machine, undo-record fingerprint, tool refusal); E2E (no LLM):
+  `scripts/smoke_undo_drift.py` — drift while the list is open → warning →
+  first `r` writes nothing → second restores v1 → the safety snapshot lets
+  the next `:undo` recover v1.5; edit-before-observation absorbed silently;
+  clean path single `r`; 15/15.
+
 - **Memory drift guard: remembered commands are validated against reality (task 028).**
   A remembered pair can outlive the filesystem — if the directories a
   remembered command depends on were moved or deleted outside basher, a new

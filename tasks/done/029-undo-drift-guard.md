@@ -52,12 +52,12 @@ not warned that the current content differs from what basher's command last prod
 
 ## Definition of done
 
-- [ ] Code implemented and run end-to-end
-- [ ] All tests pass; clippy + fmt clean
-- [ ] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] ADR: DC-024 consequences appended (post-state fingerprint + external-change guard)
-- [ ] Task card moved to `tasks/done/`
+- [x] Code implemented and run end-to-end
+- [x] All tests pass; clippy + fmt clean
+- [x] CONVENTIONS.md rules respected
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] ADR: DC-024 consequences appended (post-state fingerprint + external-change guard)
+- [x] Task card moved to `tasks/done/`
 
 ## Files
 
