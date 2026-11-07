@@ -9,6 +9,14 @@
 //! `:memory rm`, with no time-based pruning). Deletions are journaled as
 //! `delete` tombstone records in the same file (DC-027).
 //!
+//! Compaction (task 030): once the file holds more than
+//! [`COMPACT_THRESHOLD_RECORDS`] records, it is rewritten atomically
+//! (`memory.jsonl.tmp` + fsync + rename) with one `remember` per live entry
+//! (plus a `fail` mark for entries carrying one) — tombstones and
+//! superseded records vanish, last-record-wins is preserved. The trigger
+//! runs at startup ([`Memory::load`]) and on the background append thread
+//! ([`Memory::remember`]'s write path), never on the keystroke path.
+//!
 //! The in-memory index is loaded once at startup (the file is small — one
 //! line per accepted suggestion) and updated synchronously after every
 //! write, so a lookup on the typing path is a hash-map hit: no perceptible
@@ -68,6 +76,17 @@ const FUZZY_MIN_QUERY_CHARS: usize = 8;
 /// retried is stale by age, not by a fresh signal. The entry is never
 /// auto-deleted; the human decides with `:memory rm`.
 const FAIL_STALE_WINDOW_MS: i64 = 7 * 24 * 3_600_000;
+
+/// Compact `memory.jsonl` once it holds **more than this many records**
+/// (every `remember`/`delete`/`fail` line counts, torn lines included).
+/// Task 030's threshold choice: a record count is the honest measure of
+/// append-only growth — the file is one line per acceptance/deletion, so
+/// ~10 000 records is roughly 1 MiB of typical pairs. Compaction rewrites
+/// only the live entries (last-record-wins), so a file past the threshold
+/// because of tombstones/superseded records shrinks back to the living
+/// set. Startup and every background append check it; the keystroke path
+/// never does.
+pub const COMPACT_THRESHOLD_RECORDS: u64 = 10_000;
 
 /// One stored pair (the in-memory index value).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +176,13 @@ struct Inner {
     path: Option<PathBuf>,
     /// Normalized phrase → entry.
     entries: Mutex<HashMap<String, MemoryEntry>>,
+    /// Serializes file appends and compaction rewrites (task 030): a
+    /// compaction must never interleave with an append, or a record could
+    /// land in the renamed-away inode. Never taken on the keystroke path.
+    write_lock: Mutex<()>,
+    /// Records appended since the last compaction (the task-030 append-side
+    /// trigger). Reset by a successful rewrite.
+    appended_since_compact: AtomicU64,
     /// Monotonic insertion counter (the `seq` tie-break).
     next_seq: AtomicU64,
 }
@@ -170,6 +196,8 @@ impl Memory {
             inner: Arc::new(Inner {
                 path: None,
                 entries: Mutex::new(HashMap::new()),
+                write_lock: Mutex::new(()),
+                appended_since_compact: AtomicU64::new(0),
                 next_seq: AtomicU64::new(0),
             }),
         }
@@ -177,18 +205,22 @@ impl Memory {
 
     /// Load the index from `journal_dir`'s `memory.jsonl` (a missing file
     /// is an empty memory; blank, corrupt, and torn lines are skipped —
-    /// the journal's torn-line tolerance).
+    /// the journal's torn-line tolerance) and compact it when it has
+    /// outgrown [`COMPACT_THRESHOLD_RECORDS`] (task 030: the startup
+    /// trigger).
     #[must_use]
     pub fn load(journal_dir: &Path) -> Self {
         let path = journal_dir.join(MEMORY_FILE);
         let mut map: HashMap<String, MemoryEntry> = HashMap::new();
         let mut seq: u64 = 0;
+        let mut records: u64 = 0;
         if let Ok(raw) = std::fs::read_to_string(&path) {
             for line in raw.lines() {
                 let line = line.trim();
                 if line.is_empty() {
                     continue;
                 }
+                records += 1;
                 let Ok(record) = serde_json::from_str::<MemoryRecord>(line) else {
                     continue; // torn/corrupt line: skip, never fatal
                 };
@@ -196,13 +228,21 @@ impl Memory {
                 seq += 1;
             }
         }
-        Self {
+        let memory = Self {
             inner: Arc::new(Inner {
                 path: Some(path),
                 entries: Mutex::new(map),
+                write_lock: Mutex::new(()),
+                appended_since_compact: AtomicU64::new(0),
                 next_seq: AtomicU64::new(seq),
             }),
+        };
+        // Startup compaction (task 030): a rewrite failure only means the
+        // file stays as-is — the index is already correct.
+        if records > COMPACT_THRESHOLD_RECORDS {
+            let _ = memory.compact();
         }
+        memory
     }
 
     /// Append one record to the memory file (synchronous half; used by the
@@ -218,14 +258,37 @@ impl Memory {
         Ok(())
     }
 
+    /// Rewrite `memory.jsonl` compacted (task 030): one `remember` per live
+    /// entry, in insertion order (so the `seq` tie-break survives a
+    /// round-trip), plus a `fail` mark for entries carrying a recorded
+    /// failure — those records are live state, not history. Tombstones,
+    /// superseded remembers, and torn lines are dropped; last-record-wins
+    /// semantics are preserved because the index *is* that result.
+    ///
+    /// Atomic: `memory.jsonl.tmp` (fully written + `sync_all`) is renamed
+    /// over the file, so a crash at any point leaves either the old file
+    /// or the new one, never a half-written index. Returns the number of
+    /// records dropped (`0` when the store is disabled).
+    pub fn compact(&self) -> std::io::Result<u64> {
+        let Some(path) = &self.inner.path else {
+            return Ok(0);
+        };
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        compact_locked(&self.inner, path)
+    }
+
     /// Store the pair behind an accepted ghost suggestion (task 023, req 1):
     /// a **new** pair (or a same-phrase command change) is appended to the
     /// file on a background thread; an **identical** pair only refreshes
     /// `last_used` in memory — no duplicate record. Never blocks.
     pub fn remember(&self, phrase: &str, command: &str, cwd: Option<PathBuf>) {
-        let Some(path) = &self.inner.path else {
+        if self.inner.path.is_none() {
             return;
-        };
+        }
         let normalized = normalize(phrase);
         let command = command.trim();
         if normalized.is_empty() || command.is_empty() {
@@ -298,7 +361,7 @@ impl Memory {
             }
         };
         if let Some(record) = record {
-            spawn_append(path.clone(), record);
+            spawn_append(Arc::clone(&self.inner), record);
         }
     }
 
@@ -307,9 +370,7 @@ impl Memory {
     /// the removed entry; the deletion is journaled as a `delete` tombstone
     /// on a background thread.
     pub fn remove(&self, target: &str) -> Option<MemoryEntry> {
-        let Some(path) = &self.inner.path else {
-            return None;
-        };
+        self.inner.path.as_ref()?;
         let phrase = if let Ok(index) = target.parse::<usize>() {
             // 1-based position in the fresh-first listing.
             self.entries_sorted().get(index - 1)?.phrase.clone()
@@ -325,7 +386,7 @@ impl Memory {
             map.remove(&phrase)
         }?;
         spawn_append(
-            path.clone(),
+            Arc::clone(&self.inner),
             MemoryRecord::Delete {
                 phrase: entry.phrase.clone(),
                 ts: now_millis(),
@@ -503,9 +564,9 @@ impl Memory {
     /// renders `⚠ stale?` while the failure is recent. Returns whether an
     /// entry matched; the `fail` record rides the background thread.
     pub fn record_failure(&self, command: &str) -> bool {
-        let Some(path) = &self.inner.path else {
+        if self.inner.path.is_none() {
             return false;
-        };
+        }
         let command = command.trim();
         if command.is_empty() {
             return false;
@@ -528,7 +589,7 @@ impl Memory {
             return false;
         };
         spawn_append(
-            path.clone(),
+            Arc::clone(&self.inner),
             MemoryRecord::Fail {
                 phrase,
                 ts: now_millis(),
@@ -634,14 +695,103 @@ fn apply(map: &mut HashMap<String, MemoryEntry>, record: MemoryRecord, seq: u64)
     }
 }
 
+/// Serialize the live index (the compacted file body). Caller holds the
+/// write lock; the entries lock is taken for the copy only.
+fn compacted_body(inner: &Inner) -> std::io::Result<String> {
+    let map = inner
+        .entries
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut entries: Vec<&MemoryEntry> = map.values().collect();
+    entries.sort_by_key(|entry| entry.seq);
+    let mut body = String::new();
+    for entry in entries {
+        let remember = MemoryRecord::Remember {
+            phrase: entry.phrase.clone(),
+            command: entry.command.clone(),
+            cwd: entry.cwd.clone(),
+            ts: entry.ts,
+            last_used: entry.last_used,
+        };
+        body.push_str(&serde_json::to_string(&remember).map_err(std::io::Error::other)?);
+        body.push('\n');
+        // A failure mark is live state (task 028), not a tombstone: keep it
+        // so the `⚠ stale?` verdict survives the rewrite.
+        if let Some(ts) = entry.last_failed {
+            let fail = MemoryRecord::Fail {
+                phrase: entry.phrase.clone(),
+                ts,
+            };
+            body.push_str(&serde_json::to_string(&fail).map_err(std::io::Error::other)?);
+            body.push('\n');
+        }
+    }
+    Ok(body)
+}
+
+/// The rewrite itself. Caller holds the write lock.
+fn compact_locked(inner: &Inner, path: &Path) -> std::io::Result<u64> {
+    let body = compacted_body(inner)?;
+    let old_records = std::fs::read_to_string(path)
+        .map(|raw| raw.lines().filter(|line| !line.trim().is_empty()).count())
+        .unwrap_or(0) as u64;
+    let new_records = body.lines().count() as u64;
+    let tmp = path.with_extension("jsonl.tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    let _ = std::fs::remove_file(&tmp);
+    inner.appended_since_compact.store(0, Ordering::Relaxed);
+    Ok(old_records.saturating_sub(new_records))
+}
+
+/// The append-side trigger (task 030): count records written since the last
+/// compaction and rewrite once the threshold is crossed. Runs on the
+/// background append thread — never on the keystroke path.
+fn compact_after_append(inner: &Arc<Inner>) {
+    let appended = inner.appended_since_compact.fetch_add(1, Ordering::Relaxed) + 1;
+    if appended <= COMPACT_THRESHOLD_RECORDS {
+        return;
+    }
+    // Reset before trying: a failed rewrite must not make every subsequent
+    // append retry it (the next threshold crossing will).
+    inner.appended_since_compact.swap(0, Ordering::Relaxed);
+    let Some(path) = &inner.path else {
+        return;
+    };
+    let _guard = inner
+        .write_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = compact_locked(inner, path);
+}
+
 /// The background-thread append (the journal's async pattern: the store
 /// updates the index synchronously, the file write is off the keystroke
-/// path). A spawn failure only means this one record is not persisted.
-fn spawn_append(path: PathBuf, record: MemoryRecord) {
+/// path) followed by the threshold check. A spawn failure only means this
+/// one record is not persisted. Appends and compaction are serialized by
+/// the write lock: a record can never land in a file inode that a
+/// compaction is renaming away.
+fn spawn_append(inner: Arc<Inner>, record: MemoryRecord) {
     let _ = std::thread::Builder::new()
         .name("basher-memory".to_owned())
         .spawn(move || {
-            let _ = Memory::append_record(&path, &record);
+            let Some(path) = inner.path.clone() else {
+                return;
+            };
+            let appended = {
+                let _guard = inner
+                    .write_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                Memory::append_record(&path, &record).is_ok()
+            };
+            if appended {
+                compact_after_append(&inner);
+            }
         });
 }
 
@@ -940,6 +1090,188 @@ mod tests {
         assert!(memory.entries_sorted().is_empty());
         assert!(memory.lookup("what is my current folder", None).is_none());
         assert!(memory.remove("1").is_none());
+        assert_eq!(memory.compact().unwrap(), 0);
+    }
+
+    // --- compaction (task 030) -------------------------------------------
+
+    fn remember_line(phrase: &str, command: &str, ts: i64) -> String {
+        format!(
+            r#"{{"kind":"remember","phrase":"{phrase}","command":"{command}","ts":{ts},"last_used":{ts}}}"#
+        )
+    }
+
+    /// The compaction contract: live entries survive a round-trip through
+    /// `load`, tombstones and superseded records are gone, and a failure
+    /// mark (live state, not history) survives too.
+    #[test]
+    fn compact_keeps_live_entries_and_drops_tombstones_round_trip() {
+        let dir = temp_dir("compact-live");
+        let path = dir.join(MEMORY_FILE);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n{}\n{}\n{}\n",
+                remember_line("deleted phrase", "rm x", 1),
+                r#"{"kind":"delete","phrase":"deleted phrase","ts":2}"#,
+                remember_line("kept phrase", "ls old", 3),
+                remember_line("kept phrase", "ls new", 4),
+                remember_line("failed phrase", "make clean", 5),
+                r#"{"kind":"fail","phrase":"failed phrase","ts":6}"#,
+            ),
+        )
+        .unwrap();
+
+        // Below the threshold: loading does not rewrite.
+        let memory = Memory::load(&dir);
+        assert_eq!(line_count(&path), 6);
+        assert_eq!(memory.entries_sorted().len(), 2);
+
+        let dropped = memory.compact().unwrap();
+        assert_eq!(dropped, 3, "six records compact to three");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().count(), 3);
+        assert!(!raw.contains("deleted phrase"), "tombstoned entry is gone");
+        assert!(
+            !raw.contains(r#""kind":"delete""#),
+            "tombstones are dropped"
+        );
+
+        let reloaded = Memory::load(&dir);
+        let entries = reloaded.entries_sorted();
+        assert_eq!(entries.len(), 2);
+        let kept = entries
+            .iter()
+            .find(|e| e.phrase == "kept phrase")
+            .expect("live entry survives");
+        assert_eq!(kept.command, "ls new", "last record wins");
+        let failed = entries
+            .iter()
+            .find(|e| e.phrase == "failed phrase")
+            .expect("failed entry survives");
+        assert_eq!(
+            failed.last_failed,
+            Some(6),
+            "the failure mark is live state"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The startup trigger: a file past the record threshold is rewritten
+    /// on the `load` path (never on a keystroke), shrinking to the live
+    /// set. The seeded file is pure history — 10 000+ re-remembers of one
+    /// phrase — so the live set is one record.
+    #[test]
+    fn load_compacts_a_file_past_the_record_threshold() {
+        let dir = temp_dir("compact-threshold");
+        let path = dir.join(MEMORY_FILE);
+        let total = COMPACT_THRESHOLD_RECORDS as usize + 10;
+        let mut body = String::new();
+        for i in 0..total {
+            body.push_str(&remember_line(
+                "the repeating phrase",
+                &format!("echo {i}"),
+                i as i64,
+            ));
+            body.push('\n');
+        }
+        std::fs::write(&path, body).unwrap();
+        assert_eq!(line_count(&path), total);
+
+        let memory = Memory::load(&dir);
+        assert_eq!(line_count(&path), 1, "compaction fired at startup");
+        let entries = memory.entries_sorted();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, format!("echo {}", total - 1));
+        // A reload of the compacted file is identical (no lost entry).
+        let reloaded = Memory::load(&dir);
+        assert_eq!(reloaded.entries_sorted().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_leaves_a_file_below_the_threshold_untouched() {
+        let dir = temp_dir("compact-below");
+        let path = dir.join(MEMORY_FILE);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                remember_line("kept phrase", "ls", 1),
+                r#"{"kind":"delete","phrase":"gone","ts":2}"#,
+                remember_line("kept phrase", "pwd", 3),
+            ),
+        )
+        .unwrap();
+        let _ = Memory::load(&dir);
+        assert_eq!(line_count(&path), 3, "no rewrite below the threshold");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rewrite is atomic: it goes through `memory.jsonl.tmp` and a
+    /// rename, so a stale half-written temp (a crashed earlier attempt)
+    /// is replaced, never read, and removed on success.
+    #[test]
+    fn compact_rewrites_atomically_and_clears_a_stale_tmp() {
+        let dir = temp_dir("compact-atomic");
+        let path = dir.join(MEMORY_FILE);
+        std::fs::write(
+            &path,
+            format!("{}\n", remember_line("kept phrase", "ls", 1)),
+        )
+        .unwrap();
+        let tmp = path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, "{\"kind\":\"remember\",\"phr").unwrap();
+
+        let memory = Memory::load(&dir);
+        memory.compact().unwrap();
+
+        assert!(!tmp.exists(), "the temp file must not survive the rename");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for line in raw.lines() {
+            serde_json::from_str::<MemoryRecord>(line).expect("every line is a whole record");
+        }
+        assert!(raw.contains("kept phrase"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The append trigger (on the `basher-memory` thread): once the count
+    /// since the last rewrite crosses the threshold, appending compacts
+    /// the file back to the live set. The counter is seeded to the
+    /// threshold so the test does not write 10 000 records.
+    #[test]
+    fn append_path_compacts_after_the_threshold() {
+        let dir = temp_dir("compact-append");
+        let path = dir.join(MEMORY_FILE);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                remember_line("kept one", "ls", 1),
+                r#"{"kind":"delete","phrase":"gone one","ts":2}"#,
+                remember_line("kept one", "ls -la", 3),
+                remember_line("kept two", "pwd", 4),
+            ),
+        )
+        .unwrap();
+        let memory = Memory::load(&dir);
+        assert_eq!(line_count(&path), 4);
+        memory
+            .inner
+            .appended_since_compact
+            .store(COMPACT_THRESHOLD_RECORDS, Ordering::Relaxed);
+
+        memory.remember("brand new phrase", "pwd -P", None);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) && line_count(&path) != 3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().count(), 3, "append-side compaction fired");
+        assert!(raw.contains("kept one") && raw.contains("kept two"));
+        assert!(raw.contains("brand new phrase"));
+        assert!(!raw.contains("gone one"), "the tombstoned record is gone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- remove ---------------------------------------------------------------
