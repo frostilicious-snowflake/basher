@@ -9,6 +9,22 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Trust-aware approvals: describe, always-allow prefixes, danger highlighting (task 021).**
+  The approval prompt is now `allow? [y/N/d/a] <command>` and renders
+  destructive tokens (`rm`, `sudo`, `dd`, `chmod -R`, `--force`, redirects to
+  system paths, …) in red inside the reverse-video line. `d` makes a small
+  model call (one short sentence, temp 0, 200 tokens) explaining what the
+  command will do, shown as a dim `┆ …` line above the prompt — the prompt
+  stays up, no reset. `a` promotes the command's prefix (leading tokens, max 2,
+  stopping at the first option-looking flag — `docker compose`, `git status`)
+  to a session allow-list: matching commands auto-run with a dim
+  `⚙ auto-approved` tag on their transcript step. Dangerous commands are never
+  auto-approved — the allow-list refuses to store a destructive prefix,
+  re-checks at match time, and `a` refuses with a notice while the prompt
+  stays up; read-only mode is unaffected because mutating commands are refused
+  before the gate. Rules live in session state only (not persisted — a later
+  concern); `:trust` lists them, `:trust clear` clears them. See DC-028.
+
 - **NL→command memory: remembered pairs ghost instantly (task 023).**
   When a ghost suggestion is accepted (Tab/Right — the suffix path or the
   Ctrl+U full-line path), the pair is remembered: the normalized phrase
