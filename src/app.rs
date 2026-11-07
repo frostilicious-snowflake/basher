@@ -293,6 +293,121 @@ struct Overlay {
     lines: Vec<Line<'static>>,
 }
 
+/// The most recent ops the undo list (`:undo`, DC-024) shows.
+const UNDO_LIST_LIMIT: usize = 20;
+
+/// The open `:undo` list (DC-024): recent destructive ops (newest first),
+/// the selected index, an optional bounded before-vs-after preview of the
+/// selected op, and the last restore error (shown under the list — restore
+/// failures never crash, they stay put).
+#[derive(Debug)]
+struct UndoView {
+    /// The ops (newest first).
+    ops: Vec<crate::journal::restore::Op>,
+    /// The selected op's index.
+    selected: usize,
+    /// The composed preview lines for the selected op; `None` = list view.
+    preview: Option<Vec<Line<'static>>>,
+    /// The last restore error.
+    error: Option<String>,
+}
+
+/// A key action for the open undo list.
+enum UndoAction {
+    /// Close the list.
+    Close,
+    /// Move the selection by ±1 (wrapping).
+    Move(i32),
+    /// Toggle the bounded preview of the op at the index.
+    TogglePreview(usize),
+    /// Restore the op at the index.
+    Restore(usize),
+}
+
+/// Style one preview entry as a ratatui line, bounded to `width` cells.
+fn preview_to_lines(
+    preview: &[(crate::journal::restore::PreviewKind, String)],
+    width: usize,
+) -> Vec<Line<'static>> {
+    preview
+        .iter()
+        .map(|(kind, text)| {
+            let style = match kind {
+                crate::journal::restore::PreviewKind::Header => {
+                    Style::default().add_modifier(Modifier::BOLD)
+                }
+                crate::journal::restore::PreviewKind::Removed => {
+                    Style::default().fg(theme::ANSI[1])
+                }
+                crate::journal::restore::PreviewKind::Added => Style::default().fg(theme::ANSI[2]),
+                crate::journal::restore::PreviewKind::Context
+                | crate::journal::restore::PreviewKind::Note => {
+                    Style::default().add_modifier(Modifier::DIM)
+                }
+                crate::journal::restore::PreviewKind::File => Style::default(),
+            };
+            let text: String = text.chars().take(width).collect();
+            Line::styled(text, style)
+        })
+        .collect()
+}
+
+/// Compose the undo list/preview overlay lines (DC-024): the header (with
+/// the key legend), the op list — or the selected op's preview — and the
+/// error line under the list. Ops without any snapshot are dimmed
+/// "no snapshot" (not restorable); the selected op is reversed. Tail-capped
+/// to `capacity` (the newest lines win).
+fn undo_view_lines(view: &UndoView, capacity: usize) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = vec![Line::styled(
+        format!(
+            ":undo — {} operation(s) · ↑/↓ move · Enter preview · r restore · Esc close",
+            view.ops.len()
+        ),
+        Style::default().add_modifier(Modifier::DIM),
+    )];
+    if let Some(preview) = &view.preview {
+        lines.extend(preview.iter().cloned());
+    } else {
+        for (i, op) in view.ops.iter().enumerate() {
+            let files = if op.count > 1 {
+                format!("{} saves", op.count)
+            } else {
+                format!(
+                    "{} file{}",
+                    op.files.len(),
+                    if op.files.len() == 1 { "" } else { "s" }
+                )
+            };
+            let mut text = format!("{}. {}  {}  ({files})", i + 1, op.line, op.time);
+            if op.author == crate::journal::Author::Ai {
+                text.push_str("  ⚙");
+            }
+            if op.partial {
+                text.push_str(" (partial)");
+            }
+            if !op.has_snapshot() {
+                text.push_str(" — no snapshot");
+            }
+            let style = if i == view.selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else if !op.has_snapshot() {
+                Style::default().add_modifier(Modifier::DIM)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::styled(text, style));
+        }
+    }
+    if let Some(err) = &view.error {
+        lines.push(Line::styled(format!("! {err}"), style_for(TKind::Error)));
+    }
+    if lines.len() > capacity {
+        let skip = lines.len() - capacity;
+        lines = lines.split_off(skip);
+    }
+    lines
+}
+
 /// Drop the oldest tool steps so the transcript holds at most
 /// [`MAX_ACTIVITY`] of them.
 fn trim_activity(activity: &mut Vec<ActivityEntry>) {
@@ -666,6 +781,8 @@ struct App {
     /// The topbar segment under the mouse (hover highlight); `None` when
     /// the pointer is not over a clickable segment.
     hovered: Option<TopbarAction>,
+    /// The open undo list (`:undo`, DC-024); `None` = closed.
+    undo_view: Option<UndoView>,
 }
 
 /// Run the Basher terminal application until the user quits.
@@ -759,6 +876,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         editor: AiEditor::new(),
         shell_log: Vec::new(),
         hovered: None,
+        undo_view: None,
     };
 
     // Pre-warm the terminal-service sidecar at startup (so a first turn never
@@ -881,10 +999,11 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                     app.dirty = true;
                 }
                 Event::Key(key) => {
-                    // The not-found choice owns the keyboard while open
-                    // (DC-020): y accepts, n/N/Esc/Enter decline, anything
-                    // else waits.
-                    if app.not_found.is_some() {
+                    // The undo list owns the keyboard while open (DC-024):
+                    // Esc/q close, ↑/↓/j/k move, Enter previews, r restores.
+                    if app.undo_view.is_some() {
+                        app.handle_undo_key(key);
+                    } else if app.not_found.is_some() {
                         app.handle_not_found_key(key);
                     } else if app.turn.is_some() {
                         // During a turn the panel owns the keyboard: no key
@@ -961,10 +1080,17 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 app.notice = Some((line, Instant::now()));
                                 app.dirty = true;
                             }
+                            builtins::Builtin::Undo => {
+                                // The undo list (DC-024): an inline overlay
+                                // below the shell cursor (the `:settings`
+                                // pattern — the Enter was already swallowed
+                                // and the line killed above).
+                                app.open_undo();
+                            }
                             builtins::Builtin::Unknown(name) => {
                                 app.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo"
                                     ),
                                     Instant::now(),
                                 ));
@@ -1327,8 +1453,9 @@ impl App {
     /// the terminal grid are no-ops. Returns `true` when the user asked to
     /// quit (Ctrl+Q in the settings panel opened from a click).
     fn handle_topbar_mouse(&mut self, mouse: &MouseEvent) -> bool {
-        if self.not_found.is_some() {
-            // The choice owns the keyboard (DC-020); ignore the pointer.
+        if self.not_found.is_some() || self.undo_view.is_some() {
+            // The choice (DC-020) or the undo list (DC-024) owns the
+            // keyboard; ignore the pointer.
             return false;
         }
         let action = if mouse.row == 0 {
@@ -1586,6 +1713,137 @@ impl App {
             // Keep waiting: the choice stays open.
             NotFoundDecision::Keep => self.not_found = Some(choice),
         }
+    }
+
+    /// Open the undo list (`:undo`, DC-024): the recent destructive ops
+    /// from the journal, newest first. A notice for the degenerate cases
+    /// (no journal, nothing undoable).
+    fn open_undo(&mut self) {
+        let Some(journal) = crate::journal::get() else {
+            self.notice = Some((
+                "journal: not initialized — nothing to undo".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        };
+        let records = crate::journal::restore::load_records(journal.journal_dir());
+        let ops = crate::journal::restore::build_ops(&records, UNDO_LIST_LIMIT);
+        if ops.is_empty() {
+            self.notice = Some((
+                "no undoable operations in the journal".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        self.undo_view = Some(UndoView {
+            ops,
+            selected: 0,
+            preview: None,
+            error: None,
+        });
+        self.dirty = true;
+    }
+
+    /// Handle one key while the undo list is open (DC-024): the list owns
+    /// the keyboard. Esc/q close, ↑/↓/k/j move (wrapping), Enter toggles
+    /// the bounded before-vs-after preview, r restores (fresh safety
+    /// snapshot first, then the restore, then the undo is journaled — the
+    /// list stays open on a failure, with the error line).
+    fn handle_undo_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press
+            || key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
+        let Some(view) = self.undo_view.as_ref() else {
+            return;
+        };
+        let action = match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => Some(UndoAction::Close),
+            KeyCode::Char('r') | KeyCode::Char('R') => Some(UndoAction::Restore(view.selected)),
+            KeyCode::Up | KeyCode::Char('k') => Some(UndoAction::Move(-1)),
+            KeyCode::Down | KeyCode::Char('j') => Some(UndoAction::Move(1)),
+            KeyCode::Enter => Some(UndoAction::TogglePreview(view.selected)),
+            _ => None,
+        };
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            UndoAction::Close => {
+                self.undo_view = None;
+                self.dirty = true;
+            }
+            UndoAction::Move(delta) => {
+                if let Some(view) = self.undo_view.as_mut() {
+                    if !view.ops.is_empty() {
+                        let len = view.ops.len();
+                        view.selected = if delta > 0 {
+                            (view.selected + 1) % len
+                        } else {
+                            (view.selected + len - 1) % len
+                        };
+                        view.preview = None;
+                        self.dirty = true;
+                    }
+                }
+            }
+            UndoAction::TogglePreview(index) => {
+                if let Some(view) = self.undo_view.as_mut() {
+                    if view.preview.is_some() {
+                        view.preview = None;
+                    } else if let (Some(op), Some(journal)) =
+                        (view.ops.get(index), crate::journal::get())
+                    {
+                        let preview = crate::journal::restore::preview(op, journal.snapshots_dir());
+                        view.preview = Some(preview_to_lines(&preview, self.size.0 as usize));
+                    }
+                    self.dirty = true;
+                }
+            }
+            UndoAction::Restore(index) => self.undo_restore(index),
+        }
+    }
+
+    /// Restore the op at the index (DC-024): a fresh safety snapshot of the
+    /// current state is taken *before* anything is written (so the undo is
+    /// itself undoable), then the restore runs and the undo itself is
+    /// journaled. A conflict or failure keeps the list open with the error
+    /// line — it never crashes.
+    fn undo_restore(&mut self, index: usize) {
+        let Some(journal) = crate::journal::get() else {
+            self.undo_error("journal: not initialized");
+            return;
+        };
+        let Some(op) = self
+            .undo_view
+            .as_ref()
+            .and_then(|view| view.ops.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        match crate::journal::restore::restore(&journal, &op, crate::journal::Author::Human) {
+            Ok(report) if report.ok() => {
+                self.undo_view = None;
+                self.notice = Some((report.summary(), Instant::now()));
+                self.dirty = true;
+            }
+            Ok(report) => self.undo_error(report.summary()),
+            Err(message) => self.undo_error(message),
+        }
+    }
+
+    /// Record a restore failure in the open list (the list stays open).
+    fn undo_error(&mut self, message: impl Into<String>) {
+        if let Some(view) = self.undo_view.as_mut() {
+            view.error = Some(message.into());
+        }
+        self.dirty = true;
     }
 
     /// Handle a key while AI mode is on (DC-021): the shell must not see it.
@@ -2501,11 +2759,12 @@ impl App {
         // hover only applies when the pointer may interact (no turn, no
         // open choice).
         let topbar_state = self.topbar_state();
-        let topbar_hover = if self.turn.is_none() && self.not_found.is_none() {
-            self.hovered
-        } else {
-            None
-        };
+        let topbar_hover =
+            if self.turn.is_none() && self.not_found.is_none() && self.undo_view.is_none() {
+                self.hovered
+            } else {
+                None
+            };
 
         self.terminal
             .draw(|f| {
@@ -2595,7 +2854,7 @@ impl App {
     /// editor; the lines are the transcript's tail, capped to the space
     /// between the anchor and the bottom of the terminal area.
     fn compose_overlay(&mut self, term_area: Rect, editor_extra_rows: usize) -> Option<Overlay> {
-        if self.turn.is_none() && self.not_found.is_none() {
+        if self.turn.is_none() && self.not_found.is_none() && self.undo_view.is_none() {
             return None;
         }
         // The shell cursor's screen row (the same source the cursor-positioning
@@ -2615,6 +2874,13 @@ impl App {
                 anchor_row,
                 lines: Vec::new(),
             });
+        }
+
+        // The undo list (DC-024): anchored below the shell cursor like the
+        // other overlays, clamped to the terminal bottom by the caller.
+        if let Some(view) = &self.undo_view {
+            let lines = undo_view_lines(view, capacity);
+            return Some(Overlay { anchor_row, lines });
         }
 
         // No turn running: the overlay is the not-found choice alone — a
@@ -3797,6 +4063,110 @@ mod tests {
                 "anchor {anchor} must draw nothing"
             );
         }
+    }
+
+    fn undo_file(path: &str, hash: Option<&str>) -> crate::journal::restore::OpFile {
+        crate::journal::restore::OpFile {
+            path: path.to_owned(),
+            hash: hash.map(str::to_owned),
+            redacted: false,
+        }
+    }
+
+    fn undo_op(
+        line: &str,
+        files: Vec<crate::journal::restore::OpFile>,
+    ) -> crate::journal::restore::Op {
+        crate::journal::restore::Op {
+            id: "abc123".to_owned(),
+            line: line.to_owned(),
+            ts: "2026-11-07T14:02:00Z".to_owned(),
+            time: "14:02".to_owned(),
+            author: crate::journal::Author::Human,
+            cwd: None,
+            files,
+            partial: false,
+            class: crate::journal::restore::OpClass::Modify,
+            count: 1,
+        }
+    }
+
+    /// DC-024: the undo list shows numbered ops, marks AI-authored ones,
+    /// greys no-snapshot ops, and reverses the selection.
+    #[test]
+    fn undo_view_lines_marks_ops_and_selection() {
+        let mut ops = vec![
+            undo_op(
+                "nano /etc/app.conf",
+                vec![undo_file("/etc/app.conf", Some("h1"))],
+            ),
+            undo_op("rm secret.txt", vec![undo_file("secret.txt", None)]),
+        ];
+        ops[1].author = crate::journal::Author::Ai;
+        let view = UndoView {
+            ops,
+            selected: 1,
+            preview: None,
+            error: None,
+        };
+        let lines = undo_view_lines(&view, 10);
+        assert_eq!(lines.len(), 3, "header + 2 ops");
+        let texts: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        assert!(texts[0].contains(":undo"));
+        assert!(texts[1].contains("1. nano /etc/app.conf"));
+        assert!(texts[1].contains("(1 file)"));
+        assert!(texts[2].contains("2. rm secret.txt"));
+        assert!(
+            texts[2].contains("⚙"),
+            "AI-authored op is marked: {texts:?}"
+        );
+        assert!(texts[2].contains("no snapshot"));
+        assert!(!lines[1].style.add_modifier.contains(Modifier::REVERSED));
+        assert!(lines[2].style.add_modifier.contains(Modifier::REVERSED));
+    }
+
+    /// DC-024: a grouped op shows its save count, a partial one its flag,
+    /// and a restore failure appears as an error line under the list.
+    #[test]
+    fn undo_view_lines_groups_saves_and_shows_the_error() {
+        let mut op = undo_op("nano f.conf", vec![undo_file("f.conf", Some("h1"))]);
+        op.count = 3;
+        op.partial = true;
+        let view = UndoView {
+            ops: vec![op],
+            selected: 0,
+            preview: None,
+            error: Some("conflict: f.conf was re-created".to_owned()),
+        };
+        let lines = undo_view_lines(&view, 10);
+        let texts: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        assert!(texts[1].contains("(3 saves)"));
+        assert!(texts[1].contains("(partial)"));
+        assert!(
+            texts.last().expect("error line").contains("conflict"),
+            "error line: {texts:?}"
+        );
+    }
+
+    /// DC-024: the list is tail-capped to the rows below the cursor.
+    #[test]
+    fn undo_view_lines_tail_caps_to_the_capacity() {
+        let ops = (0..30)
+            .map(|i| {
+                undo_op(
+                    &format!("rm f{i}.txt"),
+                    vec![undo_file(&format!("f{i}.txt"), Some("h"))],
+                )
+            })
+            .collect();
+        let view = UndoView {
+            ops,
+            selected: 0,
+            preview: None,
+            error: None,
+        };
+        let lines = undo_view_lines(&view, 5);
+        assert_eq!(lines.len(), 5);
     }
 
     /// Task 010: rendering the clamped overlay into a buffer smaller than the
