@@ -9,6 +9,29 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Bottom status strip: mode · context · tokens · cwd (task 016).**
+  A read-only strip on the bottom row shows
+  `basher  ai:OFF  ctx ▯▯▯▯▯   0%  $—  ~/dev/basher`.
+  **Layout decision:** the strip got a *second reserved row*
+  (layout `Length(1) / Min(0) / Length(1)`) rather than merging into
+  the topbar — it matches the vim/tmux mental model of a bottom
+  statusline, keeps the topbar uncrowded at narrow widths, and the
+  row is reserved from the first frame, so the grid (height − 2
+  rows) never shifts mid-session. The strip is display-only: mouse
+  events on the row are absorbed (wheel scroll falls through to the
+  viewport, clicks are ignored) and it is not hit-tested.
+  **Cost decision:** no provider exposes a price table in this repo,
+  so dollars are never invented — the slot shows the session's
+  accumulated token total (`12.4k tok`) or a dim `$—` placeholder
+  until real usage arrives. The LLM client now requests
+  `stream_options.include_usage` and the agent accumulates
+  prompt/completion tokens per turn across rounds. `ai:ON` flips the
+  mode segment to the DC-021 dim red; the context gauge reuses
+  `hud::ring` with amber > 70% and red > 90%. On narrow terminals
+  items drop middle-first (tokens → ctx → cwd) — the name and mode
+  are always kept. cwd is refreshed on the 1 s HUD tick; mode,
+  context and tokens update per event. Git branch deliberately not
+  shown (owner: not a coding harness).
 - **`:undo` — terminal undo + AI-usable undo tool (task 014, DC-024).**
   `:undo` opens an inline list of the recent destructive ops from the
   journal, grouped per command, newest first (`1. nano /etc/app.conf
