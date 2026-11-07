@@ -4848,6 +4848,13 @@ impl App {
         // bash executes the empty line and prints a fresh prompt below the
         // transcript (validated: it writes sequentially at the real cursor).
         let _ = self.pty.writer().write(b"\n");
+
+        // The shell is now at a fresh, empty line. Re-arm the builtin mirror
+        // unconditionally: keys pressed while the turn or a choice owned the
+        // keyboard (Esc, arrows, Ctrl+C, ...) disarm it, and a disarmed
+        // mirror would leak the next `:settings` to bash (the post-turn
+        // `bash: :settings: command not found` defect).
+        self.watcher.rearm_at_prompt();
     }
 
     /// The shell cursor's screen row (viewport-relative), or 0 when it cannot
