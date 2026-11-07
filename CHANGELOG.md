@@ -9,6 +9,36 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Session resume: `:resume` picker over past conversations (task 020).**
+  At the shell prompt, `:resume` opens a cursor-anchored picker (the
+  `:undo`/`Ctrl+R` overlay pattern) listing the saved conversations
+  (`~/.config/basher/sessions/*.json`), newest file-mtime first, as rows
+  `14:02  ~/dev/api  "fix the flaky auth test"  38 turns` — time,
+  shortened cwd, quoted title, turn count (user messages) — plus a dim
+  ` RO` mark when the session was read-only. Typing narrows the list with
+  the history picker's fuzzy scorer (title, then cwd as fallback);
+  arrows/`j`/`k` move, `Esc`/`q` close, **Enter resumes**. Resuming
+  rotates the current conversation to disk **first** (never lost), then
+  rebuilds a fresh `AiSession` from the record's messages — the same
+  session id (so journal interleaving and sidecar continuity keep
+  working), the record's read-only flag (the app's `:ro` state is
+  synced to match), and the stored `started_at`. The sidecar session cwd
+  is re-synced best-effort (`set_session_cwd`, notice on failure; skipped
+  while no sidecar is up — the next turn re-syncs anyway), and a dim
+  scrollback banner marks the switch:
+  `↻ resumed session from 14:02 (N messages)`. Resuming the in-memory
+  session is a no-op notice; a running turn refuses the picker; an empty
+  store shows a notice. **Schema note:** the session record gains
+  `cwd` (the shell's cwd at save time, `Option` — records written
+  before this change load with `cwd = null` and the row shows `—`).
+  **Decision notes (no new ADR):** `:resume` is a *shell-prompt* builtin
+  — in AI mode the editor owns the keyboard, so it is simply not
+  typeable there (no reserved-key stub, unlike task 019's `Ctrl+R`);
+  DC-021 sticky context needs no special handling (the next turn injects
+  the shell log as usual). E2E (no LLM): `scripts/smoke_resume.py` —
+  seed one session into a fake `XDG_CONFIG_HOME`, `:resume` → picker
+  rows, Enter → banner with the message count; 5/5.
+
 - **Fuzzy history picker: `Ctrl+R` over the journal (task 019).**
   In shell mode, `Ctrl+R` opens a cursor-anchored overlay (the `:undo`
   pattern) listing the journaled commands, newest first, as rows
