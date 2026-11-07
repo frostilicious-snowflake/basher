@@ -50,6 +50,10 @@ use crate::ai::seam::CommandNotFoundDetector;
 use crate::ai::session::{
     inject_shell_context, input_for_seam, AiAvailability, AiSession, PendingLine, TurnOutcome,
 };
+use crate::ai::trust::{
+    classify_approval_key, describe_messages, sanitize_description, ApprovalKey, TrustRules,
+    DESCRIBE_MAX_TOKENS,
+};
 use crate::config::Config;
 use crate::error::AppError;
 use crate::hud::{self, TopbarAction};
@@ -267,6 +271,21 @@ struct ActivityEntry {
     display: String,
     /// `None` while the tool is running; `Some` once it finished.
     ok: Option<bool>,
+    /// `true` when the step was auto-approved by a session trust rule
+    /// (task 021) — rendered with a dim `⚙ auto-approved` tag.
+    auto: bool,
+}
+
+/// The state of the describe call (`d` at the approval prompt, task 021):
+/// a small model call running in the background (the ghost pattern).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum DescribeState {
+    #[default]
+    Idle,
+    /// The call is in flight.
+    Pending,
+    /// The sanitized description, ready to render inline.
+    Ready(String),
 }
 
 /// The visual role of a transcript line (drives the overlay's styling).
@@ -699,6 +718,7 @@ fn apply_event_to_turn(
                 call_id,
                 display,
                 ok: None,
+                auto: false,
             });
             trim_activity(activity);
         }
@@ -735,8 +755,9 @@ fn head_lines(reasoning: bool, activity: &[ActivityEntry], notes: &[String]) -> 
             Some(false) => ("✗", TKind::ToolFail),
             None => ("…", TKind::ToolRun),
         };
+        let auto_tag = if step.auto { AUTO_TAG } else { "" };
         lines.push(TLine {
-            text: format!("> {} {mark}", step.display),
+            text: format!("> {} {mark}{auto_tag}", step.display),
             kind,
         });
     }
@@ -844,6 +865,73 @@ fn tail_line(error: Option<&str>) -> Option<TLine> {
         text: format!("> error: {err}"),
         kind: TKind::Error,
     })
+}
+
+/// The dim tag appended to a step that was auto-approved by a session trust
+/// rule (task 021); the overlay renders it as its own dim span.
+const AUTO_TAG: &str = " ⚙ auto-approved";
+
+/// The dim style of the auto-approval tag (and the describe line).
+#[must_use]
+fn auto_tag_style() -> Style {
+    Style::default()
+        .fg(theme::ANSI[8])
+        .add_modifier(Modifier::DIM)
+}
+
+/// Render one transcript head line as an overlay line. A trailing
+/// [`AUTO_TAG`] becomes its own dim span; everything else keeps the line's
+/// base style.
+#[must_use]
+fn head_line_to_line(t: &TLine) -> Line<'static> {
+    let Some(pos) = t.text.rfind(AUTO_TAG) else {
+        return Line::styled(t.text.clone(), style_for(t.kind));
+    };
+    let (head, _) = t.text.split_at(pos);
+    Line::from(vec![
+        Span::styled(head.to_owned(), style_for(t.kind)),
+        Span::styled(AUTO_TAG.to_owned(), auto_tag_style()),
+    ])
+}
+
+/// The inline approval prompt as styled spans (task 021): the reverse-video
+/// base with the command's dangerous tokens (the [`crate::agent::is_destructive`]
+/// set) in red.
+#[must_use]
+fn approval_line(command: &str) -> Line<'static> {
+    let base = Style::default()
+        .fg(theme::FG)
+        .add_modifier(Modifier::REVERSED);
+    let danger = Style::default()
+        .fg(theme::ANSI[1])
+        .add_modifier(Modifier::REVERSED)
+        .bold();
+    let dangers = crate::agent::danger_tokens(command);
+    let mut spans = vec![Span::styled("allow? [y/N/d/a] ".to_owned(), base)];
+    let mut rest = command;
+    while !rest.is_empty() {
+        let Some(token) = rest.split_whitespace().next() else {
+            break;
+        };
+        let style = if dangers.iter().any(|d| d == token) {
+            danger
+        } else {
+            base
+        };
+        spans.push(Span::styled(token.to_owned(), style));
+        let after = &rest[token.len()..];
+        let ws_len = after.chars().take_while(|c| c.is_whitespace()).count();
+        if ws_len > 0 {
+            spans.push(Span::styled(
+                after.chars().take(ws_len).collect::<String>(),
+                base,
+            ));
+            rest = &after[ws_len..];
+        } else {
+            rest = after;
+        }
+    }
+    Line::from(spans)
 }
 
 /// The overlay style for a transcript line (theme colors, no background
@@ -970,6 +1058,18 @@ struct ActiveTurn {
     /// When the conversation started (UTC, RFC 3339) — stored back into
     /// the sticky session and persisted with it.
     started_at: String,
+    /// The session's trust rules for this turn (task 021, DC-028): checked
+    /// on the UI side when an approval request arrives, and stored back
+    /// into the sticky session when the turn ends.
+    trust: TrustRules,
+    /// The display strings of the steps auto-approved this turn (task 021),
+    /// most recent last — tagged in the transcript with `⚙ auto-approved`.
+    auto_approved: Vec<String>,
+    /// Generation counter of the describe call (`d` at the approval prompt):
+    /// results for a stale generation are dropped.
+    describe_gen: u64,
+    /// The in-flight/ready description of the pending approval (task 021).
+    describe: DescribeState,
 }
 
 /// The running application state.
@@ -1085,6 +1185,11 @@ struct App {
     /// Ghost text (task 023): whether the current ready suggestion is a
     /// memory hit (rendered with the `· remembered` tag).
     ghost_remembered: bool,
+    /// Describe call (task 021): the result channel of the in-flight
+    /// "what will this command do?" model call, carrying
+    /// `(generation, sanitized description result)`.
+    describe_tx: Sender<(u64, Result<String, AppError>)>,
+    describe_rx: Receiver<(u64, Result<String, AppError>)>,
 }
 
 /// Run the Basher terminal application until the user quits.
@@ -1159,6 +1264,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     // set) collected once at startup. A missing PATH variable degrades to
     // an empty set (everything then looks like natural language).
     let (ghost_tx, ghost_rx) = channel();
+    // Describe call (task 021): the result channel of the in-flight
+    // "what will this command do?" model call (the ghost pattern).
+    let (describe_tx, describe_rx) = channel();
     let executable_names = ghost::path_executable_names(&std::env::var("PATH").unwrap_or_default());
 
     let mut app = App {
@@ -1205,6 +1313,8 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             .map(|j| journal::memory::Memory::load(j.journal_dir()))
             .unwrap_or_else(journal::memory::Memory::disabled),
         ghost_remembered: false,
+        describe_tx,
+        describe_rx,
     };
 
     // Pre-warm the terminal-service sidecar at startup (so a first turn never
@@ -1521,10 +1631,42 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 app.notice = Some((line, Instant::now()));
                                 app.dirty = true;
                             }
+                            builtins::Builtin::Trust { clear } => {
+                                // The session's trust rules (task 021): a
+                                // one-line listing notice, or a clear. The
+                                // rules live on the turn while one is
+                                // running, on the sticky session otherwise.
+                                let line = if clear {
+                                    match &mut app.turn {
+                                        Some(turn) => {
+                                            turn.trust.clear();
+                                            "trust: all rules cleared".to_owned()
+                                        }
+                                        _ => match &mut app.ai {
+                                            Some(session) => {
+                                                session.trust.clear();
+                                                "trust: all rules cleared".to_owned()
+                                            }
+                                            None => "trust: no rules".to_owned(),
+                                        },
+                                    }
+                                } else {
+                                    let rules = app
+                                        .turn
+                                        .as_ref()
+                                        .map(|t| t.trust.clone())
+                                        .or_else(|| app.ai.as_ref().map(|s| s.trust.clone()));
+                                    rules
+                                        .map(|r| r.render_listing())
+                                        .unwrap_or_else(|| "trust: no rules".to_owned())
+                                };
+                                app.notice = Some((line, Instant::now()));
+                                app.dirty = true;
+                            }
                             builtins::Builtin::Unknown(name) => {
                                 app.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :trust"
                                     ),
                                     Instant::now(),
                                 ));
@@ -1871,6 +2013,13 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
         }
         _ => {}
     }
+    // Task 021: tag the step of a command this turn auto-approved (its
+    // command was recorded when the Allow went out on the gate channel; the
+    // matching `ToolStarted` arrives right after, with the `ran: …` display).
+    let auto_display = match &event {
+        AgentEvent::ToolStarted { display, .. } => Some(display.clone()),
+        _ => None,
+    };
     apply_event_to_turn(
         &mut turn.answer,
         &mut turn.reasoning,
@@ -1879,7 +2028,74 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
         &mut turn.notes,
         event,
     );
+    if let Some(display) = auto_display {
+        if let Some(pos) = turn
+            .auto_approved
+            .iter()
+            .rposition(|command| display == format!("ran: {command}"))
+        {
+            turn.auto_approved.remove(pos);
+            if let Some(last) = turn.activity.last_mut() {
+                last.auto = true;
+            }
+        }
+    }
     redraw
+}
+
+/// Drain all queued agent events from `turn` (non-blocking) and apply them.
+///
+/// Returns the turn's terminal reason (once the `Finished` event arrived, or
+/// the thread died without one) plus whether anything changed (the caller
+/// turns that into a redraw). Task 021: an approval request matching a trust
+/// rule is auto-approved here — the Allow goes out on the gate channel before
+/// the prompt ever appears (the hard-deny set and read-only refusals never
+/// reach this point: the agent thread handles them before the gate). The
+/// in-flight describe call's result is pumped in the same pass (the ghost
+/// pattern): applied only for the current generation with the prompt still up.
+fn drain_events(
+    turn: &mut ActiveTurn,
+    gate: Option<&Sender<ApprovalDecision>>,
+    describe_rx: &Receiver<(u64, Result<String, AppError>)>,
+) -> (Option<FinishReason>, bool) {
+    let mut dirty = false;
+    while let Ok(event) = turn.thread.try_recv() {
+        if let AgentEvent::ApprovalRequested { command, .. } = &event {
+            if turn.trust.auto_approves(command) {
+                turn.auto_approved.push(command.clone());
+                if let Some(sender) = gate {
+                    let _ = sender.send(ApprovalDecision::Allow);
+                }
+                dirty = true;
+                continue;
+            }
+        }
+        if apply_turn_event(turn, event) {
+            dirty = true;
+        }
+        if turn.reason.is_some() {
+            break;
+        }
+    }
+    if let Some(reason) = death_reason(turn.thread.is_finished(), turn.reason.is_some()) {
+        turn.reason = Some(reason);
+        dirty = true;
+    }
+    while let Ok((gen, result)) = describe_rx.try_recv() {
+        if gen != turn.describe_gen || turn.approval_pending.is_none() {
+            continue;
+        }
+        turn.describe = match result {
+            Ok(text) if !text.is_empty() => DescribeState::Ready(text),
+            Ok(_) => DescribeState::Idle,
+            Err(err) => {
+                eprintln!("warning: describe call failed: {err}");
+                DescribeState::Idle
+            }
+        };
+        dirty = true;
+    }
+    (turn.reason.take(), dirty)
 }
 
 impl App {
@@ -2851,11 +3067,14 @@ impl App {
             self.config.llm.context_size,
         );
         self.read_only = record.read_only;
+        // Trust rules are session-scoped (DC-028): a restored conversation
+        // starts with an empty allow-list.
         self.ai = Some(AiSession {
             state,
             read_only: record.read_only,
             policy: ApprovalPolicy::default(),
             started_at: record.started_at.clone(),
+            trust: TrustRules::new(),
         });
         self.context_usage = self.context_usage_of();
         // Best-effort sidecar cwd re-sync: only when the record carried a
@@ -3398,6 +3617,7 @@ impl App {
                 read_only: self.read_only,
                 policy: ApprovalPolicy::default(),
                 started_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                trust: TrustRules::new(),
             });
         }
         // The ring keeps showing the conversation's last known usage while
@@ -3414,6 +3634,9 @@ impl App {
         let read_only = session.read_only;
         let policy = session.policy;
         let started_at = session.started_at;
+        // The trust rules stay on the UI side (task 021): the auto-approval
+        // decision happens here, not on the agent thread.
+        let trust = session.trust;
 
         // The approval channel: the sender stays with the UI (it sends the
         // user's decision), the receiver goes into the gates on the agent
@@ -3608,6 +3831,10 @@ impl App {
             read_only,
             policy,
             started_at,
+            trust,
+            auto_approved: Vec::new(),
+            describe_gen: 0,
+            describe: DescribeState::Idle,
         });
         self.gate_sender = Some(gate_sender);
         self.dirty = true;
@@ -3615,44 +3842,110 @@ impl App {
 
     /// Handle a key while a turn is running: the PTY must not see it.
     ///
-    /// With the approval prompt up, `y`/`Y` allows, `n`/`N`/Enter/Esc
-    /// deny (Enter defaults to no), and Esc is *not* a stop — it only
-    /// denies the pending command. Without the prompt, Esc stops the run,
-    /// Tab toggles the streamed reasoning text (collapsed by default), and
-    /// every other key is ignored.
+    /// With the approval prompt up (task 021), `y`/`Y` allows,
+    /// `n`/`N`/Enter/Esc deny (Enter defaults to no), `d`/`D` asks a small
+    /// model call to describe the command (the prompt stays up), and
+    /// `a`/`A` trusts the command's prefix for the rest of the session and
+    /// allows — except for dangerous commands, where `a` is refused and the
+    /// prompt stays up. Without the prompt, Esc stops the run, Tab toggles
+    /// the streamed reasoning text (collapsed by default), and every other
+    /// key is ignored.
     fn handle_turn_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
         }
+        let Some(command) = self
+            .turn
+            .as_ref()
+            .and_then(|t| t.approval_pending.as_ref())
+            .map(|(_, c)| c.clone())
+        else {
+            // No prompt: Tab toggles the reasoning stream, Esc stops the
+            // run, every other key is ignored.
+            if let Some(turn) = &mut self.turn {
+                if key.code == KeyCode::Tab {
+                    turn.reasoning_expanded = !turn.reasoning_expanded;
+                    self.dirty = true;
+                } else if key.code == KeyCode::Esc {
+                    turn.stop.store(true, Ordering::Relaxed);
+                    self.dirty = true;
+                }
+            }
+            return;
+        };
+        match classify_approval_key(key, &command) {
+            ApprovalKey::Allow => self.resolve_approval(ApprovalDecision::Allow),
+            ApprovalKey::Deny => self.resolve_approval(ApprovalDecision::Deny),
+            ApprovalKey::Describe => self.request_description(&command),
+            ApprovalKey::Trust { trusted: true } => {
+                let rule = self.turn.as_mut().and_then(|t| t.trust.add(&command));
+                self.notice = Some((
+                    rule.map(|r| format!("trust: '{r}' is now auto-approved (this session only)"))
+                        .unwrap_or_else(|| "trust: nothing to add".to_owned()),
+                    Instant::now(),
+                ));
+                self.dirty = true;
+                self.resolve_approval(ApprovalDecision::Allow);
+            }
+            ApprovalKey::Trust { trusted: false } => {
+                // Hard deny (DC-028): a dangerous command is never
+                // trusted; the prompt stays up.
+                self.notice = Some((
+                    "dangerous commands can't be trusted — the prompt stays up".to_owned(),
+                    Instant::now(),
+                ));
+                self.dirty = true;
+            }
+            ApprovalKey::Ignore => {}
+        }
+    }
+
+    /// Send the user's decision down the gate channel and close the prompt,
+    /// cancelling any in-flight describe call (its generation advances).
+    fn resolve_approval(&mut self, decision: ApprovalDecision) {
+        if let Some(sender) = &self.gate_sender {
+            let _ = sender.send(decision);
+        }
+        if let Some(turn) = &mut self.turn {
+            turn.approval_pending = None;
+            turn.describe = DescribeState::Idle;
+            turn.describe_gen += 1;
+        }
+        self.dirty = true;
+    }
+
+    /// The `d` key (task 021): a small model call on a background thread
+    /// (the ghost pattern — generation counter, result channel pumped in
+    /// [`drain_turn_events`]) answering "what will this command do?". The
+    /// approval prompt stays up; the description renders inline above it.
+    fn request_description(&mut self, command: &str) {
         let Some(turn) = &mut self.turn else {
             return;
         };
-        let decision = if turn.approval_pending.is_some() {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => Some(ApprovalDecision::Allow),
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter | KeyCode::Esc => {
-                    Some(ApprovalDecision::Deny)
-                }
-                _ => None,
-            }
-        } else if key.code == KeyCode::Tab {
-            turn.reasoning_expanded = !turn.reasoning_expanded;
-            self.dirty = true;
-            None
-        } else if key.code == KeyCode::Esc {
-            turn.stop.store(true, Ordering::Relaxed);
-            self.dirty = true;
-            None
-        } else {
-            None
-        };
-        if let Some(decision) = decision {
-            if let Some(sender) = &self.gate_sender {
-                let _ = sender.send(decision);
-            }
-            turn.approval_pending = None;
-            self.dirty = true;
+        if turn.approval_pending.is_none() {
+            return;
         }
+        let base_url = self.config.llm.base_url.clone();
+        let api_key = self.config.llm.api_key.clone();
+        let model = self.config.llm.model.clone();
+        let messages = describe_messages(command);
+        let tx = self.describe_tx.clone();
+        let gen = turn.describe_gen + 1;
+        turn.describe_gen = gen;
+        turn.describe = DescribeState::Pending;
+        std::thread::spawn(move || {
+            let key = if api_key.trim().is_empty() {
+                None
+            } else {
+                Some(api_key)
+            };
+            let result = LlmClient::new(base_url, key)
+                .with_model(model)
+                .chat(&messages, DESCRIBE_MAX_TOKENS, 0.0)
+                .map(|text| sanitize_description(&text));
+            let _ = tx.send((gen, result));
+        });
+        self.dirty = true;
     }
 
     /// Drain all queued agent events (non-blocking) and apply them to the
@@ -3660,23 +3953,15 @@ impl App {
     /// agent thread dies without sending one (task 010: a wedged turn would
     /// keep the panel owning the keyboard forever).
     fn drain_turn_events(&mut self) {
-        let finished = {
+        let (finished, dirty) = {
             let Some(turn) = &mut self.turn else {
                 return;
             };
-            while let Ok(event) = turn.thread.try_recv() {
-                if apply_turn_event(turn, event) {
-                    self.dirty = true;
-                }
-                if turn.reason.is_some() {
-                    break;
-                }
-            }
-            if let Some(reason) = death_reason(turn.thread.is_finished(), turn.reason.is_some()) {
-                turn.reason = Some(reason);
-            }
-            turn.reason.take()
+            drain_events(turn, self.gate_sender.as_ref(), &self.describe_rx)
         };
+        if dirty {
+            self.dirty = true;
+        }
         if finished.is_some() {
             self.end_turn(finished);
         }
@@ -3712,6 +3997,7 @@ impl App {
             read_only: turn.read_only,
             policy: turn.policy,
             started_at: turn.started_at,
+            trust: turn.trust,
         });
         self.context_usage = self.context_usage_of();
         self.sidecar_info = sidecar_info.or_else(|| self.sidecar_info.clone());
@@ -4239,10 +4525,7 @@ impl App {
                 head.splice(1..1, wrapped);
             }
         }
-        let mut lines: Vec<Line<'static>> = head
-            .into_iter()
-            .map(|t| Line::styled(t.text, style_for(t.kind)))
-            .collect();
+        let mut lines: Vec<Line<'static>> = head.iter().map(head_line_to_line).collect();
         // Only the visible tail of the answer is ever shown, so parse a
         // bounded suffix of it (from a block boundary): a full re-parse of
         // the whole answer on every draw made the streaming paint lag grow
@@ -4262,10 +4545,21 @@ impl App {
         }
         // The inline approval prompt (always visible, at the bottom).
         if let Some((_, command)) = &turn.approval_pending {
-            lines.push(Line::styled(
-                format!("allow? [y/N] {command}"),
-                style_for(TKind::Approval),
-            ));
+            // The describe call's result (task 021): inline above the
+            // prompt, dim — `┆ describing…` while in flight, the one-line
+            // description once ready.
+            match &turn.describe {
+                DescribeState::Pending => {
+                    lines.push(Line::styled("┆ describing…".to_owned(), auto_tag_style()));
+                }
+                DescribeState::Ready(text) => {
+                    for piece in wrapped_reasoning_lines(&format!("┆ {text}"), width) {
+                        lines.push(Line::styled(piece, auto_tag_style()));
+                    }
+                }
+                DescribeState::Idle => {}
+            }
+            lines.push(approval_line(command));
         }
         // Show the tail (newest at the bottom) when there are more lines than
         // fit.
@@ -4327,6 +4621,7 @@ impl App {
                     read_only: turn.read_only,
                     policy: turn.policy,
                     started_at: turn.started_at,
+                    trust: turn.trust,
                 });
                 self.persist_conversation();
             }
@@ -4913,6 +5208,7 @@ mod tests {
                 call_id: "c1".into(),
                 display: "ran: ls -la".into(),
                 ok: None,
+                auto: false,
             }]
         );
         apply_event_to_turn(
@@ -5057,6 +5353,7 @@ mod tests {
                 call_id: format!("c{i}"),
                 display: (*display).to_owned(),
                 ok: *ok,
+                auto: false,
             })
             .collect()
     }
@@ -6094,5 +6391,280 @@ mod tests {
         let lines = resume_view_lines(&view, 80, 10);
         assert_eq!(lines.len(), 2);
         assert!(lines[1].to_string().contains("no matching sessions"));
+    }
+
+    // ── Task 021: trust prefixes, describe, danger highlighting ──────────
+
+    /// A turn with a scripted agent thread: the events are queued, then the
+    /// ready channel is signaled, so a drain can be tested deterministically.
+    fn scripted_turn(events: Vec<AgentEvent>) -> (ActiveTurn, Receiver<()>) {
+        let (ready_tx, ready_rx) = channel();
+        let thread = AgentThread::spawn(move |tx| {
+            for event in events {
+                let _ = tx.send(event);
+            }
+            let _ = ready_tx.send(());
+            // Block forever: a finished thread would make the drain
+            // synthesize a death reason (task 010 behavior).
+            let (_keepalive_tx, keepalive_rx) = channel::<()>();
+            let _ = keepalive_rx.recv();
+            Ok(())
+        });
+        let (_outcome_tx, outcome_rx) = channel();
+        (
+            ActiveTurn {
+                thread,
+                stop: Arc::new(AtomicBool::new(false)),
+                state_rx: outcome_rx,
+                answer: String::new(),
+                reasoning: false,
+                reasoning_text: String::new(),
+                reasoning_expanded: false,
+                spinner_frame: 0,
+                activity: Vec::new(),
+                notes: Vec::new(),
+                approval_pending: None,
+                reason: None,
+                read_only: false,
+                policy: ApprovalPolicy::default(),
+                started_at: String::new(),
+                trust: TrustRules::new(),
+                auto_approved: Vec::new(),
+                describe_gen: 0,
+                describe: DescribeState::Idle,
+            },
+            ready_rx,
+        )
+    }
+
+    #[test]
+    fn drain_events_auto_approves_a_trusted_prefix_without_a_prompt() {
+        let (gate_tx, gate_rx) = channel();
+        let (_describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![
+            AgentEvent::ApprovalRequested {
+                id: 1,
+                command: "git status --short".into(),
+            },
+            AgentEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                display: "ran: git status --short".into(),
+            },
+            AgentEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                ok: true,
+                output: "ok".into(),
+                duration_ms: 1,
+            },
+            AgentEvent::finished(FinishReason::FinalAnswer),
+        ]);
+        ready.recv().expect("thread ran");
+        turn.trust.add("git status");
+        let (reason, dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        assert!(dirty);
+        assert_eq!(reason, Some(FinishReason::FinalAnswer));
+        assert_eq!(gate_rx.try_recv(), Ok(ApprovalDecision::Allow));
+        assert_eq!(
+            gate_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        assert!(turn.approval_pending.is_none(), "no prompt was shown");
+        assert_eq!(turn.activity.len(), 1);
+        assert!(turn.activity[0].auto, "the step is tagged");
+        assert!(turn.auto_approved.is_empty(), "the record is consumed");
+    }
+
+    #[test]
+    fn drain_events_hard_deny_keeps_the_prompt_up() {
+        let (gate_tx, gate_rx) = channel();
+        let (_describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![AgentEvent::ApprovalRequested {
+            id: 1,
+            command: "git push --force".into(),
+        }]);
+        ready.recv().expect("thread ran");
+        // A `git` prefix rule CAN exist (git alone is not destructive) —
+        // and it must not auto-approve the destructive git command.
+        turn.trust
+            .push_rule(crate::ai::trust::TrustRule::new(vec!["git".into()]));
+        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        assert!(reason.is_none());
+        assert_eq!(
+            turn.approval_pending,
+            Some((1, "git push --force".to_owned()))
+        );
+        assert_eq!(
+            gate_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+            "no decision was sent: the prompt stays up"
+        );
+        assert!(turn.auto_approved.is_empty());
+    }
+
+    #[test]
+    fn drain_events_pumps_the_describe_result_for_the_current_generation() {
+        let (_gate_tx, _gate_rx) = channel::<ApprovalDecision>();
+        let (describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![AgentEvent::ApprovalRequested {
+            id: 1,
+            command: "rm -rf /tmp/x".into(),
+        }]);
+        ready.recv().expect("thread ran");
+        turn.describe_gen = 2;
+        describe_tx.send((1, Ok("stale".to_owned()))).expect("send");
+        describe_tx
+            .send((2, Ok("removes the tree".to_owned())))
+            .expect("send");
+        let (reason, dirty) = drain_events(&mut turn, None, &describe_rx);
+        assert!(reason.is_none());
+        assert!(dirty);
+        assert_eq!(
+            turn.describe,
+            DescribeState::Ready("removes the tree".to_owned())
+        );
+    }
+
+    #[test]
+    fn drain_events_drops_a_describe_result_after_the_prompt_closed() {
+        let (_gate_tx, _gate_rx) = channel::<ApprovalDecision>();
+        let (describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(Vec::new());
+        ready.recv().expect("thread ran");
+        turn.describe_gen = 1;
+        // No pending approval: the result arrives too late and is dropped.
+        describe_tx.send((1, Ok("late".to_owned()))).expect("send");
+        let (_reason, _dirty) = drain_events(&mut turn, None, &describe_rx);
+        assert_eq!(turn.describe, DescribeState::Idle);
+    }
+
+    #[test]
+    fn approval_line_highlights_destructive_tokens_in_red() {
+        let line = approval_line("rm -rf /tmp/x");
+        let danger = Style::default()
+            .fg(theme::ANSI[1])
+            .add_modifier(Modifier::REVERSED)
+            .bold();
+        let base = Style::default()
+            .fg(theme::FG)
+            .add_modifier(Modifier::REVERSED);
+        let spans = &line.spans;
+        assert!(spans[0].content.to_string().ends_with("allow? [y/N/d/a] "));
+        let rm = &spans[1];
+        assert_eq!(rm.content.to_string(), "rm");
+        assert_eq!(rm.style, danger, "the destructive token is red");
+        // The rest of the command keeps the reverse-video base style.
+        for span in &spans[2..] {
+            assert_eq!(span.style, base);
+        }
+    }
+
+    #[test]
+    fn approval_line_without_danger_keeps_the_base_style() {
+        let line = approval_line("ls -la");
+        let base = Style::default()
+            .fg(theme::FG)
+            .add_modifier(Modifier::REVERSED);
+        let spans = &line.spans;
+        assert!(spans.len() >= 2);
+        for span in &spans[1..] {
+            assert_eq!(span.style, base, "no red token for a clean command");
+        }
+        // The tokens are all present.
+        let text: String = spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(text.ends_with("ls -la"));
+    }
+
+    #[test]
+    fn head_lines_tag_auto_approved_steps_with_the_dim_tag() {
+        let entries = vec![ActivityEntry {
+            call_id: "c1".into(),
+            display: "ran: git status".into(),
+            ok: Some(true),
+            auto: true,
+        }];
+        let lines = head_lines(false, &entries, &[]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.starts_with("> ran: git status ✓"));
+        assert!(lines[0].text.ends_with(AUTO_TAG));
+        let line = head_line_to_line(&lines[0]);
+        let spans = &line.spans;
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[1].content.to_string(), AUTO_TAG);
+        assert_eq!(spans[1].style, auto_tag_style());
+    }
+
+    #[test]
+    fn head_lines_without_auto_tag_stay_single_span() {
+        let entries = vec![ActivityEntry {
+            call_id: "c1".into(),
+            display: "ran: ls".into(),
+            ok: Some(true),
+            auto: false,
+        }];
+        let lines = head_lines(false, &entries, &[]);
+        let line = head_line_to_line(&lines[0]);
+        assert_eq!(line.spans.len(), 1);
+    }
+
+    /// The describe pipeline (task 021) against a stub model server: the
+    /// describe prompt goes out, the one-line content comes back sanitized
+    /// (same call shape as `request_description` uses — the ghost pattern).
+    #[test]
+    fn describe_call_round_trips_through_a_stub_server() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let body = serde_json::json!({
+            "choices": [{ "message": { "content": "removes the target tree\n(second line dropped)" } }]
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().expect("stub addr").port();
+        let response = response.clone();
+        let received = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let received_clone = received.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                // Read the (small, single-segment) request, then answer.
+                // No second read: the client keeps the connection open.
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Ok(text) = std::str::from_utf8(&buf) {
+                    received_clone.lock().unwrap().push_str(text);
+                }
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let client = LlmClient::new(format!("http://127.0.0.1:{port}"), None).with_model("stub");
+        let description = client
+            .chat(
+                &describe_messages("rm -rf /tmp/x"),
+                DESCRIBE_MAX_TOKENS,
+                0.0,
+            )
+            .map(|text| sanitize_description(&text))
+            .expect("chat against the stub");
+        assert_eq!(description, "removes the target tree");
+        let request = received.lock().unwrap().clone();
+        assert!(
+            request.contains("rm -rf /tmp/x"),
+            "the command is in the request"
+        );
+        assert!(
+            request.contains("one short sentence"),
+            "the describe system prompt is used"
+        );
     }
 }

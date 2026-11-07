@@ -181,6 +181,53 @@ pub fn is_mutating_command(command: &str) -> bool {
     is_destructive(command)
 }
 
+/// The tokens of `command` that its destructive detection flagged (task
+/// 021) — for the approval line's red highlighting. This mirrors
+/// [`is_destructive`]'s heuristics: the bare destructive command names (plus
+/// `dd`/`chmod`/`chown`/`mv`, which are only dangerous with their
+/// companions), the `if=`/`of=` operands, `-R` next to chmod/chown,
+/// `--hard`/`--force` (and git's `-f`), and a redirect into a system path
+/// (the `>` and its target).
+#[must_use]
+pub fn danger_tokens(command: &str) -> Vec<String> {
+    const DANGER_WORDS: &[&str] = &[
+        "rm", "sudo", "mkfs", "shutdown", "reboot", "kill", "pkill", "killall", "truncate", "undo",
+        "dd", "chmod", "chown", "mv",
+    ];
+    let git_dangerous = has_word(command, "git")
+        && (command.contains("reset --hard")
+            || command.contains("push --force")
+            || command.contains("push -f"));
+    let recursive_perms = has_word(command, "chmod") || has_word(command, "chown");
+    let sys_redirect = redirects_to_system_path(command);
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = tokens[i];
+        let lower = token.to_ascii_lowercase();
+        let is_redirect = token == ">" || token == ">>";
+        let dangerous = DANGER_WORDS.contains(&lower.as_str())
+            || lower.starts_with("if=")
+            || lower.starts_with("of=")
+            || (recursive_perms && lower == "-r")
+            || lower == "--hard"
+            || lower == "--force"
+            || (git_dangerous && lower == "-f")
+            || (sys_redirect && is_redirect);
+        if dangerous {
+            out.push(token.to_owned());
+            // A dangerous redirect highlights its target too.
+            if sys_redirect && is_redirect && i + 1 < tokens.len() {
+                out.push(tokens[i + 1].to_owned());
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Find `word` in `command` at word boundaries: the characters immediately
 /// before and after the match must not be alphanumeric or `_`.
 fn has_word(command: &str, word: &str) -> bool {
@@ -1525,6 +1572,73 @@ mod tests {
             .iter()
             .any(|s| s.contains("finished:c1:run_command:ok=false") && s.contains("read-only")));
         assert!(!summary.iter().any(|s| s.contains("SHOULD NOT RUN")));
+    }
+
+    /// DC-028: the read-only refusal happens on the agent thread BEFORE the
+    /// approval gate — so a session trust rule can never bypass it. The
+    /// rule is built by hand (a `rm` prefix rule can never be *stored* —
+    /// the hard deny prevents that) to prove the interplay: even a matching
+    /// rule changes nothing, the command is refused without a prompt.
+    #[test]
+    fn read_only_refuses_destructive_even_with_a_matching_trust_rule() {
+        let agent = Agent::new(Config::default(), ApprovalPolicy::default(), true);
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "run_command", r#"{"command":"rm -rf /tmp/x"}"#),
+                round_content("understood"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("run_command", true, "SHOULD NOT RUN"));
+                r
+            },
+            &[ApprovalDecision::Allow],
+        );
+        let mut state = state();
+        run_harness(&mut h, agent, &mut state, "clean", AgentConfig::default()).expect("run");
+
+        assert!(
+            h.gate.seen.is_empty(),
+            "no prompt: the refusal precedes the gate"
+        );
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("finished:c1:run_command:ok=false") && s.contains("read-only")));
+        assert!(!summary.iter().any(|s| s.contains("SHOULD NOT RUN")));
+        // And the UI side agrees: the auto-approve check also refuses it.
+        let mut rules = crate::ai::trust::TrustRules::new();
+        rules.push_rule(crate::ai::trust::TrustRule::new(vec!["rm".to_owned()]));
+        assert!(!rules.auto_approves("rm -rf /tmp/x"));
+    }
+
+    #[test]
+    fn danger_tokens_marks_the_destructive_set() {
+        assert_eq!(danger_tokens("rm -rf /tmp/x"), vec!["rm"]);
+        assert_eq!(danger_tokens("sudo apt install x"), vec!["sudo"]);
+        assert_eq!(danger_tokens("git push --force"), vec!["--force"]);
+        assert_eq!(danger_tokens("git push -f origin main"), vec!["-f"]);
+        assert_eq!(danger_tokens("git reset --hard HEAD~1"), vec!["--hard"]);
+        assert_eq!(danger_tokens("chmod -R 777 /etc"), vec!["chmod", "-R"]);
+        assert_eq!(
+            danger_tokens("dd if=/dev/sda of=/dev/sdb"),
+            vec!["dd", "if=/dev/sda", "of=/dev/sdb"]
+        );
+        assert_eq!(
+            danger_tokens("echo boom > /etc/passwd"),
+            vec![">", "/etc/passwd"]
+        );
+        assert_eq!(danger_tokens("mv a /dev/null"), vec!["mv"]);
+    }
+
+    #[test]
+    fn danger_tokens_clean_command_has_no_tokens() {
+        assert_eq!(danger_tokens("ls -la"), Vec::<String>::new());
+        assert_eq!(danger_tokens("git status"), Vec::<String>::new());
+        // `ls -R` is not a recursive permission change.
+        assert_eq!(danger_tokens("ls -R"), Vec::<String>::new());
+        // A redirect into a plain file is not a system path.
+        assert_eq!(danger_tokens("echo x > out.txt"), Vec::<String>::new());
     }
 
     #[test]
