@@ -21,7 +21,7 @@
 //! previews, and the safety-snapshot-first restore.
 
 pub mod memory;
-mod parse;
+pub mod parse;
 pub mod restore;
 mod retention;
 mod snapshots;

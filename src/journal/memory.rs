@@ -19,6 +19,19 @@
 //! whitespace-collapsed); (2) a conservative **fuzzy** match with the
 //! task-019 subsequence scorer, cwd-weighted — the threshold is
 //! deliberately high so a miss never fires falsely.
+//!
+//! Drift guard (task 028): a remembered pair can drift from reality —
+//! the files/directories a command depends on may be moved or deleted
+//! outside basher. Before a hit is served as a ghost, the pair is
+//! validated ([`Memory::validate`]): the record's cwd and every absolute
+//! path embedded in the command (the journal tokenizer, task 013) are
+//! probed with a cheap `exists()` check, and a recent recorded failure
+//! (a known non-zero exit from an AI run) is checked. The verdict is a
+//! [`Freshness`]: `Fresh` (plain ghost), `Stale` (`⚠ stale?` tag, ranked
+//! below healthy entries), `Gone` (no ghost — the model is consulted or
+//! nothing). The probes are I/O: they run on the suggestion thread,
+//! post-debounce — **never** on the keystroke path. Entries are never
+//! auto-deleted; the human cleans up with `:memory rm`.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -49,6 +62,13 @@ const CWD_BONUS: u32 = 5;
 /// alone (a 4-character subsequence match is far too weak a signal).
 const FUZZY_MIN_QUERY_CHARS: usize = 8;
 
+/// A recorded failure is "recent" (still marking the entry `⚠ stale?`
+/// and demoting it) for this long (unix milliseconds). Older failures
+/// no longer demote — a command that failed months ago and has not been
+/// retried is stale by age, not by a fresh signal. The entry is never
+/// auto-deleted; the human decides with `:memory rm`.
+const FAIL_STALE_WINDOW_MS: i64 = 7 * 24 * 3_600_000;
+
 /// One stored pair (the in-memory index value).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryEntry {
@@ -63,9 +83,38 @@ pub struct MemoryEntry {
     /// When the pair was last used (unix milliseconds) — the ranking key:
     /// fresh entries first, stale ones sink (no auto-expiry).
     pub last_used: i64,
+    /// When the command last failed with a known exit code (task 028,
+    /// unix milliseconds); `None` = no recorded failure. Derived from
+    /// `fail` records on load; not persisted as a field of its own.
+    last_failed: Option<i64>,
     /// Insertion order (later = newer); the deterministic tie-break when
     /// two entries share a timestamp. Not persisted.
     seq: u64,
+}
+
+/// The drift guard's verdict for one entry (task 028): how far the
+/// remembered pair has drifted from reality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// The cwd and every embedded path exist, and there is no recent
+    /// failure: render the plain `· remembered` ghost.
+    Fresh,
+    /// Some paths are missing, or the command failed recently: render
+    /// the ghost tagged `⚠ stale?`, ranked below healthy entries.
+    Stale,
+    /// The record's cwd is unset or gone, or every embedded path is
+    /// gone: no ghost at all (the model is consulted, or nothing).
+    Gone,
+}
+
+impl Freshness {
+    /// The sort weight for the demotion: healthy entries first.
+    fn rank(self) -> u8 {
+        match self {
+            Freshness::Fresh => 1,
+            Freshness::Stale | Freshness::Gone => 0,
+        }
+    }
 }
 
 /// One line of `memory.jsonl`.
@@ -86,6 +135,12 @@ pub enum MemoryRecord {
     /// A `:memory rm` deletion — the tombstone the index applies on load.
     #[serde(rename = "delete")]
     Delete { phrase: String, ts: i64 },
+    /// A failure mark (task 028): the command ran and exited non-zero
+    /// (a known exit code — AI-run commands only; human exit codes are
+    /// unknown and never recorded). The entry is kept (never
+    /// auto-deleted) and renders `⚠ stale?` while the failure is recent.
+    #[serde(rename = "fail")]
+    Fail { phrase: String, ts: i64 },
 }
 
 /// The memory store: the file path plus the in-memory index. Cloned
@@ -187,8 +242,11 @@ impl Memory {
             let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
             match map.get_mut(&normalized) {
                 Some(entry) if entry.command == command => {
-                    // Identical pair: refresh last_used, no duplicate.
+                    // Identical pair: refresh last_used, no duplicate. The
+                    // human re-accepted the command: a recorded failure is
+                    // cleared (in memory — a restart re-reads the file).
                     entry.last_used = now;
+                    entry.last_failed = None;
                     None
                 }
                 Some(entry) => {
@@ -209,6 +267,7 @@ impl Memory {
                             cwd,
                             ts,
                             last_used: now,
+                            last_failed: None,
                             seq,
                         },
                     );
@@ -230,6 +289,7 @@ impl Memory {
                             cwd,
                             ts: now,
                             last_used: now,
+                            last_failed: None,
                             seq,
                         },
                     );
@@ -276,9 +336,26 @@ impl Memory {
 
     /// Look up the remembered command for `phrase` (task 023, req 2): a
     /// normalized exact match first, then the conservative cwd-weighted
-    /// fuzzy tier. `None` = no memory hit (the model is consulted).
+    /// fuzzy tier. `None` = no memory hit (the model is consulted). No
+    /// filesystem access — the drift-guarded variant is
+    /// [`Memory::validated_lookup`].
     #[must_use]
     pub fn lookup(&self, phrase: &str, cwd: Option<&str>) -> Option<MemoryEntry> {
+        self.scoped_lookup(phrase, cwd, false)
+    }
+
+    /// The cheap half of the drift-guarded lookup (task 028, req 3):
+    /// `lookup` plus strict cwd scoping — with `same_cwd_only`, only
+    /// entries whose cwd exactly matches `cwd` (normalized) can hit. No
+    /// filesystem access, so this may run on the render loop; the probes
+    /// live in [`Memory::validated_lookup`].
+    #[must_use]
+    pub fn scoped_lookup(
+        &self,
+        phrase: &str,
+        cwd: Option<&str>,
+        same_cwd_only: bool,
+    ) -> Option<MemoryEntry> {
         let map = self
             .inner
             .entries
@@ -288,8 +365,9 @@ impl Memory {
         if normalized.is_empty() {
             return None;
         }
+        let scoped = |entry: &MemoryEntry| !same_cwd_only || cwd_matches(entry, cwd);
         // Tier 1: normalized exact match.
-        if let Some(entry) = map.get(&normalized) {
+        if let Some(entry) = map.get(&normalized).filter(|entry| scoped(entry)) {
             return Some(entry.clone());
         }
         // Tier 2: conservative fuzzy match, cwd-weighted.
@@ -300,6 +378,9 @@ impl Memory {
         let threshold = FUZZY_POINTS_PER_CHAR * chars as f64;
         let mut best: Option<(f64, &MemoryEntry)> = None;
         for entry in map.values() {
+            if !scoped(entry) {
+                continue;
+            }
             let Some(base) = crate::history::score(&normalized, &entry.phrase) else {
                 continue;
             };
@@ -313,6 +394,147 @@ impl Memory {
             }
         }
         best.map(|(_, entry)| entry.clone())
+    }
+
+    /// The drift guard (task 028, req 1): probe the entry's cwd and every
+    /// absolute path embedded in its command (the journal tokenizer,
+    /// task 013 — relative paths are not probed), and check for a recent
+    /// recorded failure. Cheap `exists()` probes only (portable: std fs
+    /// only) — call this on the suggestion thread, never on the
+    /// keystroke path.
+    #[must_use]
+    pub fn validate(&self, entry: &MemoryEntry) -> Freshness {
+        // The record's cwd: unset → miss; gone → miss.
+        let Some(cwd) = entry.cwd.as_deref() else {
+            return Freshness::Gone;
+        };
+        if !Path::new(cwd).exists() {
+            return Freshness::Gone;
+        }
+        // The embedded absolute paths: all gone → miss; some → stale.
+        let paths = crate::journal::parse::embedded_absolute_paths(&entry.command);
+        if !paths.is_empty() {
+            let missing = paths.iter().filter(|p| !p.exists()).count();
+            if missing == paths.len() {
+                return Freshness::Gone;
+            }
+            if missing > 0 {
+                return Freshness::Stale;
+            }
+        }
+        // A recent failure (task 028, req 2): stale, never auto-deleted.
+        if entry
+            .last_failed
+            .is_some_and(|ts| now_millis() - ts < FAIL_STALE_WINDOW_MS)
+        {
+            return Freshness::Stale;
+        }
+        Freshness::Fresh
+    }
+
+    /// The drift-guarded lookup (task 028): `scoped_lookup` plus
+    /// validation. A `Gone` candidate is dropped (a miss — the model is
+    /// consulted or nothing); when several fuzzy candidates cross the
+    /// threshold, a healthy entry beats a stale one (the demotion), then
+    /// score decides. The filesystem probes happen here — call this on
+    /// the suggestion thread, never on the keystroke path.
+    #[must_use]
+    pub fn validated_lookup(
+        &self,
+        phrase: &str,
+        cwd: Option<&str>,
+        same_cwd_only: bool,
+    ) -> Option<(MemoryEntry, Freshness)> {
+        let map = self
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let normalized = normalize(phrase);
+        if normalized.is_empty() {
+            return None;
+        }
+        let scoped = |entry: &MemoryEntry| !same_cwd_only || cwd_matches(entry, cwd);
+        // Tier 1: normalized exact match (ranked above any fuzzy hit). A
+        // `Gone` exact hit still falls through to the fuzzy tier below.
+        let mut hits: Vec<(f64, MemoryEntry, Freshness)> = Vec::new();
+        if let Some(entry) = map.get(&normalized).filter(|entry| scoped(entry)) {
+            hits.push((f64::MAX, entry.clone(), self.validate(entry)));
+        }
+        // Tier 2: fuzzy — every threshold-crossing candidate is validated.
+        if hits.is_empty() {
+            let chars: usize = normalized.chars().filter(|c| !c.is_whitespace()).count();
+            if chars < FUZZY_MIN_QUERY_CHARS {
+                return None;
+            }
+            let threshold = FUZZY_POINTS_PER_CHAR * chars as f64;
+            for entry in map.values() {
+                if !scoped(entry) {
+                    continue;
+                }
+                let Some(base) = crate::history::score(&normalized, &entry.phrase) else {
+                    continue;
+                };
+                let same_cwd = match (cwd, entry.cwd.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                let points = base as f64 + if same_cwd { CWD_BONUS as f64 } else { 0.0 };
+                if points > threshold {
+                    hits.push((points, entry.clone(), self.validate(entry)));
+                }
+            }
+        }
+        hits.retain(|(_, _, freshness)| *freshness != Freshness::Gone);
+        hits.sort_by(|a, b| {
+            b.2.rank()
+                .cmp(&a.2.rank())
+                .then_with(|| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        hits.into_iter()
+            .next()
+            .map(|(_, entry, freshness)| (entry, freshness))
+    }
+
+    /// Record a failure for the entry whose command is `command` (task
+    /// 028, req 2): the AI run of the command exited non-zero (a known
+    /// exit code — human exit codes are unknown and are never recorded).
+    /// The entry is **kept** (the human deletes with `:memory rm`) and
+    /// renders `⚠ stale?` while the failure is recent. Returns whether an
+    /// entry matched; the `fail` record rides the background thread.
+    pub fn record_failure(&self, command: &str) -> bool {
+        let Some(path) = &self.inner.path else {
+            return false;
+        };
+        let command = command.trim();
+        if command.is_empty() {
+            return false;
+        }
+        let phrase = {
+            let mut map = self
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = now_millis();
+            map.values_mut()
+                .find(|entry| entry.command == command)
+                .map(|entry| {
+                    entry.last_failed = Some(now);
+                    entry.phrase.clone()
+                })
+        };
+        let Some(phrase) = phrase else {
+            return false;
+        };
+        spawn_append(
+            path.clone(),
+            MemoryRecord::Fail {
+                phrase,
+                ts: now_millis(),
+            },
+        );
+        true
     }
 
     /// All entries, fresh first (last_used desc; ties: newer ts first, then
@@ -350,8 +572,15 @@ impl Memory {
             .take(5)
             .enumerate()
             .map(|(i, e)| {
+                // The drift mark (task 028): the pair has drifted from
+                // reality (missing cwd/paths, or a recent failure). The
+                // entry stays listed — the human cleans up with `:memory
+                // rm`; nothing is auto-deleted.
+                let mark = matches!(self.validate(e), Freshness::Fresh)
+                    .then(String::new)
+                    .unwrap_or_else(|| " ⚠ stale?".to_owned());
                 format!(
-                    "{}) {} → {} ({})",
+                    "{}) {} → {} ({}){mark}",
                     i + 1,
                     e.phrase,
                     e.command,
@@ -387,12 +616,20 @@ fn apply(map: &mut HashMap<String, MemoryEntry>, record: MemoryRecord, seq: u64)
                     cwd,
                     ts,
                     last_used,
+                    last_failed: None,
                     seq,
                 },
             );
         }
         MemoryRecord::Delete { phrase, .. } => {
             map.remove(&phrase);
+        }
+        MemoryRecord::Fail { phrase, ts } => {
+            // A failure for an unknown phrase is a no-op (the entry was
+            // deleted, or never existed in this file's history).
+            if let Some(entry) = map.get_mut(&phrase) {
+                entry.last_failed = Some(ts);
+            }
         }
     }
 }
@@ -417,6 +654,48 @@ pub fn normalize(phrase: &str) -> String {
         .map(|word| word.to_lowercase())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Normalize a cwd for the strict-scoping comparison (task 028, req 3):
+/// split on `/`, drop empty and `.` components, resolve `..` lexically,
+/// collapse to a single leading slash (root stays `/`). Pure string work
+/// — no filesystem access (never `canonicalize`: it would probe the disk
+/// and fail on a missing directory, which is exactly what the drift
+/// guard must detect).
+#[must_use]
+pub fn normalize_cwd(cwd: &str) -> String {
+    let mut out = String::new();
+    for component in cwd.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            match out.rfind('/') {
+                Some(pos) => out.truncate(pos),
+                None => out.clear(),
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(component);
+    }
+    if out.is_empty() {
+        out.push('/');
+    } else {
+        out.insert(0, '/');
+    }
+    out
+}
+
+/// Strict cwd match (task 028, req 3): both sides set and equal after
+/// normalization.
+fn cwd_matches(entry: &MemoryEntry, cwd: Option<&str>) -> bool {
+    match (cwd, entry.cwd.as_deref()) {
+        (Some(query), Some(stored)) => normalize_cwd(query) == normalize_cwd(stored),
+        _ => false,
+    }
 }
 
 /// A short age label for listings: `now` / `3m` / `2h` / `5d` / `3w`.
@@ -826,5 +1105,347 @@ mod tests {
                 last_used: 2,
             }
         );
+    }
+
+    // --- drift guard (task 028) --------------------------------------------
+
+    /// A temp dir that exists for the probe (and is removed at the end of
+    /// the test by the caller's pattern: `temp_dir` + `remove_dir_all`).
+    fn real_dir() -> PathBuf {
+        let dir = temp_dir("drift-real");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn validate_an_unset_cwd_is_gone() {
+        let dir = temp_dir("unset-cwd");
+        let memory = Memory::load(&dir);
+        memory.remember("what is my current folder", "pwd", None);
+        let entry = memory.lookup("what is my current folder", None).unwrap();
+        assert_eq!(memory.validate(&entry), Freshness::Gone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_a_missing_cwd_is_gone() {
+        let dir = temp_dir("cwd-missing");
+        let memory = Memory::load(&dir);
+        memory.remember(
+            "open the afolder report",
+            "ls /tmp",
+            Some(PathBuf::from("/no/basher-dir")),
+        );
+        let entry = memory.lookup("open the afolder report", None).unwrap();
+        assert_eq!(memory.validate(&entry), Freshness::Gone);
+        // The guard turns the whole hit into a miss.
+        assert!(memory
+            .validated_lookup("open the afolder report", None, true)
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_all_paths_missing_is_gone() {
+        let cwd = real_dir();
+        let dir = temp_dir("all-missing");
+        let memory = Memory::load(&dir);
+        memory.remember(
+            "open the afolder report",
+            "ls /no/such-a /no/such-b",
+            Some(cwd.clone()),
+        );
+        let entry = memory
+            .lookup("open the afolder report", Some(cwd.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(memory.validate(&entry), Freshness::Gone);
+        assert!(memory
+            .validated_lookup("open the afolder report", Some(cwd.to_str().unwrap()), true)
+            .is_none());
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_some_paths_missing_is_stale() {
+        let cwd = real_dir();
+        let dir = temp_dir("some-missing");
+        let memory = Memory::load(&dir);
+        memory.remember(
+            "open the afolder report",
+            &format!("ls {} /no/such-a", cwd.display()),
+            Some(cwd.clone()),
+        );
+        let cwd_str = cwd.to_str().unwrap();
+        let (entry, freshness) = memory
+            .validated_lookup("open the afolder report", Some(cwd_str), true)
+            .unwrap();
+        assert_eq!(freshness, Freshness::Stale);
+        assert_eq!(entry.command, format!("ls {} /no/such-a", cwd.display()));
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_a_healthy_pair_is_fresh() {
+        let cwd = real_dir();
+        let dir = temp_dir("healthy");
+        let memory = Memory::load(&dir);
+        memory.remember("list the tmp files", "ls /tmp", Some(cwd.clone()));
+        let cwd_str = cwd.to_str().unwrap();
+        let (_, freshness) = memory
+            .validated_lookup("list the tmp files", Some(cwd_str), true)
+            .unwrap();
+        assert_eq!(freshness, Freshness::Fresh);
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_relative_paths_are_not_probed() {
+        // A command with only relative paths (and a live cwd) is fresh:
+        // the relative targets resolve against the cwd the probe already
+        // verified.
+        let cwd = real_dir();
+        let dir = temp_dir("relative");
+        let memory = Memory::load(&dir);
+        memory.remember("list my files", "ls -la", Some(cwd.clone()));
+        let cwd_str = cwd.to_str().unwrap();
+        let (_, freshness) = memory
+            .validated_lookup("list my files", Some(cwd_str), true)
+            .unwrap();
+        assert_eq!(freshness, Freshness::Fresh);
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recent_failure_marks_the_entry_stale() {
+        let cwd = real_dir();
+        let dir = temp_dir("fail-recent");
+        let memory = Memory::load(&dir);
+        memory.remember("clean the build dir", "make clean", Some(cwd.clone()));
+        let cwd_str = cwd.to_str().unwrap();
+        assert!(memory.record_failure("make clean"));
+        let (_, freshness) = memory
+            .validated_lookup("clean the build dir", Some(cwd_str), true)
+            .unwrap();
+        assert_eq!(freshness, Freshness::Stale);
+        // The entry is kept — never auto-deleted.
+        assert!(memory
+            .lookup("clean the build dir", Some(cwd_str))
+            .is_some());
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failure_older_than_the_window_no_longer_demotes() {
+        let cwd = real_dir();
+        let dir = temp_dir("fail-old");
+        let memory = Memory::load(&dir);
+        memory.remember("clean the build dir", "make clean", Some(cwd.clone()));
+        assert!(memory.record_failure("make clean"));
+        {
+            let mut map = memory
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entry = map.get_mut("clean the build dir").unwrap();
+            entry.last_failed = Some(now_millis() - FAIL_STALE_WINDOW_MS - 1);
+        }
+        let cwd_str = cwd.to_str().unwrap();
+        let (_, freshness) = memory
+            .validated_lookup("clean the build dir", Some(cwd_str), true)
+            .unwrap();
+        assert_eq!(freshness, Freshness::Fresh);
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_failure_matches_by_command_and_journals_the_mark() {
+        let dir = temp_dir("fail-record");
+        let memory = Memory::load(&dir);
+        memory.remember("clean the build dir", "make clean", None);
+        memory.remember("list files", "ls -la", None);
+        assert!(memory.record_failure("make clean"));
+        assert!(!memory.record_failure("never stored command"));
+        assert!(
+            wait_for_file_line(&dir.join(MEMORY_FILE), r#""kind":"fail""#),
+            "the failure must be journaled"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn re_remembering_clears_a_recorded_failure() {
+        let cwd = real_dir();
+        let dir = temp_dir("fail-clear");
+        let memory = Memory::load(&dir);
+        memory.remember("clean the build dir", "make clean", Some(cwd.clone()));
+        assert!(memory.record_failure("make clean"));
+        // The human re-accepts the same pair: the failure is cleared.
+        memory.remember("clean the build dir", "make clean", Some(cwd.clone()));
+        let cwd_str = cwd.to_str().unwrap();
+        let (_, freshness) = memory
+            .validated_lookup("clean the build dir", Some(cwd_str), true)
+            .unwrap();
+        assert_eq!(freshness, Freshness::Fresh);
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_applies_fail_records_and_ignores_unknown_phrases() {
+        let dir = temp_dir("fail-load");
+        let path = dir.join(MEMORY_FILE);
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"kind":"remember","phrase":"failed pair","command":"make clean","cwd":"{}","ts":1,"last_used":2}}
+{{"kind":"fail","phrase":"failed pair","ts":3}}
+{{"kind":"fail","phrase":"no such entry","ts":4}}
+"#,
+                real_dir().display()
+            ),
+        )
+        .unwrap();
+        let memory = Memory::load(&dir);
+        let entries = memory.entries_sorted();
+        assert_eq!(entries.len(), 1, "the unknown-phrase fail is a no-op");
+        assert_eq!(entries[0].last_failed, Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- strict cwd scoping (task 028, req 3) ------------------------------
+
+    #[test]
+    fn normalize_cwd_collapses_and_resolves() {
+        assert_eq!(normalize_cwd("/a/b/"), "/a/b");
+        assert_eq!(normalize_cwd("/a//b/./c"), "/a/b/c");
+        assert_eq!(normalize_cwd("/a/b/../c"), "/a/c");
+        assert_eq!(normalize_cwd("/"), "/");
+        assert_eq!(normalize_cwd(""), "/");
+        assert_eq!(normalize_cwd("/a/.."), "/");
+    }
+
+    #[test]
+    fn same_cwd_only_excludes_other_directories() {
+        let dir = temp_dir("scope");
+        let memory = Memory::load(&dir);
+        memory.remember(
+            "show me the recent logs",
+            "ls -lt",
+            Some(PathBuf::from("/a")),
+        );
+        // Exact tier: a cross-cwd query does not fire …
+        assert!(memory
+            .scoped_lookup("show me the recent logs", Some("/b"), true)
+            .is_none());
+        assert!(memory
+            .validated_lookup("show me the recent logs", Some("/b"), true)
+            .is_none());
+        // … and neither does the fuzzy tier.
+        assert!(memory
+            .validated_lookup("show me the recent log", Some("/b"), true)
+            .is_none());
+        // The same cwd fires (normalized: a trailing slash matches).
+        assert!(memory
+            .scoped_lookup("show me the recent logs", Some("/a/"), true)
+            .is_some());
+        // An unset cwd never matches under strict scoping.
+        assert!(memory
+            .scoped_lookup("show me the recent logs", None, true)
+            .is_none());
+        // With the flag off, the cross-cwd entry fires (the old behavior).
+        assert!(memory
+            .scoped_lookup("show me the recent logs", Some("/b"), false)
+            .is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_entries_rank_below_healthy_ones() {
+        let cwd = real_dir();
+        let dir = temp_dir("demote");
+        let memory = Memory::load(&dir);
+        memory.remember(
+            "show me the recent logs",
+            // One missing path among two: `Stale` (a single missing path
+            // would be `Gone` — all of them missing).
+            "ls /no/such-dir /tmp",
+            Some(cwd.clone()),
+        );
+        memory.remember("show me the recent logs fresh", "ls -lt", Some(cwd.clone()));
+        let cwd_str = cwd.to_str().unwrap();
+        // Both candidates cross the fuzzy threshold; the healthy one must
+        // win the demotion.
+        let (entry, freshness) = memory
+            .validated_lookup("show me the recent log", Some(cwd_str), true)
+            .unwrap();
+        assert_eq!(freshness, Freshness::Fresh);
+        assert_eq!(entry.command, "ls -lt");
+        // With only the stale entry stored, it is served (tagged). The
+        // append rides a background thread — wait for both records to
+        // land before the reload sees them.
+        assert!(wait_for_file_line(
+            &dir.join(MEMORY_FILE),
+            "ls /no/such-dir /tmp"
+        ));
+        assert!(wait_for_file_line(&dir.join(MEMORY_FILE), "ls -lt"));
+        let memory2 = Memory::load(&dir);
+        memory2.remove("show me the recent logs fresh");
+        let (entry2, freshness2) = memory2
+            .validated_lookup("show me the recent log", Some(cwd_str), true)
+            .unwrap();
+        assert_eq!(freshness2, Freshness::Stale);
+        assert_eq!(entry2.command, "ls /no/such-dir /tmp");
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_listing_marks_drifted_entries() {
+        let cwd = real_dir();
+        let dir = temp_dir("listing-stale");
+        let memory = Memory::load(&dir);
+        memory.remember("drifted phrase here", "ls /no/such-dir", Some(cwd.clone()));
+        memory.remember("healthy phrase here", "ls -la", Some(cwd.clone()));
+        let line = memory.render_listing();
+        assert!(line.contains("drifted phrase here"), "{line}");
+        assert!(line.contains("healthy phrase here"), "{line}");
+        // Exactly one mark, and it sits on the drifted entry's segment
+        // (after its phrase, before the trailing delete hint).
+        assert_eq!(line.matches("⚠ stale?").count(), 1, "{line}");
+        let stale_pos = line.find("⚠ stale?").unwrap();
+        let drifted_pos = line.find("drifted phrase here").unwrap();
+        let hint_pos = line.find("(:memory rm").unwrap();
+        assert!(stale_pos > drifted_pos, "{line}");
+        assert!(stale_pos < hint_pos, "{line}");
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_validation_frees_the_lookup_of_any_fs_probe() {
+        // Regression guard (task 028): the plain/scoped lookup performs no
+        // probes — an entry whose cwd has vanished still *looks up* (the
+        // verdict, not the lookup, is what changes).
+        let dir = temp_dir("no-fs-lookup");
+        let memory = Memory::load(&dir);
+        memory.remember(
+            "open the afolder report",
+            "ls /tmp",
+            Some(PathBuf::from("/no/basher-dir")),
+        );
+        assert!(memory.lookup("open the afolder report", None).is_some());
+        // Under strict scoping the unset query cwd excludes the entry —
+        // still with no probe (a strict miss, not a drift miss).
+        assert!(memory
+            .scoped_lookup("open the afolder report", None, true)
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

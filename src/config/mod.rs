@@ -110,6 +110,26 @@ impl Default for JournalConfig {
     }
 }
 
+/// NL→command memory settings (task 023/028, DC-027).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct MemoryConfig {
+    /// Strict cwd scoping (task 028): memory hits only fire for entries
+    /// whose cwd matches the shell's current cwd exactly (normalized).
+    /// Default **true** — the owner is drift-averse: a phrase remembered
+    /// in one directory should not surface in another (the fuzzy tier's
+    /// cwd *bonus* stays as the ranking hint when the flag is off).
+    pub same_cwd_only: bool,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            same_cwd_only: true,
+        }
+    }
+}
+
 /// Per-tool toggles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
@@ -117,6 +137,7 @@ pub struct ToolsConfig {
     pub open_terminal: ToolConfig,
     pub searxng: ToolConfig,
     pub journal: JournalConfig,
+    pub memory: MemoryConfig,
 }
 
 impl Default for ToolsConfig {
@@ -131,6 +152,7 @@ impl Default for ToolsConfig {
                 base_url: Some("http://localhost:8888".to_owned()),
             },
             journal: JournalConfig::default(),
+            memory: MemoryConfig::default(),
         }
     }
 }
