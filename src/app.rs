@@ -686,6 +686,30 @@ fn trim_activity(activity: &mut Vec<ActivityEntry>) {
     }
 }
 
+/// A completed compaction, rendered in the turn transcript (task 022,
+/// DC-029): the one-line `┆ context compacted …` marker, with the full
+/// summary expandable (Tab — the same interaction as the reasoning
+/// collapse).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompactionNote {
+    /// The token total before the compaction.
+    before: usize,
+    /// The token total after the compaction.
+    after: usize,
+    /// The full summary (its first non-empty line is the gist).
+    summary: String,
+    /// Whether the full summary is currently shown (Tab toggles).
+    expanded: bool,
+}
+
+impl CompactionNote {
+    /// The one-line transcript form (task 022 requirement 2).
+    #[must_use]
+    fn line(&self) -> String {
+        crate::agent::compaction::compact_line_text(self.before, self.after, &self.summary)
+    }
+}
+
 /// Apply one agent event to the running turn's transcript state (the pure
 /// core of the inline overlay and the end-of-turn commit).
 ///
@@ -693,7 +717,7 @@ fn trim_activity(activity: &mut Vec<ActivityEntry>) {
 /// marker) and accumulates the streamed text (shown when the marker is
 /// uncollapsed with Tab); a tool start pushes an activity entry; a tool
 /// finish completes it (status); a notice is appended; content deltas extend
-/// the answer.
+/// the answer; a compaction event (task 022) sets the compaction note.
 /// Approval and `Finished` events are handled on the turn itself, not here.
 fn apply_event_to_turn(
     answer: &mut String,
@@ -701,6 +725,7 @@ fn apply_event_to_turn(
     reasoning_text: &mut String,
     activity: &mut Vec<ActivityEntry>,
     notes: &mut Vec<String>,
+    compaction: &mut Option<CompactionNote>,
     event: AgentEvent,
 ) {
     match event {
@@ -731,6 +756,18 @@ fn apply_event_to_turn(
         }
         AgentEvent::Notice(text) => {
             notes.push(text);
+        }
+        AgentEvent::Compacted {
+            before,
+            after,
+            summary,
+        } => {
+            *compaction = Some(CompactionNote {
+                before,
+                after,
+                summary,
+                expanded: false,
+            });
         }
         AgentEvent::ApprovalRequested { .. } | AgentEvent::Finished { .. } => {}
     }
@@ -1070,6 +1107,9 @@ struct ActiveTurn {
     describe_gen: u64,
     /// The in-flight/ready description of the pending approval (task 021).
     describe: DescribeState,
+    /// The compaction that ran before this turn started (task 022);
+    /// `None` when the turn started without a compaction.
+    compaction: Option<CompactionNote>,
 }
 
 /// The running application state.
@@ -1190,6 +1230,27 @@ struct App {
     /// `(generation, sanitized description result)`.
     describe_tx: Sender<(u64, Result<String, AppError>)>,
     describe_rx: Receiver<(u64, Result<String, AppError>)>,
+    /// Compaction steering prompt (task 022): whether the `compact ▸ …`
+    /// row is open (Ctrl+K); the keyboard is owned while it is.
+    compact_open: bool,
+    /// Compaction steering prompt (task 022): the one-line editor for the
+    /// optional steering text (empty = the default summary).
+    compact_editor: AiEditor,
+    /// Compaction (task 022): the generation counter of the in-flight
+    /// summary call (stale results are dropped).
+    compact_gen: u64,
+    /// Compaction (task 022): the result channel of the in-flight summary
+    /// call, carrying `(generation, summary result)` (the ghost/describe
+    /// pattern).
+    compact_tx: Sender<(u64, Result<String, AppError>)>,
+    compact_rx: Receiver<(u64, Result<String, AppError>)>,
+    /// Compaction (task 022): the plan computed when the summary call was
+    /// issued (applied to the state when the result arrives).
+    compact_plan: Option<crate::agent::compaction::CompactionPlan>,
+    /// Compaction (task 022): a completed compaction awaiting display —
+    /// the collapsible `┆ context compacted …` line (Tab expands the full
+    /// summary, Esc/Enter dismisses).
+    compact_note: Option<CompactionNote>,
 }
 
 /// Run the Basher terminal application until the user quits.
@@ -1267,6 +1328,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     // Describe call (task 021): the result channel of the in-flight
     // "what will this command do?" model call (the ghost pattern).
     let (describe_tx, describe_rx) = channel();
+    // Compaction (task 022): the result channel of the in-flight manual
+    // summary call (the same pattern).
+    let (compact_tx, compact_rx) = channel();
     let executable_names = ghost::path_executable_names(&std::env::var("PATH").unwrap_or_default());
 
     let mut app = App {
@@ -1315,6 +1379,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         ghost_remembered: false,
         describe_tx,
         describe_rx,
+        compact_open: false,
+        compact_editor: AiEditor::new(),
+        compact_gen: 0,
+        compact_tx,
+        compact_rx,
+        compact_plan: None,
+        compact_note: None,
     };
 
     // Pre-warm the terminal-service sidecar at startup (so a first turn never
@@ -1374,6 +1445,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // Ghost text (task 018): apply the suggestion thread's results and,
         // after the debounce, serve a cache hit or spawn a new translation.
         app.pump_ghost();
+
+        // Compaction (task 022): apply the manual summary call's result
+        // (the same mid-loop pump as the ghost and describe calls).
+        app.pump_compaction();
 
         // Refresh the HUD once per second (the clock, and the status
         // strip's cwd, which follows the shell as it moves around).
@@ -1484,6 +1559,16 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // reaches the PTY (the shell would execute it behind
                         // the panel).
                         app.handle_turn_key(key);
+                    } else if app.compact_open {
+                        // The compaction steering prompt owns the keyboard
+                        // (task 022): nothing reaches the shell while it is
+                        // open (Enter submits, Esc cancels).
+                        app.handle_compact_key(key);
+                    } else if app.compact_note.is_some() && app.handle_compact_note_key(&key) {
+                        // The compacted-context note's keys (task 022): Tab
+                        // expands the full summary, Esc/Enter dismiss.
+                        // Display-only: every other key falls through to the
+                        // normal routing.
                     } else if !app.ai_mode && input::is_history_key(&key) {
                         // Ctrl+R: the fuzzy history picker (task 019) — the
                         // same gate as the topbar hotkeys (no turn, no
@@ -1513,6 +1598,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // gate excludes it: those users already have the
                         // conversation).
                         app.explain_last_output();
+                    } else if input::compact_key_gate(&key, app.turn.is_some()) {
+                        // Ctrl+K: the compaction steering prompt (task
+                        // 022) — only at the prompt (a running turn owns the
+                        // keyboard, handled above), in shell mode AND AI
+                        // mode alike (both have a conversation to compact;
+                        // with none, a notice).
+                        app.open_compaction();
                     } else if input::is_ai_mode_toggle(&key) {
                         // Ctrl+Space toggles AI mode (DC-021), only at the
                         // prompt: a running turn or an open choice owns the
@@ -2026,6 +2118,7 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
         &mut turn.reasoning_text,
         &mut turn.activity,
         &mut turn.notes,
+        &mut turn.compaction,
         event,
     );
     if let Some(display) = auto_display {
@@ -3142,6 +3235,12 @@ impl App {
             self.dirty = true;
             return false;
         }
+        // Ctrl+K opens the compaction steering prompt (task 022) — the
+        // prompt then owns the keyboard via the main routing.
+        if input::is_compact_key(&key) {
+            self.open_compaction();
+            return false;
+        }
         let changed = match key.code {
             // Enter submits the line to the AI (the PTY never sees it); an
             // empty buffer submits nothing (no turn, no newline, no PTY
@@ -3731,6 +3830,44 @@ impl App {
 
             let main_client = LlmClient::new(config.llm.base_url.clone(), api_key.clone())
                 .with_model(config.llm.model.clone());
+            // Auto-compaction (task 022, DC-029): between turns only. When
+            // the conversation's usage has crossed the auto threshold (and
+            // strictly exceeds the last compaction's), the oldest turns are
+            // folded into an LLM summary before the run starts. A failure
+            // never blocks the turn: it shows a notice, and the trigger
+            // retries on the next crossing (the hysteresis marker is only
+            // set on success).
+            if crate::agent::compaction::is_due(&state) {
+                match crate::agent::compaction::compact_state(
+                    &main_client,
+                    &mut state,
+                    crate::agent::compaction::DEFAULT_KEEP_TURNS,
+                    None,
+                ) {
+                    Ok(report) => {
+                        // The full history of the replaced span stays on
+                        // disk (task 022): the sidecar accumulates what
+                        // the live record no longer carries.
+                        if let Some(dir) = crate::ai::persistence::sessions_dir() {
+                            if let Err(err) = crate::ai::persistence::append_full_history(
+                                &dir,
+                                &state.session_id,
+                                &report.replaced,
+                            ) {
+                                eprintln!("warning: failed to append the full history: {err}");
+                            }
+                        }
+                        notify(AgentEvent::Compacted {
+                            before: report.before,
+                            after: report.after,
+                            summary: report.summary,
+                        });
+                    }
+                    Err(err) => notify(AgentEvent::notice(format!(
+                        "compaction failed: {err} — the turn proceeds without it"
+                    ))),
+                }
+            }
             let mut transport =
                 Box::new(LlmTransport::new(main_client)) as Box<dyn crate::agent::ChatTransport>;
 
@@ -3835,6 +3972,7 @@ impl App {
             auto_approved: Vec::new(),
             describe_gen: 0,
             describe: DescribeState::Idle,
+            compaction: None,
         });
         self.gate_sender = Some(gate_sender);
         self.dirty = true;
@@ -3860,11 +3998,16 @@ impl App {
             .and_then(|t| t.approval_pending.as_ref())
             .map(|(_, c)| c.clone())
         else {
-            // No prompt: Tab toggles the reasoning stream, Esc stops the
-            // run, every other key is ignored.
+            // No prompt: Tab toggles the compaction note's full summary
+            // (task 022) while one is present, otherwise the reasoning
+            // stream; Esc stops the run; every other key is ignored.
             if let Some(turn) = &mut self.turn {
                 if key.code == KeyCode::Tab {
-                    turn.reasoning_expanded = !turn.reasoning_expanded;
+                    if let Some(note) = &mut turn.compaction {
+                        note.expanded = !note.expanded;
+                    } else {
+                        turn.reasoning_expanded = !turn.reasoning_expanded;
+                    }
                     self.dirty = true;
                 } else if key.code == KeyCode::Esc {
                     turn.stop.store(true, Ordering::Relaxed);
@@ -3946,6 +4089,228 @@ impl App {
             let _ = tx.send((gen, result));
         });
         self.dirty = true;
+    }
+
+    /// Whether the compaction steering prompt may be opened (task 022):
+    /// a conversation exists and no turn is running. (Pure, so the guard
+    /// is unit-testable.)
+    #[must_use]
+    fn can_compact(ai_exists: bool, turn_running: bool) -> bool {
+        ai_exists && !turn_running
+    }
+
+    /// Ctrl+K (task 022): open the compaction steering prompt
+    /// `compact ▸ …`. A running turn owns the keyboard (a no-op); with no
+    /// conversation there is nothing to compact (a notice).
+    fn open_compaction(&mut self) {
+        // A running turn owns the keyboard: a no-op.
+        if self.turn.is_some() {
+            return;
+        }
+        if !Self::can_compact(self.ai.is_some(), self.turn.is_some()) {
+            self.notice = Some((
+                "no conversation to compact (start an AI conversation first)".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        self.compact_open = true;
+        self.compact_editor.clear();
+        self.dirty = true;
+    }
+
+    /// The keys of the compaction steering prompt (task 022): Enter
+    /// submits (an empty steering text means the default summary), Esc
+    /// cancels, the editor keys edit the line. Returns `true` when the key
+    /// was consumed (the shell never sees it while the prompt is open).
+    fn handle_compact_key(&mut self, key: KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        match key.code {
+            KeyCode::Enter => {
+                self.submit_compaction();
+                true
+            }
+            KeyCode::Esc => {
+                self.cancel_compaction();
+                true
+            }
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.compact_editor.home();
+                true
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.compact_editor.end();
+                true
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.compact_editor.insert(c);
+                true
+            }
+            KeyCode::Backspace => {
+                self.compact_editor.backspace();
+                true
+            }
+            KeyCode::Delete => {
+                self.compact_editor.delete();
+                true
+            }
+            KeyCode::Left => {
+                self.compact_editor.left();
+                true
+            }
+            KeyCode::Right => {
+                self.compact_editor.right();
+                true
+            }
+            KeyCode::Home => {
+                self.compact_editor.home();
+                true
+            }
+            KeyCode::End => {
+                self.compact_editor.end();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cancel_compaction(&mut self) {
+        self.compact_open = false;
+        self.compact_editor.clear();
+        self.dirty = true;
+    }
+
+    /// Enter at the steering prompt (task 022): compute the plan on the
+    /// UI thread, issue the summary call on a background thread (the
+    /// describe/ghost pattern — generation counter, result channel pumped
+    /// in [`App::pump_compaction`]), and close the prompt. The steering
+    /// text biases the summary instruction; empty = the default summary.
+    fn submit_compaction(&mut self) {
+        let steering = self.compact_editor.buffer().trim().to_owned();
+        self.compact_open = false;
+        let Some(session) = self.ai.as_ref() else {
+            return;
+        };
+        let Some(plan) = crate::agent::compaction::plan(
+            &session.state,
+            crate::agent::compaction::DEFAULT_KEEP_TURNS,
+        ) else {
+            self.notice = Some((
+                "nothing to compact yet (the conversation is too short)".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        };
+        let steering = if steering.is_empty() {
+            None
+        } else {
+            Some(steering)
+        };
+        let base_url = self.config.llm.base_url.clone();
+        let api_key = self.config.llm.api_key.clone();
+        let model = self.config.llm.model.clone();
+        let tx = self.compact_tx.clone();
+        let gen = self.compact_gen + 1;
+        self.compact_gen = gen;
+        // The plan is kept on the UI side (applied when the result
+        // arrives); the thread gets its own copy for the summary call.
+        self.compact_plan = Some(plan.clone());
+        std::thread::spawn(move || {
+            let key = if api_key.trim().is_empty() {
+                None
+            } else {
+                Some(api_key)
+            };
+            let result = crate::agent::compaction::summarize(
+                &LlmClient::new(base_url, key).with_model(model),
+                &plan,
+                steering.as_deref(),
+            );
+            let _ = tx.send((gen, result));
+        });
+        self.dirty = true;
+    }
+
+    /// Pump the manual summary call's result (task 022): apply it to the
+    /// sticky state, keep the full history on disk, refresh the meter, and
+    /// raise the collapsible note. A failure is a notice (the state is
+    /// untouched, so the auto trigger keeps its hysteresis and retries).
+    fn pump_compaction(&mut self) {
+        while let Ok((gen, result)) = self.compact_rx.try_recv() {
+            if gen != self.compact_gen {
+                continue;
+            }
+            let Some(plan) = self.compact_plan.take() else {
+                continue;
+            };
+            match result {
+                Ok(summary) => {
+                    if let Some(session) = &mut self.ai {
+                        let (before, after) =
+                            crate::agent::compaction::apply(&mut session.state, &plan, &summary);
+                        if let Some(dir) = crate::ai::persistence::sessions_dir() {
+                            if let Err(err) = crate::ai::persistence::append_full_history(
+                                &dir,
+                                &session.state.session_id,
+                                &plan.replaced,
+                            ) {
+                                eprintln!("warning: failed to append the full history: {err}");
+                            }
+                        }
+                        // The meter reflects the compacted state at once
+                        // (a turn's first assemble would recompute it
+                        // anyway).
+                        session.state.last_view_tokens =
+                            crate::agent::assemble(&mut session.state).tokens;
+                        self.persist_conversation();
+                        self.context_usage = self.context_usage_of();
+                        self.compact_note = Some(CompactionNote {
+                            before,
+                            after,
+                            summary,
+                            expanded: false,
+                        });
+                    }
+                }
+                Err(err) => {
+                    self.notice = Some((format!("compaction failed: {err}"), Instant::now()));
+                }
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// The keys of the compacted-context note (task 022): Tab toggles the
+    /// full summary (the reasoning-collapse interaction), Esc/Enter
+    /// dismiss the line. Other keys fall through to the normal routing —
+    /// the note is display-only. Returns `true` when the key was consumed.
+    fn handle_compact_note_key(&mut self, key: &KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        match key.code {
+            KeyCode::Tab => {
+                if let Some(note) = &mut self.compact_note {
+                    note.expanded = !note.expanded;
+                    self.dirty = true;
+                }
+                true
+            }
+            KeyCode::Esc | KeyCode::Enter => {
+                self.compact_note = None;
+                self.dirty = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Drain all queued agent events (non-blocking) and apply them to the
@@ -4031,6 +4396,11 @@ impl App {
             .into_iter()
             .map(|line| line.text)
             .collect();
+        // The compaction that ran before this turn (task 022): committed
+        // as a plain line at the top of the transcript.
+        if let Some(note) = &turn.compaction {
+            body.insert(0, note.line());
+        }
         let answer_md = crate::ai::markdown::parse(&turn.answer);
         // Task 011: the answer block is indented (the head's tool-step and
         // reasoning markers are not — the indent marks the model's text).
@@ -4441,6 +4811,8 @@ impl App {
             && self.undo_view.is_none()
             && self.history_view.is_none()
             && self.resume_view.is_none()
+            && !self.compact_open
+            && self.compact_note.is_none()
         {
             return None;
         }
@@ -4485,6 +4857,30 @@ impl App {
             return Some(Overlay { anchor_row, lines });
         }
 
+        // The compaction steering prompt (task 022): one dim line below
+        // the cursor — `compact ▸ <steering text>` (an empty text means
+        // the default summary).
+        if self.compact_open {
+            let line = format!("compact ▸ {}", self.compact_editor.buffer());
+            return Some(Overlay {
+                anchor_row,
+                lines: vec![Line::styled(line, auto_tag_style())],
+            });
+        }
+
+        // The compacted-context note (task 022): the one-line marker below
+        // the cursor, the full summary below it when expanded (Tab).
+        if let Some(note) = &self.compact_note {
+            let width = term_area.width as usize;
+            let mut lines = vec![Line::styled(note.line(), auto_tag_style())];
+            if note.expanded {
+                for piece in wrapped_reasoning_lines(&note.summary, width) {
+                    lines.push(Line::styled(piece, auto_tag_style()));
+                }
+            }
+            return Some(Overlay { anchor_row, lines });
+        }
+
         // No turn running: the overlay is the not-found choice alone — a
         // single reverse-video line below the fresh prompt (DC-020).
         let Some(turn) = self.turn.as_ref() else {
@@ -4526,6 +4922,18 @@ impl App {
             }
         }
         let mut lines: Vec<Line<'static>> = head.iter().map(head_line_to_line).collect();
+        // The compaction that ran before this turn (task 022): the one
+        // line at the top of the transcript, the full summary when
+        // expanded (Tab).
+        if let Some(note) = &turn.compaction {
+            let mut note_lines = vec![Line::styled(note.line(), auto_tag_style())];
+            if note.expanded {
+                for piece in wrapped_reasoning_lines(&note.summary, width) {
+                    note_lines.push(Line::styled(piece, auto_tag_style()));
+                }
+            }
+            lines.splice(0..0, note_lines);
+        }
         // Only the visible tail of the answer is ever shown, so parse a
         // bounded suffix of it (from a block boundary): a full re-parse of
         // the whole answer on every draw made the streaming paint lag grow
@@ -5133,12 +5541,14 @@ mod tests {
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
+        let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             AgentEvent::ReasoningDelta("a".into()),
         );
         apply_event_to_turn(
@@ -5147,6 +5557,7 @@ mod tests {
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             AgentEvent::ReasoningDelta("b".into()),
         );
         // The reasoning content accumulates (shown when the marker is
@@ -5165,12 +5576,14 @@ mod tests {
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
+        let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             AgentEvent::ContentDelta("he".into()),
         );
         apply_event_to_turn(
@@ -5179,6 +5592,7 @@ mod tests {
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             AgentEvent::ContentDelta("llo".into()),
         );
         assert_eq!(answer, "hello");
@@ -5194,12 +5608,14 @@ mod tests {
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
+        let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             tool_started("c1", "ran: ls -la"),
         );
         assert_eq!(
@@ -5217,6 +5633,7 @@ mod tests {
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             tool_finished("c1", true),
         );
         assert_eq!(activity[0].ok, Some(true));
@@ -5229,12 +5646,14 @@ mod tests {
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
+        let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             tool_started("c1", "ran: ls"),
         );
         apply_event_to_turn(
@@ -5243,6 +5662,7 @@ mod tests {
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             tool_started("c2", "reading src/main.rs"),
         );
         apply_event_to_turn(
@@ -5251,6 +5671,7 @@ mod tests {
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             tool_finished("c2", false),
         );
         assert_eq!(activity[0].ok, None);
@@ -5264,12 +5685,14 @@ mod tests {
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
+        let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             AgentEvent::Notice("starting the terminal service…".into()),
         );
         apply_event_to_turn(
@@ -5278,6 +5701,7 @@ mod tests {
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             AgentEvent::Notice("(compressing: 3 messages)".into()),
         );
         assert_eq!(
@@ -5296,6 +5720,7 @@ mod tests {
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
+        let mut compaction = None;
         for i in 0..(MAX_ACTIVITY + 10) {
             apply_event_to_turn(
                 &mut answer,
@@ -5303,6 +5728,7 @@ mod tests {
                 &mut reasoning_text,
                 &mut activity,
                 &mut notes,
+                &mut compaction,
                 tool_started(&format!("c{i}"), &format!("ran: cmd{i}")),
             );
         }
@@ -5319,12 +5745,14 @@ mod tests {
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
+        let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             AgentEvent::ApprovalRequested {
                 id: 1,
                 command: "rm -rf /".into(),
@@ -5336,6 +5764,7 @@ mod tests {
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             AgentEvent::finished(FinishReason::Stopped),
         );
         assert!(answer.is_empty());
@@ -5963,12 +6392,14 @@ mod tests {
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
         let mut notes = Vec::new();
+        let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             AgentEvent::ReasoningDelta("…".into()),
         );
         apply_event_to_turn(
@@ -5977,6 +6408,7 @@ mod tests {
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             tool_started("c1", "ran: seq 1 5"),
         );
         apply_event_to_turn(
@@ -5985,6 +6417,7 @@ mod tests {
             &mut reasoning_text,
             &mut activity,
             &mut notes,
+            &mut compaction,
             AgentEvent::ContentDelta("a sequence from 1 to 5".into()),
         );
         let head = head_lines(reasoning, &activity, &notes);
@@ -6432,6 +6865,7 @@ mod tests {
                 auto_approved: Vec::new(),
                 describe_gen: 0,
                 describe: DescribeState::Idle,
+                compaction: None,
             },
             ready_rx,
         )
@@ -6501,6 +6935,76 @@ mod tests {
             "no decision was sent: the prompt stays up"
         );
         assert!(turn.auto_approved.is_empty());
+    }
+
+    #[test]
+    fn drain_events_records_a_compaction_before_the_run() {
+        let (_gate_tx, _gate_rx) = channel::<ApprovalDecision>();
+        let (_describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![
+            AgentEvent::Compacted {
+                before: 14_000,
+                after: 1_200,
+                summary: "Gist of the work.\nBody.".into(),
+            },
+            AgentEvent::finished(FinishReason::FinalAnswer),
+        ]);
+        ready.recv().expect("thread ran");
+        let (reason, dirty) = drain_events(&mut turn, None, &describe_rx);
+        assert!(dirty);
+        assert_eq!(reason, Some(FinishReason::FinalAnswer));
+        let note = turn.compaction.as_ref().expect("the note is recorded");
+        assert_eq!(note.before, 14_000);
+        assert_eq!(note.after, 1_200);
+        assert!(!note.expanded);
+    }
+
+    #[test]
+    fn the_compaction_note_line_has_the_card_shape() {
+        let note = CompactionNote {
+            before: 14_000,
+            after: 1_200,
+            summary: "Fixed the Makefile build.\nDetails.".into(),
+            expanded: false,
+        };
+        assert_eq!(
+            note.line(),
+            "┆ context compacted 14k→1.2k tokens — \"Fixed the Makefile build.\""
+        );
+    }
+
+    #[test]
+    fn compaction_can_only_start_with_a_conversation_and_no_turn() {
+        assert!(App::can_compact(true, false));
+        assert!(!App::can_compact(false, false), "no conversation");
+        assert!(!App::can_compact(true, true), "a turn owns the keyboard");
+    }
+
+    #[test]
+    fn the_compacted_event_applies_to_the_transcript_state() {
+        let mut answer = String::new();
+        let mut reasoning = false;
+        let mut reasoning_text = String::new();
+        let mut activity = Vec::new();
+        let mut notes = Vec::new();
+        let mut compaction = None;
+        apply_event_to_turn(
+            &mut answer,
+            &mut reasoning,
+            &mut reasoning_text,
+            &mut activity,
+            &mut notes,
+            &mut compaction,
+            AgentEvent::Compacted {
+                before: 9_000,
+                after: 800,
+                summary: "A gist.".into(),
+            },
+        );
+        assert_eq!(
+            compaction.as_ref().map(|n| (n.before, n.after)),
+            Some((9_000, 800))
+        );
     }
 
     #[test]

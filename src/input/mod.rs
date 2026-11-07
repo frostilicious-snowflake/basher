@@ -114,6 +114,30 @@ pub fn is_history_key(key: &KeyEvent) -> bool {
         && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))
 }
 
+/// Whether the key opens the compaction steering prompt (task 022):
+/// Ctrl+K.
+///
+/// CONTROL is the signal (SHIFT is tolerated — some terminals report
+/// Ctrl+Shift+K as a shifted code point). In bash, Ctrl+K kills from the
+/// cursor to the end of the line; Basher takes it at the prompt (the
+/// steering prompt re-creates that line as its own editor, so the
+/// capability is not lost while Basher owns the terminal).
+#[must_use]
+pub fn is_compact_key(key: &KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))
+}
+
+/// The compaction key's routing gate (task 022): the key is taken at the
+/// prompt in shell mode AND AI mode alike (both have a conversation to
+/// compact); a running turn owns the keyboard before this point in the
+/// routing.
+#[must_use]
+pub fn compact_key_gate(key: &KeyEvent, turn_running: bool) -> bool {
+    !turn_running && is_compact_key(key)
+}
+
 /// The topbar action of a hotkey, if any (task 008): Alt+S → settings,
 /// Alt+A → AI-mode toggle, Alt+R → read-only toggle.
 ///
@@ -630,6 +654,62 @@ mod tests {
             KeyCode::Char('r'),
             KeyModifiers::ALT
         )));
+    }
+
+    fn ctrl_k(shifted: bool) -> KeyEvent {
+        let mods = if shifted {
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::CONTROL
+        };
+        KeyEvent::new(KeyCode::Char('k'), mods)
+    }
+
+    #[test]
+    fn ctrl_k_is_the_compact_key() {
+        assert!(is_compact_key(&ctrl_k(false)));
+        // Some terminals report Ctrl+Shift+K as a shifted code point.
+        assert!(is_compact_key(&ctrl_k(true)));
+        assert!(is_compact_key(&KeyEvent::new(
+            KeyCode::Char('K'),
+            KeyModifiers::CONTROL
+        )));
+    }
+
+    #[test]
+    fn the_ctrl_k_release_is_not_the_compact_key() {
+        let mut key = ctrl_k(false);
+        key.kind = KeyEventKind::Release;
+        assert!(!is_compact_key(&key));
+    }
+
+    #[test]
+    fn plain_k_and_other_ctrl_keys_are_not_the_compact_key() {
+        assert!(!is_compact_key(&KeyEvent::new(
+            KeyCode::Char('k'),
+            KeyModifiers::NONE
+        )));
+        assert!(!is_compact_key(&KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_compact_key(&KeyEvent::new(
+            KeyCode::Char('k'),
+            KeyModifiers::ALT
+        )));
+    }
+
+    #[test]
+    fn the_compact_gate_needs_no_turn_and_works_in_both_modes() {
+        let key = ctrl_k(false);
+        assert!(compact_key_gate(&key, false));
+        // A running turn owns the keyboard.
+        assert!(!compact_key_gate(&key, true));
+        // A non-compact key never fires the gate.
+        assert!(!compact_key_gate(
+            &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            false
+        ));
     }
 
     #[test]
