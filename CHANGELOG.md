@@ -9,6 +9,41 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Ghost text: natural language → shell command in the real prompt (task 018).**
+  In shell mode, when the typed line looks like natural language (first token
+  is not a PATH executable name — the set is walked once at startup, plus a
+  small shell-builtin list — and the line is ≥ 4 characters), Basher makes a
+  small **non-streaming** model call (same client/config as the turns: 100
+  max tokens, temperature 0, ~350 ms debounce) and paints a **dim ghost
+  suggestion** after the cursor on the prompt row: the remaining suffix when
+  the suggestion extends the typed text, otherwise a space + the full
+  command. A tiny spinner glyph sits at the row end while the call is in
+  flight. **Acceptance** (`Tab`/`→` at end-of-line) writes *real bytes* to
+  the PTY — the suffix only, or `Ctrl+U` (KILL_LINE) + the full suggestion —
+  and the line mirror re-syncs to the accepted line; **dismissal** writes
+  nothing (any other key dismisses, `Esc` dismisses, a new keystroke cancels
+  the in-flight call via a generation counter). **PTY-inertness:** the ghost
+  is display-only — bytes to the shell remain exactly the user's typed text
+  until acceptance, and **Enter never submits a ghost** (the typed line runs
+  as-is through the existing quote/404 machinery; invariant covered by a
+  test). Guards: only when AI is enabled, no turn running, AI mode off, no
+  modal open; a turn start or the AI-mode toggle aborts; a 16-entry
+  per-prefix cache answers repeats instantly (no second call). The trigger +
+  suggestion pipeline sits behind the small `input::ghost` types so the
+  local memory layer (task 023) can inject suggestions later without
+  rewiring. **Decision notes (no new ADR):** the `Ctrl+U`-replace acceptance
+  for non-extending suggestions reuses the exact byte the `:`-builtin
+  machinery already relies on (DC-011), and the PATH-name trigger is the
+  shell-first reading of the requirement (a line whose first word is a real
+  executable is a command, full stop) — both are documented here rather than
+  escalated to a DC. A failed suggestion call dismisses the ghost (E2E
+  caught a stall where the error path left the spinner pending forever).
+  E2E: stub server 14/14 (ghost painted dim, one non-streaming request with
+  the translation system prompt, Tab acceptance runs the command, cache hit,
+  Enter-without-Tab runs the typed line as-is, dismissal leaks no bytes) and
+  real API 4/4 ("what is my current folder" → dim `pwd` in ~1.3 s → Tab →
+  `pwd` runs and prints the directory).
+
 - **Transcript export: `:export` and `:export clip` (task 024).**
   `:export` renders the current session as a shareable Markdown file at
   `~/basher-session-<yyyymmdd-hhmmss>.md` (home via the `dirs` seam) and
