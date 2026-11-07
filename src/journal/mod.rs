@@ -7,10 +7,15 @@
 //! `>` and `>>` redirect targets) are snapshotted **before** the line runs,
 //! into content-addressed sha256 blobs under `<config>/snapshots/ab/ab12…`.
 //!
-//! Performance contract: the keystroke→shell path only *spawns a thread*;
-//! all parsing, hashing, and I/O happen on that thread, so the shell path
-//! cost is one thread spawn. On any error the journal degrades (a missing
-//! snapshot, a skipped line) and never blocks the shell.
+//! Performance contract: the snapshot half is synchronous and *bounded* —
+//! it runs on the keystroke/tool path **before** the line executes (that
+//! is the only moment the pre-command state is observable), but it only
+//! touches files up to [`snapshots::SYNC_SNAPSHOT_MAX_BYTES`] (anything
+//! larger is omitted from the record), so a typical line costs well under
+//! a millisecond. The append half stays on a background thread: the shell
+//! path cost is one bounded snapshot + one thread spawn. On any error the
+//! journal degrades (a missing snapshot, a skipped line) and never blocks
+//! the shell.
 //!
 //! [`restore`] is the read half (task 014): the undo list, bounded
 //! previews, and the safety-snapshot-first restore.
@@ -36,6 +41,20 @@ use crate::config::{self, Config, JournalConfig};
 pub enum Author {
     Human,
     Ai,
+}
+
+/// The pre-command state of a line's tracked files, captured by
+/// [`Journal::snapshot_tracked`] *before* the command runs and passed back
+/// to [`Journal::append_tracked`].
+#[derive(Debug, Clone, Default)]
+pub struct TrackedSnapshot {
+    /// The tracked files (privacy-redacted and absent ones carry
+    /// `hash: None`; files too large for the sync path are omitted).
+    pub tracked: Vec<TrackedFile>,
+    /// True when any file was captured only partially (size-capped).
+    pub partial: bool,
+    /// The privacy-redacted paths (names journaled, zero bytes stored).
+    pub redacted: Vec<String>,
 }
 
 /// One tracked file in a record.
@@ -158,33 +177,54 @@ impl Journal {
         &self.inner.cfg
     }
 
-    /// Parse, snapshot, and append one record. Never panics; every step
-    /// degrades to "journal the line anyway".
+    /// Parse, snapshot, and append one record (the all-in-one; use
+    /// [`snapshot_tracked`] + [`append_tracked`] when the snapshot must be
+    /// taken *before* the command runs). Never panics; every step degrades
+    /// to "journal the line anyway".
     pub fn process(&self, line: &str, cwd: Option<PathBuf>, author: Author) {
-        // Held for the whole record: serializes snapshot writes + append.
+        let snap = self.snapshot_tracked(line, cwd.as_deref());
+        self.append_tracked(line, cwd, author, snap);
+    }
+
+    /// Synchronously snapshot the line's tracked files in their
+    /// **pre-command** state — the half that must run *before* the line
+    /// reaches the shell (or before the AI's command executes).
+    ///
+    /// Bounded: a file larger than
+    /// [`snapshots::SYNC_SNAPSHOT_MAX_BYTES`] is omitted from `tracked`
+    /// entirely (its pre-change state is not stored), so the keystroke
+    /// path stays in the sub-millisecond range for typical lines.
+    /// Privacy-redacted and absent files are carried with `hash: None`.
+    pub fn snapshot_tracked(&self, line: &str, cwd: Option<&Path>) -> TrackedSnapshot {
+        // Serializes snapshot writes with concurrent appends.
         let _guard = self
             .inner
             .lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let plan = parse::plan(line, cwd.as_deref());
-
-        let mut tracked: Vec<TrackedFile> = Vec::new();
-        let mut partial = false;
-        let mut redacted: Vec<String> = Vec::new();
+        let plan = parse::plan(line, cwd);
+        let mut snap = TrackedSnapshot::default();
 
         if !plan.untracked {
             for t in plan.tracked {
                 if t.redact {
                     // Privacy exclusion: the name is journaled, zero bytes
                     // of the content are ever stored.
-                    redacted.push(t.path.display().to_string());
-                    tracked.push(TrackedFile {
+                    snap.redacted.push(t.path.display().to_string());
+                    snap.tracked.push(TrackedFile {
                         path: t.path.display().to_string(),
                         hash: None,
                     });
                     continue;
+                }
+                // The sync path is bounded: a file larger than the cap is
+                // omitted (its pre-change state is not stored) so the
+                // keystroke path stays fast.
+                if let Ok(meta) = std::fs::metadata(&t.path) {
+                    if meta.len() > snapshots::SYNC_SNAPSHOT_MAX_BYTES {
+                        continue;
+                    }
                 }
                 match snapshots::snapshot(
                     &self.inner.snapshots_dir,
@@ -192,21 +232,38 @@ impl Journal {
                     self.inner.cfg.max_snapshot_bytes,
                 ) {
                     Ok(Some(outcome)) => {
-                        partial = partial || outcome.partial;
-                        tracked.push(TrackedFile {
+                        snap.partial = snap.partial || outcome.partial;
+                        snap.tracked.push(TrackedFile {
                             path: t.path.display().to_string(),
                             hash: Some(outcome.hash),
                         });
                     }
                     // File absent at snapshot time (e.g. an `rm` target) or
                     // snapshotting failed: the line is still journaled.
-                    Ok(None) | Err(_) => tracked.push(TrackedFile {
+                    Ok(None) | Err(_) => snap.tracked.push(TrackedFile {
                         path: t.path.display().to_string(),
                         hash: None,
                     }),
                 }
             }
         }
+        snap
+    }
+
+    /// Append one record built from an already-taken snapshot (the async
+    /// half; fast — one line write).
+    pub fn append_tracked(
+        &self,
+        line: &str,
+        cwd: Option<PathBuf>,
+        author: Author,
+        snap: TrackedSnapshot,
+    ) {
+        let _guard = self
+            .inner
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let record = Record {
             ts: chrono::Utc::now().to_rfc3339(),
@@ -214,9 +271,9 @@ impl Journal {
             cwd: cwd.map(|p| p.display().to_string()),
             line: line.to_owned(),
             author,
-            tracked,
-            partial,
-            redacted,
+            tracked: snap.tracked,
+            partial: snap.partial,
+            redacted: snap.redacted,
         };
 
         if let Ok(json) = serde_json::to_string(&record) {
@@ -305,18 +362,32 @@ pub fn get() -> Option<Journal> {
     JOURNAL.get().and_then(|j| j.clone())
 }
 
-/// Record a line the *human* typed (fires before the line reaches the
-/// shell, so snapshots capture pre-command state).
-pub fn record_human(line: &str, cwd: Option<PathBuf>) {
-    record(Author::Human, line, cwd);
+/// Synchronously take the **pre-command** snapshot of a line's tracked
+/// files (the bounded half of the performance contract). Called on the
+/// keystroke path *before* the line reaches the shell, and by the
+/// run_command tool *before* the AI's command executes. `None` when
+/// journaling is off or uninitialized.
+#[must_use]
+pub fn take_snapshot(line: &str, cwd: Option<PathBuf>) -> Option<TrackedSnapshot> {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    get().map(|j| j.snapshot_tracked(line, cwd.as_deref()))
+}
+
+/// Record a line the *human* typed. `snap` is the pre-taken snapshot
+/// ([`take_snapshot`]); `None` falls back to snapshotting on the
+/// background thread (post-command state — avoid when possible).
+pub fn record_human(line: &str, cwd: Option<PathBuf>, snap: Option<TrackedSnapshot>) {
+    record(Author::Human, line, cwd, snap);
 }
 
 /// Record a line the *AI* agent runs via the run_command tool.
-pub fn record_ai(line: &str, cwd: Option<PathBuf>) {
-    record(Author::Ai, line, cwd);
+pub fn record_ai(line: &str, cwd: Option<PathBuf>, snap: Option<TrackedSnapshot>) {
+    record(Author::Ai, line, cwd, snap);
 }
 
-fn record(author: Author, line: &str, cwd: Option<PathBuf>) {
+fn record(author: Author, line: &str, cwd: Option<PathBuf>, snap: Option<TrackedSnapshot>) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -326,7 +397,10 @@ fn record(author: Author, line: &str, cwd: Option<PathBuf>) {
     let line = line.to_owned();
     let spawned = std::thread::Builder::new()
         .name("basher-journal".to_owned())
-        .spawn(move || journal.process(&line, cwd, author));
+        .spawn(move || match snap {
+            Some(snap) => journal.append_tracked(&line, cwd, author, snap),
+            None => journal.process(&line, cwd, author),
+        });
     // A spawn failure only means this one line is not journaled.
     let _ = spawned;
 }
@@ -554,6 +628,52 @@ mod tests {
     }
 
     #[test]
+    fn sync_snapshot_captures_pre_state_and_append_uses_it() {
+        let (journal, base, _) = open_journal("sync-pre");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("f.txt");
+        std::fs::write(&file, b"v1").unwrap();
+
+        // Snapshot *before* the command "runs"...
+        let snap = journal.snapshot_tracked("echo v2 > f.txt", Some(&cwd));
+        assert_eq!(snap.tracked.len(), 1);
+        let hash = snap.tracked[0].hash.clone().unwrap();
+
+        // ...then the command rewrites the file...
+        std::fs::write(&file, b"v2").unwrap();
+
+        // ...and the append carries the pre-change blob.
+        journal.append_tracked("echo v2 > f.txt", Some(cwd.clone()), Author::Human, snap);
+        let raw = std::fs::read_to_string(base.join("journal/commands.jsonl")).unwrap();
+        let record: Record = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        assert_eq!(record.tracked[0].hash.as_deref(), Some(hash.as_str()));
+        let blob = base.join("snapshots").join(&hash[..2]).join(&hash[2..]);
+        assert_eq!(std::fs::read(&blob).unwrap(), b"v1");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_snapshot_skips_files_over_the_cap() {
+        let (journal, base, _) = open_journal("sync-cap");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let big = cwd.join("big.bin");
+        std::fs::write(
+            &big,
+            vec![0u8; (snapshots::SYNC_SNAPSHOT_MAX_BYTES as usize) + 1],
+        )
+        .unwrap();
+
+        let snap = journal.snapshot_tracked("echo x > big.bin", Some(&cwd));
+        assert!(
+            snap.tracked.is_empty(),
+            "over-cap file is omitted: {snap:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn torn_last_line_is_tolerated_by_stats() {
         let (journal, base, jdir) = open_journal("torn");
         journal.process("echo ok", None, Author::Human);
@@ -592,7 +712,7 @@ mod tests {
     #[test]
     fn disabled_switch_short_circuits_record() {
         set_enabled(false);
-        record_human("must not be journaled", None);
+        record_human("must not be journaled", None, None);
         set_enabled(true);
         // record() must be a no-op (and never panic) when disabled.
     }

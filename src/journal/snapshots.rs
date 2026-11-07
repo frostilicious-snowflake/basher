@@ -8,6 +8,13 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+/// The largest file the *synchronous* snapshot path (the bounded half of
+/// the performance contract, run on the keystroke/tool path before the
+/// command executes) will store. Larger files are omitted from the record
+/// rather than cost the shell path a multi-millisecond read+hash+write.
+/// The async path ([`snapshot`]'s own `cap`) is unaffected.
+pub const SYNC_SNAPSHOT_MAX_BYTES: u64 = 1024 * 1024;
+
 /// The result of storing one file's (possibly capped) content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
