@@ -1138,15 +1138,18 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             // AI-mode context injection (DC-021).
                             if let Some(line) = submitted {
                                 app.push_shell_log(line.clone());
-                                // Journal + snapshots (DC-024): the line is
-                                // recorded *before* it runs, so tracked
-                                // files are captured in their pre-command
-                                // state. This only spawns a background
-                                // thread — the keystroke path stays well
-                                // under 5 ms, and any journal error
-                                // degrades silently (the shell is never
-                                // blocked).
-                                crate::journal::record_human(&line, app.pty.cwd());
+                                // Journal + snapshots (DC-024): the
+                                // pre-command snapshot is taken
+                                // *synchronously* (bounded: files over 1
+                                // MiB are skipped) — that is the only
+                                // moment the pre-change state is
+                                // observable — and the record append
+                                // happens on a background thread. Any
+                                // journal error degrades silently (the
+                                // shell is never blocked).
+                                let cwd = app.pty.cwd();
+                                let snap = crate::journal::take_snapshot(&line, cwd.clone());
+                                crate::journal::record_human(&line, cwd, snap);
                             }
                             match input::from_key(key) {
                                 InputAction::Quit => {

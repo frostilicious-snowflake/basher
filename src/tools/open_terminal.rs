@@ -441,12 +441,16 @@ impl Tool for RunCommandTool {
             .get("wait_seconds")
             .and_then(Value::as_f64)
             .filter(|w| *w >= 0.0 && *w <= 300.0);
-        // Journal + snapshots (DC-024): record the AI-issued command
-        // *before* it runs, resolving relative paths against the
-        // conversation's working directory (the PTY cwd captured at turn
-        // start — the sidecar keeps the session cwd in sync with it).
-        // Spawns a background thread only; never blocks the tool call.
-        crate::journal::record_ai(command, ctx.cwd.clone());
+        // Journal + snapshots (DC-024): the pre-command snapshot is taken
+        // *synchronously* (bounded: files over 1 MiB are skipped) *before*
+        // the command runs — that is the only moment the pre-change state
+        // is observable — and the record append happens on a background
+        // thread. Relative paths resolve against the conversation's
+        // working directory (the PTY cwd captured at turn start — the
+        // sidecar keeps the session cwd in sync with it).
+        let cwd = ctx.cwd.clone();
+        let snap = crate::journal::take_snapshot(command, cwd.clone());
+        crate::journal::record_ai(command, cwd, snap);
         let outcome = self.api.execute(&ctx.session_id, command, wait)?;
         Ok(ToolResult::ok(format_outcome(&outcome)))
     }
