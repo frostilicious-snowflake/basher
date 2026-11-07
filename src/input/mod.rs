@@ -2,6 +2,7 @@
 
 pub mod builtins;
 pub mod editor;
+pub mod ghost;
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
