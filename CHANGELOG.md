@@ -9,6 +9,31 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **AFK mode: walk away from a running turn (task 025).**
+  `:afk` turns on AFK — an approval-policy overlay, visible as a dim-amber
+  `⚠ AFK: read-only auto-run, writes need y` segment in the status strip.
+  While it is on: **read-only commands auto-run** (a conservative whitelist
+  — `ls`, `cat`, `grep`, `git status`, `docker ps`, …; anything that
+  redirects, backgrounds, or looks unknown falls through), shown dim
+  `⚙ auto:` in the transcript; **mutating commands still prompt** — except
+  a prefix the user always-allowed with `a` (task 021), which auto-approves
+  with `⚙ auto-approved`; **destructive commands always prompt**,
+  regardless of AFK or prefixes. This is what makes the task-021 trust
+  prefixes load-bearing: under AFK the gate widens from "destructive only"
+  to "everything non-read-only", so the allow-list finally gates real
+  traffic (default behavior with AFK off is unchanged). A turn's end —
+  natural, Esc, or error — always exits AFK (Esc stopping the turn is the
+  early-exit path; `:afk` mid-turn is refused). AFK never changes
+  conversation semantics (DC-021) and never overrides read-only mode
+  (DC-017). Each AFK episode (entered/exited timestamps) is recorded on
+  the session and persisted with it. `:afk` with no AI configured is a
+  notice; with no conversation it is armed and inert until a turn starts.
+  See DC-030. E2E (no LLM): `scripts/smoke_afk.py` — a stub server answers
+  with a read-only `ls` (auto-runs, tagged, no prompt), then a mutating
+  `touch` (prompt appears despite AFK), then the final answer after `y`;
+  asserts the banner up/down, the one-prompt invariant, and the closed
+  AFK window in the record; 10/10.
+
 - **Steerable, visible context compaction (task 022).**
   When a conversation's usage crosses 70% of `llm.context_size`, the
   *next* turn start (never mid-turn) folds the oldest turns into an LLM
