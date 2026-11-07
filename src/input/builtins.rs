@@ -29,6 +29,9 @@ pub enum Builtin {
     /// `:undo` — the undo list of recent destructive ops (DC-024): an
     /// inline list with preview and restore, not a notice.
     Undo,
+    /// `:explain` — explain the last command output (task 017): starts an
+    /// AI turn with the rolling output capture attached (the `Ctrl+X` path).
+    Explain,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -129,6 +132,10 @@ impl LineWatcher {
                             // The undo list (DC-024): an interactive
                             // overlay, not a notice.
                             Some(Builtin::Undo)
+                        } else if rest == "explain" {
+                            // Explain the last output (task 017): the
+                            // Ctrl+X path as a typed command.
+                            Some(Builtin::Explain)
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -348,6 +355,26 @@ mod tests {
         let mut watcher = LineWatcher::new();
         type_str(&mut watcher, ":undo");
         assert_eq!(watcher.observe(&press(KeyCode::Enter)), Some(Builtin::Undo));
+    }
+
+    #[test]
+    fn explain_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":explain");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Explain)
+        );
+    }
+
+    #[test]
+    fn explain_match_is_case_sensitive() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":Explain");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("Explain".to_owned()))
+        );
     }
 
     #[test]

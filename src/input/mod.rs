@@ -77,6 +77,28 @@ pub fn is_ai_mode_toggle(key: &KeyEvent) -> bool {
         && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
+/// Whether the key requests "explain the last output" (task 017): Ctrl+X.
+///
+/// CONTROL is the signal (SHIFT is tolerated — some terminals report
+/// Ctrl+Shift+X as a shifted code point). In the shell, Ctrl+X is unbound
+/// by default in bash (a transient prefix only in emacs mode); Basher
+/// takes it (documented in the CHANGELOG).
+#[must_use]
+pub fn is_explain_key(key: &KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+}
+
+/// The explain key's routing gate (task 017): the key is taken only at the
+/// shell prompt — a running turn or an open choice owns the keyboard before
+/// this point in the routing, and in AI mode the key does nothing (AI-mode
+/// users already have the conversation).
+#[must_use]
+pub fn explain_key_gate(key: &KeyEvent, ai_mode: bool, turn_running: bool) -> bool {
+    !turn_running && !ai_mode && is_explain_key(key)
+}
+
 /// The topbar action of a hotkey, if any (task 008): Alt+S → settings,
 /// Alt+A → AI-mode toggle, Alt+R → read-only toggle.
 ///
@@ -507,5 +529,64 @@ mod tests {
         let mut key = alt('s');
         key.kind = KeyEventKind::Release;
         assert_eq!(topbar_action(&key), None);
+    }
+
+    fn ctrl_x(shifted: bool) -> KeyEvent {
+        let mods = if shifted {
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::CONTROL
+        };
+        KeyEvent::new(KeyCode::Char('x'), mods)
+    }
+
+    #[test]
+    fn ctrl_x_is_the_explain_key() {
+        assert!(is_explain_key(&ctrl_x(false)));
+        // Some terminals report Ctrl+Shift+X as a shifted code point.
+        assert!(is_explain_key(&ctrl_x(true)));
+        assert!(is_explain_key(&KeyEvent::new(
+            KeyCode::Char('X'),
+            KeyModifiers::CONTROL
+        )));
+    }
+
+    #[test]
+    fn the_ctrl_x_release_is_not_the_explain_key() {
+        let mut key = ctrl_x(false);
+        key.kind = KeyEventKind::Release;
+        assert!(!is_explain_key(&key));
+    }
+
+    #[test]
+    fn plain_x_and_other_ctrl_keys_are_not_the_explain_key() {
+        assert!(!is_explain_key(&KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE
+        )));
+        assert!(!is_explain_key(&KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_explain_key(&KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::ALT
+        )));
+    }
+
+    #[test]
+    fn the_explain_gate_requires_the_shell_prompt() {
+        let key = ctrl_x(false);
+        assert!(explain_key_gate(&key, false, false));
+        // AI mode: the key does nothing.
+        assert!(!explain_key_gate(&key, true, false));
+        // A running turn owns the keyboard.
+        assert!(!explain_key_gate(&key, false, true));
+        // A non-explain key never fires the gate.
+        assert!(!explain_key_gate(
+            &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            false,
+            false
+        ));
     }
 }

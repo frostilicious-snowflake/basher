@@ -43,6 +43,7 @@ use crate::agent::{
     Agent, AgentConfig, AgentDeps, AgentEvent, AgentThread, ApprovalDecision, ApprovalPolicy,
     ChannelGate, ConversationState, FinishReason, LlmTransport,
 };
+use crate::ai::capture::{format_explain_input, OutputCapture};
 use crate::ai::filter::LineFilter;
 use crate::ai::seam::CommandNotFoundDetector;
 use crate::ai::session::{
@@ -727,6 +728,16 @@ struct App {
     /// The PTY→VT output filter that hides the 127 line from the grid while
     /// AI is enabled (DC-019). Disabled (byte pass-through) when AI is off.
     filter: LineFilter,
+    /// The rolling capture of the last visible output lines (task 017): fed
+    /// from the *same* display tap as the grid (post-filter), so `Ctrl+X` /
+    /// `:explain` attach what the user actually saw — 127 lines never reach
+    /// the buffer.
+    capture: OutputCapture,
+    /// The last exit code the seam actually knows (task 017): `Some(127)`
+    /// after a detected `command not found`, cleared when the next line is
+    /// submitted. `None` = unknown — exit-code detection is otherwise
+    /// deferred to shell integration.
+    last_exit: Option<i32>,
     /// The startup config, kept for the `:settings` prefill fallback and for
     /// starting agent turns.
     config: Config,
@@ -863,6 +874,8 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         state,
         seam,
         filter,
+        capture: OutputCapture::new(),
+        last_exit: None,
         config: config.clone(),
         watcher: builtins::LineWatcher::new(),
         notice: None,
@@ -920,6 +933,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             let display = app.filter.feed(&chunk);
             if !display.is_empty() {
                 app.state.feed(&display);
+                // Task 017: the capture shares the grid's tap — it sees
+                // exactly what the user saw (never the filtered 127 lines).
+                app.capture.feed(&display);
             }
             app.dirty = true;
         }
@@ -929,6 +945,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         let flushed = app.filter.flush();
         if !flushed.is_empty() {
             app.state.feed(&flushed);
+            app.capture.feed(&flushed);
             app.dirty = true;
         }
 
@@ -1033,6 +1050,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             }
                             TopbarOutcome::None => {}
                         }
+                    } else if input::explain_key_gate(&key, app.ai_mode, app.turn.is_some()) {
+                        // Ctrl+X: explain the last output (task 017) — the
+                        // same gate as the topbar hotkeys (no turn, no
+                        // modal), and in AI mode the key does nothing (the
+                        // gate excludes it: those users already have the
+                        // conversation).
+                        app.explain_last_output();
                     } else if input::is_ai_mode_toggle(&key) {
                         // Ctrl+Space toggles AI mode (DC-021), only at the
                         // prompt: a running turn or an open choice owns the
@@ -1097,10 +1121,15 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 // and the line killed above).
                                 app.open_undo();
                             }
+                            builtins::Builtin::Explain => {
+                                // Explain the last output (task 017): the
+                                // `Ctrl+X` path as a typed command.
+                                app.explain_last_output();
+                            }
                             builtins::Builtin::Unknown(name) => {
                                 app.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain"
                                     ),
                                     Instant::now(),
                                 ));
@@ -1147,6 +1176,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             // The line reaches the shell: record it for the
                             // AI-mode context injection (DC-021).
                             if let Some(line) = submitted {
+                                // A new command runs: the previous exit
+                                // code (if the seam knew one) is stale
+                                // (task 017).
+                                app.last_exit = None;
                                 app.push_shell_log(line.clone());
                                 // Journal + snapshots (DC-024): the
                                 // pre-command snapshot is taken
@@ -1689,6 +1722,9 @@ impl App {
     /// The shell reported `command not found` for `command` (DC-016): start
     /// an AI turn, reusing the sticky conversation when one is active.
     fn on_command_not_found(&mut self, command: &str) {
+        // Task 017: the seam now *knows* an exit code (127) — the explain
+        // input carries it until the next line is submitted.
+        self.last_exit = Some(127);
         if !AiAvailability::from_config(&self.config).is_enabled() || self.turn.is_some() {
             return;
         }
@@ -2278,6 +2314,34 @@ impl App {
         let session = self.ai.as_ref()?;
         let total = session.state.context_size as usize;
         (total > 0).then_some((session.state.last_view_tokens, total))
+    }
+
+    /// Start the "explain the last output" turn (task 017): the rolling
+    /// capture (what the user saw — 127 lines excluded), the cwd, and the
+    /// last known exit code (127, when the seam knows it) ride along in the
+    /// input itself. `Ctrl+X` and `:explain` share this path.
+    fn explain_last_output(&mut self) {
+        if self.turn.is_some() {
+            // A running turn owns the keyboard (the routing gate already
+            // excludes this; the guard keeps the method safe standalone).
+            return;
+        }
+        if !AiAvailability::from_config(&self.config).is_enabled() {
+            self.notice = Some(("AI is not configured".to_owned(), Instant::now()));
+            self.dirty = true;
+            return;
+        }
+        if self.capture.is_empty() {
+            self.notice = Some((
+                "nothing to explain — run a command first".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        let lines = self.capture.take_all();
+        let input = format_explain_input(&lines, self.pty.cwd().as_deref(), self.last_exit);
+        self.start_turn(input);
     }
 
     /// Start an agent turn for `input`, moving the sticky conversation into
@@ -4216,6 +4280,81 @@ mod tests {
                 "anchor {anchor} must draw nothing"
             );
         }
+    }
+
+    /// Task 017: the explain turn renders like any AI turn — the captured
+    /// block (what the user saw, the in-progress prompt excluded) rides
+    /// along in the input, and the transcript overlay clamps to the grid's
+    /// bottom (the status strip's row, task 016, is never painted over).
+    #[test]
+    fn the_explain_transcript_renders_like_any_turn() {
+        // Capture a realistic stream: the echoed command, its output, the
+        // fresh prompt (the tail — never captured).
+        let mut capture = OutputCapture::new();
+        capture.feed(b"user@host:~$ seq 1 5\n1\n2\n3\n4\n5\nuser@host:~$ ");
+        assert_eq!(
+            capture.take_all(),
+            vec![
+                "user@host:~$ seq 1 5".to_owned(),
+                "1".to_owned(),
+                "2".to_owned(),
+                "3".to_owned(),
+                "4".to_owned(),
+                "5".to_owned(),
+            ]
+        );
+        let input = format_explain_input(
+            &capture.take_all(),
+            Some(std::path::Path::new("/home/k")),
+            None,
+        );
+        assert!(input
+            .starts_with("Explain the last command output:\ncurrent directory: /home/k\n\n---\n"));
+        assert!(input.ends_with("5\n---"));
+
+        // The turn's transcript state builds like any other turn's…
+        let mut answer = String::new();
+        let mut reasoning = false;
+        let mut reasoning_text = String::new();
+        let mut activity = Vec::new();
+        let mut notes = Vec::new();
+        apply_event_to_turn(
+            &mut answer,
+            &mut reasoning,
+            &mut reasoning_text,
+            &mut activity,
+            &mut notes,
+            AgentEvent::ReasoningDelta("…".into()),
+        );
+        apply_event_to_turn(
+            &mut answer,
+            &mut reasoning,
+            &mut reasoning_text,
+            &mut activity,
+            &mut notes,
+            tool_started("c1", "ran: seq 1 5"),
+        );
+        apply_event_to_turn(
+            &mut answer,
+            &mut reasoning,
+            &mut reasoning_text,
+            &mut activity,
+            &mut notes,
+            AgentEvent::ContentDelta("a sequence from 1 to 5".into()),
+        );
+        let head = head_lines(reasoning, &activity, &notes);
+        assert_eq!(head.first().map(|l| l.text.as_str()), Some("> Reasoning…"));
+        assert_eq!(answer, "a sequence from 1 to 5");
+
+        // …and a long transcript clamps to the grid's bottom.
+        let overlay = Overlay {
+            anchor_row: 8,
+            lines: (0..30)
+                .map(|i| Line::from(format!("transcript {i}")))
+                .collect(),
+        };
+        let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
+        assert_eq!(area.y + area.height, 10, "never past the grid's bottom");
     }
 
     fn undo_file(path: &str, hash: Option<&str>) -> crate::journal::restore::OpFile {
