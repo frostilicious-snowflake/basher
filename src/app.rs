@@ -54,6 +54,7 @@ use crate::config::Config;
 use crate::error::AppError;
 use crate::hud::{self, TopbarAction};
 use crate::input::{self, builtins, editor::AiEditor, ghost, InputAction};
+use crate::journal;
 use crate::llm::{ChatMessage, LlmClient};
 use crate::settings;
 use crate::sidecar::{Sidecar, SidecarInfo};
@@ -1078,6 +1079,12 @@ struct App {
     /// Ghost text (task 018): the file names of the PATH directories,
     /// collected once at startup — the trigger's set of known commands.
     executable_names: HashSet<String>,
+    /// NL→command memory (task 023): the remembered phrase→command pairs
+    /// (`journal/memory.jsonl`); `disabled` when journaling is off.
+    memory: journal::memory::Memory,
+    /// Ghost text (task 023): whether the current ready suggestion is a
+    /// memory hit (rendered with the `· remembered` tag).
+    ghost_remembered: bool,
 }
 
 /// Run the Basher terminal application until the user quits.
@@ -1194,6 +1201,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         ghost_input_at: None,
         ghost_pending_at: None,
         executable_names,
+        memory: journal::get()
+            .map(|j| journal::memory::Memory::load(j.journal_dir()))
+            .unwrap_or_else(journal::memory::Memory::disabled),
+        ghost_remembered: false,
     };
 
     // Pre-warm the terminal-service sidecar at startup (so a first turn never
@@ -1433,6 +1444,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         app.ghost.abort();
                         app.ghost_input_at = None;
                         app.ghost_pending_at = None;
+                        app.ghost_remembered = false;
                         match builtin {
                             builtins::Builtin::Settings => {
                                 // The shared `:settings` path (also the
@@ -1493,10 +1505,26 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 // swallowed and the line killed above).
                                 app.open_resume();
                             }
+                            builtins::Builtin::Memory { rm } => {
+                                // NL→command memory (task 023): a one-line
+                                // listing notice, or a deletion (journaled
+                                // as a tombstone in memory.jsonl).
+                                let line = match rm {
+                                    Some(target) => match app.memory.remove(&target) {
+                                        Some(entry) => {
+                                            format!("memory: removed '{}'", entry.phrase)
+                                        }
+                                        None => "memory: no such entry".to_owned(),
+                                    },
+                                    None => app.memory.render_listing(),
+                                };
+                                app.notice = Some((line, Instant::now()));
+                                app.dirty = true;
+                            }
                             builtins::Builtin::Unknown(name) => {
                                 app.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory"
                                     ),
                                     Instant::now(),
                                 ));
@@ -1987,6 +2015,7 @@ impl App {
         self.ghost.abort();
         self.ghost_input_at = None;
         self.ghost_pending_at = None;
+        self.ghost_remembered = false;
         self.dirty = true;
         Ok(true)
     }
@@ -2010,6 +2039,7 @@ impl App {
         match key.code {
             KeyCode::Esc if self.ghost.is_ready() || self.ghost.is_pending() => {
                 self.ghost.dismiss();
+                self.ghost_remembered = false;
                 self.dirty = true;
                 Some(GhostKeyAction::Dismiss)
             }
@@ -2019,6 +2049,13 @@ impl App {
                 // The acceptance writes real bytes the key mirror did not
                 // produce: re-sync the mirror to the accepted line.
                 self.watcher.sync(&new_line);
+                // NL→command memory (task 023): an accepted suggestion is
+                // remembered in the same synchronous window as the
+                // acceptance bytes (the file write rides a background
+                // thread; an identical pair only refreshes last_used, so a
+                // remembered pair re-accepted is never stored twice).
+                self.memory.remember(&typed, &new_line, self.pty.cwd());
+                self.ghost_remembered = false;
                 self.ghost_input_at = Some(Instant::now());
                 self.dirty = true;
                 Some(GhostKeyAction::Accept(bytes))
@@ -2034,6 +2071,7 @@ impl App {
     fn ghost_input_changed(&mut self) {
         if self.ghost.is_ready() || self.ghost.is_pending() {
             self.ghost.on_new_input();
+            self.ghost_remembered = false;
             self.dirty = true;
         }
         self.ghost_input_at = Some(Instant::now());
@@ -2070,6 +2108,8 @@ impl App {
                     }
                     self.ghost_cache.insert(line, suggestion.clone());
                     if self.ghost.on_result(gen, &suggestion) {
+                        // A model suggestion replaces any memory tag.
+                        self.ghost_remembered = false;
                         self.dirty = true;
                     }
                 }
@@ -2081,6 +2121,28 @@ impl App {
                     eprintln!("warning: ghost suggestion failed: {err}");
                     self.ghost.dismiss();
                     self.ghost_pending_at = None;
+                    self.ghost_remembered = false;
+                    self.dirty = true;
+                }
+            }
+        }
+
+        // NL→command memory (task 023): a remembered pair is served
+        // instantly — before the debounce, before the model — with the
+        // `· remembered` tag. The same guard as a model suggestion.
+        if guard
+            && !self.ghost.is_ready()
+            && !self.ghost.is_pending()
+            && self.watcher.armed()
+            && ghost::should_request(self.watcher.line(), &self.executable_names)
+        {
+            let cwd = self.pty.cwd().map(|p| p.display().to_string());
+            if let Some(entry) = self.memory.lookup(self.watcher.line(), cwd.as_deref()) {
+                self.ghost_remembered = true;
+                if self
+                    .ghost
+                    .on_result(self.ghost.generation(), &entry.command)
+                {
                     self.dirty = true;
                 }
             }
@@ -2110,6 +2172,8 @@ impl App {
         if let Some(cached) = self.ghost_cache.get(&line) {
             let cached = cached.to_owned();
             if self.ghost.on_result(self.ghost.generation(), &cached) {
+                // A cached model suggestion replaces any memory tag.
+                self.ghost_remembered = false;
                 self.dirty = true;
             }
             return;
@@ -3301,6 +3365,7 @@ impl App {
         self.ghost.abort();
         self.ghost_input_at = None;
         self.ghost_pending_at = None;
+        self.ghost_remembered = false;
         // The shell prompt's current working directory, captured on the UI
         // thread: it feeds the context injection below and the sidecar
         // session cwd re-sync on the agent thread.
@@ -4052,10 +4117,15 @@ impl App {
             return None;
         }
         if let Some(suggestion) = self.ghost.suggestion() {
+            let mut text = ghost::ghost_text(self.watcher.line(), suggestion);
+            if self.ghost_remembered {
+                // The remembered tag (task 023): dim, after the command.
+                text.push_str(" · remembered");
+            }
             return Some(GhostView {
                 row,
                 col,
-                text: ghost::ghost_text(self.watcher.line(), suggestion),
+                text,
                 spinner: None,
             });
         }
