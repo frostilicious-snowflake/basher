@@ -26,6 +26,9 @@ pub enum Builtin {
     Skills,
     /// `:journal` — show journal/snapshot stats (DC-024).
     Journal,
+    /// `:undo` — the undo list of recent destructive ops (DC-024): an
+    /// inline list with preview and restore, not a notice.
+    Undo,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -122,6 +125,10 @@ impl LineWatcher {
                             // Journal stats (DC-024): a notice, not a
                             // modification.
                             Some(Builtin::Journal)
+                        } else if rest == "undo" {
+                            // The undo list (DC-024): an interactive
+                            // overlay, not a notice.
+                            Some(Builtin::Undo)
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -333,6 +340,23 @@ mod tests {
         assert_eq!(
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Journal)
+        );
+    }
+
+    #[test]
+    fn undo_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":undo");
+        assert_eq!(watcher.observe(&press(KeyCode::Enter)), Some(Builtin::Undo));
+    }
+
+    #[test]
+    fn undo_match_is_case_sensitive() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":Undo");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("Undo".to_owned()))
         );
     }
 
