@@ -243,6 +243,25 @@ pub fn init(config: &Config) {
     let _ = JOURNAL.set(Some(journal));
 }
 
+/// Initialize the process-wide journal rooted at an explicit `base`
+/// directory (`base/journal` + `base/snapshots`), bypassing the config-dir
+/// seam. For tests (and future embedded uses); production calls [`init`].
+/// A second call is a no-op (the global is a `OnceLock`).
+pub fn init_at(base: &Path, cfg: JournalConfig) {
+    ENABLED.store(cfg.enabled, Ordering::Relaxed);
+    if !cfg.enabled {
+        return;
+    }
+    let journal_dir = base.join("journal");
+    let snapshots_dir = base.join("snapshots");
+    let Ok(journal) = Journal::open(journal_dir, snapshots_dir, cfg) else {
+        return;
+    };
+    let _ = retention::prune_journal(&journal, SystemTime::now());
+    let _ = snapshots::prune(journal.snapshots_dir(), journal.config().retention_bytes);
+    let _ = JOURNAL.set(Some(journal));
+}
+
 /// Hot-update the master switch (settings panel save).
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);

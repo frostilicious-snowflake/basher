@@ -58,6 +58,10 @@ pub struct ToolContext {
     pub config: Config,
     /// Read-only mode (DC-017): when set, mutating tools must refuse.
     pub read_only: bool,
+    /// The working directory the conversation's commands run in (the PTY
+    /// shell's cwd at turn start). Used by the journal (DC-024) to resolve
+    /// relative paths; `None` when unknown (e.g. sub-agents).
+    pub cwd: Option<std::path::PathBuf>,
     /// Extension bag for later phases (opaque to tools that do not need it).
     pub extra: HashMap<String, Value>,
 }
@@ -71,6 +75,7 @@ impl ToolContext {
             session_id: session_id.into(),
             config,
             read_only: false,
+            cwd: None,
             extra: HashMap::new(),
         }
     }

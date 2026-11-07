@@ -393,6 +393,10 @@ pub struct Agent {
     /// Read-only mode (DC-017): mutating tools refuse inside the registry,
     /// and mutating-looking commands are auto-denied here without asking.
     read_only: bool,
+    /// Working directory the conversation's commands run in (the PTY cwd at
+    /// turn start); handed to tools for the journal (DC-024). `None` for
+    /// sub-agents, which have no PTY of their own.
+    cwd: Option<std::path::PathBuf>,
     /// Monotonic counter for [`AgentEvent::ApprovalRequested`] ids.
     approval_ids: u64,
 }
@@ -406,8 +410,18 @@ impl Agent {
             config,
             policy,
             read_only,
+            cwd: None,
             approval_ids: 0,
         }
+    }
+
+    /// Set the working directory the conversation's commands run in (the
+    /// PTY shell's cwd captured at turn start). Used by the journal
+    /// (DC-024) to resolve relative paths in `run_command` lines.
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: Option<std::path::PathBuf>) -> Self {
+        self.cwd = cwd;
+        self
     }
 
     /// The approval policy in effect.
@@ -660,6 +674,7 @@ impl Agent {
     fn tool_ctx(&self, state: &ConversationState) -> ToolContext {
         let mut ctx = ToolContext::new(&state.session_id, self.config.clone());
         ctx.read_only = self.read_only;
+        ctx.cwd = self.cwd.clone();
         ctx
     }
 }

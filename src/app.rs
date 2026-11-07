@@ -951,10 +951,20 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 ));
                                 app.dirty = true;
                             }
+                            builtins::Builtin::Journal => {
+                                // Journal stats (DC-024): one-line notice —
+                                // entries, sizes, retention. A small read
+                                // (file sizes + a line count), only when
+                                // asked.
+                                let line = crate::journal::stats_line()
+                                    .unwrap_or_else(|| "journal: not initialized".to_owned());
+                                app.notice = Some((line, Instant::now()));
+                                app.dirty = true;
+                            }
                             builtins::Builtin::Unknown(name) => {
                                 app.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal"
                                     ),
                                     Instant::now(),
                                 ));
@@ -1001,7 +1011,16 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             // The line reaches the shell: record it for the
                             // AI-mode context injection (DC-021).
                             if let Some(line) = submitted {
-                                app.push_shell_log(line);
+                                app.push_shell_log(line.clone());
+                                // Journal + snapshots (DC-024): the line is
+                                // recorded *before* it runs, so tracked
+                                // files are captured in their pre-command
+                                // state. This only spawns a background
+                                // thread — the keystroke path stays well
+                                // under 5 ms, and any journal error
+                                // degrades silently (the shell is never
+                                // blocked).
+                                crate::journal::record_human(&line, app.pty.cwd());
                             }
                             match input::from_key(key) {
                                 InputAction::Quit => {
@@ -1449,6 +1468,9 @@ impl App {
         self.config = config;
         self.filter
             .set_enabled(AiAvailability::from_config(&self.config).is_enabled());
+        // Journal master switch (DC-024): hot-applied; retention/caps take
+        // effect at the next startup prune.
+        crate::journal::set_enabled(self.config.tools.journal.enabled);
         // The conversation's context size was captured at creation; re-derive
         // it so compression and the ring total track the new config.
         if let Some(session) = self.ai.as_mut() {
@@ -2161,7 +2183,10 @@ impl App {
             state.system_prompt =
                 system_prompt_with_skills(&config, &registry.list(), &loaded_skills.skills);
 
-            let mut agent = Agent::new(config, policy, read_only);
+            // The journal (DC-024) resolves `run_command` paths against the
+            // turn-start PTY cwd — the same value the sidecar session cwd
+            // was just synced to above.
+            let mut agent = Agent::new(config, policy, read_only).with_cwd(pty_cwd.clone());
             let result = agent.run(
                 AgentDeps {
                     transport: &mut *transport,
