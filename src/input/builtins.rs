@@ -39,6 +39,10 @@ pub enum Builtin {
     /// `:resume` (task 020) — the session picker: a fuzzy-filterable list
     /// of saved conversations to restore the current AI conversation from.
     Resume,
+    /// `:memory` (task 023) — list the stored NL→command memory (a
+    /// one-line notice). `:memory rm <index-or-phrase>` deletes an entry
+    /// (`rm: Some(target)`); the deletion is journaled as a tombstone.
+    Memory { rm: Option<String> },
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -154,6 +158,21 @@ impl LineWatcher {
                             // The session picker (task 020): an interactive
                             // overlay, like `:undo`.
                             Some(Builtin::Resume)
+                        } else if rest == "memory" {
+                            // The NL→command memory listing (task 023): a
+                            // one-line notice, not an overlay.
+                            Some(Builtin::Memory { rm: None })
+                        } else if let Some(target) = rest.strip_prefix("memory rm ") {
+                            // `:memory rm <index-or-phrase>` (task 023); a
+                            // bare `:memory rm` is a typo, not a delete.
+                            let target = target.trim();
+                            if target.is_empty() {
+                                Some(Builtin::Unknown("memory rm".to_owned()))
+                            } else {
+                                Some(Builtin::Memory {
+                                    rm: Some(target.to_owned()),
+                                })
+                            }
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -432,6 +451,60 @@ mod tests {
         assert_eq!(
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Resume)
+        );
+    }
+
+    #[test]
+    fn memory_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":memory");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Memory { rm: None })
+        );
+    }
+
+    #[test]
+    fn memory_rm_carries_the_index_target() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":memory rm 1");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Memory {
+                rm: Some("1".to_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn memory_rm_carries_the_phrase_target() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":memory rm what is my folder");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Memory {
+                rm: Some("what is my folder".to_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn bare_memory_rm_is_unknown() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":memory rm");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("memory rm".to_owned()))
+        );
+    }
+
+    #[test]
+    fn memory_match_is_case_sensitive() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":Memory");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("Memory".to_owned()))
         );
     }
 
