@@ -1456,10 +1456,12 @@ struct App {
     context_usage: Option<(usize, usize)>,
     /// A running agent turn; `None` = the shell view.
     turn: Option<ActiveTurn>,
-    /// An open "talk to the assistant?" choice for a detected `command not
-    /// found` (DC-020): the shell stays at its prompt, the display stream is
-    /// frozen in the filter, and the choice owns the keyboard until resolved.
-    not_found: Option<NotFoundChoice>,
+    /// An open "talk to the assistant?" choice for a submitted line with an
+    /// unterminated quote (DC-020, kept by DC-032): its Enter was swallowed
+    /// rather than sent, and the choice owns the keyboard until resolved. A
+    /// detected `command not found` no longer opens a choice — it starts the
+    /// turn directly.
+    quote_choice: Option<QuoteChoice>,
     /// The last line submitted to the shell (sticky-conversation
     /// bookkeeping, DC-016).
     pending: PendingLine,
@@ -1679,7 +1681,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         ai: None,
         context_usage: None,
         turn: None,
-        not_found: None,
+        quote_choice: None,
         pending: PendingLine::new(),
         sidecar: None,
         sidecar_info: None,
@@ -1749,9 +1751,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // Drain all pending PTY output into the state machine and the AI
         // seam. Order matters (DC-012/DC-013): the seam sees the *raw* chunk
         // before the state machine does, and the 127-line filter (DC-019)
-        // decides what the state machine (the grid) sees. The seam fires
-        // first so a not-found choice (DC-020) can suspend the filter before
-        // the chunk's own 127 line reaches it.
+        // decides what the state machine (the grid) sees. A 404 with AI
+        // enabled starts the turn right here (DC-032) and the filter simply
+        // drops the chunk's 127 line — no suspension.
         let mut echo_arrived = false;
         while let Ok(chunk) = app.pty.receiver.try_recv() {
             echo_arrived = true;
@@ -1760,7 +1762,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                 app.on_command_not_found(command);
             }
             // The filter returns the display bytes (the 127 line, if any,
-            // removed — or buffered while a choice is open).
+            // removed).
             let display = app.filter.feed(&chunk);
             if !display.is_empty() {
                 app.state.feed(&display);
@@ -1911,8 +1913,8 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // the shell (the line was killed when the picker
                         // opened).
                         app.handle_resume_key(key);
-                    } else if app.not_found.is_some() {
-                        app.handle_not_found_key(key);
+                    } else if app.quote_choice.is_some() {
+                        app.handle_quote_choice_key(key);
                     } else if app.turn.is_some() {
                         // During a turn the panel owns the keyboard: no key
                         // reaches the PTY (the shell would execute it behind
@@ -2161,10 +2163,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                     InputAction::Raw(bytes) => Some(bytes),
                                     _ => None,
                                 };
-                                if enter.is_some() {
-                                    app.not_found = Some(NotFoundChoice {
+                                if let Some(enter) = enter {
+                                    app.quote_choice = Some(QuoteChoice {
                                         prompt: quote_choice_line(&line),
-                                        input: line.clone(),
+                                        line: line.clone(),
                                         release: enter,
                                     });
                                     app.dirty = true;
@@ -2291,26 +2293,18 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     Ok(())
 }
 
-/// An open "talk to the assistant?" choice (DC-020) — either for a detected
-/// `command not found` or for a line with an unterminated quote.
+/// An open "talk to the assistant?" choice for a submitted line with an
+/// unterminated quote (DC-020, kept by DC-032). A detected `command not found`
+/// no longer asks: with AI enabled it starts the turn directly.
 #[derive(Debug, Clone)]
-pub struct NotFoundChoice {
+pub struct QuoteChoice {
     /// The full choice prompt line (shown reverse-video).
     prompt: String,
-    /// The AI input if the choice is accepted: the full pending line when it
-    /// matches (arguments survive), else the bare detected command.
-    input: String,
-    /// Bytes released to the shell on decline. The quote case intercepts an
-    /// Enter that never reached the shell — declining hands it over
-    /// (today's PS2 behavior). The 404 case printed its error already:
-    /// nothing to release.
-    release: Option<Vec<u8>>,
-}
-
-/// The choice prompt line for a detected `command not found` (DC-020).
-#[must_use]
-pub fn not_found_choice_line(command: &str) -> String {
-    format!("command not found: '{command}' — talk to the assistant? [y/N]")
+    /// The typed line — the AI input if the choice is accepted.
+    line: String,
+    /// The intercepted Enter, released to the shell on decline (today's PS2
+    /// behavior: the Enter was swallowed, never sent).
+    release: Vec<u8>,
 }
 
 /// The choice prompt line for a submitted line with an unterminated quote
@@ -2321,20 +2315,20 @@ pub fn quote_choice_line(line: &str) -> String {
     format!("unterminated quote: {line} — talk to the assistant? [y/N]")
 }
 
-/// What a key press does to the open not-found choice (DC-020): `y` accepts,
+/// What a key press does to the open quote choice (DC-020): `y` accepts,
 /// `n`/`N`/`Esc`/`Enter` decline, anything else keeps the choice waiting.
 /// Unmodified keys only — `Ctrl+Y` is a shell binding, not an acceptance.
 #[must_use]
-pub fn not_found_decision(key: &KeyEvent) -> NotFoundDecision {
+pub fn quote_choice_decision(key: &KeyEvent) -> ChoiceDecision {
     if !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
-        return NotFoundDecision::Keep;
+        return ChoiceDecision::Keep;
     }
     match key.code {
-        KeyCode::Char('y') | KeyCode::Char('Y') => NotFoundDecision::Accept,
+        KeyCode::Char('y') | KeyCode::Char('Y') => ChoiceDecision::Accept,
         KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => {
-            NotFoundDecision::Decline
+            ChoiceDecision::Decline
         }
-        _ => NotFoundDecision::Keep,
+        _ => ChoiceDecision::Keep,
     }
 }
 
@@ -2347,12 +2341,14 @@ pub fn not_found_decision(key: &KeyEvent) -> NotFoundDecision {
 /// grid; two is the smallest sane dimension.
 const MIN_GRID_DIM: u16 = 2;
 
-/// What a key press does to the open not-found choice.
+/// What a key press does to the open quote choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NotFoundDecision {
-    /// `y`: start the AI turn with the choice's input (127 line stays hidden).
+pub enum ChoiceDecision {
+    /// `y`: start the AI turn with the typed line (it never reached the
+    /// shell).
     Accept,
-    /// `n`/`N`/`Esc`/`Enter`: reveal the 127 line in red, no turn starts.
+    /// `n`/`N`/`Esc`/`Enter`: release the intercepted Enter to the shell
+    /// (PS2 behavior), no turn starts.
     Decline,
     /// Anything else: the choice stays open (modal).
     Keep,
@@ -2673,7 +2669,7 @@ impl App {
     /// the terminal grid are no-ops. Returns `true` when the user asked to
     /// quit (Ctrl+Q in the settings panel opened from a click).
     fn handle_topbar_mouse(&mut self, mouse: &MouseEvent) -> bool {
-        if self.not_found.is_some() || self.undo_view.is_some() || self.resume_view.is_some() {
+        if self.quote_choice.is_some() || self.undo_view.is_some() || self.resume_view.is_some() {
             // The choice (DC-020), the undo list (DC-024), or the session
             // picker (task 020) owns the keyboard; ignore the pointer.
             return false;
@@ -2834,7 +2830,7 @@ impl App {
             AiAvailability::from_config(&self.config).is_enabled(),
             self.turn.is_some(),
             self.ai_mode,
-            self.not_found.is_some()
+            self.quote_choice.is_some()
                 || self.undo_view.is_some()
                 || self.history_view.is_some()
                 || self.resume_view.is_some(),
@@ -3102,8 +3098,11 @@ impl App {
         self.pty.exited()
     }
 
-    /// The shell reported `command not found` for `command` (DC-016): start
-    /// an AI turn, reusing the sticky conversation when one is active.
+    /// The shell reported `command not found` for `command` (DC-016). With AI
+    /// enabled the turn starts **directly** (DC-032, amending DC-020): no
+    /// per-typo `[y/N]` question. With AI off nothing happens — the shell error
+    /// stays visible (the filter is a pass-through). The sticky conversation is
+    /// reused when one is active.
     fn on_command_not_found(&mut self, command: &str) {
         // Task 017: the seam now *knows* an exit code (127) — the explain
         // input carries it until the next line is submitted.
@@ -3111,10 +3110,9 @@ impl App {
         if !AiAvailability::from_config(&self.config).is_enabled() || self.turn.is_some() {
             return;
         }
-        if self.not_found.is_some() {
-            // A choice is already open: its frozen display buffer covers this
-            // hit too, so resolving the choice decides every buffered 127
-            // line at once (DC-020).
+        if self.quote_choice.is_some() {
+            // A quote choice is open: its intercepted Enter never reached the
+            // shell, so this 127 cannot belong to it — leave it alone.
             return;
         }
         // The AI input is the full pending line when this 127 is for it
@@ -3122,69 +3120,49 @@ impl App {
         // matched pending line is consumed.
         let input = input_for_seam(&self.pending.peek().map(str::to_owned), command);
         self.pending.matched(command);
-        // Freeze the display stream before this chunk's 127 line is fed to
-        // the filter: accept keeps the line hidden, decline releases
-        // everything byte-exact with the 127 line(s) in red (DC-020).
-        self.filter.suspend();
-        self.not_found = Some(NotFoundChoice {
-            prompt: not_found_choice_line(command),
-            input,
-            release: None,
-        });
+        // The line already ran and was recorded as shell work; it becomes the
+        // turn's input, so take it back from the context log (DC-021).
+        self.unlog_shell_line(&input);
+        // The DC-019 filter drops the 127 line silently while the turn runs;
+        // no suspension/reveal is involved anymore.
         self.dirty = true;
+        self.start_turn(input);
     }
 
-    /// Resolve the open not-found choice with a key press (DC-020): `y`
-    /// accepts — the buffered 127 line stays hidden (or the quoted line goes
-    /// to the AI untouched) and the AI turn starts with the choice's input;
-    /// `n`/`N`/`Esc`/`Enter` decline — for a 404 the frozen bytes are
-    /// released with the 127 lines revealed in red, for a quoted line the
-    /// intercepted Enter is handed to the shell (today's PS2 behavior); any
-    /// other key is swallowed while the choice is open.
-    fn handle_not_found_key(&mut self, key: KeyEvent) {
-        let Some(choice) = self.not_found.take() else {
+    /// Resolve the open quote choice with a key press (DC-020): `y` accepts —
+    /// the typed line goes to the AI untouched (bash's readline is cleared,
+    /// since the line is not a shell command anymore) and the turn starts
+    /// with it; `n`/`N`/`Esc`/`Enter` decline — the intercepted Enter is
+    /// handed to the shell (today's PS2 behavior); any other key is swallowed
+    /// while the choice is open.
+    fn handle_quote_choice_key(&mut self, key: KeyEvent) {
+        let Some(choice) = self.quote_choice.take() else {
             return;
         };
-        match not_found_decision(&key) {
-            NotFoundDecision::Accept => {
-                let bytes = self.filter.resume(false);
-                if !bytes.is_empty() {
-                    self.state.feed(&bytes);
-                    // Task 017: what is revealed on resume is what the user
-                    // saw — the capture sees it too (this path bypasses the
-                    // drain loop's tap).
-                    self.capture.feed(&bytes);
-                }
-                // The quoted line never reached the shell: it is not "in
-                // flight" anymore, so the pending bookkeeping is consumed.
+        match quote_choice_decision(&key) {
+            ChoiceDecision::Accept => {
+                // The line never reached the shell: it is not "in flight"
+                // anymore, so the pending bookkeeping is consumed.
                 self.pending.take();
-                // An accepted 404 line already ran (it was recorded when
-                // submitted): it becomes the turn's input, so take it back
-                // from the context log (DC-021).
-                if choice.release.is_none() {
-                    self.unlog_shell_line(&choice.input);
-                }
+                // Erase the half-typed line from bash's readline: the text is
+                // the AI's now, and the commit's newline must reach a clean
+                // prompt (not PS2).
+                let _ = self.pty.writer().write(KILL_LINE);
+                self.watcher.rearm_at_prompt();
                 self.dirty = true;
-                self.start_turn(choice.input);
+                self.start_turn(choice.line);
             }
-            NotFoundDecision::Decline => {
-                let bytes = self.filter.resume(true);
-                if !bytes.is_empty() {
-                    self.state.feed(&bytes);
-                    // Task 017: the revealed 127 line(s) are on screen —
-                    // the capture sees exactly what the user saw.
-                    self.capture.feed(&bytes);
-                }
-                if let Some(release) = choice.release {
-                    let _ = self.pty.writer().write(&release);
-                    // The quoted line now reaches the shell: record it for
-                    // the AI-mode context injection (DC-021).
-                    self.push_shell_log(choice.input.clone());
-                }
+            ChoiceDecision::Decline => {
+                // The Enter was intercepted and never sent: hand it over,
+                // landing in bash's PS2 continuation exactly as usual.
+                let _ = self.pty.writer().write(&choice.release);
+                // The line now reaches the shell: record it for the AI-mode
+                // context injection (DC-021).
+                self.push_shell_log(choice.line);
                 self.dirty = true;
             }
             // Keep waiting: the choice stays open.
-            NotFoundDecision::Keep => self.not_found = Some(choice),
+            ChoiceDecision::Keep => self.quote_choice = Some(choice),
         }
     }
 
@@ -3913,7 +3891,7 @@ impl App {
     /// clean prompt (transient partial frames self-correct on the next
     /// draw).
     fn compose_ai_row_view(&mut self, term_area: Rect) -> Option<AiRow> {
-        if !self.ai_mode || self.turn.is_some() || self.not_found.is_some() {
+        if !self.ai_mode || self.turn.is_some() || self.quote_choice.is_some() {
             // The row is not painted: stop forcing settle frames (the last
             // settled prompt is kept for when the row returns).
             self.prompt_capture.pause();
@@ -5428,7 +5406,7 @@ impl App {
         // open choice).
         let topbar_state = self.topbar_state();
         let topbar_hover = if self.turn.is_none()
-            && self.not_found.is_none()
+            && self.quote_choice.is_none()
             && self.undo_view.is_none()
             && self.history_view.is_none()
         {
@@ -5541,7 +5519,7 @@ impl App {
     fn compose_ghost_view(&mut self, term_area: Rect) -> Option<GhostView> {
         if self.ai_mode
             || self.turn.is_some()
-            || self.not_found.is_some()
+            || self.quote_choice.is_some()
             || self.undo_view.is_some()
             || self.history_view.is_some()
         {
@@ -5598,7 +5576,7 @@ impl App {
     /// between the anchor and the bottom of the terminal area.
     fn compose_overlay(&mut self, term_area: Rect, editor_extra_rows: usize) -> Option<Overlay> {
         if self.turn.is_none()
-            && self.not_found.is_none()
+            && self.quote_choice.is_none()
             && self.undo_view.is_none()
             && self.history_view.is_none()
             && self.resume_view.is_none()
@@ -5672,10 +5650,10 @@ impl App {
             return Some(Overlay { anchor_row, lines });
         }
 
-        // No turn running: the overlay is the not-found choice alone — a
-        // single reverse-video line below the fresh prompt (DC-020).
+        // No turn running: the overlay is the quote choice alone — a single
+        // reverse-video line below the fresh prompt (DC-020).
         let Some(turn) = self.turn.as_ref() else {
-            let choice = self.not_found.as_ref().expect("checked above");
+            let choice = self.quote_choice.as_ref()?;
             return Some(Overlay {
                 anchor_row,
                 lines: vec![Line::styled(
@@ -7141,7 +7119,7 @@ mod tests {
     }
 
     /// Task 017: a single-line overlay anchored at the grid's last row
-    /// renders into that row (the not-found modal on a full screen).
+    /// renders into that row (the quote choice modal on a full screen).
     #[test]
     fn modal_overlay_renders_on_the_last_grid_row() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
@@ -7149,7 +7127,9 @@ mod tests {
         // anchor falls back onto it.
         let overlay = Overlay {
             anchor_row: overlay_anchor_clamped(overlay_anchor_row(8, 0), 9),
-            lines: vec![Line::from("talk to the assistant? [y/N]")],
+            lines: vec![Line::from(
+                "unterminated quote: it's — talk to the assistant? [y/N]",
+            )],
         };
         let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
         Paragraph::new(&overlay.lines[..area.height as usize]).render(area, &mut buf);
@@ -7163,6 +7143,48 @@ mod tests {
             text.contains("talk to the assistant? [y/N]"),
             "the modal line must be visible: {text:?}"
         );
+    }
+
+    /// DC-020 kept by DC-032: the quote choice keys are `y` accept,
+    /// `n`/`N`/Esc/Enter decline, everything else keeps waiting; modified keys
+    /// (Ctrl+Y is a shell binding) never count.
+    #[test]
+    fn the_quote_choice_keys_accept_decline_or_keep() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(
+            quote_choice_decision(&key(KeyCode::Char('y'))),
+            ChoiceDecision::Accept
+        );
+        assert_eq!(
+            quote_choice_decision(&KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+            ChoiceDecision::Accept
+        );
+        for code in [
+            KeyCode::Char('n'),
+            KeyCode::Char('N'),
+            KeyCode::Esc,
+            KeyCode::Enter,
+        ] {
+            assert_eq!(
+                quote_choice_decision(&key(code)),
+                ChoiceDecision::Decline,
+                "{code:?}"
+            );
+        }
+        assert_eq!(
+            quote_choice_decision(&key(KeyCode::Char('x'))),
+            ChoiceDecision::Keep
+        );
+        assert_eq!(
+            quote_choice_decision(&KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            ChoiceDecision::Keep,
+            "Ctrl+Y is a shell binding, not an acceptance"
+        );
+        // The prompt names the real ambiguity (the quote), not a 404.
+        assert!(
+            quote_choice_line("what's the time").contains("unterminated quote: what's the time")
+        );
+        assert!(quote_choice_line("what's the time").contains("[y/N]"));
     }
 
     /// The owner's decision: the ring lives only in the bottom strip, and an
