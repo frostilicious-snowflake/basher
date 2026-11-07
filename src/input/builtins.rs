@@ -172,6 +172,26 @@ impl LineWatcher {
     pub fn take_submitted_line(&mut self) -> Option<String> {
         self.submitted.take()
     }
+
+    /// The mirrored line (empty when the watcher is disarmed).
+    #[must_use]
+    pub fn line(&self) -> &str {
+        &self.line
+    }
+
+    /// Whether the mirror is in sync with the shell's line editor.
+    #[must_use]
+    pub fn armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Re-sync the mirror to a known line (used after the ghost-text
+    /// acceptance has written real bytes to the shell that the key mirror
+    /// did not itself produce).
+    pub fn sync(&mut self, line: &str) {
+        self.line = line.to_owned();
+        self.armed = true;
+    }
 }
 
 #[cfg(test)]
@@ -484,6 +504,33 @@ mod tests {
         let mut watcher = LineWatcher::new();
         assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
         assert_eq!(watcher.take_submitted_line(), None);
+    }
+
+    #[test]
+    fn the_accessors_expose_the_mirror() {
+        let mut watcher = LineWatcher::new();
+        assert_eq!(watcher.line(), "");
+        assert!(watcher.armed());
+        type_str(&mut watcher, "ls -la");
+        assert_eq!(watcher.line(), "ls -la");
+        assert!(watcher.armed());
+        // A control key disarms and empties the mirror.
+        assert!(watcher.observe(&ctrl(KeyCode::Char('u'))).is_none());
+        assert_eq!(watcher.line(), "");
+        assert!(!watcher.armed());
+    }
+
+    #[test]
+    fn sync_rearms_the_mirror_to_a_known_line() {
+        let mut watcher = LineWatcher::new();
+        assert!(watcher.observe(&press(KeyCode::Esc)).is_none());
+        assert!(!watcher.armed());
+        watcher.sync("ls -la");
+        assert!(watcher.armed());
+        assert_eq!(watcher.line(), "ls -la");
+        // The mirror now tracks from the synced line.
+        assert!(watcher.observe(&press(KeyCode::Backspace)).is_none());
+        assert_eq!(watcher.line(), "ls -l");
     }
 
     #[test]
