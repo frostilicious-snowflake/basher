@@ -53,9 +53,6 @@ pub struct TopbarState {
     pub ai_active: bool,
     /// The AI is configured: the `AI` segment is clickable only when true.
     pub ai_enabled: bool,
-    /// The context ring's `(used, total)` token counts; `None` hides the
-    /// ring.
-    pub context: Option<(usize, usize)>,
 }
 
 /// The clickable segments, in menu order, with their state styles. Column
@@ -104,7 +101,9 @@ fn left_segments(state: &TopbarState) -> Vec<Segment> {
 }
 
 /// The right-aligned system info, in order: version·RAM·clock (always),
-/// the context ring, the `(AI active)` badge, the read-only badge.
+/// the `(AI active)` badge, the read-only badge. The context ring lives in
+/// the bottom status strip only (one gauge, one percentage — task 016
+/// originally showed it in both rows).
 fn right_items(state: &TopbarState) -> Vec<(String, Style)> {
     let mut items = vec![(
         format!(
@@ -115,10 +114,6 @@ fn right_items(state: &TopbarState) -> Vec<(String, Style)> {
         ),
         Style::default().fg(ACCENT).bg(theme::BG).bold(),
     )];
-    if let Some((used, total)) = state.context {
-        let span = ring::span(used, total);
-        items.push((span.content.as_ref().to_string(), span.style));
-    }
     if state.ai_active {
         items.push((
             "(AI active)".to_owned(),
@@ -264,7 +259,6 @@ mod tests {
             read_only: false,
             ai_active: false,
             ai_enabled: true,
-            context: None,
         }
     }
 
@@ -320,14 +314,13 @@ mod tests {
     }
 
     #[test]
-    fn draw_paints_the_full_row_even_with_a_badge_and_ring() {
+    fn draw_paints_the_full_row_even_with_badges() {
         let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
         let state = TopbarState {
             read_only: true,
             ai_active: true,
             ai_enabled: true,
-            context: Some((120_000, 200_000)),
         };
         terminal
             .draw(|f| draw(f, Rect::new(0, 0, 100, 1), &state, None))
@@ -503,5 +496,34 @@ mod tests {
         assert!(labels[0].starts_with("basher v"), "version block first");
         assert!(labels.iter().any(|l| l == "(AI active)"));
         assert!(labels.last().map(String::as_str) == Some("RO"));
+    }
+
+    /// The context ring lives only in the bottom strip (owner decision):
+    /// the topbar never renders a gauge or a percentage — not after the
+    /// clock, and not with any state.
+    #[test]
+    fn the_topbar_never_renders_the_context_ring() {
+        for state in [
+            full_state(),
+            TopbarState {
+                read_only: true,
+                ai_active: true,
+                ai_enabled: true,
+            },
+        ] {
+            let labels: String = right_items(&state)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(!labels.contains('▮'), "{labels:?}");
+            assert!(!labels.contains('▯'), "{labels:?}");
+            assert!(!labels.contains('%'), "{labels:?}");
+        }
+        let buffer = draw_row_to_buffer(80);
+        let row: String = (0..80u16)
+            .map(|x| buffer.cell((x, 0)).map(|c| c.symbol()).unwrap_or(" "))
+            .collect();
+        assert!(!row.contains('▮') && !row.contains('%'), "{row:?}");
     }
 }

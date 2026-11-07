@@ -2640,7 +2640,6 @@ impl App {
             read_only: self.read_only,
             ai_active: self.turn.is_some() || self.ai_mode,
             ai_enabled: AiAvailability::from_config(&self.config).is_enabled(),
-            context: self.context_usage,
         }
     }
 
@@ -4269,15 +4268,21 @@ fn paint_ghost_buf(buf: &mut Buffer, view: &GhostView, term_area: Rect) {
     }
 }
 
+/// The context ring's `(used, total)` for a conversation: the last assembled
+/// view's token count against the conversation's context size. `None` when no
+/// context size is configured (0 = unset) — the strip then renders no gauge
+/// at all (the ring lives only in the strip, owner decision).
+fn context_usage(session: &AiSession) -> Option<(usize, usize)> {
+    let total = session.state.context_size as usize;
+    (total > 0).then_some((session.state.last_view_tokens, total))
+}
+
 impl App {
     /// The context ring's `(used, total)` for the current sticky
-    /// conversation: the last assembled view's token count against the
-    /// conversation's context size. `None` when there is no conversation
-    /// or no context size is configured.
+    /// conversation. `None` when there is no conversation or no context size
+    /// is configured.
     fn context_usage_of(&self) -> Option<(usize, usize)> {
-        let session = self.ai.as_ref()?;
-        let total = session.state.context_size as usize;
-        (total > 0).then_some((session.state.last_view_tokens, total))
+        self.ai.as_ref().and_then(context_usage)
     }
 
     /// Start the "explain the last output" turn (task 017): the rolling
@@ -5492,9 +5497,10 @@ impl App {
                 }
 
                 // Topbar row on top: clickable segments (left) + system
-                // info (right), with the context ring when a conversation
-                // has a context size and the `(AI active)` badge while a
-                // turn runs or AI mode is on.
+                // info (right), with the `(AI active)` badge while a turn
+                // runs or AI mode is on. The context ring is deliberately not
+                // here: it lives in the bottom strip only (one gauge, one
+                // percentage).
                 hud::draw(f, hud_area, &topbar_state, topbar_hover);
 
                 // The bottom status strip (task 016): a read-only summary
@@ -7156,6 +7162,37 @@ mod tests {
         assert!(
             text.contains("talk to the assistant? [y/N]"),
             "the modal line must be visible: {text:?}"
+        );
+    }
+
+    /// The owner's decision: the ring lives only in the bottom strip, and an
+    /// unset context size (0) renders no ring anywhere. `context_usage` is the
+    /// single source both rows consume.
+    #[test]
+    fn context_usage_hides_an_unset_context_and_reports_used_over_total() {
+        let mut state = ConversationState::new("conv-test".to_owned(), "prompt".to_owned())
+            .with_context_size(0);
+        state.last_view_tokens = 32_000;
+        let session = AiSession {
+            state,
+            read_only: false,
+            policy: Default::default(),
+            started_at: String::new(),
+            trust: TrustRules::new(),
+            afk: false,
+            afk_windows: Vec::new(),
+        };
+        assert_eq!(context_usage(&session), None, "0 = unset: no ring");
+        let mut state = ConversationState::new("conv-test".to_owned(), "prompt".to_owned())
+            .with_context_size(128_000);
+        state.last_view_tokens = 32_000;
+        let session = AiSession { state, ..session };
+        assert_eq!(context_usage(&session), Some((32_000, 128_000)));
+        // The percentage the strip renders from that pair is used/total.
+        assert_eq!(
+            crate::hud::ring::percent(32_000, 128_000),
+            25,
+            "25% of the context is used"
         );
     }
 
