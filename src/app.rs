@@ -939,10 +939,21 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 // segment / Alt+R).
                                 app.toggle_read_only();
                             }
+                            builtins::Builtin::Skills => {
+                                // Human inspection only (DC-023): a listing,
+                                // never an invocation. A small directory
+                                // read, only when the user asks.
+                                let loaded = crate::skills::load_current();
+                                app.notice = Some((
+                                    crate::skills::render_listing(&loaded.skills),
+                                    Instant::now(),
+                                ));
+                                app.dirty = true;
+                            }
                             builtins::Builtin::Unknown(name) => {
                                 app.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills"
                                     ),
                                     Instant::now(),
                                 ));
