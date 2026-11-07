@@ -16,6 +16,7 @@
 pub mod load_skill;
 pub mod open_terminal;
 pub mod subagent;
+pub mod undo;
 pub mod web_search;
 
 use std::collections::HashMap;
@@ -220,6 +221,14 @@ pub fn build_default_registry(cfg: &Config, sidecar: Option<&SidecarInfo>) -> To
         }
     }
 
+    // The undo tool works on the process-wide journal (DC-024): it is
+    // registered whenever journaling is enabled — it is a no-op data
+    // source when the journal is empty, and its `restore` op is a
+    // mutating action the agent loop gates with the approval prompt.
+    if cfg.tools.journal.enabled {
+        registry.register(Box::new(undo::UndoTool));
+    }
+
     registry
 }
 
@@ -326,8 +335,23 @@ mod tests {
     }
 
     #[test]
-    fn build_default_registry_without_sidecar_registers_nothing() {
+    fn build_default_registry_without_sidecar_registers_only_undo() {
         let cfg = Config::default();
+        let registry = build_default_registry(&cfg, None);
+        // The undo tool is local (journal-based): it registers without a
+        // sidecar when journaling is enabled (the default).
+        let names: Vec<String> = registry
+            .build_tools_spec()
+            .iter()
+            .map(|s| s.function.name.clone())
+            .collect();
+        assert_eq!(names, vec!["undo"]);
+    }
+
+    #[test]
+    fn build_default_registry_registers_undo_only_when_journaling_is_enabled() {
+        let mut cfg = Config::default();
+        cfg.tools.journal.enabled = false;
         let registry = build_default_registry(&cfg, None);
         assert!(registry.is_empty());
     }
@@ -354,7 +378,8 @@ mod tests {
                 "read_file",
                 "write_file",
                 "list_dir",
-                "search"
+                "search",
+                "undo"
             ]
         );
     }
@@ -370,7 +395,12 @@ mod tests {
             version: OPEN_TERMINAL_PIN.to_owned(),
         };
         let registry = build_default_registry(&cfg, Some(&info));
-        assert!(registry.is_empty());
+        let names: Vec<String> = registry
+            .build_tools_spec()
+            .iter()
+            .map(|s| s.function.name.clone())
+            .collect();
+        assert_eq!(names, vec!["undo"]);
     }
 
     #[test]
@@ -383,7 +413,7 @@ mod tests {
             .iter()
             .map(|s| s.function.name.clone())
             .collect();
-        assert_eq!(names, vec!["web_search"]);
+        assert_eq!(names, vec!["web_search", "undo"]);
     }
 
     #[test]
@@ -392,6 +422,11 @@ mod tests {
         cfg.tools.searxng.enabled = true;
         cfg.tools.searxng.base_url = None;
         let registry = build_default_registry(&cfg, None);
-        assert!(registry.is_empty());
+        let names: Vec<String> = registry
+            .build_tools_spec()
+            .iter()
+            .map(|s| s.function.name.clone())
+            .collect();
+        assert_eq!(names, vec!["undo"]);
     }
 }

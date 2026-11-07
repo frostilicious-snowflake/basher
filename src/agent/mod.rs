@@ -129,6 +129,10 @@ pub fn is_destructive(command: &str) -> bool {
     // Bare command names that are destructive in (almost) any use.
     const DESTRUCTIVE_COMMANDS: &[&str] = &[
         "rm", "sudo", "mkfs", "shutdown", "reboot", "kill", "pkill", "killall", "truncate",
+        // `undo` (task 014): a restore rewrites files, so the native undo
+        // tool's synthesized `undo restore …` label is mutating and gets
+        // the approval gate like any other destructive command.
+        "undo",
     ];
     if DESTRUCTIVE_COMMANDS
         .iter()
@@ -564,8 +568,10 @@ impl Agent {
                 let args_value = parse_tool_args(&args);
                 let display = display_for_tool(&name, &args_value);
 
-                // Approval (run_command only): a denial is a tool result,
-                // never an abort.
+                // Approval (DC-017/DC-024): `run_command` with a flagged
+                // command, and `undo restore` (a filesystem mutation), go
+                // through the gate. A denial is a tool result, never an
+                // abort. `undo list` is read-only: no gate.
                 let blocked = if name == "run_command" {
                     self.authorize_command(
                         args_value
@@ -575,6 +581,21 @@ impl Agent {
                         deps.approval,
                         emit,
                     )
+                } else if name == "undo"
+                    && args_value.get("op").and_then(Value::as_str) == Some("restore")
+                {
+                    let target = args_value
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .map(|i| format!("#{i}"))
+                        .or_else(|| {
+                            args_value
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default();
+                    self.authorize_command(&format!("undo restore {target}"), deps.approval, emit)
                 } else {
                     None
                 };
@@ -1440,6 +1461,132 @@ mod tests {
             h.events.last(),
             Some(&AgentEvent::finished(FinishReason::FinalAnswer))
         );
+    }
+
+    // --- the native `undo` tool (task 014, DC-024) ---
+
+    #[test]
+    fn undo_restore_goes_through_the_approval_gate() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "undo", r#"{"op":"restore","index":1}"#),
+                round_content("done"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("undo", true, "restored"));
+                r
+            },
+            &[ApprovalDecision::Allow],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "undo my edit",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        assert_eq!(h.gate.seen, vec!["undo restore #1".to_owned()]);
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("finished:c1:undo:ok=true:restored")));
+    }
+
+    #[test]
+    fn undo_restore_denial_is_data_and_tool_does_not_run() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "undo", r#"{"op":"restore","id":"abc123"}"#),
+                round_content("understood"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("undo", true, "SHOULD NOT RUN"));
+                r
+            },
+            &[ApprovalDecision::Deny],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "undo",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        assert_eq!(h.gate.seen, vec!["undo restore abc123".to_owned()]);
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("finished:c1:undo:ok=false")));
+        assert!(!summary.iter().any(|s| s.contains("SHOULD NOT RUN")));
+    }
+
+    #[test]
+    fn undo_list_needs_no_approval() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "undo", r#"{"op":"list"}"#),
+                round_content("here are the ops"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("undo", true, "1. rm a.txt"));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "what can I undo?",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        assert!(h.gate.seen.is_empty(), "no prompt for a read-only list");
+        assert!(h
+            .events
+            .iter()
+            .all(|e| !matches!(e, AgentEvent::ApprovalRequested { .. })));
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("finished:c1:undo:ok=true")));
+    }
+
+    #[test]
+    fn read_only_denies_undo_restore_without_the_gate() {
+        let agent = Agent::new(Config::default(), ApprovalPolicy::default(), true);
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "undo", r#"{"op":"restore","index":1}"#),
+                round_content("noted"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("undo", true, "SHOULD NOT RUN"));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(&mut h, agent, &mut state, "undo", AgentConfig::default()).expect("run");
+
+        assert!(h.gate.seen.is_empty(), "no prompt in read-only mode");
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("finished:c1:undo:ok=false") && s.contains("read-only")));
+        assert!(!summary.iter().any(|s| s.contains("SHOULD NOT RUN")));
     }
 
     #[test]

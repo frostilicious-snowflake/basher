@@ -12,10 +12,11 @@
 //! cost is one thread spawn. On any error the journal degrades (a missing
 //! snapshot, a skipped line) and never blocks the shell.
 //!
-//! This is the *store* half of DC-024. Restore (`:undo`) is task 014 and
-//! deliberately not built here.
+//! [`restore`] is the read half (task 014): the undo list, bounded
+//! previews, and the safety-snapshot-first restore.
 
 mod parse;
+pub mod restore;
 mod retention;
 mod snapshots;
 
@@ -124,6 +125,33 @@ impl Journal {
 
     pub fn snapshots_dir(&self) -> &Path {
         &self.inner.snapshots_dir
+    }
+
+    /// The session id this journal writes under.
+    #[must_use]
+    pub fn session(&self) -> &str {
+        &self.inner.session
+    }
+
+    /// Append a pre-built record. The restore path journals its own
+    /// `undo: …` record this way (DC-024: every restore is journaled).
+    /// Serialized with [`process`].
+    pub fn append_record(&self, record: &Record) -> std::io::Result<()> {
+        // Held for the whole append: serializes with `process`.
+        let _guard = self
+            .inner
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let json = serde_json::to_string(record)?;
+        let path = self.inner.journal_dir.join("commands.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
+        Ok(())
     }
 
     pub fn config(&self) -> &JournalConfig {
