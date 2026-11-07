@@ -21,15 +21,18 @@ terminal output, and a fresh prompt appears below it.
 ## Architecture
 
 Basher uses a **shell-first** approach — every input is attempted against the
-underlying shell first. The AI gets input by explicit choice: on an
-unrecognized command (`command not found`) or an unterminated quote, Basher
-asks `talk to the assistant? [y/N]` before an AI turn starts. And when you
-want full AI control, **AI-mode** (`Ctrl+Space`) sends every line to the agent
-instead.
+underlying shell first. With AI enabled, an unrecognized command
+(`command not found`) goes straight to the assistant — no per-typo question.
+A submitted line with an unterminated quote is genuinely ambiguous (the shell
+would swallow the Enter into a `PS2` continuation), so that case keeps the
+explicit `talk to the assistant? [y/N]` choice. With AI off, both paths are
+plain shell errors. And when you want full AI control, **AI-mode**
+(`Ctrl+Space`) sends every line to the agent instead.
 
 - `ls -la` → runs natively, instant response
 - `git status` → runs natively, full git output
-- `what's the weather in Reykjavik?` → not a command → *ask the assistant?*
+- `what's the weather in Reykjavik?` → not a command → the assistant answers
+- `what's the current folder` → unterminated quote → *ask the assistant?*
 - `Ctrl+Space` → AI-mode: everything goes to the agent, which runs real
   commands through its tools
 
@@ -103,11 +106,14 @@ instead.
   line goes to the agent (real commands run through its tools, results stream as
   transcript steps), the conversation never expires, and the shell lines you ran
   between turns are injected as context. `Esc`/`Ctrl+Space` returns to the shell.
-- **Choice flows** — `command not found: 'foo' — talk to the assistant? [y/N]` and
-  unterminated-quote interception (no more silent `PS2` hangs). Declining reveals
-  the error in red exactly like a plain shell.
+- **Choice flow (quotes only)** — a line with an unterminated quote is
+  intercepted before bash would swallow the Enter into `PS2`:
+  `unterminated quote: … — talk to the assistant? [y/N]`. Declining releases the
+  Enter (the usual `PS2` behavior); unrecognized commands no longer ask — they
+  start the AI turn directly.
 - **💰 Visible context meter** — the bottom status strip shows mode, context usage
-  (amber >70%, red >90%), token totals, and cwd.
+  (amber >70%, red >90%), token totals, and cwd. The ring renders there only, and
+  only when a context size is configured.
 - **💾 Sticky conversations** — conversations persist across turns and are saved to
   `~/.config/basher/sessions/`.
 
