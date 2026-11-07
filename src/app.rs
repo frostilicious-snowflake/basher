@@ -5650,17 +5650,16 @@ impl App {
             return Some(Overlay { anchor_row, lines });
         }
 
-        // No turn running: the overlay is the quote choice alone — a single
-        // reverse-video line below the fresh prompt (DC-020).
+        // No turn running: the overlay is the quote choice alone — the
+        // reverse-video prompt below the fresh prompt (DC-020), wrapped so
+        // the `[y/N]` answer stays visible at narrow widths (~44 cols).
         let Some(turn) = self.turn.as_ref() else {
             let choice = self.quote_choice.as_ref()?;
-            return Some(Overlay {
-                anchor_row,
-                lines: vec![Line::styled(
-                    choice.prompt.clone(),
-                    style_for(TKind::Approval),
-                )],
-            });
+            let lines = wrapped_reasoning_lines(&choice.prompt, term_area.width as usize)
+                .into_iter()
+                .map(|text| Line::styled(text, style_for(TKind::Approval)))
+                .collect();
+            return Some(Overlay { anchor_row, lines });
         };
 
         // The transcript as ratatui lines: the styled head (reasoning marker,
@@ -7185,6 +7184,22 @@ mod tests {
             quote_choice_line("what's the time").contains("unterminated quote: what's the time")
         );
         assert!(quote_choice_line("what's the time").contains("[y/N]"));
+    }
+
+    #[test]
+    fn the_quote_choice_line_fits_a_44_column_row() {
+        let prompt = quote_choice_line("what's the time");
+        let lines = wrapped_reasoning_lines(&prompt, 44);
+        assert!(lines.len() > 1, "the prompt wraps at 44: {lines:?}");
+        for line in &lines {
+            assert!(line.chars().count() <= 44, "{line:?}");
+        }
+        assert!(
+            lines.iter().any(|line| line.contains("[y/N]")),
+            "the answer stays visible: {lines:?}"
+        );
+        // At 80 it is one line.
+        assert_eq!(wrapped_reasoning_lines(&prompt, 80).len(), 1);
     }
 
     /// The owner's decision: the ring lives only in the bottom strip, and an

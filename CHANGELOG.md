@@ -9,6 +9,52 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Mobile (44-column) UX hardening: six defects from the owner's real session.**
+  Every fix is width-driven and verified at 44×24 and 80×24 by the new
+  `scripts/smoke_mobile_ux.py` PTY matrix (pyte screen scraping; stub LLM,
+  plus one live ghost call at 44 columns).
+  1. **`:settings` leaked to bash after a turn committed** (`bash: :settings:
+     command not found`). Keys pressed while a turn or the quote choice owned
+     the keyboard (Esc, arrows, Ctrl+C, …) disarm DC-018's conservative line
+     mirror; the commit leaves the shell at a fresh empty prompt but the
+     mirror stayed disarmed. `commit_transcript` now re-arms it
+     (`LineWatcher::rearm_at_prompt`), with a watcher test for the
+     modal-accept → turn → commit sequence.
+  2. **The committed transcript hard-wrapped mid-word** (`your home dire /
+     ctory).`). Commit injection now word-wraps every line at the current
+     width (`wrap_ansi_line`, generalizing the task-011 reasoning wrap):
+     ANSI escapes are zero-width, the answer block wraps at width minus its
+     indent so continuation rows keep the two-space indent, and only the
+     injected transcript is wrapped — shell output is untouched.
+  3. **The AI-mode editor row garbled the captured prompt** (`khas
+     hayar@host:~ $`). The prompt capture raced the shell's post-commit
+     redraw. A capture is now promoted only when the grid cursor ends the
+     trimmed row and the same `(text, column)` is seen on two consecutive
+     draws (the draw loop keeps settling frames); the capture is frozen for
+     500 ms after a turn commit, and non-ASCII prompt text survives capture.
+  4. **The context ring rendered twice with a stale 0%.** It now lives only
+     in the bottom status strip (removed from the topbar's right info), its
+     percentage is `used/total` from the single `context_usage`
+     (last assembled view / conversation context size), and an unset context
+     size (0) renders no ring anywhere — the strip still shows tokens, cwd
+     and mode.
+  5. **A suspicious missing ghost** was verified, not assumed: the trigger
+     (`what` is not a PATH executable), the 350 ms debounce, the guard and
+     the renderer are correct. The E2E shows the ghost at both sizes
+     (cleanly clipped at the row edge); a live call at 44 columns against
+     the real config rendered the suggestion in ~4 s, so the owner's
+     "no ghost" was call latency, not a rendering bug.
+  6. **The per-typo `[y/N]` question is gone (DC-032).** With AI enabled a
+     detected `command not found` starts the AI turn directly, with the full
+     pending line as input and the 127 line silently filtered (the DC-020
+     suspension/reveal machinery is removed). The unterminated-quote choice
+     is kept (Enter was genuinely swallowed): accepting it now kill-lines
+     bash's half-typed line so the commit lands on a clean prompt; declining
+     still reaches PS2. With AI off both paths remain plain shell errors.
+
+  Also: the quote choice prompt is word-wrapped so `[y/N]` stays visible at
+  44 columns.
+
 - **A driverless Basher now shuts down instead of spinning at 100% CPU.**
   Three leftover instances from PTY E2E driver runs sat at ~100% CPU for
   hours each (479–773 CPU-minutes) with no terminal attached. Root cause:
@@ -34,7 +80,18 @@ and this project adheres to semantic versioning.
   prompt and Basher exits 0 in ~0.10 s (before the fix: still running and
   spinning when sampled 5 s later); idle CPU after the fix is 0.0%.
 
+### Changed
+
+- **Unrecognized commands go straight to the AI** when it is enabled (no
+  `talk to the assistant? [y/N]` for 404s); the choice survives only for
+  unterminated quotes, where the action is genuinely ambiguous. ADR DC-032
+  amends DC-020 and reverts DC-019's filter suspension.
+
 ### Added
+
+- **`scripts/smoke_mobile_ux.py`** — the 44×24 / 80×24 PTY E2E matrix for the
+  defects above (48 checks, stub LLM; `SMOKE_NO_REAL=1` skips the one live
+  ghost call for zero-cost repeat runs).
 
 - **Storage hygiene: memory compaction + a reference-aware snapshot budget (task 030).**
   Two append-only stores could grow without bound. **Memory compaction**:
@@ -1159,3 +1216,37 @@ tests, clippy/fmt clean.
 - Phase 2: Tool integrations
 - Phase 3: Polish (streaming, themes, history)
 - Phase 4: Advanced (skills, multi-provider LLM, cross-platform)
+
+### Session — 2026-11-07 (mobile 44-column UX fixes)
+
+Owner context: Termux on a phone over SSH, effective width ~44 columns and
+slow link; render races are visible. Every fix is width-driven, no mobile
+code path, verified at 44×24 and 80×24.
+
+Root causes found: (1) the builtin mirror disarms on non-printable keys
+pressed while a turn/choice owns the keyboard and was never re-armed at the
+commit → the next `:settings` went to bash; (2) commit injection relied on
+the VT's own hard wrap, which breaks mid-word; (3) the AI-mode prompt
+capture overwrote a good capture with a mid-redraw row (one erased cell);
+(4) the ring was rendered by both the topbar and the strip; (5) the ghost
+was not broken — the live model call simply took ~4 s at 44 columns
+(`what` is not a PATH executable, the debounce/guard/renderer are correct);
+(6) the 404 choice was flow friction and is removed for recognized-by-AI
+input (quotes keep it).
+
+Fixes: `LineWatcher::rearm_at_prompt` at commit; ANSI-aware `wrap_ansi_line`
+for the injected transcript; `PromptCapture` (cursor-aligned + two-draw
+stability + post-commit freeze) and a non-ASCII-preserving ANSI strip;
+ring only in the strip, `context_usage` as the single `used/total` source
+(hidden when the context size is 0); DC-032 direct 404 turn with the DC-019
+filter restored (no suspension), quote choice kept and its prompt wrapped so
+`[y/N]` is visible at 44 columns (accepting also kill-lines bash's line so
+the commit lands on a clean prompt).
+
+Verification: `cargo test` 939, clippy/fmt clean; `scripts/smoke_mobile_ux.py`
+48 checks at both sizes — 404 direct (no choice), word-wrapped transcript,
+intact AI-mode prompt, single strip ring with a nonzero correct percentage,
+`:trust` intercepted after a commit, quote choice + PS2 decline, ghost at the
+row edge, AI-off plain errors — all PASS; one live ghost call at 44 columns
+(z-ai/glm-5.3-flash) rendered the suggestion in 4.2 s. No real LLM turns were
+used for the defect-1/2/3/4/6 paths (stub server).
