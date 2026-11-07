@@ -66,8 +66,6 @@ pub struct SessionRecord {
 
 /// One row of the `:resume` picker (task 020): a record plus its file
 /// mtime (the picker's sort/display time).
-// Wired into the `:resume` picker in the next step of task 020.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionListItem {
     /// The loaded record.
@@ -157,9 +155,6 @@ pub fn load_latest(dir: &Path) -> Option<SessionRecord> {
 /// Every conversation in `dir` as picker rows (task 020), most recently
 /// modified file first. Corrupt (and non-JSON) files are skipped (never
 /// fatal). A missing directory yields an empty list.
-// Exercised by the tests and wired into the `:resume` picker in the next
-// step of task 020.
-#[allow(dead_code)]
 #[must_use]
 pub fn list_sessions(dir: &Path) -> Vec<SessionListItem> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -324,9 +319,6 @@ pub fn record_from_state(
 /// record's buffer is never compressed, so nothing is lost). The system
 /// prompt and context size come from the live configuration, not the
 /// record.
-// Exercised by the tests and wired into the `:resume` picker in the next
-// step of task 020.
-#[allow(dead_code)]
 #[must_use]
 pub fn state_from_record(
     record: &SessionRecord,

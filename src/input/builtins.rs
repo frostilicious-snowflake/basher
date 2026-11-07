@@ -36,6 +36,9 @@ pub enum Builtin {
     /// transcript. `clip: false` writes `~/basher-session-<timestamp>.md`;
     /// `clip: true` (`:export clip`) copies it to the clipboard via OSC 52.
     Export { clip: bool },
+    /// `:resume` (task 020) — the session picker: a fuzzy-filterable list
+    /// of saved conversations to restore the current AI conversation from.
+    Resume,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -147,6 +150,10 @@ impl LineWatcher {
                         } else if rest == "export clip" {
                             // The same content to the clipboard via OSC 52.
                             Some(Builtin::Export { clip: true })
+                        } else if rest == "resume" {
+                            // The session picker (task 020): an interactive
+                            // overlay, like `:undo`.
+                            Some(Builtin::Resume)
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -415,6 +422,26 @@ mod tests {
         assert_eq!(
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Export { clip: true })
+        );
+    }
+
+    #[test]
+    fn resume_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":resume");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Resume)
+        );
+    }
+
+    #[test]
+    fn resume_match_is_case_sensitive() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":Resume");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("Resume".to_owned()))
         );
     }
 

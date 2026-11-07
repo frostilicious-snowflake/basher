@@ -519,6 +519,145 @@ fn history_view_lines(view: &HistoryView, width: usize, capacity: usize) -> Vec<
     lines
 }
 
+/// The open session picker (`:resume`, task 020): the saved conversations
+/// (file mtime, newest first), the typed query, the filtered row indices,
+/// and the selected row.
+#[derive(Debug)]
+struct ResumeView {
+    /// All loaded sessions (newest first).
+    all: Vec<crate::ai::persistence::SessionListItem>,
+    /// The indices into `all` visible after the query filter.
+    entries: Vec<usize>,
+    /// The typed query (fuzzy, against the title and the cwd).
+    query: String,
+    /// The selected row's index into `entries`.
+    selected: usize,
+}
+
+/// The session picker's fuzzy filter (task 020): every session whose
+/// title *or* cwd scores against the query (the history picker's fuzzy
+/// scorer; the better of the two scores wins), sorted by score — ties keep
+/// the mtime order (newest first). An empty query shows everything,
+/// newest first.
+#[must_use]
+fn filter_resume_entries(
+    all: &[crate::ai::persistence::SessionListItem],
+    query: &str,
+) -> Vec<usize> {
+    if query.trim().is_empty() {
+        return (0..all.len()).collect();
+    }
+    let mut scored: Vec<(u32, usize)> = Vec::new();
+    for (i, item) in all.iter().enumerate() {
+        let title = crate::history::score(query, &item.record.title);
+        let cwd = item
+            .record
+            .cwd
+            .as_deref()
+            .and_then(|cwd| crate::history::score(query, cwd));
+        if let Some(score) = Option::max(title, cwd) {
+            scored.push((score, i));
+        }
+    }
+    // Stable: score ties keep the mtime-descending order.
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    scored.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Compose the session picker's overlay lines (task 020): the header
+/// (count + legend), one row per session — `HH:MM  ~/cwd  "title"  N
+/// turns` plus the read-only mark (`RO`) — truncated (no wrap) and
+/// head-capped to `capacity` (the newest rows win).
+fn resume_view_lines(view: &ResumeView, width: usize, capacity: usize) -> Vec<Line<'static>> {
+    let home = std::env::home_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let mut lines: Vec<Line<'static>> = vec![Line::styled(
+        format!(
+            "sessions ({}) — type to filter · ↑/↓ move · Enter resume · Esc close",
+            view.entries.len()
+        ),
+        Style::default().add_modifier(Modifier::DIM),
+    )];
+    if view.entries.is_empty() {
+        lines.push(Line::styled(
+            "no matching sessions",
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    } else {
+        for (i, &idx) in view.entries.iter().enumerate() {
+            let record = &view.all[idx].record;
+            let base = if i == view.selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            let dim = base.add_modifier(Modifier::DIM);
+            let time = view.all[idx]
+                .mtime
+                .map(|t| t.format("%H:%M").to_string())
+                .unwrap_or_else(|| "—".to_owned());
+            let cwd = record
+                .cwd
+                .as_deref()
+                .map(|c| crate::history::shorten_cwd(c, &home, 24))
+                .unwrap_or_else(|| "—".to_owned());
+            // Turns = user messages (each one is a user turn).
+            let turns = record
+                .messages
+                .iter()
+                .filter(|m| m.role == crate::llm::ChatRole::User)
+                .count();
+            let turns_text = format!("{turns} turn{}", if turns == 1 { "" } else { "s" });
+            let ro_len = if record.read_only { 3 } else { 0 }; // " RO"
+                                                               // Room left for the quoted title: header parts + marks + one
+                                                               // cell of slack. Truncated with an ellipsis (head kept), never
+                                                               // wrapped.
+            let room = width.saturating_sub(
+                time.chars().count()
+                    + 2
+                    + cwd.chars().count()
+                    + 2
+                    + 2
+                    + turns_text.chars().count()
+                    + 2
+                    + ro_len
+                    + 1,
+            );
+            let quoted = format!("\"{}\"", record.title);
+            let title = if quoted.chars().count() > room {
+                let head: String = quoted.chars().take(room.saturating_sub(1)).collect();
+                format!("{head}…")
+            } else {
+                quoted
+            };
+            let mut spans = vec![
+                Span::styled(time, dim),
+                Span::styled("  ", base),
+                Span::styled(cwd, dim),
+                Span::styled("  ", base),
+                Span::styled(title, base),
+                Span::styled(format!("  {turns_text}"), dim),
+            ];
+            if record.read_only {
+                spans.push(Span::styled(" RO", dim));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    if lines.len() > capacity {
+        lines.truncate(capacity);
+    }
+    lines
+}
+
+/// The dim scrollback banner committed when a session is resumed (task
+/// 020).
+#[must_use]
+fn resume_banner(time: &str, messages: usize) -> String {
+    format!("↻ resumed session from {time} ({messages} messages)")
+}
+
 /// Drop the oldest tool steps so the transcript holds at most
 /// [`MAX_ACTIVITY`] of them.
 fn trim_activity(activity: &mut Vec<ActivityEntry>) {
@@ -915,6 +1054,8 @@ struct App {
     undo_view: Option<UndoView>,
     /// The open fuzzy history picker (`Ctrl+R`, task 019); `None` = closed.
     history_view: Option<HistoryView>,
+    /// The open session picker (`:resume`, task 020); `None` = closed.
+    resume_view: Option<ResumeView>,
     /// The shell's current working directory for the status strip (task
     /// 016), refreshed on the HUD tick; `None` when the PTY cwd is
     /// unreadable.
@@ -1044,6 +1185,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         hovered: None,
         undo_view: None,
         history_view: None,
+        resume_view: None,
         strip_cwd,
         ghost: ghost::Ghost::new(),
         ghost_cache: ghost::SuggestionCache::new(),
@@ -1207,6 +1349,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         if app.handle_history_key(key) {
                             echo_pending = true;
                         }
+                    } else if app.resume_view.is_some() {
+                        // The session picker owns the keyboard (task 020):
+                        // typing narrows the list, ↑/↓/k/j move, Enter
+                        // resumes, Esc/q close — nothing is forwarded to
+                        // the shell (the line was killed when the picker
+                        // opened).
+                        app.handle_resume_key(key);
                     } else if app.not_found.is_some() {
                         app.handle_not_found_key(key);
                     } else if app.turn.is_some() {
@@ -1337,10 +1486,17 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 // clipboard via OSC 52.
                                 app.export_session(clip);
                             }
+                            builtins::Builtin::Resume => {
+                                // The session picker (task 020): an inline
+                                // overlay below the shell cursor (the
+                                // `:undo` pattern — the Enter was already
+                                // swallowed and the line killed above).
+                                app.open_resume();
+                            }
                             builtins::Builtin::Unknown(name) => {
                                 app.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume"
                                     ),
                                     Instant::now(),
                                 ));
@@ -1752,9 +1908,9 @@ impl App {
     /// the terminal grid are no-ops. Returns `true` when the user asked to
     /// quit (Ctrl+Q in the settings panel opened from a click).
     fn handle_topbar_mouse(&mut self, mouse: &MouseEvent) -> bool {
-        if self.not_found.is_some() || self.undo_view.is_some() {
-            // The choice (DC-020) or the undo list (DC-024) owns the
-            // keyboard; ignore the pointer.
+        if self.not_found.is_some() || self.undo_view.is_some() || self.resume_view.is_some() {
+            // The choice (DC-020), the undo list (DC-024), or the session
+            // picker (task 020) owns the keyboard; ignore the pointer.
             return false;
         }
         let action = if mouse.row == 0 {
@@ -1893,7 +2049,10 @@ impl App {
             AiAvailability::from_config(&self.config).is_enabled(),
             self.turn.is_some(),
             self.ai_mode,
-            self.not_found.is_some() || self.undo_view.is_some() || self.history_view.is_some(),
+            self.not_found.is_some()
+                || self.undo_view.is_some()
+                || self.history_view.is_some()
+                || self.resume_view.is_some(),
         );
 
         // Results from the suggestion thread (non-blocking). A result is
@@ -2453,6 +2612,224 @@ impl App {
         }
         self.history_view = None;
         self.dirty = true;
+    }
+
+    /// Open the session picker (`:resume`, task 020): the saved
+    /// conversations, newest (file mtime) first. Refused while a turn runs
+    /// (the builtin guard convention — the conversation state is then
+    /// mid-flight on the agent thread), with a notice for the degenerate
+    /// cases (no config dir, no saved sessions).
+    fn open_resume(&mut self) {
+        if self.turn.is_some() {
+            self.notice = Some((
+                "a turn is running — :resume is unavailable until it ends".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        let Some(dir) = crate::ai::persistence::sessions_dir() else {
+            self.notice = Some((
+                "no config directory — no saved sessions".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        };
+        let all = crate::ai::persistence::list_sessions(&dir);
+        if all.is_empty() {
+            self.notice = Some(("no saved sessions yet".to_owned(), Instant::now()));
+            self.dirty = true;
+            return;
+        }
+        self.resume_view = Some(ResumeView {
+            all,
+            entries: Vec::new(),
+            query: String::new(),
+            selected: 0,
+        });
+        self.refilter_resume();
+    }
+
+    /// Re-apply the open picker's query filter, clamping the selection.
+    fn refilter_resume(&mut self) {
+        if let Some(view) = self.resume_view.as_mut() {
+            view.entries = filter_resume_entries(&view.all, &view.query);
+            view.selected = view.selected.min(view.entries.len().saturating_sub(1));
+        }
+        self.dirty = true;
+    }
+
+    /// Handle one key while the session picker is open (task 020): the
+    /// picker owns the keyboard. Esc/q close, ↑/↓/k/j move (wrapping),
+    /// Backspace/chars edit the query, Enter resumes the selection. Nothing
+    /// is ever forwarded to the shell.
+    fn handle_resume_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if self.resume_view.is_none() {
+            return;
+        }
+        let close = key.code == KeyCode::Esc
+            || (key.modifiers == KeyModifiers::NONE
+                && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')));
+        if close {
+            self.resume_view = None;
+            self.dirty = true;
+            return;
+        }
+        if key.code == KeyCode::Enter {
+            let index = self
+                .resume_view
+                .as_ref()
+                .and_then(|view| view.entries.get(view.selected))
+                .copied();
+            if let Some(index) = index {
+                self.resume_selected(index);
+            }
+            return;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            // Every other control/alt key is swallowed (it must not reach
+            // the shell while the picker is open).
+            return;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(view) = self.resume_view.as_mut() {
+                    if !view.entries.is_empty() {
+                        let len = view.entries.len();
+                        view.selected = (view.selected + len - 1) % len;
+                        self.dirty = true;
+                    }
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(view) = self.resume_view.as_mut() {
+                    if !view.entries.is_empty() {
+                        view.selected = (view.selected + 1) % view.entries.len();
+                        self.dirty = true;
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(view) = self.resume_view.as_mut() {
+                    view.query.pop();
+                }
+                self.refilter_resume();
+            }
+            KeyCode::Char(c) => {
+                if let Some(view) = self.resume_view.as_mut() {
+                    view.query.push(c);
+                }
+                self.refilter_resume();
+            }
+            _ => {}
+        }
+    }
+
+    /// Resume the picked session (task 020): the CURRENT conversation is
+    /// rotated to disk *first* (it is never lost), then a fresh
+    /// [`AiSession`] is rebuilt from the record — the SAME session id (the
+    /// journal interleave and the sidecar's per-session state stay
+    /// continuous), the record's read-only flag restored (the app-level
+    /// `:ro` state follows the resumed conversation), and the record's cwd
+    /// re-synced to the sidecar (best-effort — a failed sync is surfaced,
+    /// and the next turn re-syncs it anyway). A dim banner is committed to
+    /// the scrollback. Resuming the session already in memory is a no-op.
+    ///
+    /// The DC-021 sticky context needs no special handling: the next turn
+    /// injects the shell log as usual.
+    fn resume_selected(&mut self, entry_index: usize) {
+        let Some(view) = self.resume_view.as_ref() else {
+            return;
+        };
+        let Some(&row) = view.entries.get(entry_index) else {
+            return;
+        };
+        let Some(item) = view.all.get(row) else {
+            return;
+        };
+        let record = item.record.clone();
+        let time = item
+            .mtime
+            .map(|t| t.format("%H:%M").to_string())
+            .unwrap_or_else(|| "—".to_owned());
+        // The same session already in memory: a no-op.
+        if self
+            .ai
+            .as_ref()
+            .is_some_and(|session| session.state.session_id == record.id)
+        {
+            self.resume_view = None;
+            self.notice = Some(("already in this conversation".to_owned(), Instant::now()));
+            self.dirty = true;
+            return;
+        }
+        // Rotate the current conversation to disk before it is replaced.
+        self.persist_conversation();
+        // The honest tool list (the same one a fresh turn gets): the
+        // default registry for the current config plus `spawn_subagent`.
+        let registry = build_default_registry(&self.config, self.sidecar_info.as_ref());
+        let mut tools = registry.list();
+        tools.push((
+            "spawn_subagent".to_owned(),
+            crate::tools::subagent::DESCRIPTION.to_owned(),
+        ));
+        let prompt = system_prompt(&self.config, &tools);
+        let state = crate::ai::persistence::state_from_record(
+            &record,
+            &prompt,
+            self.config.llm.context_size,
+        );
+        self.read_only = record.read_only;
+        self.ai = Some(AiSession {
+            state,
+            read_only: record.read_only,
+            policy: ApprovalPolicy::default(),
+            started_at: record.started_at.clone(),
+        });
+        self.context_usage = self.context_usage_of();
+        // Best-effort sidecar cwd re-sync: only when the record carried a
+        // cwd AND a sidecar instance is known. When the sidecar is not
+        // running the next turn re-syncs the cwd on its own, so the gap is
+        // silent.
+        if let (Some(cwd), Some(info)) = (record.cwd.as_deref(), self.sidecar_info.as_ref()) {
+            if let Err(err) = OpenTerminalClient::new(
+                format!("http://127.0.0.1:{}", info.port),
+                info.api_key.clone(),
+            )
+            .set_session_cwd(&record.id, std::path::Path::new(cwd))
+            {
+                self.notice = Some((
+                    format!("could not restore the session cwd: {err}"),
+                    Instant::now(),
+                ));
+            }
+        }
+        self.commit_banner(&resume_banner(&time, record.messages.len()));
+        self.resume_view = None;
+        self.dirty = true;
+    }
+
+    /// Commit a one-line dim banner into the scrollback (task 020): the
+    /// transcript-commit mechanism in miniature — erase below the cursor,
+    /// write the banner, and let the shell print a fresh prompt below it
+    /// (keeping readline in sync).
+    fn commit_banner(&mut self, text: &str) {
+        let mut commit = String::new();
+        commit.push_str("\r\x1b[J"); // column 0, then erase everything below
+        commit.push_str("\x1b[2m"); // dim
+        commit.push_str(text);
+        commit.push_str("\x1b[0m");
+        self.state.feed(commit.as_bytes());
+        // The shell executes the empty line and prints a fresh prompt below
+        // the banner.
+        let _ = self.pty.writer().write(b"\n");
     }
 
     /// Handle a key while AI mode is on (DC-021): the shell must not see it.
@@ -3707,6 +4084,7 @@ impl App {
             && self.not_found.is_none()
             && self.undo_view.is_none()
             && self.history_view.is_none()
+            && self.resume_view.is_none()
         {
             return None;
         }
@@ -3742,6 +4120,12 @@ impl App {
         // The history picker (task 019): the same anchor pattern.
         if let Some(view) = &self.history_view {
             let lines = history_view_lines(view, term_area.width as usize, capacity);
+            return Some(Overlay { anchor_row, lines });
+        }
+
+        // The session picker (task 020): the same anchor pattern.
+        if let Some(view) = &self.resume_view {
+            let lines = resume_view_lines(view, term_area.width as usize, capacity);
             return Some(Overlay { anchor_row, lines });
         }
 
@@ -5513,5 +5897,132 @@ mod tests {
             death_reason(true, false),
             Some(FinishReason::Error(_))
         ));
+    }
+
+    // ---- the session picker (task 020) ----
+
+    fn resume_item(
+        id: &str,
+        title: &str,
+        cwd: Option<&str>,
+        read_only: bool,
+        user_messages: usize,
+    ) -> crate::ai::persistence::SessionListItem {
+        let record = crate::ai::persistence::SessionRecord {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            started_at: "2026-11-07T10:00:00Z".to_owned(),
+            updated_at: "2026-11-07T10:30:00Z".to_owned(),
+            model: "gpt-4o".to_owned(),
+            read_only,
+            messages: (0..user_messages)
+                .map(|i| crate::llm::ChatMessage::user(format!("q{i}")))
+                .collect(),
+            commands: Vec::new(),
+            cwd: cwd.map(str::to_owned),
+        };
+        crate::ai::persistence::SessionListItem {
+            record,
+            mtime: None,
+        }
+    }
+
+    #[test]
+    fn resume_banner_is_dim_text_with_time_and_message_count() {
+        assert_eq!(
+            resume_banner("14:02", 38),
+            "↻ resumed session from 14:02 (38 messages)"
+        );
+    }
+
+    #[test]
+    fn resume_filter_empty_query_keeps_all_in_order() {
+        let all = vec![
+            resume_item("a", "alpha", Some("/dev/a"), false, 1),
+            resume_item("b", "beta", None, false, 2),
+        ];
+        assert_eq!(filter_resume_entries(&all, ""), vec![0, 1]);
+        assert_eq!(filter_resume_entries(&all, "   "), vec![0, 1]);
+    }
+
+    #[test]
+    fn resume_filter_matches_title_and_cwd() {
+        let all = vec![
+            resume_item("a", "fix the flaky auth test", Some("/dev/api"), false, 1),
+            resume_item("b", "unrelated chat", Some("/dev/other"), false, 1),
+            resume_item("c", "plain title", Some("/dev/zzz"), false, 1),
+        ];
+        // Fuzzy on the title.
+        let by_title = filter_resume_entries(&all, "flaky");
+        assert_eq!(by_title, vec![0]);
+        // Fuzzy on the cwd (the title scores nothing).
+        let by_cwd = filter_resume_entries(&all, "zzz");
+        assert_eq!(by_cwd, vec![2]);
+        // No match.
+        assert!(filter_resume_entries(&all, "qqqq").is_empty());
+    }
+
+    #[test]
+    fn resume_view_lines_render_time_cwd_title_turns_and_ro() {
+        let home = std::env::home_dir().unwrap_or_default();
+        let cwd = home.join("dev/api").display().to_string();
+        let mut newest = resume_item("a", "fix the flaky auth test", Some(&cwd), true, 3);
+        let naive = chrono::NaiveDateTime::new(
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 7).unwrap(),
+            chrono::NaiveTime::from_hms_opt(14, 2, 0).unwrap(),
+        );
+        newest.mtime = Some(
+            chrono::TimeZone::from_local_datetime(&chrono::Local, &naive)
+                .single()
+                .unwrap(),
+        );
+        let view = ResumeView {
+            all: vec![newest, resume_item("b", "old", None, false, 1)],
+            entries: vec![0, 1],
+            query: String::new(),
+            selected: 0,
+        };
+        let lines = resume_view_lines(&view, 100, 10);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].to_string().contains("sessions (2)"));
+        let row = lines[1].to_string();
+        // 14:02 (local), the home-shortened cwd, the quoted title, turns.
+        assert!(row.contains("14:02"), "row: {row:?}");
+        assert!(row.contains("~/dev/api"), "row: {row:?}");
+        assert!(row.contains("\"fix the flaky auth test\""), "row: {row:?}");
+        assert!(row.contains("3 turns"), "row: {row:?}");
+        assert!(row.contains("RO"), "row: {row:?}");
+        assert!(!lines[2].to_string().contains("RO"));
+    }
+
+    #[test]
+    fn resume_view_lines_truncates_title_and_head_caps() {
+        let long = resume_item("a", &"x".repeat(200), Some("/home/u/dev/api"), false, 1);
+        let view = ResumeView {
+            all: vec![long],
+            entries: vec![0],
+            query: String::new(),
+            selected: 0,
+        };
+        let lines = resume_view_lines(&view, 40, 6);
+        assert_eq!(lines.len(), 2);
+        let row = lines[1].to_string();
+        // The long title is the truncated part (the row ends with the turn
+        // count), and the whole row fits the width.
+        assert!(row.contains('…'), "row: {row:?}");
+        assert!(row.chars().count() <= 40, "row fits the width: {row:?}");
+    }
+
+    #[test]
+    fn resume_view_lines_empty_filter_is_a_notice() {
+        let view = ResumeView {
+            all: vec![resume_item("a", "t", None, false, 1)],
+            entries: Vec::new(),
+            query: "nope".to_owned(),
+            selected: 0,
+        };
+        let lines = resume_view_lines(&view, 80, 10);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].to_string().contains("no matching sessions"));
     }
 }
