@@ -56,6 +56,25 @@ pub struct SessionRecord {
     pub messages: Vec<ChatMessage>,
     /// The commands the agent ran (derived from the history).
     pub commands: Vec<CommandRecord>,
+    /// The working directory the conversation ran in (task 020): lets
+    /// `:resume` show and re-sync the sidecar's session cwd. Records saved
+    /// before task 020 have no such key and load as `None` (backward
+    /// compatible).
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+/// One row of the `:resume` picker (task 020): a record plus its file
+/// mtime (the picker's sort/display time).
+// Wired into the `:resume` picker in the next step of task 020.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionListItem {
+    /// The loaded record.
+    pub record: SessionRecord,
+    /// The file's modification time (local), when the filesystem reports
+    /// one.
+    pub mtime: Option<chrono::DateTime<chrono::Local>>,
 }
 
 /// The real sessions directory (`~/.config/basher/sessions/`), if a config
@@ -133,6 +152,36 @@ pub fn load_latest(dir: &Path) -> Option<SessionRecord> {
         }
     }
     latest
+}
+
+/// Every conversation in `dir` as picker rows (task 020), most recently
+/// modified file first. Corrupt (and non-JSON) files are skipped (never
+/// fatal). A missing directory yields an empty list.
+// Exercised by the tests and wired into the `:resume` picker in the next
+// step of task 020.
+#[allow(dead_code)]
+#[must_use]
+pub fn list_sessions(dir: &Path) -> Vec<SessionListItem> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<SessionListItem> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(record) = read_one(&path) else {
+            continue;
+        };
+        let mtime = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .map(chrono::DateTime::<chrono::Local>::from);
+        out.push(SessionListItem { record, mtime });
+    }
+    out.sort_by_key(|item| std::cmp::Reverse(item.mtime));
+    out
 }
 
 /// The maximum title length in characters (before the ellipsis).
@@ -245,13 +294,14 @@ fn now_rfc3339() -> String {
 
 /// Build a [`SessionRecord`] from a live conversation: the full buffer as
 /// `messages`, the derived command list, the auto title, and the given
-/// start/model/read-only metadata.
+/// start/model/read-only/cwd metadata.
 #[must_use]
 pub fn record_from_state(
     state: &ConversationState,
     started_at: &str,
     model: &str,
     read_only: bool,
+    cwd: Option<&str>,
 ) -> SessionRecord {
     SessionRecord {
         id: state.session_id.clone(),
@@ -262,7 +312,33 @@ pub fn record_from_state(
         read_only,
         messages: state.buffer().messages().to_vec(),
         commands: commands_from_buffer(state.buffer()),
+        cwd: cwd.map(str::to_owned),
     }
+}
+
+/// Rebuild a live [`ConversationState`] from a saved record (task 020):
+/// the SAME session id (so the journal interleave and the sidecar's
+/// per-session state stay continuous) and every stored message pushed
+/// through [`ConversationState::push_message`] — user, assistant,
+/// tool-call, and tool-output messages all round-trip faithfully (the
+/// record's buffer is never compressed, so nothing is lost). The system
+/// prompt and context size come from the live configuration, not the
+/// record.
+// Exercised by the tests and wired into the `:resume` picker in the next
+// step of task 020.
+#[allow(dead_code)]
+#[must_use]
+pub fn state_from_record(
+    record: &SessionRecord,
+    system_prompt: &str,
+    context_size: u64,
+) -> ConversationState {
+    let mut state =
+        ConversationState::new(record.id.clone(), system_prompt).with_context_size(context_size);
+    for message in &record.messages {
+        state.push_message(message.clone());
+    }
+    state
 }
 
 #[cfg(test)]
@@ -285,6 +361,15 @@ mod tests {
     }
 
     fn record(id: &str, title: &str, updated_at: &str) -> SessionRecord {
+        record_with_cwd(id, title, updated_at, None)
+    }
+
+    fn record_with_cwd(
+        id: &str,
+        title: &str,
+        updated_at: &str,
+        cwd: Option<&str>,
+    ) -> SessionRecord {
         SessionRecord {
             id: id.to_owned(),
             title: title.to_owned(),
@@ -301,6 +386,7 @@ mod tests {
                 args: r#"{"command":"ls"}"#.to_owned(),
                 ok: Some(true),
             }],
+            cwd: cwd.map(str::to_owned),
         }
     }
 
@@ -484,12 +570,19 @@ mod tests {
     fn record_from_state_carries_the_full_history_and_metadata() {
         let mut state = state_with_user("hello agent");
         state.push_assistant("hi");
-        let r = record_from_state(&state, "2026-11-04T10:00:00Z", "gpt-4o", true);
+        let r = record_from_state(
+            &state,
+            "2026-11-04T10:00:00Z",
+            "gpt-4o",
+            true,
+            Some("/dev/api"),
+        );
         assert_eq!(r.id, "conv-t");
         assert_eq!(r.title, "hello agent");
         assert_eq!(r.model, "gpt-4o");
         assert!(r.read_only);
         assert_eq!(r.started_at, "2026-11-04T10:00:00Z");
+        assert_eq!(r.cwd, Some("/dev/api".to_owned()));
         assert!(!r.updated_at.is_empty());
         assert_eq!(
             r.messages,
@@ -499,6 +592,140 @@ mod tests {
             ]
         );
         assert!(r.commands.is_empty());
+    }
+
+    #[test]
+    fn record_without_a_cwd_key_loads_as_none() {
+        // A record saved before task 020 has no `cwd` key at all.
+        let dir = temp_dir("no-cwd");
+        let json = r#"{
+            "id": "conv-old",
+            "title": "old style",
+            "started_at": "2026-11-01T08:00:00Z",
+            "updated_at": "2026-11-01T08:05:00Z",
+            "model": "gpt-4o",
+            "read_only": false,
+            "messages": [],
+            "commands": []
+        }"#;
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("conv-old.json"), json).unwrap();
+        let loaded = read_one(&dir.join("conv-old.json")).expect("it loads");
+        assert_eq!(loaded.id, "conv-old");
+        assert_eq!(loaded.cwd, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cwd_round_trips_through_save() {
+        let dir = temp_dir("cwd-round-trip");
+        let r = record_with_cwd(
+            "conv-1",
+            "a title",
+            "2026-11-04T10:00:00Z",
+            Some("/dev/api"),
+        );
+        save(&r, &dir).unwrap();
+        let loaded = read_one(&dir.join("conv-1.json")).expect("it loads");
+        assert_eq!(loaded, r);
+        assert_eq!(loaded.cwd.as_deref(), Some("/dev/api"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn set_mtime(path: &Path, secs: i64) {
+        let time = filetime::FileTime::from_unix_time(secs, 0);
+        filetime::set_file_mtime(path, time).unwrap();
+    }
+
+    #[test]
+    fn list_sessions_orders_by_mtime_newest_first_and_skips_corrupt() {
+        let dir = temp_dir("list-sessions");
+        save(&record("conv-a", "alpha", "2026-11-04T10:00:00Z"), &dir).unwrap();
+        save(&record("conv-b", "beta", "2026-11-04T11:00:00Z"), &dir).unwrap();
+        save(
+            &record_with_cwd("conv-c", "gamma", "2026-11-04T12:00:00Z", Some("/dev/c")),
+            &dir,
+        )
+        .unwrap();
+        // File mtime, NOT `updated_at`, drives the picker order.
+        set_mtime(&dir.join("conv-a.json"), 1_000);
+        set_mtime(&dir.join("conv-b.json"), 3_000);
+        set_mtime(&dir.join("conv-c.json"), 2_000);
+        std::fs::write(dir.join("conv-bad.json"), "{corrupt").unwrap();
+
+        let items = list_sessions(&dir);
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| i.record.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["conv-b", "conv-c", "conv-a"]
+        );
+        assert!(items[0].mtime.is_some());
+        assert_eq!(items[0].record.cwd.as_deref(), None);
+        assert_eq!(items[1].record.cwd.as_deref(), Some("/dev/c"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_sessions_missing_dir_is_empty() {
+        assert!(list_sessions(&temp_dir("missing-list")).is_empty());
+    }
+
+    #[test]
+    fn state_from_record_round_trips_every_message_kind() {
+        let mut state = ConversationState::new("conv-resume", "You are Basher.");
+        state.push_user("fix the flaky auth test");
+        state.push_assistant("On it — running the suite.");
+        state.push_assistant_with_tool_calls(
+            "",
+            vec![ToolCallRecord::function(
+                "c1",
+                "run_command",
+                r#"{"command":"cargo test"}"#,
+            )],
+        );
+        state.push_tool("c1", "test result: ok. 38 passed; 0 failed");
+
+        let record = record_from_state(
+            &state,
+            "2026-11-04T10:00:00Z",
+            "gpt-4o",
+            true,
+            Some("/dev/api"),
+        );
+        let restored = state_from_record(&record, "a fresh system prompt", 128_000);
+        assert_eq!(restored.session_id, "conv-resume");
+        assert_eq!(restored.system_prompt, "a fresh system prompt");
+        assert_eq!(restored.context_size, 128_000);
+        assert_eq!(restored.messages().len(), 4);
+        assert_eq!(
+            restored.messages()[0],
+            ChatMessage::user("fix the flaky auth test")
+        );
+        assert_eq!(
+            restored.messages()[1],
+            ChatMessage::assistant("On it — running the suite.")
+        );
+        assert_eq!(restored.messages()[2].tool_calls.as_ref().unwrap().len(), 1);
+        assert_eq!(restored.messages()[3].role, ChatRole::Tool);
+        assert_eq!(restored.messages()[3].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(
+            restored.messages()[3].content,
+            "test result: ok. 38 passed; 0 failed"
+        );
+    }
+
+    #[test]
+    fn state_from_record_with_an_empty_history() {
+        let record = record("conv-empty", "AI conversation", "2026-11-04T10:00:00Z");
+        let record = SessionRecord {
+            messages: Vec::new(),
+            ..record
+        };
+        let restored = state_from_record(&record, "sp", 64);
+        assert_eq!(restored.session_id, "conv-empty");
+        assert!(restored.messages().is_empty());
     }
 
     #[test]

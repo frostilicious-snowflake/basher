@@ -3379,11 +3379,13 @@ impl App {
         let Some(session) = &self.ai else {
             return;
         };
+        let cwd = self.pty.cwd().map(|p| p.to_string_lossy().into_owned());
         let record = crate::ai::persistence::record_from_state(
             &session.state,
             &session.started_at,
             &self.config.llm.model,
             session.read_only,
+            cwd.as_deref(),
         );
         match crate::ai::persistence::sessions_dir() {
             Some(dir) => {
