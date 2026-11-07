@@ -203,7 +203,8 @@ impl Ghost {
 #[must_use]
 pub fn accept_bytes(typed: &str, suggestion: &str) -> Vec<u8> {
     if !typed.is_empty() && suggestion.starts_with(typed) {
-        return suggestion[typed.len()..].as_bytes().to_vec();
+        // `typed` is a prefix, so `typed.len()` is a char boundary.
+        return suggestion.as_bytes()[typed.len()..].to_vec();
     }
     let mut bytes = KILL_LINE.to_vec();
     bytes.extend_from_slice(suggestion.as_bytes());
@@ -289,24 +290,6 @@ impl SuggestionCache {
                 None => break,
             }
         }
-    }
-
-    /// Drop all entries.
-    pub fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-    }
-
-    /// The number of cached entries.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    /// Whether the cache is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
     }
 }
 
@@ -567,16 +550,6 @@ mod tests {
         assert_eq!(cache.get("b"), None); // evicted
         assert_eq!(cache.get("a"), Some("ls -la")); // retained
         assert_eq!(cache.get("c"), Some("echo hi"));
-        assert!(cache.len() <= GHOST_CACHE_CAP);
-    }
-
-    #[test]
-    fn the_cache_clears() {
-        let mut cache = SuggestionCache::new();
-        cache.insert("a", "ls");
-        cache.clear();
-        assert!(cache.is_empty());
-        assert_eq!(cache.get("a"), None);
     }
 
     // --- guards ---------------------------------------------------------------
