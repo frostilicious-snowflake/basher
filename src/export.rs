@@ -735,6 +735,7 @@ mod tests {
             messages: vec![ChatMessage::user("x")],
             commands: Vec::new(),
             cwd: None,
+            summary: None,
         };
         let from_record = ExportSource::from_record(&rec);
         assert!(from_record.read_only);
