@@ -526,6 +526,7 @@ mod tests {
                 },
             ],
             cwd: None,
+            summary: None,
         };
         persistence::save(&record, &sessions).unwrap();
 
@@ -564,6 +565,7 @@ mod tests {
                 ok: Some(true),
             }],
             cwd: None,
+            summary: None,
         };
         let newer = persistence::SessionRecord {
             id: "conv-new".to_owned(),
@@ -579,6 +581,7 @@ mod tests {
                 ok: Some(false),
             }],
             cwd: None,
+            summary: None,
         };
         persistence::save(&newer, &sessions).unwrap();
         persistence::save(&old, &sessions).unwrap();

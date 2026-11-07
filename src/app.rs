@@ -6720,6 +6720,7 @@ mod tests {
                 .collect(),
             commands: Vec::new(),
             cwd: cwd.map(str::to_owned),
+            summary: None,
         };
         crate::ai::persistence::SessionListItem {
             record,

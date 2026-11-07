@@ -63,6 +63,14 @@ pub struct SessionRecord {
     /// compatible).
     #[serde(default)]
     pub cwd: Option<String>,
+    /// The rolling summary of the compacted history (task 022, DC-029):
+    /// `Some` when the conversation was compacted at least once — the
+    /// record's `messages` are then the *kept* (recent) span only, and
+    /// the summary stands in for what was folded away. Records saved
+    /// before task 022 have no such key and load as `None` (backward
+    /// compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 /// One row of the `:resume` picker (task 020): a record plus its file
@@ -309,6 +317,7 @@ pub fn record_from_state(
         messages: state.buffer().messages().to_vec(),
         commands: commands_from_buffer(state.buffer()),
         cwd: cwd.map(str::to_owned),
+        summary: state.rolling_summary.clone(),
     }
 }
 
@@ -331,6 +340,9 @@ pub fn state_from_record(
     for message in &record.messages {
         state.push_message(message.clone());
     }
+    // A compacted conversation resumes with its rolling summary intact
+    // (task 022): the folded span itself stays on the sidecar.
+    state.rolling_summary = record.summary.clone();
     state
 }
 
@@ -418,6 +430,7 @@ mod tests {
                 ok: Some(true),
             }],
             cwd: cwd.map(str::to_owned),
+            summary: None,
         }
     }
 
@@ -745,6 +758,26 @@ mod tests {
             restored.messages()[3].content,
             "test result: ok. 38 passed; 0 failed"
         );
+    }
+
+    #[test]
+    fn the_rolling_summary_round_trips_through_the_record() {
+        use crate::agent::ConversationState;
+        let mut state = ConversationState::new("conv-s", "sp").with_context_size(64);
+        state.push_message(ChatMessage::user("old question"));
+        state.push_message(ChatMessage::assistant("old answer"));
+        state.rolling_summary = Some("the folded history".to_owned());
+        let saved = record_from_state(&state, "2026-11-07T10:00:00Z", "m", false, None);
+        assert_eq!(saved.summary.as_deref(), Some("the folded history"));
+        let restored = state_from_record(&saved, "sp", 64);
+        assert_eq!(
+            restored.rolling_summary.as_deref(),
+            Some("the folded history")
+        );
+        // A pre-compaction record (no summary key) loads as None.
+        let plain = record("conv-p", "t", "2026-11-07T10:00:00Z");
+        let restored_plain = state_from_record(&plain, "sp", 64);
+        assert!(restored_plain.rolling_summary.is_none());
     }
 
     #[test]
