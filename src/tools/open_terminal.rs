@@ -451,7 +451,14 @@ impl Tool for RunCommandTool {
         let cwd = ctx.cwd.clone();
         let snap = crate::journal::take_snapshot(command, cwd.clone());
         crate::journal::record_ai(command, cwd, snap);
-        let outcome = self.api.execute(&ctx.session_id, command, wait)?;
+        let outcome = self.api.execute(&ctx.session_id, command, wait);
+        // Task 029: the command has finished, so its post-state is
+        // observable now — hash the tracked files on the journal thread
+        // (bounded, best-effort) so a later :undo can detect edits made
+        // outside basher. Runs on the error path too: a failed command may
+        // still have touched files.
+        crate::journal::spawn_fingerprint_previous();
+        let outcome = outcome?;
         Ok(ToolResult::ok(format_outcome(&outcome)))
     }
 }

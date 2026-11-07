@@ -344,8 +344,20 @@ struct UndoView {
     selected: usize,
     /// The composed preview lines for the selected op; `None` = list view.
     preview: Option<Vec<Line<'static>>>,
+    /// The restore-guard warning (task 029). While this is open the ops
+    /// list is hidden and a second `r` is required to restore.
+    warning: Option<UndoWarning>,
     /// The last restore error.
     error: Option<String>,
+}
+
+/// The restore-guard warning (task 029): the op it belongs to and the
+/// composed lines — the hard warning, the drift detail, and the
+/// before-vs-current diff.
+#[derive(Debug)]
+struct UndoWarning {
+    index: usize,
+    lines: Vec<Line<'static>>,
 }
 
 /// A key action for the open undo list.
@@ -388,6 +400,83 @@ fn preview_to_lines(
         .collect()
 }
 
+/// One warning-state header legend.
+const UNDO_WARNING_HEADER: &str =
+    ":undo — ⚠ external change detected · r restore anyway · Esc cancel";
+
+/// Truncate `text` to `width` characters (overlay lines do not wrap).
+fn truncate_line(text: &str, width: usize) -> String {
+    text.chars().take(width).collect()
+}
+
+/// The restore-guard warning lines (task 029): the hard warning, one
+/// dim line naming each drifted/deleted file, the confirm hint, and the
+/// before-vs-current diff (task 014's preview — the visibility floor).
+fn undo_warning_lines(
+    op: &crate::journal::restore::Op,
+    drift: &crate::journal::restore::DriftReport,
+    snapshots_dir: &std::path::Path,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::styled(
+        truncate_line(&crate::journal::restore::warning_line(op), width),
+        style_for(TKind::Error).add_modifier(Modifier::BOLD),
+    )];
+    for detail in crate::journal::restore::drift_details(drift) {
+        lines.push(Line::styled(
+            truncate_line(&detail, width),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+    lines.push(Line::styled(
+        truncate_line("r again to restore anyway · Esc cancels", width),
+        Style::default().add_modifier(Modifier::DIM),
+    ));
+    lines.extend(preview_to_lines(
+        &crate::journal::restore::preview(op, snapshots_dir),
+        width,
+    ));
+    lines
+}
+
+/// Apply one `r` press to the undo view through the restore gate
+/// (task 029, DC-024): the common case (current content matches the
+/// post-command fingerprint) proceeds immediately; an observed external
+/// change opens the warning view instead and returns `false` — the
+/// restore must not run until the user presses `r` again on the warning.
+///
+/// Kept free of journal/restore side effects so the double-confirm state
+/// machine is unit-testable.
+fn undo_confirm_press(
+    view: &mut UndoView,
+    verify_external: bool,
+    snapshots_dir: &std::path::Path,
+    width: usize,
+) -> bool {
+    let Some(op) = view.ops.get(view.selected).cloned() else {
+        return false;
+    };
+    // The second explicit confirmation: `r` on the open warning proceeds.
+    if view
+        .warning
+        .as_ref()
+        .is_some_and(|warning| warning.index == view.selected)
+    {
+        return true;
+    }
+    match crate::journal::restore::gate(&op, verify_external) {
+        crate::journal::restore::Gate::Proceed => true,
+        crate::journal::restore::Gate::Warn(drift) => {
+            view.preview = None;
+            view.warning = Some(UndoWarning {
+                index: view.selected,
+                lines: undo_warning_lines(&op, &drift, snapshots_dir, width),
+            });
+            false
+        }
+    }
+}
+
 /// Compose the undo list/preview overlay lines (DC-024): the header (with
 /// the key legend), the op list — or the selected op's preview — and the
 /// error line under the list. Ops without any snapshot are dimmed
@@ -395,13 +484,19 @@ fn preview_to_lines(
 /// to `capacity` (the newest lines win).
 fn undo_view_lines(view: &UndoView, capacity: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = vec![Line::styled(
-        format!(
-            ":undo — {} operation(s) · ↑/↓ move · Enter preview · r restore · Esc close",
-            view.ops.len()
-        ),
+        if view.warning.is_some() {
+            UNDO_WARNING_HEADER.to_owned()
+        } else {
+            format!(
+                ":undo — {} operation(s) · ↑/↓ move · Enter preview · r restore · Esc close",
+                view.ops.len()
+            )
+        },
         Style::default().add_modifier(Modifier::DIM),
     )];
-    if let Some(preview) = &view.preview {
+    if let Some(warning) = &view.warning {
+        lines.extend(warning.lines.iter().cloned());
+    } else if let Some(preview) = &view.preview {
         lines.extend(preview.iter().cloned());
     } else {
         for (i, op) in view.ops.iter().enumerate() {
@@ -1876,6 +1971,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 // happens on a background thread. Any
                                 // journal error degrades silently (the
                                 // shell is never blocked).
+                                //
+                                // Task 029: the next Enter is the
+                                // observation point for the *previous*
+                                // op (it has finished by now); its
+                                // post-command fingerprint is hashed on
+                                // the journal thread, never here.
+                                crate::journal::spawn_fingerprint_previous();
                                 let cwd = app.pty.cwd();
                                 let snap = crate::journal::take_snapshot(&line, cwd.clone());
                                 crate::journal::record_human(&line, cwd, snap);
@@ -2864,8 +2966,10 @@ impl App {
     }
 
     /// Open the undo list (`:undo`, DC-024): the recent destructive ops
-    /// from the journal, newest first. A notice for the degenerate cases
-    /// (no journal, nothing undoable).
+    /// from the journal, newest first. The previous op's post-command
+    /// fingerprint is taken first (task 029) — opening the list is one of
+    /// the observation points, and the restore guard needs it. A notice
+    /// for the degenerate cases (no journal, nothing undoable).
     fn open_undo(&mut self) {
         let Some(journal) = crate::journal::get() else {
             self.notice = Some((
@@ -2875,6 +2979,9 @@ impl App {
             self.dirty = true;
             return;
         };
+        // Task 029: the previous op has finished by the time the list
+        // opens; hash its tracked files so the guard can compare.
+        crate::journal::fingerprint_previous();
         let records = crate::journal::restore::load_records(journal.journal_dir());
         let ops = crate::journal::restore::build_ops(&records, UNDO_LIST_LIMIT);
         if ops.is_empty() {
@@ -2889,16 +2996,20 @@ impl App {
             ops,
             selected: 0,
             preview: None,
+            warning: None,
             error: None,
         });
         self.dirty = true;
     }
 
     /// Handle one key while the undo list is open (DC-024): the list owns
-    /// the keyboard. Esc/q close, ↑/↓/k/j move (wrapping), Enter toggles
-    /// the bounded before-vs-after preview, r restores (fresh safety
-    /// snapshot first, then the restore, then the undo is journaled — the
-    /// list stays open on a failure, with the error line).
+    /// the keyboard. Esc/q close (or cancel the warning first), ↑/↓/k/j
+    /// move (wrapping), Enter toggles the bounded before-vs-after preview,
+    /// r restores. With external verification on (task 029) a drifted op
+    /// first opens the warning view; a second r on it restores anyway. The
+    /// fresh safety snapshot always runs first, then the restore, then the
+    /// undo is journaled — the list stays open on a failure, with the
+    /// error line.
     fn handle_undo_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press
             || key
@@ -2923,6 +3034,14 @@ impl App {
         };
         match action {
             UndoAction::Close => {
+                // Task 029: Esc on the warning cancels the restore intent
+                // and returns to the list; a second Esc closes it.
+                if let Some(view) = self.undo_view.as_mut() {
+                    if view.warning.take().is_some() {
+                        self.dirty = true;
+                        return;
+                    }
+                }
                 self.undo_view = None;
                 self.dirty = true;
             }
@@ -2936,6 +3055,7 @@ impl App {
                             (view.selected + len - 1) % len
                         };
                         view.preview = None;
+                        view.warning = None;
                         self.dirty = true;
                     }
                 }
@@ -2947,13 +3067,55 @@ impl App {
                     } else if let (Some(op), Some(journal)) =
                         (view.ops.get(index), crate::journal::get())
                     {
+                        let width = self.size.0 as usize;
+                        let verify = self.config.tools.journal.verify_external;
+                        let mut lines: Vec<Line<'static>> = Vec::new();
+                        // Task 029: the preview shows the drift warning too
+                        // (it is the visibility floor) — restoring from it
+                        // still takes two r presses.
+                        if verify {
+                            if let crate::journal::restore::Gate::Warn(drift) =
+                                crate::journal::restore::gate(op, true)
+                            {
+                                lines.push(Line::styled(
+                                    truncate_line(
+                                        &crate::journal::restore::warning_line(op),
+                                        width,
+                                    ),
+                                    style_for(TKind::Error).add_modifier(Modifier::BOLD),
+                                ));
+                                for detail in crate::journal::restore::drift_details(&drift) {
+                                    lines.push(Line::styled(
+                                        truncate_line(&detail, width),
+                                        Style::default().add_modifier(Modifier::DIM),
+                                    ));
+                                }
+                            }
+                        }
                         let preview = crate::journal::restore::preview(op, journal.snapshots_dir());
-                        view.preview = Some(preview_to_lines(&preview, self.size.0 as usize));
+                        lines.extend(preview_to_lines(&preview, width));
+                        view.preview = Some(lines);
                     }
                     self.dirty = true;
                 }
             }
-            UndoAction::Restore(index) => self.undo_restore(index),
+            UndoAction::Restore(index) => {
+                let Some(journal) = crate::journal::get() else {
+                    self.undo_error("journal: not initialized");
+                    return;
+                };
+                let verify = self.config.tools.journal.verify_external;
+                let width = self.size.0 as usize;
+                let proceed = match self.undo_view.as_mut() {
+                    Some(view) => undo_confirm_press(view, verify, journal.snapshots_dir(), width),
+                    None => return,
+                };
+                if proceed {
+                    self.undo_restore(index);
+                } else {
+                    self.dirty = true;
+                }
+            }
         }
     }
 
@@ -6733,6 +6895,7 @@ mod tests {
         crate::journal::restore::OpFile {
             path: path.to_owned(),
             hash: hash.map(str::to_owned),
+            post_hash: None,
             redacted: false,
         }
     }
@@ -6771,6 +6934,7 @@ mod tests {
             ops,
             selected: 1,
             preview: None,
+            warning: None,
             error: None,
         };
         let lines = undo_view_lines(&view, 10);
@@ -6800,6 +6964,7 @@ mod tests {
             ops: vec![op],
             selected: 0,
             preview: None,
+            warning: None,
             error: Some("conflict: f.conf was re-created".to_owned()),
         };
         let lines = undo_view_lines(&view, 10);
@@ -6827,10 +6992,197 @@ mod tests {
             ops,
             selected: 0,
             preview: None,
+            warning: None,
             error: None,
         };
         let lines = undo_view_lines(&view, 5);
         assert_eq!(lines.len(), 5);
+    }
+
+    /// Task 029: the first `r` on a drifted op only opens the warning view
+    /// (returns false — nothing may be written); the warning names the
+    /// drift, shows the before-vs-current diff, and the second `r`
+    /// proceeds.
+    #[test]
+    fn undo_confirm_press_needs_a_second_press_after_drift() {
+        let base = undo_temp_dir("undo-drift");
+        let file = base.join("f.txt");
+        std::fs::write(&file, b"v1.5\n").unwrap();
+        let blob = undo_blob(&base, b"v1\n");
+        let op = undo_op(
+            "echo v2 > f.txt",
+            vec![crate::journal::restore::OpFile {
+                path: file.display().to_string(),
+                hash: Some(blob),
+                post_hash: Some(undo_sha(b"v2\n")),
+                redacted: false,
+            }],
+        );
+        let snaps = base.join("snapshots");
+        let mut view = UndoView {
+            ops: vec![op],
+            selected: 0,
+            preview: None,
+            warning: None,
+            error: None,
+        };
+
+        assert!(
+            !undo_confirm_press(&mut view, true, &snaps, 120),
+            "the first r must not restore"
+        );
+        let warning = view.warning.as_ref().expect("the warning view is open");
+        assert_eq!(warning.index, 0);
+        let texts: Vec<String> = warning.lines.iter().map(ToString::to_string).collect();
+        assert!(
+            texts[0].contains("⚠ edited outside basher since 14:02"),
+            "warning line: {texts:?}"
+        );
+        assert!(texts[0].contains("restoring discards those changes"));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("f.txt") && t.contains("changed outside basher")),
+            "the drift is named: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "v1"), "removed line: {texts:?}");
+        assert!(texts.iter().any(|t| t == "v1.5"), "added line: {texts:?}");
+
+        // The warning view owns the overlay: header + warning, list hidden.
+        let lines = undo_view_lines(&view, 20);
+        assert!(lines[0].to_string().contains("external change detected"));
+        assert!(lines
+            .iter()
+            .any(|l| l.to_string().contains("⚠ edited outside basher")));
+
+        // The second explicit r on the warning proceeds.
+        assert!(
+            undo_confirm_press(&mut view, true, &snaps, 120),
+            "the second r restores"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 029: the common case — current content matches the observed
+    /// post-state — restores on the first press, with no warning at all.
+    #[test]
+    fn undo_confirm_press_restores_silently_when_clean() {
+        let base = undo_temp_dir("undo-clean");
+        let file = base.join("f.txt");
+        std::fs::write(&file, b"v2").unwrap();
+        let blob = undo_blob(&base, b"v1");
+        let op = undo_op(
+            "echo v2 > f.txt",
+            vec![crate::journal::restore::OpFile {
+                path: file.display().to_string(),
+                hash: Some(blob),
+                post_hash: Some(undo_sha(b"v2")),
+                redacted: false,
+            }],
+        );
+        let snaps = base.join("snapshots");
+        let mut view = UndoView {
+            ops: vec![op],
+            selected: 0,
+            preview: None,
+            warning: None,
+            error: None,
+        };
+        assert!(undo_confirm_press(&mut view, true, &snaps, 120));
+        assert!(view.warning.is_none(), "no warning on the clean path");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 029: a record without `post_hash` (old journal) degrades to
+    /// preview-only visibility — the first press restores, as before.
+    #[test]
+    fn undo_confirm_press_degrades_without_a_fingerprint() {
+        let base = undo_temp_dir("undo-nofp");
+        let file = base.join("f.txt");
+        std::fs::write(&file, b"whatever").unwrap();
+        let blob = undo_blob(&base, b"v1");
+        let op = undo_op(
+            "echo v2 > f.txt",
+            vec![crate::journal::restore::OpFile {
+                path: file.display().to_string(),
+                hash: Some(blob),
+                post_hash: None,
+                redacted: false,
+            }],
+        );
+        let snaps = base.join("snapshots");
+        let mut view = UndoView {
+            ops: vec![op],
+            selected: 0,
+            preview: None,
+            warning: None,
+            error: None,
+        };
+        assert!(undo_confirm_press(&mut view, true, &snaps, 120));
+        assert!(view.warning.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 029: config `verify_external = false` is the escape hatch —
+    /// the old single-press behavior even when the file drifted.
+    #[test]
+    fn undo_confirm_press_obeys_verify_external_off() {
+        let base = undo_temp_dir("undo-verify-off");
+        let file = base.join("f.txt");
+        std::fs::write(&file, b"v1.5").unwrap();
+        let blob = undo_blob(&base, b"v1");
+        let op = undo_op(
+            "echo v2 > f.txt",
+            vec![crate::journal::restore::OpFile {
+                path: file.display().to_string(),
+                hash: Some(blob),
+                post_hash: Some(undo_sha(b"v2")),
+                redacted: false,
+            }],
+        );
+        let snaps = base.join("snapshots");
+        let mut view = UndoView {
+            ops: vec![op],
+            selected: 0,
+            preview: None,
+            warning: None,
+            error: None,
+        };
+        assert!(undo_confirm_press(&mut view, false, &snaps, 120));
+        assert!(view.warning.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn undo_temp_dir(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("basher-app-{}-{nanos}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// sha256 of `content`, independent of the journal module.
+    fn undo_sha(content: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(content);
+        let mut out = String::with_capacity(64);
+        for byte in digest.iter() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+
+    /// Write `content` as a content-addressed blob under `<base>/snapshots`
+    /// and return its hash (the task-014 on-disk layout).
+    fn undo_blob(base: &std::path::Path, content: &[u8]) -> String {
+        let hash = undo_sha(content);
+        let dir = base.join("snapshots").join(&hash[..2]);
+        std::fs::create_dir_all(&dir).expect("blob dir");
+        std::fs::write(dir.join(&hash[2..]), content).expect("blob");
+        hash
     }
 
     fn history_entry(

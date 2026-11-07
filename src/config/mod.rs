@@ -95,6 +95,12 @@ pub struct JournalConfig {
     /// Per-file snapshot cap (bytes); larger files are stored as a
     /// `partial` snapshot of the first N bytes.
     pub max_snapshot_bytes: u64,
+    /// Guard a restore against edits made outside basher (task 029): when
+    /// the current content does not match the record's post-command
+    /// fingerprint, the `:undo` restore shows a hard warning and requires
+    /// a second confirmation. Default **on** — the safe default; off
+    /// restores the old one-key behavior.
+    pub verify_external: bool,
 }
 
 impl Default for JournalConfig {
@@ -106,6 +112,7 @@ impl Default for JournalConfig {
             retention_bytes: 200 * 1024 * 1024,
             // 100 MiB
             max_snapshot_bytes: 100 * 1024 * 1024,
+            verify_external: true,
         }
     }
 }

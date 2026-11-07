@@ -64,11 +64,22 @@ pub struct TrackedSnapshot {
 /// It is `None` when there was nothing to store: the file did not exist
 /// when the command ran (e.g. an `rm` target), it was privacy-redacted, or
 /// snapshotting failed. Task 014 (restore) consumes exactly this mapping.
+///
+/// `post_hash` is the task-029 post-state fingerprint: the sha256 of the
+/// file's **whole** content the last time basher could observe it after
+/// the command's effects (≤ [`snapshots::SYNC_SNAPSHOT_MAX_BYTES`]; larger
+/// files record `None`). Records written before task 029 carry no field
+/// and load as `None`, which degrades the restore guard to preview-only
+/// visibility — never a crash. Semantics (DC-024): "what the file looked
+/// like when we last could observe it", so an edit that landed before the
+/// observation is part of the fingerprint and is not drift.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedFile {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_hash: Option<String>,
 }
 
 /// One journal line (one JSON object per executed command line).
@@ -110,6 +121,25 @@ struct Inner {
     session: String,
     /// Serializes record processing (append + blob writes).
     lock: Mutex<()>,
+    /// The last recorded op whose post-command state has not been
+    /// fingerprinted yet (task 029). Replaced as each new op is recorded;
+    /// `None` once its fingerprint has been taken.
+    pending: Mutex<Option<PendingOp>>,
+}
+
+/// One recorded op awaiting its post-command fingerprint (task 029).
+///
+/// `appended` is flipped by the append thread once the record line is on
+/// disk: the fingerprint patches that exact line, so it must exist first.
+#[derive(Debug, Clone)]
+struct PendingOp {
+    ts: String,
+    session: String,
+    line: String,
+    /// Tracked paths to fingerprint (privacy-redacted and non-restorable
+    /// paths excluded).
+    paths: Vec<String>,
+    appended: Arc<AtomicBool>,
 }
 
 static JOURNAL: OnceLock<Option<Journal>> = OnceLock::new();
@@ -135,6 +165,7 @@ impl Journal {
                 journal_dir,
                 snapshots_dir,
                 lock: Mutex::new(()),
+                pending: Mutex::new(None),
             }),
         })
     }
@@ -175,12 +206,22 @@ impl Journal {
     /// `undo: …` record this way (DC-024: every restore is journaled).
     /// Serialized with [`process`].
     pub fn append_record(&self, record: &Record) -> std::io::Result<()> {
-        // Held for the whole append: serializes with `process`.
-        let _guard = self
-            .inner
+        let _guard = self.lock();
+        self.write_record_locked(record)
+    }
+
+    /// Serializes record processing (append, snapshot writes, fingerprint
+    /// patches) across journal threads.
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.inner
             .lock
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// One JSON line appended to `commands.jsonl`. The caller holds the
+    /// lock.
+    fn write_record_locked(&self, record: &Record) -> std::io::Result<()> {
         let json = serde_json::to_string(record)?;
         let path = self.inner.journal_dir.join("commands.jsonl");
         let mut file = std::fs::OpenOptions::new()
@@ -201,8 +242,17 @@ impl Journal {
     /// taken *before* the command runs). Never panics; every step degrades
     /// to "journal the line anyway".
     pub fn process(&self, line: &str, cwd: Option<PathBuf>, author: Author) {
+        self.process_at(chrono::Utc::now().to_rfc3339(), line, cwd, author);
+    }
+
+    /// [`process`] with an explicit record timestamp (so the async
+    /// fingerprint can find the line it must patch).
+    fn process_at(&self, ts: String, line: &str, cwd: Option<PathBuf>, author: Author) {
         let snap = self.snapshot_tracked(line, cwd.as_deref());
-        self.append_tracked(line, cwd, author, snap);
+        let appended = Arc::new(AtomicBool::new(false));
+        self.set_pending(&ts, line, &snap, Arc::clone(&appended));
+        self.append_tracked_at(ts, line, cwd, author, snap);
+        appended.store(true, Ordering::Release);
     }
 
     /// Synchronously snapshot the line's tracked files in their
@@ -216,11 +266,7 @@ impl Journal {
     /// Privacy-redacted and absent files are carried with `hash: None`.
     pub fn snapshot_tracked(&self, line: &str, cwd: Option<&Path>) -> TrackedSnapshot {
         // Serializes snapshot writes with concurrent appends.
-        let _guard = self
-            .inner
-            .lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock();
 
         let plan = parse::plan(line, cwd);
         let mut snap = TrackedSnapshot::default();
@@ -234,6 +280,7 @@ impl Journal {
                     snap.tracked.push(TrackedFile {
                         path: t.path.display().to_string(),
                         hash: None,
+                        post_hash: None,
                     });
                     continue;
                 }
@@ -255,6 +302,7 @@ impl Journal {
                         snap.tracked.push(TrackedFile {
                             path: t.path.display().to_string(),
                             hash: Some(outcome.hash),
+                            post_hash: None,
                         });
                     }
                     // File absent at snapshot time (e.g. an `rm` target) or
@@ -262,6 +310,7 @@ impl Journal {
                     Ok(None) | Err(_) => snap.tracked.push(TrackedFile {
                         path: t.path.display().to_string(),
                         hash: None,
+                        post_hash: None,
                     }),
                 }
             }
@@ -278,14 +327,20 @@ impl Journal {
         author: Author,
         snap: TrackedSnapshot,
     ) {
-        let _guard = self
-            .inner
-            .lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.append_tracked_at(chrono::Utc::now().to_rfc3339(), line, cwd, author, snap);
+    }
 
+    /// [`append_tracked`] with an explicit record timestamp.
+    fn append_tracked_at(
+        &self,
+        ts: String,
+        line: &str,
+        cwd: Option<PathBuf>,
+        author: Author,
+        snap: TrackedSnapshot,
+    ) {
         let record = Record {
-            ts: chrono::Utc::now().to_rfc3339(),
+            ts,
             session: self.inner.session.clone(),
             cwd: cwd.map(|p| p.display().to_string()),
             line: line.to_owned(),
@@ -294,18 +349,136 @@ impl Journal {
             partial: snap.partial,
             redacted: snap.redacted,
         };
+        let _guard = self.lock();
+        let _ = self.write_record_locked(&record);
+    }
 
-        if let Ok(json) = serde_json::to_string(&record) {
-            let path = self.inner.journal_dir.join("commands.jsonl");
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
-                let _ = file.write_all(json.as_bytes());
-                let _ = file.write_all(b"\n");
-            }
+    /// Remember the op whose post-command state still needs a fingerprint
+    /// (task 029), replacing any previous pending op (that one is either
+    /// fingerprinted already or superseded — the newest record always
+    /// carries the restore data).
+    ///
+    /// Only restorable, non-privacy-redacted paths are tracked: a file
+    /// with no stored blob has nothing to guard, and a redacted path's
+    /// content must never be observed.
+    fn set_pending(&self, ts: &str, line: &str, snap: &TrackedSnapshot, appended: Arc<AtomicBool>) {
+        let paths: Vec<String> = snap
+            .tracked
+            .iter()
+            .filter(|t| t.hash.is_some() && !snap.redacted.iter().any(|r| r == &t.path))
+            .map(|t| t.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return;
         }
+        let mut pending = self
+            .inner
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pending = Some(PendingOp {
+            ts: ts.to_owned(),
+            session: self.inner.session.clone(),
+            line: line.to_owned(),
+            paths,
+            appended,
+        });
+    }
+
+    fn take_pending(&self) -> Option<PendingOp> {
+        self.inner
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// Fingerprint the pending op's tracked files **now** (synchronous;
+    /// the `:undo` open path needs the hash before the list is built).
+    pub fn fingerprint_previous(&self) {
+        let Some(pending) = self.take_pending() else {
+            return;
+        };
+        self.fingerprint_op(pending);
+    }
+
+    /// Hash the pending op's tracked files (bounded) and patch the
+    /// record line with `post_hash` per path (task 029).
+    ///
+    /// The fingerprint means "what the file looked like when we last could
+    /// observe it": if an external edit landed *before* this observation,
+    /// it is part of the fingerprint and is not drift (the restore guard
+    /// compares against this hash, so current == post is the no-warning
+    /// case).
+    fn fingerprint_op(&self, pending: PendingOp) {
+        // The record is appended on the journal thread; the patch rewrites
+        // that exact line, so wait (bounded) for it to land.
+        for _ in 0..200 {
+            if pending.appended.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let posts: Vec<(String, Option<String>)> = pending
+            .paths
+            .iter()
+            .map(|path| {
+                let hash =
+                    snapshots::hash_bounded(Path::new(path), snapshots::SYNC_SNAPSHOT_MAX_BYTES);
+                (path.clone(), hash)
+            })
+            .collect();
+        // Best-effort: a failed patch only means the op degrades to
+        // preview-only visibility, never a crash.
+        let _ = self.patch_post_hashes(&pending, &posts);
+    }
+
+    /// Rewrite the record line matching `(session, ts, line)` with the
+    /// given `post_hash` values, atomically (temp + rename, like the
+    /// retention rebuild). Every other line is preserved byte-for-byte.
+    fn patch_post_hashes(
+        &self,
+        pending: &PendingOp,
+        posts: &[(String, Option<String>)],
+    ) -> std::io::Result<()> {
+        let path = self.inner.journal_dir.join("commands.jsonl");
+        let _guard = self.lock();
+        let contents = std::fs::read_to_string(&path)?;
+        let mut out = String::with_capacity(contents.len() + 256);
+        let mut patched = false;
+        for raw in contents.lines() {
+            if !patched {
+                if let Ok(mut record) = serde_json::from_str::<Record>(raw) {
+                    if record.session == pending.session
+                        && record.ts == pending.ts
+                        && record.line == pending.line
+                    {
+                        for tracked in &mut record.tracked {
+                            if let Some((_, hash)) = posts.iter().find(|(p, _)| p == &tracked.path)
+                            {
+                                tracked.post_hash = hash.clone();
+                            }
+                        }
+                        if let Ok(json) = serde_json::to_string(&record) {
+                            out.push_str(&json);
+                            out.push('\n');
+                            patched = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push_str(raw);
+            out.push('\n');
+        }
+        if !patched {
+            return Ok(());
+        }
+        let tmp = path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, out)?;
+        std::fs::rename(&tmp, &path)?;
+        let _ = std::fs::remove_file(&tmp);
+        Ok(())
     }
 }
 
@@ -414,13 +587,58 @@ fn record(author: Author, line: &str, cwd: Option<PathBuf>, snap: Option<Tracked
         return;
     };
     let line = line.to_owned();
+    let ts = chrono::Utc::now().to_rfc3339();
+    let appended = Arc::new(AtomicBool::new(false));
+    // Set the pending fingerprint now (cheap mutex + path copy, never a
+    // hash) so the post-command state is anchored to *this* record even
+    // though the append itself rides the journal thread.
+    if let Some(snap) = &snap {
+        journal.set_pending(&ts, &line, snap, Arc::clone(&appended));
+    }
     let spawned = std::thread::Builder::new()
         .name("basher-journal".to_owned())
-        .spawn(move || match snap {
-            Some(snap) => journal.append_tracked(&line, cwd, author, snap),
-            None => journal.process(&line, cwd, author),
+        .spawn(move || {
+            match snap {
+                Some(snap) => journal.append_tracked_at(ts, &line, cwd, author, snap),
+                None => journal.process_at(ts, &line, cwd, author),
+            }
+            appended.store(true, Ordering::Release);
         });
     // A spawn failure only means this one line is not journaled.
+    let _ = spawned;
+}
+
+/// Fingerprint the previous op's post-command state **synchronously**
+/// (task 029). Used when `:undo` opens: the restore guard needs the hash
+/// before the list is built.
+pub fn fingerprint_previous() {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(journal) = get() {
+        journal.fingerprint_previous();
+    }
+}
+
+/// Fingerprint the previous op's post-command state on the journal thread
+/// (task 029): the next-Enter and AI-completion hooks. Hashing is bounded
+/// (≤ [`snapshots::SYNC_SNAPSHOT_MAX_BYTES`] per file) and never runs on
+/// the keystroke path.
+pub fn spawn_fingerprint_previous() {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(journal) = get() else {
+        return;
+    };
+    // Take the pending op synchronously: the caller records the next line
+    // right after, which would otherwise replace it.
+    let Some(pending) = journal.take_pending() else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("basher-journal".to_owned())
+        .spawn(move || journal.fingerprint_op(pending));
     let _ = spawned;
 }
 
@@ -804,5 +1022,185 @@ mod tests {
         assert_eq!(human_size(2048), "2.0 KiB");
         assert_eq!(human_size(3 * 1024 * 1024), "3.0 MiB");
         assert_eq!(human_size(5 * 1024 * 1024 * 1024), "5.0 GiB");
+    }
+
+    // --- task 029: post_state fingerprints -----------------------------
+
+    /// sha256 of `content`, computed independently of the module (the
+    /// record must carry the true content hash).
+    fn sha(content: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(content);
+        let mut out = String::with_capacity(64);
+        for byte in digest.iter() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+
+    fn records(journal: &Journal) -> Vec<Record> {
+        journal.read_records_for(journal.session())
+    }
+
+    /// Task 029: the next Enter is the observation point — the previous
+    /// op's tracked files are hashed in their post-command state and the
+    /// record line is patched with `post_hash`.
+    #[test]
+    fn next_enter_fingerprints_the_previous_op() {
+        let (journal, base, _) = open_journal("fp-human");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("f.txt");
+        std::fs::write(&file, b"v1\n").unwrap();
+
+        // Submit 1: pre-state snapshotted, record appended (sync here).
+        journal.process("echo v2 > f.txt", Some(cwd.clone()), Author::Human);
+        let before = records(&journal);
+        assert_eq!(before.len(), 1);
+        assert!(before[0].tracked[0].hash.is_some());
+        assert!(
+            before[0].tracked[0].post_hash.is_none(),
+            "no fingerprint until an observation point"
+        );
+
+        // The command runs, then the user submits the next line.
+        std::fs::write(&file, b"v2\n").unwrap();
+        journal.fingerprint_previous();
+
+        let after = records(&journal);
+        assert_eq!(after.len(), 1, "the patch rewrites in place");
+        assert_eq!(after[0].tracked[0].path, file.display().to_string());
+        assert_eq!(
+            after[0].tracked[0].post_hash.as_deref(),
+            Some(sha(b"v2\n").as_str()),
+            "post_hash is the content the last observation saw"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 029 semantics: "what the file looked like when we last could
+    /// observe it". An external edit that lands *before* the observation
+    /// is part of the baseline — the record's fingerprint includes it, so
+    /// the guard sees no drift. (An interactive editor that finished
+    /// before the next Enter has the same shape: its write is the observed
+    /// state.)
+    #[test]
+    fn fingerprint_includes_an_edit_made_before_the_observation() {
+        let (journal, base, _) = open_journal("fp-order");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("f.txt");
+        std::fs::write(&file, b"v1\n").unwrap();
+
+        journal.process("echo v2 > f.txt", Some(cwd.clone()), Author::Human);
+        std::fs::write(&file, b"v2\n").unwrap(); // the command's effect
+        std::fs::write(&file, b"v1.5\n").unwrap(); // external edit, before Enter
+        journal.fingerprint_previous();
+
+        let recs = records(&journal);
+        assert_eq!(
+            recs[0].tracked[0].post_hash.as_deref(),
+            Some(sha(b"v1.5\n").as_str())
+        );
+        // The guard compares current against that fingerprint: clean.
+        let ops = crate::journal::restore::build_ops(&recs, 5);
+        assert!(
+            crate::journal::restore::check_drift(&ops[0]).clean(),
+            "an edit folded into the observation baseline is not drift"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 029: a second destructive op supersedes the pending
+    /// fingerprint — only the newest record needs a guard at a time, and
+    /// the older op's guard degrades honestly (no `post_hash`).
+    #[test]
+    fn only_the_latest_op_stays_pending() {
+        let (journal, base, _) = open_journal("fp-latest");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(cwd.join(name), b"keep").unwrap();
+        }
+
+        journal.process("rm a.txt", Some(cwd.clone()), Author::Human);
+        std::fs::remove_file(cwd.join("a.txt")).unwrap();
+        journal.process("rm b.txt", Some(cwd.clone()), Author::Human);
+        std::fs::remove_file(cwd.join("b.txt")).unwrap();
+        journal.fingerprint_previous();
+
+        let recs = records(&journal);
+        assert_eq!(recs.len(), 2);
+        assert!(
+            recs[0].tracked[0].post_hash.is_none(),
+            "the superseded op has no fingerprint"
+        );
+        // Both files are gone: the latest op's post-state is "absent",
+        // which is also no fingerprint (honest, preview-only).
+        assert!(recs[1].tracked[0].post_hash.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 029: a file whose post-state cannot be observed within the
+    /// bound (it grew past 1 MiB) records `None` — honest degradation,
+    /// never a wrong hash.
+    #[test]
+    fn oversized_post_state_records_no_fingerprint() {
+        let (journal, base, _) = open_journal("fp-big");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("big.txt");
+        std::fs::write(&file, b"small").unwrap();
+
+        journal.process("echo big > big.txt", Some(cwd.clone()), Author::Human);
+        std::fs::write(&file, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        journal.fingerprint_previous();
+
+        let recs = records(&journal);
+        assert_eq!(recs[0].tracked.len(), 1);
+        assert!(recs[0].tracked[0].post_hash.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 029: records written before the field existed load with
+    /// `post_hash: None` (serde default) and the guard degrades to
+    /// preview-only visibility — never a crash, never a warning.
+    #[test]
+    fn pre_task_029_records_load_without_post_hash() {
+        let raw = r#"{"ts":"2026-11-07T14:02:00Z","session":"s","line":"rm x","author":"human","tracked":[{"path":"x","hash":"abc"}]}"#;
+        let record: Record = serde_json::from_str(raw).unwrap();
+        assert_eq!(record.tracked[0].post_hash, None);
+
+        let ops = crate::journal::restore::build_ops(&[record], 5);
+        let drift = crate::journal::restore::check_drift(&ops[0]);
+        assert!(drift.clean(), "no fingerprint is not drift");
+        assert_eq!(drift.unverified.len(), 1);
+    }
+
+    /// Task 029: privacy-redacted paths never enter the fingerprint set —
+    /// their content is not observed, not even to hash it.
+    #[test]
+    fn redacted_paths_are_never_fingerprinted() {
+        let (journal, base, _) = open_journal("fp-redacted");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let secret = cwd.join(".env");
+        std::fs::write(&secret, b"TOKEN=x").unwrap();
+
+        journal.process("rm .env", Some(cwd.clone()), Author::Human);
+        journal.fingerprint_previous();
+
+        let recs = records(&journal);
+        assert_eq!(recs[0].redacted, vec![secret.display().to_string()]);
+        assert!(recs[0].tracked[0].post_hash.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fingerprint_without_pending_is_a_noop() {
+        let (journal, base, _) = open_journal("fp-none");
+        journal.fingerprint_previous();
+        assert!(records(&journal).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
