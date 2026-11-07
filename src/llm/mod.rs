@@ -618,6 +618,67 @@ impl LlmClient {
         Ok(body)
     }
 
+    /// Build the JSON body of a non-streaming chat completion request. Pure,
+    /// so the wire shape is unit-testable without a network.
+    pub fn chat_body(
+        model: &str,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+        temperature: f32,
+    ) -> Result<serde_json::Value, AppError> {
+        let messages = serde_json::to_value(messages)
+            .map_err(|err| AppError::Llm(format!("failed to serialize messages: {err}")))?;
+        Ok(serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "stream": false,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }))
+    }
+
+    /// A single non-streaming chat completion: `POST
+    /// {base_url}/chat/completions` with `stream: false`, returning the
+    /// assistant's message content.
+    ///
+    /// This is the client path for short, single-shot calls (e.g. the
+    /// ghost-text translation, task 018) that do not need streaming. It uses
+    /// the short [`TOTAL_TIMEOUT`] budget — not the streaming one — because
+    /// the whole response is expected to arrive in one body.
+    pub fn chat(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+        temperature: f32,
+    ) -> Result<String, AppError> {
+        if self.model.is_empty() {
+            return Err(AppError::Llm(
+                "no model configured for this client (call with_model first)".to_owned(),
+            ));
+        }
+
+        let body = Self::chat_body(&self.model, messages, max_tokens, temperature)?;
+
+        let url = format!("{}/chat/completions", self.base_url);
+        let mut request = self.http.post(&url).json(&body);
+        if let Some(key) = &self.api_key {
+            request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+
+        let response = request.send().map_err(map_transport_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().unwrap_or_default();
+            let snippet: String = text.chars().take(ERROR_SNIPPET_LEN).collect();
+            return Err(http_status_error_with_body(status, &snippet));
+        }
+
+        let text = response.text().map_err(map_transport_error)?;
+        parse_chat_content(&text).ok_or_else(|| {
+            AppError::Llm("the endpoint did not return a chat completion content".to_owned())
+        })
+    }
+
     /// Open a streaming chat completion (DC-015): `POST
     /// {base_url}/chat/completions` with `stream: true` and return a
     /// [`ChatStream`] that yields [`StreamEvent`]s as the SSE stream
@@ -714,6 +775,18 @@ fn http_status_error_with_body(status: reqwest::StatusCode, body_snippet: &str) 
     } else {
         AppError::Llm(format!("{base}: {body_snippet}"))
     }
+}
+
+/// Extract the assistant's message content from a non-streaming chat
+/// completion body: `choices[0].message.content` as a string. Returns `None`
+/// when the shape is not the expected one (no choices, missing content,
+/// non-string content).
+#[must_use]
+pub fn parse_chat_content(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Parse a model list from JSON. Accepts the OpenAI shape
@@ -1287,6 +1360,35 @@ mod tests {
         .expect("body");
         assert_eq!(body["tools"][0]["function"]["name"], "t");
         assert_eq!(body["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn chat_body_is_non_streaming_with_sampling_params() {
+        let body =
+            LlmClient::chat_body("m1", &[ChatMessage::user("hello")], 100, 0.0).expect("body");
+        assert_eq!(body["model"], "m1");
+        assert_eq!(body["stream"], serde_json::Value::Bool(false));
+        assert_eq!(body["max_tokens"], serde_json::Value::from(100u32));
+        assert_eq!(body["temperature"], serde_json::Value::from(0.0f32));
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "hello");
+    }
+
+    #[test]
+    fn parse_chat_content_extracts_the_assistant_message() {
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"ls -la"}}]}"#;
+        assert_eq!(parse_chat_content(body).as_deref(), Some("ls -la"));
+    }
+
+    #[test]
+    fn parse_chat_content_rejects_missing_or_non_string_content() {
+        assert_eq!(parse_chat_content(r#"{"choices":[]}"#), None);
+        assert_eq!(parse_chat_content(r#"{"choices":[{"message":{}}]}"#), None);
+        assert_eq!(
+            parse_chat_content(r#"{"choices":[{"message":{"content":42}}]}"#),
+            None
+        );
+        assert_eq!(parse_chat_content("not json"), None);
     }
 
     #[test]

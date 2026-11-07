@@ -13,6 +13,7 @@
 //! (typed keys never reach the PTY) and only `Esc` (stop/deny) and `y`/`n`
 //! (approval) are handled.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -52,8 +53,8 @@ use crate::ai::session::{
 use crate::config::Config;
 use crate::error::AppError;
 use crate::hud::{self, TopbarAction};
-use crate::input::{self, builtins, editor::AiEditor, InputAction};
-use crate::llm::LlmClient;
+use crate::input::{self, builtins, editor::AiEditor, ghost, InputAction};
+use crate::llm::{ChatMessage, LlmClient};
 use crate::settings;
 use crate::sidecar::{Sidecar, SidecarInfo};
 use crate::terminal::pty::Pty;
@@ -92,6 +93,17 @@ const MAX_ACTIVITY: usize = 200;
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// How often the spinner advances while the reasoning line is animating.
 const SPINNER_TICK: Duration = Duration::from_millis(100);
+
+/// The outcome of a key the ghost-text feature consumes (task 018): the key
+/// never reaches the shell.
+enum GhostKeyAction {
+    /// Acceptance: write these bytes to the PTY — the suggestion becomes
+    /// real shell input (the remaining suffix, or a kill-line + the full
+    /// suggestion).
+    Accept(Vec<u8>),
+    /// Dismissal: the key is swallowed and nothing is written to the PTY.
+    Dismiss,
+}
 
 /// Consume every crossterm event still queued (non-blocking).
 ///
@@ -807,6 +819,24 @@ struct App {
     /// 016), refreshed on the HUD tick; `None` when the PTY cwd is
     /// unreadable.
     strip_cwd: Option<std::path::PathBuf>,
+    /// Ghost text (task 018): the NL→command suggestion state machine.
+    ghost: ghost::Ghost,
+    /// Ghost text (task 018): the per-prefix suggestion cache.
+    ghost_cache: ghost::SuggestionCache,
+    /// Ghost text (task 018): the suggestion thread's result channel,
+    /// carrying `(generation, request line, result)`.
+    ghost_tx: Sender<(u64, String, Result<String, AppError>)>,
+    ghost_rx: Receiver<(u64, String, Result<String, AppError>)>,
+    /// Ghost text (task 018): when the last ghost-relevant keystroke
+    /// happened (the debounce clock); `None` until the first one or after a
+    /// request has been issued.
+    ghost_input_at: Option<Instant>,
+    /// Ghost text (task 018): when the in-flight suggestion was requested
+    /// (the spinner frame clock).
+    ghost_pending_at: Option<Instant>,
+    /// Ghost text (task 018): the file names of the PATH directories,
+    /// collected once at startup — the trigger's set of known commands.
+    executable_names: HashSet<String>,
 }
 
 /// Run the Basher terminal application until the user quits.
@@ -876,6 +906,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         writer.write(typeahead)?;
     }
 
+    // Ghost text (task 018): the suggestion thread's channel, and the
+    // executable names of the PATH directories (the NL trigger's command
+    // set) collected once at startup. A missing PATH variable degrades to
+    // an empty set (everything then looks like natural language).
+    let (ghost_tx, ghost_rx) = channel();
+    let executable_names = ghost::path_executable_names(&std::env::var("PATH").unwrap_or_default());
+
     let mut app = App {
         terminal,
         size: (size.width, size.height),
@@ -907,6 +944,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         hovered: None,
         undo_view: None,
         strip_cwd,
+        ghost: ghost::Ghost::new(),
+        ghost_cache: ghost::SuggestionCache::new(),
+        ghost_tx,
+        ghost_rx,
+        ghost_input_at: None,
+        ghost_pending_at: None,
+        executable_names,
     };
 
     // Pre-warm the terminal-service sidecar at startup (so a first turn never
@@ -963,6 +1007,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             app.drain_turn_events();
         }
 
+        // Ghost text (task 018): apply the suggestion thread's results and,
+        // after the debounce, serve a cache hit or spawn a new translation.
+        app.pump_ghost();
+
         // Refresh the HUD once per second (the clock, and the status
         // strip's cwd, which follows the shell as it moves around).
         if app.last_hud.elapsed() >= HUD_TICK {
@@ -980,6 +1028,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                 turn.spinner_frame = (turn.spinner_frame + 1) % SPINNER_FRAMES.len();
                 app.dirty = true;
             }
+        }
+
+        // Advance the ghost spinner while a suggestion is in flight (the
+        // same mid-loop animation tick as the turn spinner).
+        if app.ghost.is_pending() && app.spinner_at.elapsed() >= SPINNER_TICK {
+            app.spinner_at = Instant::now();
+            app.dirty = true;
         }
 
         // A one-line notice stays up for a short while: keep redrawing while
@@ -1082,12 +1137,31 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             app.cleanup();
                             return Ok(());
                         }
+                    } else if let Some(action) = app.ghost_key_action(&key) {
+                        // Ghost text (task 018): `Esc` dismisses the
+                        // suggestion (nothing is written), and `Tab`/`→` at
+                        // end-of-line accepts it — the completion bytes
+                        // become real shell input. Every other key falls
+                        // through to the normal routing, where
+                        // `ghost_input_changed` dismisses the suggestion.
+                        match action {
+                            GhostKeyAction::Accept(bytes) => {
+                                writer.write(&bytes)?;
+                                echo_pending = true;
+                            }
+                            GhostKeyAction::Dismiss => {}
+                        }
                     } else if let Some(builtin) = app.watcher.observe(&key) {
                         // Built-in `:`-commands (DC-011): swallow the Enter
                         // (it must not reach the shell) and erase the
                         // half-typed command with readline's kill-line.
                         writer.write(KILL_LINE)?;
                         echo_pending = true;
+                        // A new prompt line is starting (task 018): cancel
+                        // any in-flight suggestion of the half-typed line.
+                        app.ghost.abort();
+                        app.ghost_input_at = None;
+                        app.ghost_pending_at = None;
                         match builtin {
                             builtins::Builtin::Settings => {
                                 // The shared `:settings` path (also the
@@ -1152,6 +1226,11 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             }
                         }
                     } else {
+                        // Ghost text (task 018): this key (a printable
+                        // char, Backspace, Enter, or a control key) reaches
+                        // the shell — dismiss any suggestion, cancel an
+                        // in-flight request, and restart the debounce clock.
+                        app.ghost_input_changed();
                         // A completed line (Enter on a non-empty, non-
                         // builtin line): sticky-conversation bookkeeping
                         // (DC-016). A real command the shell accepts
@@ -1235,6 +1314,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         } else if let InputAction::Raw(bytes) = input::from_paste(&text) {
                             writer.write(&bytes)?;
                             echo_pending = true;
+                            // A paste reaches the shell (task 018): dismiss
+                            // any suggestion and cancel an in-flight one.
+                            app.ghost_input_changed();
                         }
                     }
                 }
@@ -1623,8 +1705,153 @@ impl App {
             "AI mode on — type a message for the assistant, Ctrl+Space or Esc to exit".to_owned(),
             Instant::now(),
         ));
+        // AI mode owns the prompt row (task 018): cancel any ghost.
+        self.ghost.abort();
+        self.ghost_input_at = None;
+        self.ghost_pending_at = None;
         self.dirty = true;
         Ok(true)
+    }
+
+    /// The ghost-text key action (task 018), if the key is consumed by the
+    /// ghost: `Esc` dismisses a ready or pending suggestion (the key is
+    /// swallowed, nothing reaches the shell), and `Tab`/`→` at end-of-line
+    /// accepts a ready one — the mirror is armed (no cursor movement since
+    /// the last Enter, so the cursor is at the end of the line). Returns
+    /// `None` for every other key, which falls through to the normal
+    /// routing (where it dismisses the suggestion via
+    /// [`App::ghost_input_changed`]).
+    fn ghost_key_action(&mut self, key: &KeyEvent) -> Option<GhostKeyAction> {
+        if key.kind != KeyEventKind::Press
+            || key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return None;
+        }
+        match key.code {
+            KeyCode::Esc if self.ghost.is_ready() || self.ghost.is_pending() => {
+                self.ghost.dismiss();
+                self.dirty = true;
+                Some(GhostKeyAction::Dismiss)
+            }
+            KeyCode::Tab | KeyCode::Right if self.ghost.is_ready() && self.watcher.armed() => {
+                let typed = self.watcher.line().to_owned();
+                let (new_line, bytes) = self.ghost.take_accept(&typed)?;
+                // The acceptance writes real bytes the key mirror did not
+                // produce: re-sync the mirror to the accepted line.
+                self.watcher.sync(&new_line);
+                self.ghost_input_at = Some(Instant::now());
+                self.dirty = true;
+                Some(GhostKeyAction::Accept(bytes))
+            }
+            _ => None,
+        }
+    }
+
+    /// A ghost-relevant keystroke just reached the shell (task 018): any
+    /// active suggestion is dismissed and an in-flight request is cancelled
+    /// (the generation bump makes a late result stale), and the debounce
+    /// clock restarts.
+    fn ghost_input_changed(&mut self) {
+        if self.ghost.is_ready() || self.ghost.is_pending() {
+            self.ghost.on_new_input();
+            self.dirty = true;
+        }
+        self.ghost_input_at = Some(Instant::now());
+    }
+
+    /// Drive the ghost-text suggestion pipeline (task 018): apply the
+    /// suggestion thread's results (only while the ghost is allowed), and —
+    /// after the debounce has elapsed on a natural-language line with no
+    /// active suggestion — serve a cache hit instantly or spawn a fresh
+    /// non-streaming translation call on a background thread.
+    fn pump_ghost(&mut self) {
+        let guard = ghost::allowed(
+            AiAvailability::from_config(&self.config).is_enabled(),
+            self.turn.is_some(),
+            self.ai_mode,
+            self.not_found.is_some() || self.undo_view.is_some(),
+        );
+
+        // Results from the suggestion thread (non-blocking). A result is
+        // applied only while the ghost is allowed; a stale generation is
+        // dropped inside `on_result`.
+        while let Ok((gen, line, result)) = self.ghost_rx.try_recv() {
+            if !guard {
+                continue;
+            }
+            match result {
+                Ok(raw) => {
+                    let suggestion = ghost::sanitize_suggestion(&raw);
+                    if suggestion.is_empty() {
+                        continue;
+                    }
+                    self.ghost_cache.insert(line, suggestion.clone());
+                    if self.ghost.on_result(gen, &suggestion) {
+                        self.dirty = true;
+                    }
+                }
+                Err(err) => {
+                    // A failed suggestion is invisible to the user: no
+                    // notice, just a log (failures are data).
+                    eprintln!("warning: ghost suggestion failed: {err}");
+                }
+            }
+        }
+
+        // A new request? Only when allowed, idle (nothing ready or in
+        // flight), the mirror is in sync, the line looks like natural
+        // language, and the debounce has elapsed.
+        if !guard
+            || self.ghost.is_ready()
+            || self.ghost.is_pending()
+            || !self.watcher.armed()
+            || !ghost::should_request(self.watcher.line(), &self.executable_names)
+        {
+            return;
+        }
+        let Some(last_key) = self.ghost_input_at else {
+            return;
+        };
+        if last_key.elapsed() < Duration::from_millis(ghost::GHOST_DEBOUNCE_MS) {
+            return;
+        }
+        self.ghost_input_at = None;
+
+        let line = self.watcher.line().to_owned();
+        // A cache hit is instant: no call, no spinner.
+        if let Some(cached) = self.ghost_cache.get(&line) {
+            let cached = cached.to_owned();
+            if self.ghost.on_result(self.ghost.generation(), &cached) {
+                self.dirty = true;
+            }
+            return;
+        }
+
+        // A fresh call on a background thread: the same client/config as
+        // the agent turns, a short non-streaming request (the one LLM
+        // client path).
+        self.ghost.begin();
+        self.ghost_pending_at = Some(Instant::now());
+        let gen = self.ghost.generation();
+        let tx = self.ghost_tx.clone();
+        let base_url = self.config.llm.base_url.clone();
+        let api_key = self.config.llm.api_key.clone();
+        let model = self.config.llm.model.clone();
+        std::thread::spawn(move || {
+            let key = (!api_key.trim().is_empty()).then_some(api_key);
+            let result = LlmClient::new(base_url, key).with_model(model).chat(
+                &[
+                    ChatMessage::system(ghost::GHOST_SYSTEM_PROMPT),
+                    ChatMessage::user(&line),
+                ],
+                100,
+                0.0,
+            );
+            let _ = tx.send((gen, line, result));
+        });
+        self.dirty = true;
     }
 
     /// Open the single-page settings panel on the app's terminal (the
@@ -2327,6 +2554,48 @@ fn paint_ai_row_buf(buf: &mut Buffer, row: &AiRow, term_area: Rect) {
     }
 }
 
+/// The ghost-text suggestion to paint (task 018): the dim text starts at the
+/// shell cursor's cell, or — while a translation is in flight — a single
+/// spinner glyph sits at the row's end.
+struct GhostView {
+    /// The cursor's viewport row (the shell prompt row).
+    row: usize,
+    /// The cursor's viewport column (the text starts after it).
+    col: usize,
+    /// The dim suggestion text (empty while a spinner is shown).
+    text: String,
+    /// The in-flight spinner glyph (row end); `None` when a suggestion text
+    /// is shown.
+    spinner: Option<String>,
+}
+
+/// Paint the ghost-text suggestion (task 018): the dim text starts at the
+/// shell cursor's cell and is clipped at the row's edge (no wrap); while a
+/// suggestion is in flight a single spinner glyph sits at the row's end.
+/// Display-only — the PTY never receives ghost bytes.
+fn paint_ghost_buf(buf: &mut Buffer, view: &GhostView, term_area: Rect) {
+    let y = term_area.y + view.row as u16;
+    if y >= term_area.y + term_area.height {
+        return;
+    }
+    let style = Style::default()
+        .fg(theme::ANSI[8])
+        .add_modifier(Modifier::DIM);
+    if let Some(glyph) = &view.spinner {
+        let x = term_area.x + term_area.width.saturating_sub(1);
+        buf[(x, y)]
+            .set_char(glyph.chars().next().unwrap_or(' '))
+            .set_style(style);
+        return;
+    }
+    for (x, ch) in (view.col as u16..).zip(view.text.chars()) {
+        if x >= term_area.width {
+            break;
+        }
+        buf[(term_area.x + x, y)].set_char(ch).set_style(style);
+    }
+}
+
 impl App {
     /// The context ring's `(used, total)` for the current sticky
     /// conversation: the last assembled view's token count against the
@@ -2374,6 +2643,10 @@ impl App {
         if self.turn.is_some() {
             return;
         }
+        // A turn owns the keyboard (task 018): no suggestions while it runs.
+        self.ghost.abort();
+        self.ghost_input_at = None;
+        self.ghost_pending_at = None;
         // The shell prompt's current working directory, captured on the UI
         // thread: it feeds the context injection below and the sidecar
         // session cwd re-sync on the agent thread.
@@ -2978,6 +3251,11 @@ impl App {
         let ai_row = self.compose_ai_row_view(term_area);
         let editor_extra_rows = ai_row.as_ref().map_or(0, AiRow::extra_rows);
 
+        // Ghost text (task 018): the dim suggestion on the shell cursor's
+        // row, composed *before* the draw call (as above). Display-only —
+        // the PTY never receives ghost bytes.
+        let ghost_view = self.compose_ghost_view(term_area);
+
         // The inline transcript overlay (a turn is running), composed
         // *before* the draw call (as above).
         let overlay = self.compose_overlay(term_area, editor_extra_rows);
@@ -3042,6 +3320,12 @@ impl App {
                     }
                 }
 
+                // Ghost text (task 018): the dim suggestion after the shell
+                // cursor, clipped at the row's edge (display-only).
+                if let Some(gv) = &ghost_view {
+                    paint_ghost_buf(f.buffer_mut(), gv, term_area);
+                }
+
                 // The inline transcript overlay (plain lines below the cursor).
                 if let Some(ov) = &overlay {
                     draw_overlay(f, ov, term_area);
@@ -3081,6 +3365,52 @@ impl App {
             .map_err(AppError::Io)?;
 
         Ok(())
+    }
+
+    /// Compose the ghost-text view for [`App::draw`] (task 018), or `None`
+    /// when there is nothing to paint: a modal or a turn owns the view, AI
+    /// mode paints its own row, the mirror is disarmed (the shell's line
+    /// editor is out of sync), or the cursor cannot be mapped to a viewport
+    /// cell.
+    fn compose_ghost_view(&mut self, term_area: Rect) -> Option<GhostView> {
+        if self.ai_mode
+            || self.turn.is_some()
+            || self.not_found.is_some()
+            || self.undo_view.is_some()
+        {
+            return None;
+        }
+        if !self.watcher.armed() {
+            return None;
+        }
+        let term = self.state.term();
+        let offset = term.grid().display_offset();
+        let cursor_point = term.renderable_content().cursor.point;
+        let viewport = alacritty_terminal::term::point_to_viewport(offset, cursor_point)?;
+        let (row, col) = (viewport.line, viewport.column.0);
+        if row >= term_area.height as usize || col >= term_area.width as usize {
+            return None;
+        }
+        if let Some(suggestion) = self.ghost.suggestion() {
+            return Some(GhostView {
+                row,
+                col,
+                text: ghost::ghost_text(self.watcher.line(), suggestion),
+                spinner: None,
+            });
+        }
+        if self.ghost.is_pending() {
+            let started = self.ghost_pending_at?;
+            let frames = started.elapsed().as_millis() / SPINNER_TICK.as_millis();
+            let frame = (frames as usize) % SPINNER_FRAMES.len();
+            return Some(GhostView {
+                row,
+                col,
+                text: String::new(),
+                spinner: Some(SPINNER_FRAMES[frame].to_owned()),
+            });
+        }
+        None
     }
 
     /// Compose the inline transcript overlay for the running turn, or `None`
@@ -4263,6 +4593,117 @@ mod tests {
         // The third row is past the grid's bottom: not painted (row 9 holds
         // "second" only, nothing after it).
         assert_eq!(buf[(6, 9)].symbol(), " ");
+    }
+
+    /// Task 018: the ghost text is painted dim, starting at the cursor cell.
+    #[test]
+    fn paint_ghost_buf_paints_dim_text_after_the_cursor() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
+        let view = GhostView {
+            row: 4,
+            col: 10,
+            text: " ls -la".to_owned(),
+            spinner: None,
+        };
+        paint_ghost_buf(&mut buf, &view, grid_area_60x10());
+        // The grid area starts at y=1: the text lands on buffer row 5.
+        assert_eq!(buf[(10, 5)].symbol(), " ");
+        assert_eq!(buf[(11, 5)].symbol(), "l");
+        assert_eq!(buf[(12, 5)].symbol(), "s");
+        assert_eq!(buf[(16, 5)].symbol(), "a");
+        // Nothing before the cursor or past the text.
+        assert_eq!(buf[(9, 5)].symbol(), " ");
+        assert_eq!(buf[(17, 5)].symbol(), " ");
+        // The dim hint style.
+        let style = buf[(11, 5)].style();
+        assert!(style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(style.fg, Some(theme::ANSI[8]));
+    }
+
+    /// Task 018: the ghost is clipped at the row's edge (no wrap), and a row
+    /// past the area's bottom is skipped without panicking.
+    #[test]
+    fn paint_ghost_buf_truncates_at_the_row_edge() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
+        // The cursor sits 8 cells from the edge: only 8 cells fit.
+        let view = GhostView {
+            row: 4,
+            col: 52,
+            text: " ls -la --long --all".to_owned(),
+            spinner: None,
+        };
+        paint_ghost_buf(&mut buf, &view, grid_area_60x10());
+        assert_eq!(buf[(53, 5)].symbol(), "l");
+        assert_eq!(buf[(58, 5)].symbol(), "a");
+        assert_eq!(buf[(59, 5)].symbol(), " ");
+        // A row past the area's bottom is not painted (no panic).
+        let view = GhostView {
+            row: 99,
+            col: 0,
+            text: "x".to_owned(),
+            spinner: None,
+        };
+        paint_ghost_buf(&mut buf, &view, grid_area_60x10());
+    }
+
+    /// Task 018: while a suggestion is in flight, a single spinner glyph
+    /// sits at the row's end and nothing else is painted.
+    #[test]
+    fn paint_ghost_buf_paints_the_spinner_at_the_row_end() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
+        let view = GhostView {
+            row: 4,
+            col: 10,
+            text: String::new(),
+            spinner: Some("⠋".to_owned()),
+        };
+        paint_ghost_buf(&mut buf, &view, grid_area_60x10());
+        assert_eq!(buf[(59, 5)].symbol(), "⠋");
+        assert_eq!(buf[(10, 5)].symbol(), " ");
+    }
+
+    /// Task 018 requirement 3: Enter never submits a ghost — only the
+    /// actually typed buffer. A ready suggestion is not part of the
+    /// submitted line.
+    #[test]
+    fn enter_never_submits_a_ghost() {
+        let mut watcher = builtins::LineWatcher::new();
+        let mut ghost = ghost::Ghost::new();
+        for c in "what is this".chars() {
+            watcher.observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        ghost.begin();
+        ghost.on_result(0, "ls -la");
+        assert!(ghost.is_ready());
+        // Enter reaches the shell with the typed line only.
+        assert_eq!(
+            watcher.observe(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            None
+        );
+        assert_eq!(
+            watcher.take_submitted_line(),
+            Some("what is this".to_owned())
+        );
+    }
+
+    /// Task 018: accepting re-syncs the line mirror to the accepted line, so
+    /// the mirror (and the next trigger check) tracks the shell's line.
+    #[test]
+    fn acceptance_re_syncs_the_line_mirror() {
+        let mut watcher = builtins::LineWatcher::new();
+        let mut ghost = ghost::Ghost::new();
+        for c in "what is this".chars() {
+            watcher.observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        ghost.begin();
+        ghost.on_result(0, "ls -la");
+        let (new_line, bytes) = ghost.take_accept(watcher.line()).expect("accept");
+        watcher.sync(&new_line);
+        assert_eq!(watcher.line(), "ls -la");
+        assert!(watcher.armed());
+        // The bytes are the kill-line + the full suggestion (the suggestion
+        // does not extend the typed text).
+        assert_eq!(bytes.first().copied(), Some(0x15));
     }
 
     /// Task 011: the anchor shifts one row per extra editor row, so a

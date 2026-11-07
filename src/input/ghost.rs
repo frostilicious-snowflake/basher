@@ -41,7 +41,7 @@ for a POSIX shell. Reply with ONLY the command, no prose, no explanation, no quo
 /// whitespace (empty for a blank line).
 #[must_use]
 pub fn first_token(line: &str) -> &str {
-    line.trim_start().split_whitespace().next().unwrap_or("")
+    line.split_whitespace().next().unwrap_or("")
 }
 
 /// Whether `line` looks like natural language rather than a shell command:
