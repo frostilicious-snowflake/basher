@@ -152,6 +152,24 @@ impl Journal {
         &self.inner.session
     }
 
+    /// Read back the complete records written for `session` from the
+    /// journal file (the read half used by `:export`, task 024). Torn
+    /// last lines and corrupt lines are skipped (never fatal); the result
+    /// is in file (chronological) order.
+    #[must_use]
+    pub fn read_records_for(&self, session: &str) -> Vec<Record> {
+        let path = self.inner.journal_dir.join("commands.jsonl");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter_map(|line| {
+                let rec: Record = serde_json::from_str(line).ok()?;
+                (rec.session == session).then_some(rec)
+            })
+            .collect()
+    }
+
     /// Append a pre-built record. The restore path journals its own
     /// `undo: …` record this way (DC-024: every restore is journaled).
     /// Serialized with [`process`].
@@ -686,6 +704,39 @@ mod tests {
 
         let entries = count_entries(&jdir.join("commands.jsonl"));
         assert_eq!(entries.0, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_records_for_returns_only_that_sessions_records() {
+        let (journal, base, _) = open_journal("read-for");
+        journal.process("ls -la", None, Author::Human);
+        journal.process("rm x.txt", None, Author::Ai);
+
+        let records = journal.read_records_for(journal.session());
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].line, "ls -la");
+        assert_eq!(records[0].author, Author::Human);
+        assert_eq!(records[1].line, "rm x.txt");
+        // Another session id sees nothing.
+        assert!(journal.read_records_for("basher-someone-else").is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_records_for_tolerates_a_torn_last_line() {
+        let (journal, base, jdir) = open_journal("read-for-torn");
+        journal.process("echo ok", None, Author::Human);
+        // A crash mid-write leaves a partial line without a trailing newline.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(jdir.join("commands.jsonl"))
+            .unwrap();
+        let _ = file.write_all(b"{\"ts\":\"2026-01-01T00:00:00Z\",\"line\":\"r");
+
+        let records = journal.read_records_for(journal.session());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].line, "echo ok");
         let _ = std::fs::remove_dir_all(&base);
     }
 

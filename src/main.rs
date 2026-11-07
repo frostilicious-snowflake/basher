@@ -10,7 +10,9 @@ mod ai;
 mod app;
 mod cli;
 mod config;
+// `export` renders the session transcript for `:export` (task 024).
 mod error;
+mod export;
 mod hud;
 mod input;
 // `journal` exposes the record hooks consumed by `app` (human path) and
