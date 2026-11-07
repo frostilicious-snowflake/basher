@@ -17,6 +17,7 @@ use ratatui::Terminal;
 
 use crate::error::AppError;
 use crate::input::{self, InputAction};
+use crate::terminal::liveness;
 use crate::theme;
 
 /// How long the splash plays at most (skippable earlier by any key).
@@ -117,7 +118,7 @@ pub fn run() -> Result<Vec<u8>, AppError> {
         Ok(bytes) => bytes.clone(),
         Err(_) => Vec::new(),
     };
-    while event::poll(Duration::ZERO).unwrap_or(false) {
+    while !liveness::lost() && event::poll(Duration::ZERO).unwrap_or(false) {
         match event::read() {
             Ok(evt) => collect_event(evt, &mut typeahead),
             Err(_) => break,
@@ -172,6 +173,11 @@ fn animation_loop() -> Result<Vec<u8>, AppError> {
     let mut grace_collected = false;
 
     loop {
+        // The terminal that drives the splash can disappear (a scripted
+        // driver that exited): stop instead of spinning on a hung-up tty.
+        if liveness::lost() {
+            return Ok(typeahead);
+        }
         let size = terminal.size().map_err(AppError::Io)?;
         let (width, height) = (size.width, size.height);
 
@@ -205,7 +211,7 @@ fn animation_loop() -> Result<Vec<u8>, AppError> {
         // type-ahead and must not skip the splash.
         if !grace_collected {
             grace_collected = true;
-            while event::poll(Duration::ZERO).unwrap_or(false) {
+            while !liveness::lost() && event::poll(Duration::ZERO).unwrap_or(false) {
                 match event::read() {
                     Ok(evt) => collect_event(evt, &mut typeahead),
                     Err(err) => return Err(AppError::Io(err)),
@@ -214,6 +220,9 @@ fn animation_loop() -> Result<Vec<u8>, AppError> {
             continue;
         }
 
+        if liveness::lost() {
+            break;
+        }
         if event::poll(FRAME).map_err(AppError::Io)? {
             let evt = event::read().map_err(AppError::Io)?;
 

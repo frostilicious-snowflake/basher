@@ -38,6 +38,7 @@ use crate::setup::searxng::{
     self, InstallChoice, ProbeOutcome, SearxngSetup, SetupHostAction, SetupIntent, SetupPhase,
     SetupProgress,
 };
+use crate::terminal::liveness;
 use crate::theme;
 use crate::wizard::{context_text_to_u64, resolve_api_key};
 
@@ -1154,6 +1155,12 @@ pub fn run_modal(
     let mut panel = SettingsPanel::new(prefill.clone(), read_only, usage, terminal_status);
     terminal.draw(|f| panel.render(f))?;
     loop {
+        // The driving terminal can disappear while the panel is open (a
+        // scripted driver that exited): quit cleanly instead of spinning on
+        // the hung-up tty.
+        if liveness::lost() {
+            return Ok(SettingsOutcome::Quit);
+        }
         let in_flight = panel.in_flight();
         let event = if in_flight {
             // In flight: poll so the progress repaints ~10 times a second

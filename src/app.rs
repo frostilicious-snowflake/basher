@@ -62,6 +62,7 @@ use crate::journal;
 use crate::llm::{ChatMessage, LlmClient};
 use crate::settings;
 use crate::sidecar::{Sidecar, SidecarInfo};
+use crate::terminal::liveness::{self, Wait as InputWait};
 use crate::terminal::pty::Pty;
 use crate::terminal::render;
 use crate::terminal::state::{pty_size, TerminalState};
@@ -98,6 +99,9 @@ const MAX_ACTIVITY: usize = 200;
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// How often the spinner advances while the reasoning line is animating.
 const SPINNER_TICK: Duration = Duration::from_millis(100);
+/// The "shell exited" screen's input-poll slice: short enough to notice a
+/// vanished driving terminal quickly (see [`liveness`]) without burning CPU.
+const SHELL_EXITED_POLL: Duration = Duration::from_millis(100);
 
 /// The outcome of a key the ghost-text feature consumes (task 018): the key
 /// never reaches the shell.
@@ -118,7 +122,10 @@ enum GhostKeyAction {
 /// parent shell executes them as type-ahead ("doom"). Must always be paired
 /// with [`flush_stdin`] before restoring the terminal.
 fn drain_pending_events() {
-    while event::poll(Duration::ZERO).unwrap_or(false) {
+    // Never poll a hung-up tty: crossterm 0.29's Unix event source busy-loops
+    // forever on it (crossterm#793), and a driverless Basher has nothing left
+    // to drain anyway (see [`liveness`]).
+    while !liveness::lost() && event::poll(Duration::ZERO).unwrap_or(false) {
         if event::read().is_err() {
             break;
         }
@@ -1397,6 +1404,16 @@ struct App {
 /// `config` is the loaded config, used as the `:settings` prefill fallback
 /// and for the AI agent turns.
 pub fn run(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
+    // Guard the driving terminal (idempotent): a driverless Basher must shut
+    // down instead of spinning on crossterm's EOF busy-loop (see
+    // [`liveness`]).
+    liveness::install();
+    // If the terminal is already gone (it disappeared while the splash or the
+    // wizard was up), there is nothing to draw into or read from: exit
+    // quietly.
+    if liveness::lost() {
+        return Ok(());
+    }
     // Before the terminal is taken over: capture its original state and
     // install the guard so a panic or an external signal can restore it
     // (task 010).
@@ -1407,6 +1424,12 @@ pub fn run(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     execute!(stdout, EnterAlternateScreen, Show, EnableMouseCapture).map_err(AppError::Io)?;
 
     let result = run_inner(typeahead, config);
+
+    // A driverless Basher shutting down is a clean exit, even when the final
+    // write to the vanished terminal failed (see [`liveness`]): nobody is left
+    // to see an error status, and a non-zero code would look like a crash to
+    // whatever reaps the process.
+    let result = if liveness::lost() { Ok(()) } else { result };
 
     // Always restore the terminal, even on error, and never leak queued
     // keystrokes into the parent shell as type-ahead: anything typed while
@@ -1542,6 +1565,17 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     }
 
     loop {
+        // The terminal that drives Basher can go away (the outer pty's master
+        // closed — a driver that finished or died, a wrapper that
+        // double-forked): a driverless Basher has no user to serve. Shut down
+        // through the same teardown as a quit (PTY child killed, sidecar
+        // stopped, terminal restored) instead of spinning forever in
+        // crossterm's EOF busy loop (see [`liveness`]).
+        if liveness::lost() {
+            app.cleanup();
+            return Ok(());
+        }
+
         // Drain all pending PTY output into the state machine and the AI
         // seam. Order matters (DC-012/DC-013): the seam sees the *raw* chunk
         // before the state machine does, and the 127-line filter (DC-019)
@@ -1631,8 +1665,19 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // in a fresh `event::poll` before the render that echoes it, which
         // measured as a ~33 ms typed-character latency.
         if app.dirty {
-            app.draw()?;
-            app.dirty = false;
+            match app.draw() {
+                Ok(()) => app.dirty = false,
+                Err(err) => {
+                    // A frame write can fail because the driving terminal
+                    // vanished mid-iteration (EIO): that is a clean shutdown,
+                    // not an error — tear down exactly like a quit.
+                    if liveness::lost() {
+                        app.cleanup();
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+            }
         }
 
         // Block briefly for an input/resize event. When bytes were just
@@ -1645,10 +1690,15 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             POLL_TIMEOUT
         };
         echo_pending = false;
-        let event = if event::poll(poll_timeout).map_err(AppError::Io)? {
-            Some(event::read().map_err(AppError::Io)?)
-        } else {
-            None
+        let event = match liveness::wait(poll_timeout)? {
+            InputWait::Event(evt) => Some(evt),
+            InputWait::Timeout => None,
+            InputWait::Lost => {
+                // The driving terminal disappeared while we were waiting:
+                // nobody can see or drive the UI anymore.
+                app.cleanup();
+                return Ok(());
+            }
         };
 
         if let Some(evt) = event {
@@ -5420,32 +5470,45 @@ impl App {
 
     /// Render the "shell exited" screen and wait for a key to quit.
     fn show_shell_exited(&mut self) -> Result<(), AppError> {
-        self.terminal
-            .draw(|f| {
-                f.buffer_mut().reset();
-                // Dark background so the message is readable on any parent
-                // terminal profile (the old version could paint white-on-white).
-                let area = f.area();
-                f.buffer_mut()
-                    .set_style(area, Style::default().bg(theme::BG));
-                let msg = Line::styled(
-                    "shell exited — press any key to quit",
-                    Style::default().fg(Color::Yellow).bg(theme::BG).bold(),
-                );
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .style(Style::default().bg(theme::BG));
-                let inner = block.inner(area);
-                f.render_widget(block, area);
-                f.render_widget(
-                    ratatui::widgets::Paragraph::new(msg).alignment(Alignment::Center),
-                    inner,
-                );
-            })
-            .map_err(AppError::Io)?;
+        let drawn = self.terminal.draw(|f| {
+            f.buffer_mut().reset();
+            // Dark background so the message is readable on any parent
+            // terminal profile (the old version could paint white-on-white).
+            let area = f.area();
+            f.buffer_mut()
+                .set_style(area, Style::default().bg(theme::BG));
+            let msg = Line::styled(
+                "shell exited — press any key to quit",
+                Style::default().fg(Color::Yellow).bg(theme::BG).bold(),
+            );
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .style(Style::default().bg(theme::BG));
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            f.render_widget(
+                ratatui::widgets::Paragraph::new(msg).alignment(Alignment::Center),
+                inner,
+            );
+        });
+        if let Err(err) = drawn {
+            // The driving terminal can vanish while the box is up: there is
+            // nobody to show it to (and nothing left to draw into).
+            if liveness::lost() {
+                return Ok(());
+            }
+            return Err(AppError::Io(err));
+        }
 
-        let _ = event::poll(Duration::from_secs(3600));
-        let _ = event::read();
+        // Wait for a key to quit — but only while someone can still press
+        // one. A driverless Basher must not wait here (and crossterm's poll
+        // never returns once the tty is gone: see [`liveness`]).
+        while !liveness::lost() {
+            match liveness::wait(SHELL_EXITED_POLL) {
+                Ok(InputWait::Event(_)) | Ok(InputWait::Lost) | Err(_) => break,
+                Ok(InputWait::Timeout) => {}
+            }
+        }
         // Discard anything queued behind that key so it cannot leak into the
         // parent shell after the terminal is restored.
         drain_pending_events();
