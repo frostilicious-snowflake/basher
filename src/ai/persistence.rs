@@ -108,10 +108,8 @@ pub fn list(dir: &Path) -> Vec<(String, String)> {
 
 /// The most recently updated conversation in `dir`, if any (by
 /// `updated_at`; RFC 3339 UTC strings sort lexicographically). Corrupt
-/// files are skipped (never fatal).
-// Exercised by the tests and reserved for the `:conversations` follow-up
-// (not yet wired into the binary).
-#[allow(dead_code)]
+/// files are skipped (never fatal). The `:export` file fallback (task
+/// 024) uses it when no live conversation exists.
 #[must_use]
 pub fn load_latest(dir: &Path) -> Option<SessionRecord> {
     let Ok(entries) = std::fs::read_dir(dir) else {
