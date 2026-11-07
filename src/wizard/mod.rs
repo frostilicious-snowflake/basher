@@ -38,6 +38,7 @@ use crate::config::{Config, LlmMode};
 use crate::error::AppError;
 use crate::llm::Model;
 use crate::sidecar::{Sidecar, SidecarProgress, SidecarStage};
+use crate::terminal::liveness;
 use crate::theme;
 
 mod done;
@@ -436,7 +437,7 @@ pub fn run(prefill: &Config, first_launch: bool) -> Result<WizardOutcome, AppErr
     // leak into the parent shell as type-ahead, then restore the terminal
     // even on error (mirrors splash::run; SGR state is reset explicitly so
     // the wizard's dark theme is not the parent shell's default styling).
-    while event::poll(Duration::ZERO).unwrap_or(false) {
+    while !liveness::lost() && event::poll(Duration::ZERO).unwrap_or(false) {
         if event::read().is_err() {
             break;
         }
@@ -484,6 +485,12 @@ pub fn run_modal(
     terminal.draw(|f| wizard.render(f)).map_err(AppError::Io)?;
 
     loop {
+        // The driving terminal can disappear while the wizard is open (a
+        // scripted driver that exited): abort instead of spinning on the
+        // hung-up tty.
+        if liveness::lost() {
+            return Ok(WizardOutcome::Aborted);
+        }
         let event = if wizard.install_in_flight() {
             // Install in flight: poll so the progress repaints ~10 times a
             // second even without input.

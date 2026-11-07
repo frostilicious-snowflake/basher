@@ -101,6 +101,11 @@ fn main() -> Result<(), AppError> {
     let mut config = Config::load()?;
     let first_launch = config::first_launch();
 
+    // Watch the terminal that drives Basher: if it goes away (the outer pty's
+    // master closed — a driver that finished or died), every event loop below
+    // must stop cleanly instead of spinning in crossterm's EOF busy-loop.
+    terminal::liveness::install();
+
     // The splash plays when forced with `--splash`, or when the configured
     // mode says so: `never` → never, `always` → every launch,
     // `first_launch` → only before the marker file exists. It is skippable by
