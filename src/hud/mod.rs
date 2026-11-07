@@ -10,6 +10,7 @@ pub mod badges;
 pub mod clock;
 pub mod ram;
 pub mod ring;
+pub mod strip;
 
 /// Accent color for the HUD (the theme's cyan so the ramp stays coherent).
 const ACCENT: Color = theme::ANSI[6];

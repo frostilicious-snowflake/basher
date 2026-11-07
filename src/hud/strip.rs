@@ -1,0 +1,465 @@
+//! The bottom status strip (task 016): a read-only one-row summary of
+//! mode, context usage, token usage, and the shell's working directory.
+//!
+//! Layout: `basher  ai:OFF  ctx ▮▮▯▯▯  34%  12.4k tok  ~/dev/basher` —
+//! items left-aligned, separated by two spaces. Unlike the topbar this row
+//! is not clickable: no hit-testing, no actions. When the terminal is too
+//! narrow, items are dropped from the middle out (cost, then the context
+//! gauge, then the cwd); `basher` and the mode are always kept.
+//!
+//! Widths are counted in characters, not bytes: the gauge blocks (`▮`/`▯`)
+//! and the em dash are multibyte.
+
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+
+use crate::hud::ring;
+use crate::theme;
+
+/// The gap between strip items.
+const SEP: usize = 2;
+
+/// The strip's color thresholds (percent): amber above 70, red above 90 —
+/// independent of the topbar ring's compression thresholds.
+const AMBER_PERCENT: usize = 70;
+const RED_PERCENT: usize = 90;
+
+/// Everything the strip shows, in one place.
+#[derive(Debug, Clone, Default)]
+pub struct StripState {
+    /// A turn is running or AI mode is on (the `ai:ON` state, DC-021 family).
+    pub ai_active: bool,
+    /// The AI context usage `(used, total)`; `None` hides the gauge.
+    pub context: Option<(usize, usize)>,
+    /// Total provider-reported tokens across the session; `None` (no data
+    /// yet) shows the dim `$—` placeholder.
+    pub used_tokens: Option<u64>,
+    /// The shell's working directory, already shortened to `~/…`.
+    pub cwd: Option<String>,
+}
+
+/// One painted strip cell: a label at columns `[start, end)` (characters)
+/// and its style.
+#[derive(Debug, Clone)]
+pub struct StripItem {
+    pub label: String,
+    pub style: Style,
+    pub start: u16,
+    pub end: u16,
+}
+
+/// Compact human form of a token count: `999`, `12.4k`, `1.2M`.
+#[must_use]
+pub fn format_tokens(n: u64) -> String {
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    }
+}
+
+/// Shorten `path` against `home`: `~` for the home directory itself, `~/…`
+/// for anything under it, the path as-is otherwise (or when `home` is
+/// unknown).
+#[must_use]
+pub fn shorten_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    let text = path.to_string_lossy();
+    match home {
+        Some(h) if !h.as_os_str().is_empty() => {
+            let home_text = h.to_string_lossy();
+            if home_text == *text {
+                "~".to_owned()
+            } else if let Some(rest) = text.strip_prefix(home_text.as_ref()) {
+                if rest.is_empty() {
+                    "~".to_owned()
+                } else {
+                    format!("~{rest}")
+                }
+            } else {
+                text.into_owned()
+            }
+        }
+        _ => text.into_owned(),
+    }
+}
+
+/// The gauge's strip color by percent: green ≤ 70, amber 71–90, red > 90.
+#[must_use]
+pub fn ctx_color(percent: usize) -> Color {
+    if percent > RED_PERCENT {
+        theme::ANSI[1] // red
+    } else if percent > AMBER_PERCENT {
+        theme::ANSI[3] // amber
+    } else {
+        theme::ANSI[2] // green
+    }
+}
+
+/// The strip items in display order, with zeroed column ranges.
+fn items(state: &StripState) -> Vec<StripItem> {
+    let dim = |fg: Color| {
+        Style::default()
+            .fg(fg)
+            .bg(theme::BG)
+            .add_modifier(Modifier::DIM)
+    };
+
+    let mode = if state.ai_active {
+        StripItem {
+            label: "ai:ON".to_owned(),
+            // The dim-red active family (DC-021).
+            style: dim(theme::ANSI[1]),
+            start: 0,
+            end: 0,
+        }
+    } else {
+        StripItem {
+            label: "ai:OFF".to_owned(),
+            style: dim(theme::ANSI[8]),
+            start: 0,
+            end: 0,
+        }
+    };
+
+    let mut out = vec![
+        StripItem {
+            label: "basher".to_owned(),
+            style: Style::default().fg(theme::FG).bg(theme::BG).bold(),
+            start: 0,
+            end: 0,
+        },
+        mode,
+    ];
+
+    if let Some((used, total)) = state.context {
+        out.push(StripItem {
+            label: format!("ctx {}", ring::gauge(used, total)),
+            style: Style::default()
+                .fg(ctx_color(ring::percent(used, total)))
+                .bg(theme::BG),
+            start: 0,
+            end: 0,
+        });
+    }
+
+    // Cost slot: a real (token) count when the provider reported usage,
+    // otherwise a dim placeholder — Basher has no price table, so it never
+    // invents dollars.
+    out.push(match state.used_tokens {
+        Some(n) => StripItem {
+            label: format!("{} tok", format_tokens(n)),
+            style: Style::default().fg(theme::FG).bg(theme::BG),
+            start: 0,
+            end: 0,
+        },
+        None => StripItem {
+            label: "$—".to_owned(),
+            style: dim(theme::ANSI[8]),
+            start: 0,
+            end: 0,
+        },
+    });
+
+    if let Some(cwd) = &state.cwd {
+        out.push(StripItem {
+            label: cwd.clone(),
+            style: Style::default().fg(theme::FG).bg(theme::BG),
+            start: 0,
+            end: 0,
+        });
+    }
+
+    out
+}
+
+/// The display character width of an item.
+fn item_width(item: &StripItem) -> u16 {
+    item.label.chars().count() as u16
+}
+
+/// The total character width of items joined by two-space separators.
+fn total_width(items: &[StripItem]) -> u16 {
+    let text: u16 = items.iter().map(item_width).sum();
+    let seps = items.len().saturating_sub(1) as u16 * SEP as u16;
+    text.saturating_add(seps)
+}
+
+/// The drop rank of an item: lower survives longer. `basher` and the mode
+/// are never dropped; cost drops first, then the context gauge, then the
+/// cwd.
+fn drop_rank(item: &StripItem) -> Option<u8> {
+    if item.label == "basher" || item.label.starts_with("ai:") {
+        None
+    } else if item.label == "$—" || item.label.ends_with(" tok") {
+        Some(1) // cost drops first
+    } else if item.label.starts_with("ctx ") {
+        Some(2) // then the context gauge
+    } else {
+        Some(3) // then the cwd
+    }
+}
+
+/// The strip layout for a row of `width` characters: items left-aligned in
+/// display order, with column ranges filled in. When the row is too narrow,
+/// droppable items are removed (cost → context gauge → cwd) until it fits;
+/// `basher` and the mode survive every width.
+#[must_use]
+pub fn segments(width: usize, state: &StripState) -> Vec<StripItem> {
+    let mut items = items(state);
+    let width = width as u16;
+
+    while total_width(&items) > width {
+        // Drop the highest-ranked item; on ties, the later item in display
+        // order.
+        let mut best: Option<(usize, u8)> = None;
+        for (index, item) in items.iter().enumerate() {
+            if let Some(rank) = drop_rank(item) {
+                if best.map(|(_, r)| rank < r).unwrap_or(true) {
+                    best = Some((index, rank));
+                }
+            }
+        }
+        let Some((index, _)) = best else {
+            break; // Only the always-kept items remain.
+        };
+        items.remove(index);
+    }
+
+    let mut col = 0u16;
+    for item in &mut items {
+        item.start = col;
+        item.end = col + item_width(item);
+        col = item.end.saturating_add(SEP as u16);
+    }
+    items
+}
+
+/// Draw the strip into `area`: a uniform background edge-to-edge, then the
+/// items left-aligned. The row is read-only — no hover, no hit-testing.
+pub fn draw(f: &mut ratatui::Frame, area: Rect, state: &StripState) {
+    if area.height == 0 {
+        return;
+    }
+    f.buffer_mut()
+        .set_style(area, Style::default().bg(theme::BG));
+    for item in segments(area.width as usize, state) {
+        f.buffer_mut().set_stringn(
+            area.x.saturating_add(item.start),
+            area.y,
+            &item.label,
+            item.label.len(), // byte length: ratatui clips by bytes
+            item.style,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> StripState {
+        StripState {
+            ai_active: false,
+            context: Some((34_000, 100_000)),
+            used_tokens: Some(12_400),
+            cwd: Some("~/dev/basher".to_owned()),
+        }
+    }
+
+    fn label<'a>(segs: &'a [StripItem], needle: &str) -> Option<&'a StripItem> {
+        segs.iter().find(|s| s.label.contains(needle))
+    }
+
+    #[test]
+    fn format_tokens_compacts() {
+        assert_eq!(format_tokens(0), "0");
+        assert_eq!(format_tokens(999), "999");
+        assert_eq!(format_tokens(1_000), "1.0k");
+        assert_eq!(format_tokens(1_240), "1.2k");
+        assert_eq!(format_tokens(999_499), "999.5k");
+        assert_eq!(format_tokens(1_200_000), "1.2M");
+        assert_eq!(format_tokens(150_000_000), "150.0M");
+    }
+
+    #[test]
+    fn shorten_path_prefixes_home() {
+        let home = std::path::Path::new("/home/user");
+        assert_eq!(
+            shorten_path(std::path::Path::new("/home/user"), Some(home)),
+            "~"
+        );
+        assert_eq!(
+            shorten_path(
+                std::path::Path::new("/home/user/dev/basher"),
+                Some(home)
+            ),
+            "~/dev/basher"
+        );
+        // Outside the home: unchanged.
+        assert_eq!(
+            shorten_path(std::path::Path::new("/etc"), Some(home)),
+            "/etc"
+        );
+        // No home known: unchanged.
+        assert_eq!(shorten_path(std::path::Path::new("/etc"), None), "/etc");
+    }
+
+    #[test]
+    fn ctx_color_thresholds() {
+        assert_eq!(ctx_color(0), theme::ANSI[2]);
+        assert_eq!(ctx_color(70), theme::ANSI[2]);
+        assert_eq!(ctx_color(71), theme::ANSI[3]);
+        assert_eq!(ctx_color(90), theme::ANSI[3]);
+        assert_eq!(ctx_color(91), theme::ANSI[1]);
+        assert_eq!(ctx_color(100), theme::ANSI[1]);
+    }
+
+    #[test]
+    fn full_row_keeps_all_items_in_order() {
+        let segs = segments(80, &state());
+        let labels: Vec<&str> = segs.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "basher",
+                "ai:OFF",
+                "ctx ▮▮▯▯▯   34%",
+                "12.4k tok",
+                "~/dev/basher"
+            ]
+        );
+        assert_eq!(segs[0].start, 0);
+        // Consecutive items are separated by exactly two columns.
+        for pair in segs.windows(2) {
+            assert_eq!(pair[1].start, pair[0].end + 2, "{labels:?}");
+        }
+    }
+
+    #[test]
+    fn ai_on_is_dim_red_like_dc021() {
+        let segs = segments(
+            80,
+            &StripState {
+                ai_active: true,
+                ..state()
+            },
+        );
+        let mode = label(&segs, "ai:").expect("mode present");
+        assert_eq!(mode.label, "ai:ON");
+        assert_eq!(mode.style.fg, Some(theme::ANSI[1]));
+        assert!(mode.style.add_modifier.contains(Modifier::DIM));
+        let off_segs = segments(80, &state());
+        let off = label(&off_segs, "ai:").expect("mode present");
+        assert_eq!(off.style.fg, Some(theme::ANSI[8]));
+    }
+
+    #[test]
+    fn missing_cost_shows_a_dim_placeholder() {
+        let segs = segments(
+            80,
+            &StripState {
+                used_tokens: None,
+                ..state()
+            },
+        );
+        let cost = label(&segs, "$—").expect("placeholder present");
+        assert_eq!(cost.style.fg, Some(theme::ANSI[8]));
+        assert!(cost.style.add_modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn truncation_drops_cost_then_ctx_then_cwd() {
+        // The full row is 56 chars, so 80 cols keeps everything.
+        assert!(label(&segments(80, &state()), "tok").is_some());
+        assert!(label(&segments(80, &state()), "ctx ").is_some());
+        assert!(label(&segments(80, &state()), "basher").is_some());
+
+        // 50 cols: the cost drops first; the gauge and cwd survive.
+        let at_50 = segments(50, &state());
+        assert!(label(&at_50, "tok").is_none(), "{at_50:?}");
+        assert!(label(&at_50, "ctx ").is_some());
+        assert!(label(&at_50, "~/dev/basher").is_some());
+
+        // 40 cols: the gauge drops next; only basher + mode + cwd remain.
+        let at_40 = segments(40, &state());
+        assert!(label(&at_40, "ctx ").is_none(), "{at_40:?}");
+        assert!(label(&at_40, "basher").is_some());
+        assert!(label(&at_40, "ai:").is_some());
+        assert!(label(&at_40, "~/dev/basher").is_some());
+
+        // 10 cols: even the cwd goes; the two anchor items survive.
+        let at_10 = segments(10, &state());
+        let labels: Vec<&str> = at_10.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["basher", "ai:OFF"]);
+    }
+
+    #[test]
+    fn truncation_matrix_at_40_60_80() {
+        for width in [40usize, 60, 80] {
+            let segs = segments(width, &state());
+            // The anchors are always first, in order.
+            assert!(segs.first().map(|s| s.label.as_str()) == Some("basher"));
+            assert!(segs.iter().any(|s| s.label.starts_with("ai:")));
+            // Nothing overflows the row.
+            assert!(
+                segs.last().map(|s| s.end).unwrap_or(0) <= width as u16,
+                "width {width}: {segs:?}"
+            );
+            // Columns are contiguous with two-space gaps.
+            for pair in segs.windows(2) {
+                assert_eq!(pair[1].start, pair[0].end + 2, "width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_context_hides_the_gauge() {
+        let segs = segments(
+            80,
+            &StripState {
+                context: None,
+                ..state()
+            },
+        );
+        assert!(label(&segs, "ctx ").is_none());
+    }
+
+    #[test]
+    fn zero_width_does_not_panic_or_overflow() {
+        let segs = segments(0, &state());
+        for seg in &segs {
+            assert!(seg.start <= seg.end);
+        }
+    }
+
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn draw_paints_the_row_background_and_items() {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| draw(f, Rect::new(0, 23, 80, 1), &state()))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        // The whole row carries the strip background.
+        for x in 0..80u16 {
+            let cell = buffer.cell((x, 23)).expect("cell in bounds");
+            assert_eq!(cell.bg, theme::BG, "cell {x}");
+        }
+        // The first column shows the `basher` label.
+        assert_eq!(buffer.cell((0, 23)).expect("cell").symbol(), "b");
+    }
+
+    #[test]
+    fn draw_at_zero_height_is_a_noop() {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|f| draw(f, Rect::new(0, 0, 80, 0), &state()))
+            .expect("draw");
+    }
+}
