@@ -1767,6 +1767,10 @@ impl App {
                 let bytes = self.filter.resume(false);
                 if !bytes.is_empty() {
                     self.state.feed(&bytes);
+                    // Task 017: what is revealed on resume is what the user
+                    // saw — the capture sees it too (this path bypasses the
+                    // drain loop's tap).
+                    self.capture.feed(&bytes);
                 }
                 // The quoted line never reached the shell: it is not "in
                 // flight" anymore, so the pending bookkeeping is consumed.
@@ -1784,6 +1788,9 @@ impl App {
                 let bytes = self.filter.resume(true);
                 if !bytes.is_empty() {
                     self.state.feed(&bytes);
+                    // Task 017: the revealed 127 line(s) are on screen —
+                    // the capture sees exactly what the user saw.
+                    self.capture.feed(&bytes);
                 }
                 if let Some(release) = choice.release {
                     let _ = self.pty.writer().write(&release);
