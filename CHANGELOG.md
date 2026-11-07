@@ -9,6 +9,37 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Command journal + snapshots (task 013, DC-024).** Every command line
+  that reaches the shell — typed at the prompt *or* run by the AI via
+  `run_command` — is appended as one JSON record to
+  `~/.config/basher/journal/commands.jsonl`
+  (`{ts, session, cwd, line, author: human|ai, tracked, partial,
+  redacted}`), and the files a command may destroy or overwrite are
+  snapshotted **before** the line runs into content-addressed sha256
+  blobs under `~/.config/basher/snapshots/ab/ab12…` (identical content
+  dedupes to one blob). v1 coverage is a heuristic by command class:
+  `rm`, `mv` and `cp` (both ends), `truncate`, `shred`, `ln -sf`, the
+  editors `nano`/`vim`/`vi`/`joe`/`micro`/`emacs -nw`, and `>`/`>>`
+  redirect targets of any command. Pipes, `&&`, subshells, command
+  substitution and unquoted globs are journaled with `tracked: []`
+  (honest "we don't know"); `$VARS` are expanded only when every
+  reference resolves; nothing is ever executed to interpret a line.
+  Files over the 100 MB cap are stored as a `partial` prefix snapshot;
+  privacy exclusions (`.env`, `*.pem`, `.ssh/`, credentials patterns)
+  are journaled by name with zero stored bytes, flagged `redacted`.
+  Retention defaults to 14 days / 200 MB, pruned at startup
+  (config-tunable: `tools.journal.{enabled,retention_days,
+  retention_bytes,max_snapshot_bytes}`); the journal rewrite also
+  rebuilds the index, dropping a torn last line. **Sync vs async:** the
+  keystroke→shell path only *spawns a thread* (a `record_human` call);
+  parsing, hashing, blob I/O and the append all happen on that thread,
+  so the shell is never blocked and any journal error degrades to
+  "journal the line anyway". `:journal` shows entries, journal size,
+  snapshot size and retention; the settings panel gains a Journal
+  toggle (hot-applied; retention/caps apply at the next startup
+  prune). Restore (`:undo`) is task 014 and is not built here.
+  Directories are created `0700` via the config-path seam (unix mode
+  bits; no new OS code beyond that).
 - **Skills folder: AI-available recipes (task 012).** Basher now ships a
   `skills/` config folder: each `*.toml` file is a recipe (name, one-line
   description, prompt text, optional tool allowlist) made available
