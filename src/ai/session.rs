@@ -5,6 +5,7 @@
 //! unrecognized inputs continue the same conversation; a *real* command
 //! (one the shell accepted) exits AI mode and clears the context.
 
+use super::trust::TrustRules;
 use crate::agent::{ApprovalPolicy, ConversationState};
 use crate::config::{Config, LlmMode};
 use crate::sidecar::SidecarInfo;
@@ -86,6 +87,9 @@ pub struct AiSession {
     /// When the conversation started (UTC, RFC 3339) — persisted with it
     /// (phase I).
     pub started_at: String,
+    /// Session-scoped trust rules (DC-028): command prefixes the user
+    /// approved with `a` at the approval prompt. Never persisted.
+    pub trust: TrustRules,
 }
 
 /// What an agent turn sends back to the app when it ends: the conversation

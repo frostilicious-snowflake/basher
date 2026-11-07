@@ -43,6 +43,9 @@ pub enum Builtin {
     /// one-line notice). `:memory rm <index-or-phrase>` deletes an entry
     /// (`rm: Some(target)`); the deletion is journaled as a tombstone.
     Memory { rm: Option<String> },
+    /// `:trust` (task 021) — list the session's trust rules (a one-line
+    /// notice). `:trust clear` removes all of them.
+    Trust { clear: bool },
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -173,6 +176,12 @@ impl LineWatcher {
                                     rm: Some(target.to_owned()),
                                 })
                             }
+                        } else if rest == "trust" {
+                            // The session's trust rules (task 021): a
+                            // one-line notice, not an overlay.
+                            Some(Builtin::Trust { clear: false })
+                        } else if rest == "trust clear" {
+                            Some(Builtin::Trust { clear: true })
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -461,6 +470,36 @@ mod tests {
         assert_eq!(
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Memory { rm: None })
+        );
+    }
+
+    #[test]
+    fn trust_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":trust");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Trust { clear: false })
+        );
+    }
+
+    #[test]
+    fn trust_clear_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":trust clear");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Trust { clear: true })
+        );
+    }
+
+    #[test]
+    fn trust_match_is_case_sensitive() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":Trust");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("Trust".to_owned()))
         );
     }
 

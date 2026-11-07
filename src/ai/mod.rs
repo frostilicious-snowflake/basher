@@ -8,3 +8,4 @@ pub mod markdown;
 pub mod persistence;
 pub mod seam;
 pub mod session;
+pub mod trust;
