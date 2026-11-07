@@ -100,6 +100,20 @@ pub fn explain_key_gate(key: &KeyEvent, ai_mode: bool, turn_running: bool) -> bo
     !turn_running && !ai_mode && is_explain_key(key)
 }
 
+/// Whether the key opens the fuzzy history picker (task 019): Ctrl+R.
+///
+/// CONTROL is the signal (SHIFT is tolerated — some terminals report
+/// Ctrl+Shift+R as a shifted code point). In bash, Ctrl+R is reverse
+/// history search; Basher takes it (documented in the CHANGELOG) — while
+/// Basher owns the terminal the shell's own search is unreachable, so the
+/// key gives up nothing to take the journal picker.
+#[must_use]
+pub fn is_history_key(key: &KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))
+}
+
 /// The topbar action of a hotkey, if any (task 008): Alt+S → settings,
 /// Alt+A → AI-mode toggle, Alt+R → read-only toggle.
 ///
@@ -571,6 +585,49 @@ mod tests {
         )));
         assert!(!is_explain_key(&KeyEvent::new(
             KeyCode::Char('x'),
+            KeyModifiers::ALT
+        )));
+    }
+
+    fn ctrl_r(shifted: bool) -> KeyEvent {
+        let mods = if shifted {
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::CONTROL
+        };
+        KeyEvent::new(KeyCode::Char('r'), mods)
+    }
+
+    #[test]
+    fn ctrl_r_is_the_history_key() {
+        assert!(is_history_key(&ctrl_r(false)));
+        // Some terminals report Ctrl+Shift+R as a shifted code point.
+        assert!(is_history_key(&ctrl_r(true)));
+        assert!(is_history_key(&KeyEvent::new(
+            KeyCode::Char('R'),
+            KeyModifiers::CONTROL
+        )));
+    }
+
+    #[test]
+    fn the_ctrl_r_release_is_not_the_history_key() {
+        let mut key = ctrl_r(false);
+        key.kind = KeyEventKind::Release;
+        assert!(!is_history_key(&key));
+    }
+
+    #[test]
+    fn plain_r_and_other_ctrl_keys_are_not_the_history_key() {
+        assert!(!is_history_key(&KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::NONE
+        )));
+        assert!(!is_history_key(&KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_history_key(&KeyEvent::new(
+            KeyCode::Char('r'),
             KeyModifiers::ALT
         )));
     }

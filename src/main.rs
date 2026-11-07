@@ -14,6 +14,8 @@ mod config;
 mod error;
 mod export;
 mod hud;
+// `history` feeds the `Ctrl+R` fuzzy history picker (task 019).
+mod history;
 mod input;
 // `journal` exposes the record hooks consumed by `app` (human path) and
 // `tools` (AI path); the binary initializes it at startup.
