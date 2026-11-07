@@ -7,6 +7,33 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A driverless Basher now shuts down instead of spinning at 100% CPU.**
+  Three leftover instances from PTY E2E driver runs sat at ~100% CPU for
+  hours each (479–773 CPU-minutes) with no terminal attached. Root cause:
+  when the driver closes the master side of the *outer* pty and exits,
+  Basher's stdin (the slave) sits at permanent EOF, and crossterm 0.29's
+  Unix event source busy-loops forever there — the pty stays readable
+  while `read(2)` returns `Ok(0)`/`EIO`, and its inner read loop only
+  breaks on `WouldBlock`/`Interrupted`, so `event::poll` *never returns*
+  despite its timeout (upstream crossterm#793, fix crossterm#1067 not in a
+  release). New seam `src/terminal/liveness.rs`: a `tty-guard` thread
+  blocks in `poll(2)` on the driving tty (`events: 0`, so only
+  `POLLHUP`/`POLLERR`/`POLLNVAL` wake it); on hang-up it replaces fd 0
+  with an empty non-blocking pipe and queues one `Esc` byte, so
+  crossterm's read gets `WouldBlock` (or the release event and returns
+  control instead of spinning). Every event loop (app main loop, the
+  "shell exited" box, splash, wizard, settings modal) then sees
+  `liveness::lost()` and takes the normal teardown: running turn stopped,
+  PTY child killed, sidecar stopped, terminal restored (Show, SGR reset,
+  mouse capture off, alternate screen off, termios restored), stdin
+  flushed — the task-010 SIGINT/SIGTERM/panic guarantees are untouched.
+  A clean shutdown also exits **0**, even when a last frame write to the
+  vanished terminal fails. Verified: a driver closes the master after the
+  prompt and Basher exits 0 in ~0.10 s (before the fix: still running and
+  spinning when sampled 5 s later); idle CPU after the fix is 0.0%.
+
 ### Added
 
 - **Undo external-change guard: never silently clobber edits made outside basher (task 029).**
@@ -1060,6 +1087,29 @@ its process list from forwarded SGR wheel events; the Settings segment
 clicking open the wizard over htop; wheel scrolling restored after
 quitting htop; clean exit with no `\x1b[<` mouse-report escapes ever in
 the outer stream.
+
+### Session — 2026-11-07 (fix: driverless Basher exits cleanly, task 031)
+
+Three leaked Basher instances from PTY E2E runs (479–773 CPU-minutes each)
+pointed at a real bug, not test noise: when the *outer* pty's master closes,
+Basher's stdin is at permanent EOF and crossterm 0.29 spins forever inside
+`event::poll` (crossterm#793; the fix is unreleased). Reproduced with a pty
+driver that closes the master and exits without killing Basher: the process
+stayed alive and burned ~100% CPU.
+
+Fix: a new seam, `src/terminal/liveness.rs`. A `tty-guard` thread waits in
+`poll(2)` for `POLLHUP`/`POLLERR`/`POLLNVAL` on the driving tty; on hang-up it
+swaps fd 0 for an empty non-blocking pipe and queues one `Esc`, which makes
+crossterm's read loop return instead of re-reading EOF forever. Every event
+loop (app, shell-exited box, splash, wizard, settings) then takes the normal
+teardown — turn stopped, PTY child killed, sidecar stopped, terminal restored,
+stdin flushed — and exits 0, including when the last frame write to the dead
+terminal fails (DC-031). Verified with `scripts/smoke_terminal_loss.py`:
+master closed → exit 0 in 0.10 s, 0.0% CPU; master kept open → alive and idle
+(0.0% CPU). Test hygiene: every `scripts/smoke_*.py` driver now has a
+`try/finally` reap guard, so a driver that raises (the classic: a `proc.wait`
+timeout) can never leave an instance spinning behind it. Tests: 932 unit
+tests, clippy/fmt clean.
 
 ### Planned
 
