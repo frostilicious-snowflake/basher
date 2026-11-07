@@ -16,6 +16,32 @@ import struct
 import termios
 
 BIN = os.path.join(os.path.dirname(__file__), "..", "target", "release", "basher")
+
+
+_LIVE_PROCS = []
+
+
+def reap_children():
+    """Terminate any basher a failed run left behind (the try/finally guard).
+
+    A driver that raises — a `proc.wait` timeout is the classic — must not
+    leave basher running after the pty master closes: the driverless instance
+    would spin at 100% CPU forever on the dead tty (see
+    `smoke_terminal_loss.py`).
+    """
+    for proc in _LIVE_PROCS:
+        if proc.poll() is not None:
+            continue
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -50,6 +76,7 @@ def main():
     proc = subprocess.Popen([BIN], stdin=slave, stdout=slave, stderr=slave, env=env,
                             cwd=HERE, close_fds=True)
     os.close(slave)
+    _LIVE_PROCS.append(proc)
 
     # Let the shell start (skip the MOTD).
     read_available(master, 2.5)
@@ -112,4 +139,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        # No smoke run may leak a basher instance: an exception above (a
+        # `proc.wait` timeout is the classic) must still reap the child.
+        reap_children()
