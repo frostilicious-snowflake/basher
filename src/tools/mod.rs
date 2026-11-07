@@ -9,8 +9,11 @@
 //!
 //! Tool implementations live in sibling modules: `open_terminal` (shell +
 //! filesystem via the sidecar), `web_search` (SearXNG), `subagent`
-//! (offloading a sub-task; the real runner arrives with the agent loop).
+//! (offloading a sub-task; the real runner arrives with the agent loop),
+//! `load_skill` (skill recipes, DC-023; registered only when skills
+//! exist).
 
+pub mod load_skill;
 pub mod open_terminal;
 pub mod subagent;
 pub mod web_search;

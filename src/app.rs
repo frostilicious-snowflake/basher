@@ -38,9 +38,10 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Terminal;
 
 use crate::agent::{
-    prompt::system_prompt, subagent::LoopRunner, Agent, AgentConfig, AgentDeps, AgentEvent,
-    AgentThread, ApprovalDecision, ApprovalPolicy, ChannelGate, ConversationState, FinishReason,
-    LlmTransport,
+    prompt::{system_prompt, system_prompt_with_skills},
+    subagent::LoopRunner,
+    Agent, AgentConfig, AgentDeps, AgentEvent, AgentThread, ApprovalDecision, ApprovalPolicy,
+    ChannelGate, ConversationState, FinishReason, LlmTransport,
 };
 use crate::ai::filter::LineFilter;
 use crate::ai::seam::CommandNotFoundDetector;
@@ -2123,6 +2124,20 @@ impl App {
                 move || build_default_registry(&subagent_config, subagent_info.as_ref());
 
             let mut registry = (make_registry)();
+            // Skills (DC-023, task 012): user-editable recipes, re-read
+            // every turn so a new file is picked up without a restart.
+            // Invalid files degrade to a notice, never a crash. This runs
+            // on the agent thread (a small directory read + TOML parse),
+            // never on the keystroke path.
+            let loaded_skills = crate::skills::load_current();
+            for warning in &loaded_skills.warnings {
+                notify(AgentEvent::notice(warning.clone()));
+            }
+            if !loaded_skills.skills.is_empty() {
+                registry.register(Box::new(crate::tools::load_skill::LoadSkillTool::new(
+                    loaded_skills.skills.clone(),
+                )));
+            }
             // The subagent runner shares the UI's approval channel through
             // the same `Arc<Mutex<Receiver>>` (approval asks are strictly
             // sequential across parent and subagent).
@@ -2139,6 +2154,12 @@ impl App {
                 make_transport,
                 make_subagent_registry,
             )))));
+
+            // The honest per-turn prompt (task 026 + 012): exactly the
+            // tools registered for this turn (including `load_skill` when
+            // skills exist), plus the compact skill index.
+            state.system_prompt =
+                system_prompt_with_skills(&config, &registry.list(), &loaded_skills.skills);
 
             let mut agent = Agent::new(config, policy, read_only);
             let result = agent.run(
