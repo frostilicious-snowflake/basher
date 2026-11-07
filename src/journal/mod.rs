@@ -20,6 +20,7 @@
 //! [`restore`] is the read half (task 014): the undo list, bounded
 //! previews, and the safety-snapshot-first restore.
 
+pub mod memory;
 mod parse;
 pub mod restore;
 mod retention;
