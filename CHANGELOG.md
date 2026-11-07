@@ -9,6 +9,37 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **NL→command memory: remembered pairs ghost instantly (task 023).**
+  When a ghost suggestion is accepted (Tab/Right — the suffix path or the
+  Ctrl+U full-line path), the pair is remembered: the normalized phrase
+  (lowercase, whitespace-collapsed), the command, the shell's cwd, and
+  the timestamps are appended to
+  `~/.config/basher/journal/memory.jsonl` — a *separate file* from
+  `commands.jsonl` (memory is an index of user-approved pairs, not a
+  command log, so the journal's retention/pruning never touches it). The
+  write rides a background thread in the same synchronous window as the
+  acceptance bytes, so the keystroke path never blocks; re-accepting the
+  same pair refreshes `last_used` instead of storing a duplicate. Typing
+  a similar phrase now serves the remembered command as ghost text
+  **instantly — before the debounce, before the model** (no spinner, no
+  LLM call): first a normalized exact match, then a cwd-weighted fuzzy
+  match (the task-019 subsequence scorer with a same-cwd bonus and a
+  conservative per-character points floor, so misses never fire
+  falsely), tagged dim `· remembered` after the command. A remembered
+  ghost behaves exactly like a model ghost — same guards, same
+  acceptance bytes, same dismissal — and accepting it is what stores /
+  refreshes the memory. Management lives at the prompt: `:memory` lists
+  the entries ranked by last use (fresh first, with age:
+  `1) what is my current folder → pwd (now)  (:memory rm <n> to
+  delete)`); `:memory rm <index-or-phrase>` deletes an entry and records
+  the deletion in the same file as a tombstone record. No auto-expiry in
+  v1 — stale entries simply sink in the ranking. The in-memory index
+  loads at startup (torn-line tolerant, like the journal), so lookups add
+  no perceptible typing latency. E2E (no LLM): `scripts/smoke_memory.py`
+  — seed one pair, type the phrase → instant `pwd · remembered` ghost
+  (no spinner frames in the capture), Tab → `pwd` runs, `:memory` lists
+  it, `:memory rm 1` deletes it, a second `:memory` shows it gone; 8/8.
+
 - **Session resume: `:resume` picker over past conversations (task 020).**
   At the shell prompt, `:resume` opens a cursor-anchored picker (the
   `:undo`/`Ctrl+R` overlay pattern) listing the saved conversations
