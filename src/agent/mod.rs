@@ -110,10 +110,16 @@ pub enum ApprovalPolicy {
 }
 
 /// Whether `command` needs an approval prompt under `policy`.
+///
+/// `gate_all` (AFK mode, DC-030) widens the default policy: not only the
+/// destructive set, but every command that is not [`is_read_only_command`]
+/// is gated. With `gate_all` off the behavior is exactly the policy's.
 #[must_use]
-pub fn needs_approval(policy: ApprovalPolicy, command: &str) -> bool {
+pub fn needs_approval(policy: ApprovalPolicy, gate_all: bool, command: &str) -> bool {
     match policy {
-        ApprovalPolicy::ConfirmRiskyOnly => is_destructive(command),
+        ApprovalPolicy::ConfirmRiskyOnly => {
+            is_destructive(command) || (gate_all && !is_read_only_command(command))
+        }
         ApprovalPolicy::ConfirmAll => true,
         ApprovalPolicy::AutoApprove => false,
     }
@@ -180,6 +186,100 @@ pub fn is_destructive(command: &str) -> bool {
 #[must_use]
 pub fn is_mutating_command(command: &str) -> bool {
     is_destructive(command)
+}
+
+/// Conservative whitelist: does `command` look read-only (task 025, DC-030)?
+///
+/// AFK mode auto-runs the commands that match this — everything else is
+/// gated. Every `|`/`;`/`&&`/`||` segment must start with a known read-only
+/// command, and no segment may redirect (`>`), run in the background (`&`),
+/// or open a subshell (`(`/`)`): any of those can write. Unknown commands
+/// are mutating by default (a false positive costs one approval prompt, a
+/// false negative can touch the user's files).
+#[must_use]
+pub fn is_read_only_command(command: &str) -> bool {
+    const READ_ONLY_COMMANDS: &[&str] = &[
+        "ls", "dir", "pwd", "cd", "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep",
+        "rg", "find", "ps", "df", "du", "stat", "file", "wc", "tree", "which", "type", "echo",
+        "date", "uname", "whoami", "hostname", "uptime", "free", "jq", "xxd", "od", "strings",
+        "man", "help", "history", "printenv", "env", "basename", "dirname", "readlink", "realpath",
+        "sort", "uniq", "cut", "tr",
+    ];
+    // Read-only subcommands of tools that are also used to mutate.
+    const READ_ONLY_GIT: &[&str] = &[
+        "status", "log", "diff", "show", "branch", "remote", "ls-files", "shortlog", "tag",
+    ];
+    const READ_ONLY_DOCKER: &[&str] = &["ps", "images", "inspect", "version", "info", "logs"];
+    const READ_ONLY_KUBECTL: &[&str] = &["get", "describe", "version"];
+
+    // A backgrounded job (a `&` that is not part of a `&&` chain) can write.
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            if chars.peek() == Some(&'&') {
+                chars.next(); // a `&&` chain: not a background job
+            } else {
+                return false;
+            }
+        }
+    }
+
+    for segment in split_command_segments(command) {
+        // A redirect or a subshell can write.
+        if segment.contains(['>', '(', ')']) {
+            return false;
+        }
+        let mut words = segment.split_whitespace();
+        let Some(first) = words.next() else {
+            continue; // an empty segment (e.g. a trailing `;`)
+        };
+        let ok = match first.to_ascii_lowercase().as_str() {
+            "git" => words
+                .next()
+                .is_some_and(|s| READ_ONLY_GIT.contains(&s.to_ascii_lowercase().as_str())),
+            "docker" => words
+                .next()
+                .is_some_and(|s| READ_ONLY_DOCKER.contains(&s.to_ascii_lowercase().as_str())),
+            "kubectl" => words
+                .next()
+                .is_some_and(|s| READ_ONLY_KUBECTL.contains(&s.to_ascii_lowercase().as_str())),
+            name => READ_ONLY_COMMANDS.contains(&name),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Split a command line into segments at its `|`, `;`, `&&` and `||`
+/// boundaries (each boundary char is consumed, including the second `&`/`|`).
+fn split_command_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '|' => {
+                segments.push(std::mem::take(&mut current));
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+            }
+            ';' => {
+                segments.push(std::mem::take(&mut current));
+            }
+            '&' => {
+                segments.push(std::mem::take(&mut current));
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                }
+            }
+            _ => current.push(c),
+        }
+    }
+    segments.push(current);
+    segments
 }
 
 /// The tokens of `command` that its destructive detection flagged (task
@@ -466,6 +566,9 @@ pub struct Agent {
     /// Read-only mode (DC-017): mutating tools refuse inside the registry,
     /// and mutating-looking commands are auto-denied here without asking.
     read_only: bool,
+    /// AFK mode (task 025, DC-030): gate every non-read-only command, not
+    /// just the destructive set.
+    gate_all: bool,
     /// Working directory the conversation's commands run in (the PTY cwd at
     /// turn start); handed to tools for the journal (DC-024). `None` for
     /// sub-agents, which have no PTY of their own.
@@ -483,6 +586,7 @@ impl Agent {
             config,
             policy,
             read_only,
+            gate_all: false,
             cwd: None,
             approval_ids: 0,
         }
@@ -494,6 +598,14 @@ impl Agent {
     #[must_use]
     pub fn with_cwd(mut self, cwd: Option<std::path::PathBuf>) -> Self {
         self.cwd = cwd;
+        self
+    }
+
+    /// Enable AFK gating (task 025, DC-030): every non-read-only command
+    /// asks for approval, not only the destructive ones.
+    #[must_use]
+    pub fn with_afk(mut self, afk: bool) -> Self {
+        self.gate_all = afk;
         self
     }
 
@@ -750,7 +862,7 @@ impl Agent {
             ));
         }
 
-        if needs_approval(self.policy, command) {
+        if needs_approval(self.policy, self.gate_all, command) {
             let id = self.next_approval_id();
             emit(AgentEvent::ApprovalRequested {
                 id,
@@ -2148,10 +2260,102 @@ mod tests {
 
     #[test]
     fn needs_approval_follows_the_policy() {
-        assert!(needs_approval(ApprovalPolicy::ConfirmRiskyOnly, "rm -rf /"));
-        assert!(!needs_approval(ApprovalPolicy::ConfirmRiskyOnly, "ls"));
-        assert!(needs_approval(ApprovalPolicy::ConfirmAll, "ls"));
-        assert!(!needs_approval(ApprovalPolicy::AutoApprove, "rm -rf /"));
+        assert!(needs_approval(
+            ApprovalPolicy::ConfirmRiskyOnly,
+            false,
+            "rm -rf /"
+        ));
+        assert!(!needs_approval(
+            ApprovalPolicy::ConfirmRiskyOnly,
+            false,
+            "ls"
+        ));
+        assert!(needs_approval(ApprovalPolicy::ConfirmAll, false, "ls"));
+        assert!(!needs_approval(
+            ApprovalPolicy::AutoApprove,
+            false,
+            "rm -rf /"
+        ));
+    }
+
+    #[test]
+    fn needs_approval_with_afk_gates_every_non_read_only_command() {
+        let default = ApprovalPolicy::ConfirmRiskyOnly;
+        // AFK on: a plain mutating command is gated (the task 021
+        // inertness fix), read-only commands are not.
+        assert!(needs_approval(default, true, "touch new-file"));
+        assert!(needs_approval(default, true, "git commit -m x"));
+        assert!(!needs_approval(default, true, "ls -la"));
+        assert!(!needs_approval(default, true, "git status"));
+        // Destructive stays gated either way.
+        assert!(needs_approval(default, true, "rm -rf /"));
+        assert!(needs_approval(default, false, "rm -rf /"));
+    }
+
+    #[test]
+    fn is_read_only_command_positive_cases() {
+        for command in [
+            "ls -la",
+            "cat README.md",
+            "head -n 5 file.txt",
+            "grep -r foo src/",
+            "ps aux",
+            "df -h",
+            "du -sh .",
+            "pwd",
+            "whoami",
+            "date",
+            "echo hello",
+            "wc -l file.txt",
+            "find . -name '*.rs'",
+            "git status",
+            "git log --oneline -5",
+            "git diff",
+            "docker ps",
+            "docker images",
+            "kubectl get pods",
+            "jq . config.json",
+            "ls | grep rs",
+            "cd /tmp && ls",
+            "pwd; whoami",
+            "ls && pwd",
+            "ps aux | grep bash",
+            "ls || echo none",
+        ] {
+            assert!(
+                is_read_only_command(command),
+                "expected {command:?} to be read-only"
+            );
+        }
+    }
+
+    #[test]
+    fn is_read_only_command_negative_cases() {
+        for command in [
+            "touch new-file",
+            "mkdir out",
+            "cp a b",
+            "git commit -m x",
+            "git push",
+            "git reset --hard",
+            "docker run nginx",
+            "curl https://example.com",
+            "wget http://example.com/x",
+            "ls > out.txt",
+            "ls >> out.txt",
+            "echo hi > f",
+            "ls &",
+            "ls && rm x",
+            "(ls)",
+            "sed -i s/a/b/ f",
+            "tee out.txt",
+            "rsync a b",
+        ] {
+            assert!(
+                !is_read_only_command(command),
+                "expected {command:?} NOT to be read-only"
+            );
+        }
     }
 
     #[test]

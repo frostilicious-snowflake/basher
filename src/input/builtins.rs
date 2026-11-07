@@ -46,6 +46,9 @@ pub enum Builtin {
     /// `:trust` (task 021) — list the session's trust rules (a one-line
     /// notice). `:trust clear` removes all of them.
     Trust { clear: bool },
+    /// `:afk` (task 025) — toggle AFK mode (DC-030): read-only commands
+    /// auto-run, mutating ones still ask. An approval-policy overlay only.
+    Afk,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -182,6 +185,9 @@ impl LineWatcher {
                             Some(Builtin::Trust { clear: false })
                         } else if rest == "trust clear" {
                             Some(Builtin::Trust { clear: true })
+                        } else if rest == "afk" {
+                            // AFK mode toggle (task 025, DC-030).
+                            Some(Builtin::Afk)
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -500,6 +506,29 @@ mod tests {
         assert_eq!(
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Unknown("Trust".to_owned()))
+        );
+    }
+
+    #[test]
+    fn afk_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":afk");
+        assert_eq!(watcher.observe(&press(KeyCode::Enter)), Some(Builtin::Afk));
+    }
+
+    #[test]
+    fn afk_match_is_case_sensitive_and_exact() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":AFK");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("AFK".to_owned()))
+        );
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":afk now");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("afk now".to_owned()))
         );
     }
 
