@@ -502,6 +502,52 @@ mod tests {
         assert!(label(&segs, "ctx ").is_none());
     }
 
+    /// The strip's percentage is `used / total` from the same `(used, total)`
+    /// the app keeps in `context_usage` — no independent estimate.
+    #[test]
+    fn the_gauge_shows_used_over_total_percent() {
+        let segs = segments(
+            80,
+            &StripState {
+                context: Some((32_000, 128_000)),
+                ..state()
+            },
+        );
+        let ctx = label(&segs, "ctx ").expect("gauge present");
+        assert_eq!(ctx.label, "ctx ▮▯▯▯▯   25%");
+        // A half-full context is 50% and three blocks.
+        let segs = segments(
+            80,
+            &StripState {
+                context: Some((64_000, 128_000)),
+                ..state()
+            },
+        );
+        assert_eq!(
+            label(&segs, "ctx ").expect("gauge present").label,
+            "ctx ▮▮▮▯▯   50%"
+        );
+    }
+
+    /// An unset context size (0) never renders a ring: the app's
+    /// `context_usage` is `None` in that case, and the strip hides the gauge
+    /// while keeping the tokens/cwd/mode.
+    #[test]
+    fn an_unset_context_keeps_the_strip_without_a_gauge() {
+        let segs = segments(
+            80,
+            &StripState {
+                context: None,
+                ..state()
+            },
+        );
+        let labels: Vec<&str> = segs.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["basher", "ai:OFF", "12.4k tok", "~/dev/basher"]
+        );
+    }
+
     #[test]
     fn zero_width_does_not_panic_or_overflow() {
         let segs = segments(0, &state());
