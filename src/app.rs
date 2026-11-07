@@ -672,6 +672,15 @@ fn overlay_anchor_row(cursor_row: usize, editor_extra_rows: usize) -> usize {
     cursor_row.saturating_add(1 + editor_extra_rows)
 }
 
+/// The overlay's anchor clamped to the grid: when there is no room below the
+/// cursor (the prompt sits on the grid's last row), the anchor lands on the
+/// cursor row itself so the overlay's last line stays visible (task 017: the
+/// not-found modal and the live transcript were invisible on a full screen).
+#[must_use]
+fn overlay_anchor_clamped(anchor_row: usize, grid_height: u16) -> usize {
+    anchor_row.min(grid_height.saturating_sub(1) as usize)
+}
+
 /// A running agent turn: the thread, its stop flag, and everything the
 /// panel renders from the events received so far.
 struct ActiveTurn {
@@ -3000,7 +3009,10 @@ impl App {
             .map(|viewport| viewport.line)
             .unwrap_or(0);
 
-        let anchor_row = overlay_anchor_row(cursor_row, editor_extra_rows);
+        let anchor_row = overlay_anchor_clamped(
+            overlay_anchor_row(cursor_row, editor_extra_rows),
+            term_area.height,
+        );
         // Rows available between the anchor and the bottom of the terminal area.
         let capacity = term_area.height.saturating_sub(anchor_row as u16) as usize;
         if capacity == 0 {
@@ -4167,6 +4179,50 @@ mod tests {
         assert_eq!(overlay_anchor_row(5, 0), 6);
         assert_eq!(overlay_anchor_row(5, 2), 8);
         assert_eq!(overlay_anchor_row(0, 3), 4);
+    }
+
+    /// Task 017: with no room below the cursor (prompt on the grid's last
+    /// row), the clamped anchor lands on the cursor row so the overlay's
+    /// last line stays visible; an anchor with room below is untouched.
+    #[test]
+    fn overlay_anchor_clamped_falls_back_to_the_cursor_row() {
+        assert_eq!(overlay_anchor_clamped(6, 10), 6, "room below: untouched");
+        assert_eq!(overlay_anchor_clamped(10, 10), 9, "cursor on the last row");
+        assert_eq!(
+            overlay_anchor_clamped(12, 10),
+            9,
+            "multi-row editor past the bottom"
+        );
+        assert_eq!(
+            overlay_anchor_clamped(0, 0),
+            0,
+            "degenerate zero-height grid"
+        );
+    }
+
+    /// Task 017: a single-line overlay anchored at the grid's last row
+    /// renders into that row (the not-found modal on a full screen).
+    #[test]
+    fn modal_overlay_renders_on_the_last_grid_row() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
+        // The 9-row grid's last row: the cursor sits there, so the clamped
+        // anchor falls back onto it.
+        let overlay = Overlay {
+            anchor_row: overlay_anchor_clamped(overlay_anchor_row(8, 0), 9),
+            lines: vec![Line::from("talk to the assistant? [y/N]")],
+        };
+        let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
+        Paragraph::new(&overlay.lines[..area.height as usize]).render(area, &mut buf);
+        let mut text = String::new();
+        for dy in 0..area.height {
+            for dx in 0..area.width {
+                text.push_str(buf[(area.x + dx, area.y + dy)].symbol());
+            }
+        }
+        assert!(
+            text.contains("talk to the assistant? [y/N]"),
+            "the modal line must be visible: {text:?}"
+        );
     }
 
     /// Concatenate a composed row's spans into plain text (test helper).
