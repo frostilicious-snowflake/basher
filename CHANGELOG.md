@@ -9,6 +9,37 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Fuzzy history picker: `Ctrl+R` over the journal (task 019).**
+  In shell mode, `Ctrl+R` opens a cursor-anchored overlay (the `:undo`
+  pattern) listing the journaled commands, newest first, as rows
+  `12:04  ~/dev/api  docker compose up -d` (time, shortened cwd, command —
+  long commands truncated with `…`, no wrap). AI-authored commands appear
+  marked `⚙`; `✓`/`✗` marks show the known exit status (AI-run commands
+  only, from the persisted conversations' `run_command` results — human
+  exit codes land with the future shell-integration card and are **never
+  faked**). Typing narrows the list with a hand-rolled subsequence score
+  (no new dependency: +1 per char, +4 word-boundary, +4 prefix, +2
+  consecutive-run; ties keep most-recent-first). `Tab` cycles the scope:
+  global → this-directory (journal cwd == the shell's live cwd) →
+  this-session. **Enter inserts the selection editable** at the prompt
+  (`Ctrl+U` kill-line + the line's bytes, no CR — the task 018 ghost
+  acceptance pattern, with the line mirror re-synced); **Alt+Enter
+  inserts and runs** (same bytes + a trailing CR). `Esc`/`q`/`Ctrl+R`
+  close with nothing forwarded — the shell's line and cursor are exactly
+  as they were (the picker opens *before* the line watcher, so opening it
+  does not disarm the mirror). An empty scoped history shows a
+  "no history yet" notice; a missing journal shows a notice. **Decision
+  notes (no new ADR):** in AI mode `Ctrl+R` is *reserved* (does nothing) —
+  the AI editor has no history of its own and the picker inserts into the
+  shell prompt, which AI mode does not show (task 020/023 may revisit);
+  Alt+Enter is the direct-run binding because it is cleanly detectable by
+  crossterm (Ctrl+Enter is not reliable across terminals); the exit marks
+  read the `ok` flag of the persisted `run_command` records (newest
+  conversation wins) instead of faking codes. E2E (no LLM): 16/16 — seed
+  three commands, picker rows, `beta` filter, Enter inserts editable
+  (no output), Ctrl+U clears, second picker + Alt+Enter runs `echo
+  alpha` (output visible), Esc restores.
+
 - **Ghost text: natural language → shell command in the real prompt (task 018).**
   In shell mode, when the typed line looks like natural language (first token
   is not a PATH executable name — the set is walked once at startup, plus a
