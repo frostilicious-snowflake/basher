@@ -9,6 +9,7 @@ use super::trust::TrustRules;
 use crate::agent::{ApprovalPolicy, ConversationState};
 use crate::config::{Config, LlmMode};
 use crate::sidecar::SidecarInfo;
+use serde::{Deserialize, Serialize};
 
 /// Whether AI features are available for this config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +74,17 @@ pub fn inject_shell_context(input: &str, log: &[String], cwd: Option<&std::path:
     out
 }
 
+/// One AFK episode (task 025, DC-030): the window between `:afk` (or a turn
+/// started while AFK was on) and its exit (`:afk`, Esc/turn stop, or the
+/// turn's natural end). Persisted with the session record for the audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfkWindow {
+    /// When AFK was entered (UTC, RFC 3339).
+    pub entered: String,
+    /// When AFK was exited (UTC, RFC 3339); `None` while the window is open.
+    pub exited: Option<String>,
+}
+
 /// The sticky AI conversation (DC-016): it survives across turns until a
 /// real command is submitted (which clears it) — `None` in the app means no
 /// conversation is active.
@@ -90,6 +102,13 @@ pub struct AiSession {
     /// Session-scoped trust rules (DC-028): command prefixes the user
     /// approved with `a` at the approval prompt. Never persisted.
     pub trust: TrustRules,
+    /// AFK mode (task 025, DC-030): an approval-policy overlay — read-only
+    /// commands auto-run, mutating ones still ask. Never changes the
+    /// conversation's semantics (DC-021) and never overrides read-only mode.
+    pub afk: bool,
+    /// The AFK episodes of this conversation (entered/exited, RFC 3339) —
+    /// persisted with the session record.
+    pub afk_windows: Vec<AfkWindow>,
 }
 
 /// What an agent turn sends back to the app when it ends: the conversation

@@ -36,7 +36,13 @@ pub struct StripState {
     pub used_tokens: Option<u64>,
     /// The shell's working directory, already shortened to `~/…`.
     pub cwd: Option<String>,
+    /// AFK mode is on (task 025, DC-030): the dim-amber banner segment is
+    /// shown after the mode item.
+    pub afk: bool,
 }
+
+/// The AFK banner label (task 025): what auto-runs and what still asks.
+pub const AFK_BANNER: &str = "⚠ AFK: read-only auto-run, writes need y";
 
 /// One painted strip cell: a label at columns `[start, end)` (characters)
 /// and its style.
@@ -133,6 +139,17 @@ fn items(state: &StripState) -> Vec<StripItem> {
         mode,
     ];
 
+    // The AFK banner (task 025, DC-030): dim-amber, right after the mode —
+    // it tells what auto-runs and what still asks while AFK is on.
+    if state.afk {
+        out.push(StripItem {
+            label: AFK_BANNER.to_owned(),
+            style: dim(theme::ANSI[3]),
+            start: 0,
+            end: 0,
+        });
+    }
+
     if let Some((used, total)) = state.context {
         out.push(StripItem {
             label: format!("ctx {}", ring::gauge(used, total)),
@@ -187,17 +204,19 @@ fn total_width(items: &[StripItem]) -> u16 {
 }
 
 /// The drop rank of an item: lower survives longer. `basher` and the mode
-/// are never dropped; cost drops first, then the context gauge, then the
-/// cwd.
+/// are never dropped; cost drops first, then the AFK banner, then the
+/// context gauge, then the cwd.
 fn drop_rank(item: &StripItem) -> Option<u8> {
     if item.label == "basher" || item.label.starts_with("ai:") {
         None
     } else if item.label == "$—" || item.label.ends_with(" tok") {
         Some(1) // cost drops first
+    } else if item.label == AFK_BANNER {
+        Some(2) // then the AFK banner
     } else if item.label.starts_with("ctx ") {
-        Some(2) // then the context gauge
+        Some(3) // then the context gauge
     } else {
-        Some(3) // then the cwd
+        Some(4) // then the cwd
     }
 }
 
@@ -265,6 +284,7 @@ mod tests {
             context: Some((34_000, 100_000)),
             used_tokens: Some(12_400),
             cwd: Some("~/dev/basher".to_owned()),
+            afk: false,
         }
     }
 
@@ -335,6 +355,62 @@ mod tests {
         for pair in segs.windows(2) {
             assert_eq!(pair[1].start, pair[0].end + 2, "{labels:?}");
         }
+    }
+
+    #[test]
+    fn afk_banner_shows_only_when_afk_is_on() {
+        // AFK off: no banner segment at all.
+        let segs = segments(100, &state());
+        assert!(label(&segs, "AFK").is_none(), "{segs:?}");
+        // AFK on: the banner sits right after the mode item, dim-amber.
+        // (100 columns: the row with the banner is 96 characters wide.)
+        let segs = segments(
+            100,
+            &StripState {
+                afk: true,
+                ..state()
+            },
+        );
+        let labels: Vec<&str> = segs.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "basher",
+                "ai:OFF",
+                AFK_BANNER,
+                "ctx ▮▮▯▯▯   34%",
+                "12.4k tok",
+                "~/dev/basher"
+            ]
+        );
+        let banner = label(&segs, "AFK").expect("banner present");
+        assert_eq!(banner.style.fg, Some(theme::ANSI[3]));
+        assert!(banner.style.add_modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn afk_banner_drops_after_cost_before_the_gauge() {
+        // The full row is 98 characters (the banner is 40); the drop order
+        // is cost (rank 1) → AFK banner (2) → context gauge (3) → cwd (4).
+        let st = StripState {
+            afk: true,
+            ..state()
+        };
+        let at = |w: usize| segments(w, &st);
+        let has = |segs: &[StripItem], needle: &str| label(segs, needle).is_some();
+        // Everything fits.
+        assert!(has(&at(98), "AFK") && has(&at(98), " tok") && has(&at(98), "ctx "));
+        // Cost (9) goes first: the banner survives it (fits down to 87).
+        assert!(!has(&at(87), " tok"));
+        assert!(has(&at(87), "AFK"), "{:?}", at(87));
+        // Then the banner (40): the gauge survives it (down to 45).
+        assert!(!has(&at(45), "AFK"));
+        assert!(has(&at(45), "ctx "), "{:?}", at(45));
+        // Then the gauge (15): the cwd survives it (down to 28).
+        assert!(!has(&at(28), "ctx "));
+        assert!(has(&at(28), "~/dev/basher"), "{:?}", at(28));
+        // And only then the cwd (12): the row is bare at 14.
+        assert!(!has(&at(14), "~/dev/basher"));
     }
 
     #[test]

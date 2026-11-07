@@ -527,6 +527,7 @@ mod tests {
             ],
             cwd: None,
             summary: None,
+            afk_windows: Vec::new(),
         };
         persistence::save(&record, &sessions).unwrap();
 
@@ -566,6 +567,7 @@ mod tests {
             }],
             cwd: None,
             summary: None,
+            afk_windows: Vec::new(),
         };
         let newer = persistence::SessionRecord {
             id: "conv-new".to_owned(),
@@ -582,6 +584,7 @@ mod tests {
             }],
             cwd: None,
             summary: None,
+            afk_windows: Vec::new(),
         };
         persistence::save(&newer, &sessions).unwrap();
         persistence::save(&old, &sessions).unwrap();

@@ -274,6 +274,9 @@ struct ActivityEntry {
     /// `true` when the step was auto-approved by a session trust rule
     /// (task 021) — rendered with a dim `⚙ auto-approved` tag.
     auto: bool,
+    /// `true` when the step was a read-only command auto-run by AFK mode
+    /// (task 025) — rendered with a dim `⚙ auto:` tag.
+    afk_auto: bool,
 }
 
 /// The state of the describe call (`d` at the approval prompt, task 021):
@@ -744,6 +747,7 @@ fn apply_event_to_turn(
                 display,
                 ok: None,
                 auto: false,
+                afk_auto: false,
             });
             trim_activity(activity);
         }
@@ -792,7 +796,15 @@ fn head_lines(reasoning: bool, activity: &[ActivityEntry], notes: &[String]) -> 
             Some(false) => ("✗", TKind::ToolFail),
             None => ("…", TKind::ToolRun),
         };
-        let auto_tag = if step.auto { AUTO_TAG } else { "" };
+        // One tag at most: the trust auto-approval wins the display slot
+        // (it is the rarer, more noteworthy case).
+        let auto_tag = if step.auto {
+            AUTO_TAG
+        } else if step.afk_auto {
+            AFK_TAG
+        } else {
+            ""
+        };
         lines.push(TLine {
             text: format!("> {} {mark}{auto_tag}", step.display),
             kind,
@@ -908,6 +920,10 @@ fn tail_line(error: Option<&str>) -> Option<TLine> {
 /// rule (task 021); the overlay renders it as its own dim span.
 const AUTO_TAG: &str = " ⚙ auto-approved";
 
+/// The dim tag appended to a read-only command auto-run by AFK mode
+/// (task 025, DC-030); rendered like [`AUTO_TAG`].
+const AFK_TAG: &str = " ⚙ auto:";
+
 /// The dim style of the auto-approval tag (and the describe line).
 #[must_use]
 fn auto_tag_style() -> Style {
@@ -917,17 +933,25 @@ fn auto_tag_style() -> Style {
 }
 
 /// Render one transcript head line as an overlay line. A trailing
-/// [`AUTO_TAG`] becomes its own dim span; everything else keeps the line's
-/// base style.
+/// [`AUTO_TAG`] or [`AFK_TAG`] becomes its own dim span; everything else
+/// keeps the line's base style.
 #[must_use]
 fn head_line_to_line(t: &TLine) -> Line<'static> {
-    let Some(pos) = t.text.rfind(AUTO_TAG) else {
+    // A line carries at most one tag; the trust tag is checked first (it is
+    // the longer of the two, so it can never be a suffix of the AFK one).
+    let tag = t
+        .text
+        .rfind(AUTO_TAG)
+        .map(|_| AUTO_TAG)
+        .or_else(|| t.text.rfind(AFK_TAG).map(|_| AFK_TAG));
+    let Some(tag) = tag else {
         return Line::styled(t.text.clone(), style_for(t.kind));
     };
+    let pos = t.text.len() - tag.len();
     let (head, _) = t.text.split_at(pos);
     Line::from(vec![
         Span::styled(head.to_owned(), style_for(t.kind)),
-        Span::styled(AUTO_TAG.to_owned(), auto_tag_style()),
+        Span::styled(tag.to_owned(), auto_tag_style()),
     ])
 }
 
@@ -1110,6 +1134,13 @@ struct ActiveTurn {
     /// The compaction that ran before this turn started (task 022);
     /// `None` when the turn started without a compaction.
     compaction: Option<CompactionNote>,
+    /// AFK mode (task 025, DC-030) at turn start: read-only commands
+    /// auto-run (tagged in the transcript), mutating ones still ask.
+    /// Always `false` when the turn ends (a turn's end exits AFK).
+    afk: bool,
+    /// The AFK episodes of this conversation (task 025), carried through the
+    /// turn and stored back into the sticky session when it ends.
+    afk_windows: Vec<crate::ai::session::AfkWindow>,
 }
 
 /// The running application state.
@@ -1177,6 +1208,10 @@ struct App {
     gate_sender: Option<Sender<ApprovalDecision>>,
     /// Read-only mode (DC-017), toggled with `:ro`.
     read_only: bool,
+    /// AFK mode (task 025, DC-030), toggled with `:afk`: an approval-policy
+    /// overlay — read-only commands auto-run, mutating ones still ask.
+    /// Always `false` while a turn runs (the flag is then on the turn).
+    afk: bool,
     /// AI mode (DC-021): Basher owns the prompt row and every submitted
     /// line goes to the AI. Toggled with Ctrl+Space.
     ai_mode: bool,
@@ -1357,6 +1392,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         sidecar_info: None,
         gate_sender: None,
         read_only: false,
+        afk: false,
         ai_mode: false,
         ai_prompt: String::new(),
         editor: AiEditor::new(),
@@ -1755,10 +1791,17 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 app.notice = Some((line, Instant::now()));
                                 app.dirty = true;
                             }
+                            builtins::Builtin::Afk => {
+                                // AFK mode (task 025, DC-030): an
+                                // approval-policy overlay — read-only
+                                // commands auto-run, mutating ones still
+                                // ask.
+                                app.toggle_afk();
+                            }
                             builtins::Builtin::Unknown(name) => {
                                 app.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :trust"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :trust, :afk"
                                     ),
                                     Instant::now(),
                                 ));
@@ -2112,6 +2155,17 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
         AgentEvent::ToolStarted { display, .. } => Some(display.clone()),
         _ => None,
     };
+    // AFK (task 025, DC-030): a read-only command that ran without a prompt
+    // (the agent side never gated it) is tagged with the dim `⚙ auto:` mark
+    // so the audit trail shows what ran unattended. Computed before the
+    // `event` is moved into `apply_event_to_turn`.
+    let afk_auto_tag = turn.afk
+        && match &event {
+            AgentEvent::ToolStarted { display, .. } => display
+                .strip_prefix("ran: ")
+                .is_some_and(crate::agent::is_read_only_command),
+            _ => false,
+        };
     apply_event_to_turn(
         &mut turn.answer,
         &mut turn.reasoning,
@@ -2130,6 +2184,16 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
             turn.auto_approved.remove(pos);
             if let Some(last) = turn.activity.last_mut() {
                 last.auto = true;
+            }
+        }
+    }
+    // The trust tag wins the slot: a step that went through the gate
+    // (auto-approved by a prefix) is `auto-approved`, not `auto:` — the
+    // latter marks only what ran without a gate at all.
+    if afk_auto_tag {
+        if let Some(last) = turn.activity.last_mut() {
+            if !last.auto {
+                last.afk_auto = true;
             }
         }
     }
@@ -2235,6 +2299,10 @@ impl App {
                 .strip_cwd
                 .as_ref()
                 .map(|path| hud::strip::shorten_path(path, dirs::home_dir().as_deref())),
+            // AFK (task 025, DC-030): the banner shows while the flag is on
+            // — on the sticky session between turns, on the turn while one
+            // runs.
+            afk: self.turn.as_ref().map(|turn| turn.afk).unwrap_or(self.afk),
         }
     }
 
@@ -3162,12 +3230,17 @@ impl App {
         self.read_only = record.read_only;
         // Trust rules are session-scoped (DC-028): a restored conversation
         // starts with an empty allow-list.
+        // AFK (task 025, DC-030): a restored conversation never starts in
+        // AFK (the flag is live, not persisted); its recorded episodes are
+        // kept for the audit.
         self.ai = Some(AiSession {
             state,
             read_only: record.read_only,
             policy: ApprovalPolicy::default(),
             started_at: record.started_at.clone(),
             trust: TrustRules::new(),
+            afk: false,
+            afk_windows: record.afk_windows.clone(),
         });
         self.context_usage = self.context_usage_of();
         // Best-effort sidecar cwd re-sync: only when the record carried a
@@ -3717,6 +3790,11 @@ impl App {
                 policy: ApprovalPolicy::default(),
                 started_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 trust: TrustRules::new(),
+                // AFK (task 025, DC-030): a fresh conversation inherits the
+                // app-level flag; the episode is recorded from now (the
+                // window opens when the first turn starts).
+                afk: self.afk,
+                afk_windows: vec![],
             });
         }
         // The ring keeps showing the conversation's last known usage while
@@ -3736,6 +3814,17 @@ impl App {
         // The trust rules stay on the UI side (task 021): the auto-approval
         // decision happens here, not on the agent thread.
         let trust = session.trust;
+        // AFK (task 025, DC-030): the flag and the episode list travel with
+        // the turn; the turn's end always exits AFK (the flag and the open
+        // window are closed in `end_turn`).
+        let afk = session.afk;
+        let mut afk_windows = session.afk_windows;
+        if afk && !afk_windows.iter().any(|w| w.exited.is_none()) {
+            afk_windows.push(crate::ai::session::AfkWindow {
+                entered: started_at.clone(),
+                exited: None,
+            });
+        }
 
         // The approval channel: the sender stays with the UI (it sends the
         // user's decision), the receiver goes into the gates on the agent
@@ -3929,7 +4018,12 @@ impl App {
             // The journal (DC-024) resolves `run_command` paths against the
             // turn-start PTY cwd — the same value the sidecar session cwd
             // was just synced to above.
-            let mut agent = Agent::new(config, policy, read_only).with_cwd(pty_cwd.clone());
+            // AFK (task 025, DC-030): while it is on, the agent gates every
+            // non-read-only command, not just the destructive set — the
+            // read-only ones never reach the gate (they auto-run).
+            let mut agent = Agent::new(config, policy, read_only)
+                .with_afk(afk)
+                .with_cwd(pty_cwd.clone());
             let result = agent.run(
                 AgentDeps {
                     transport: &mut *transport,
@@ -3973,6 +4067,8 @@ impl App {
             describe_gen: 0,
             describe: DescribeState::Idle,
             compaction: None,
+            afk,
+            afk_windows,
         });
         self.gate_sender = Some(gate_sender);
         self.dirty = true;
@@ -4341,7 +4437,7 @@ impl App {
         // failure: the outcome channel times out, the join reaps the thread
         // (its panic surfaces as an `AppError`, ignored here), and the
         // conversation is dropped.
-        let Some(turn) = self.turn.take() else {
+        let Some(mut turn) = self.turn.take() else {
             return;
         };
         // Drop the sender first: any in-flight gate now defaults to Deny.
@@ -4357,12 +4453,29 @@ impl App {
             Ok(outcome) => (Some(outcome.state), outcome.sidecar_info),
             Err(_) => (None, None),
         };
+        // AFK (task 025, DC-030): a turn's end — natural, Esc, or error —
+        // always exits AFK. The open episode window is closed (its exit
+        // timestamp recorded) and the app-level flag is reset, so the
+        // banner comes down and the next turn starts with the default
+        // policy.
+        if turn.afk {
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            for window in turn.afk_windows.iter_mut().rev() {
+                if window.exited.is_none() {
+                    window.exited = Some(now);
+                    break;
+                }
+            }
+            self.afk = false;
+        }
         self.ai = state.map(|state| AiSession {
             state,
             read_only: turn.read_only,
             policy: turn.policy,
             started_at: turn.started_at,
             trust: turn.trust,
+            afk: false,
+            afk_windows: turn.afk_windows,
         });
         self.context_usage = self.context_usage_of();
         self.sidecar_info = sidecar_info.or_else(|| self.sidecar_info.clone());
@@ -4484,6 +4597,7 @@ impl App {
             &self.config.llm.model,
             session.read_only,
             cwd.as_deref(),
+            &session.afk_windows,
         );
         match crate::ai::persistence::sessions_dir() {
             Some(dir) => {
@@ -4495,6 +4609,69 @@ impl App {
                 eprintln!("warning: no config directory: the conversation was not saved");
             }
         }
+    }
+
+    /// Toggle AFK mode (task 025, DC-030) via `:afk`.
+    ///
+    /// AFK is an approval-policy overlay: while it is on, read-only commands
+    /// auto-run and every other command is gated (the trust prefixes still
+    /// auto-approve; the hard-deny set always asks). It never changes the
+    /// conversation's semantics (DC-021), never overrides read-only mode
+    /// (DC-017), and never touches the AI-off shell path.
+    ///
+    /// Semantics:
+    /// - AI disabled → a notice, the flag is untouched.
+    /// - A running turn owns the flag: `:afk` mid-turn is refused — the
+    ///   turn's end (natural, Esc, or error) always exits AFK, so Esc is
+    ///   the early-exit path.
+    /// - Toggling opens (or closes) an AFK window on the sticky session;
+    ///   with no conversation the flag is armed and inert until the first
+    ///   turn starts (the window then opens at turn start).
+    fn toggle_afk(&mut self) {
+        if !AiAvailability::from_config(&self.config).is_enabled() {
+            self.notice = Some((
+                "AI is not configured — :afk needs it".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        if self.turn.is_some() {
+            self.notice = Some((
+                "AFK rides the running turn — press Esc to stop it (that exits AFK)".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        self.afk = !self.afk;
+        if let Some(session) = &mut self.ai {
+            session.afk = self.afk;
+            if self.afk {
+                session.afk_windows.push(crate::ai::session::AfkWindow {
+                    entered: now,
+                    exited: None,
+                });
+            } else if let Some(open) = session
+                .afk_windows
+                .iter_mut()
+                .rev()
+                .find(|window| window.exited.is_none())
+            {
+                open.exited = Some(now);
+            }
+        }
+        self.notice = Some((
+            if self.afk {
+                "AFK on: read-only commands auto-run, writes ask for y — Esc or :afk exits"
+                    .to_owned()
+            } else {
+                "AFK off".to_owned()
+            },
+            Instant::now(),
+        ));
+        self.dirty = true;
     }
 
     /// Render the current session as a Markdown transcript (task 024) and
@@ -5018,18 +5195,32 @@ impl App {
     /// outcome before it exits, so after the join the state can be
     /// reclaimed from the outcome channel.
     fn cleanup(&mut self) {
-        if let Some(turn) = self.turn.take() {
+        if let Some(mut turn) = self.turn.take() {
             // Ask the loop to stop; the agent thread ends on its own (the
             // flag is checked between rounds and before each tool).
             turn.stop.store(true, Ordering::Relaxed);
             let _ = turn.thread.join();
             if let Ok(outcome) = turn.state_rx.try_recv() {
+                // AFK (task 025, DC-030): quitting mid-turn exits AFK the
+                // same way a turn's end does (the open window is closed).
+                if turn.afk {
+                    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    for window in turn.afk_windows.iter_mut().rev() {
+                        if window.exited.is_none() {
+                            window.exited = Some(now);
+                            break;
+                        }
+                    }
+                    self.afk = false;
+                }
                 self.ai = Some(AiSession {
                     state: outcome.state,
                     read_only: turn.read_only,
                     policy: turn.policy,
                     started_at: turn.started_at,
                     trust: turn.trust,
+                    afk: false,
+                    afk_windows: turn.afk_windows,
                 });
                 self.persist_conversation();
             }
@@ -5625,6 +5816,7 @@ mod tests {
                 display: "ran: ls -la".into(),
                 ok: None,
                 auto: false,
+                afk_auto: false,
             }]
         );
         apply_event_to_turn(
@@ -5783,6 +5975,7 @@ mod tests {
                 display: (*display).to_owned(),
                 ok: *ok,
                 auto: false,
+                afk_auto: false,
             })
             .collect()
     }
@@ -6721,6 +6914,7 @@ mod tests {
             commands: Vec::new(),
             cwd: cwd.map(str::to_owned),
             summary: None,
+            afk_windows: Vec::new(),
         };
         crate::ai::persistence::SessionListItem {
             record,
@@ -6867,6 +7061,8 @@ mod tests {
                 describe_gen: 0,
                 describe: DescribeState::Idle,
                 compaction: None,
+                afk: false,
+                afk_windows: Vec::new(),
             },
             ready_rx,
         )
@@ -6936,6 +7132,184 @@ mod tests {
             "no decision was sent: the prompt stays up"
         );
         assert!(turn.auto_approved.is_empty());
+    }
+
+    #[test]
+    fn afk_read_only_auto_runs_with_the_auto_tag() {
+        // The agent side never gates read-only commands under AFK: the step
+        // simply arrives, and the UI tags it `⚙ auto:` (task 025, DC-030).
+        let (gate_tx, gate_rx) = channel();
+        let (_describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![
+            AgentEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                display: "ran: ls -la".into(),
+            },
+            AgentEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                ok: true,
+                output: "ok".into(),
+                duration_ms: 1,
+            },
+            AgentEvent::finished(FinishReason::FinalAnswer),
+        ]);
+        ready.recv().expect("thread ran");
+        turn.afk = true;
+        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        assert_eq!(reason, Some(FinishReason::FinalAnswer));
+        assert_eq!(
+            gate_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        assert!(turn.approval_pending.is_none());
+        assert_eq!(turn.activity.len(), 1);
+        assert!(turn.activity[0].afk_auto, "the step is tagged");
+        let line = head_lines(false, &turn.activity, &[]);
+        assert!(line[0].text.ends_with(AFK_TAG), "{}", line[0].text);
+    }
+
+    #[test]
+    fn afk_off_read_only_runs_untagged() {
+        let (gate_tx, _gate_rx) = channel();
+        let (_describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![
+            AgentEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                display: "ran: ls -la".into(),
+            },
+            AgentEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                ok: true,
+                output: "ok".into(),
+                duration_ms: 1,
+            },
+            AgentEvent::finished(FinishReason::FinalAnswer),
+        ]);
+        ready.recv().expect("thread ran");
+        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        assert_eq!(reason, Some(FinishReason::FinalAnswer));
+        assert!(!turn.activity[0].afk_auto, "no tag without AFK");
+        assert!(!turn.activity[0].auto);
+    }
+
+    #[test]
+    fn afk_mutating_untrusted_still_prompts() {
+        // Under AFK the agent gates every non-read-only command; with no
+        // matching trust prefix the prompt stays up (task 025, DC-030).
+        let (gate_tx, gate_rx) = channel();
+        let (_describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![AgentEvent::ApprovalRequested {
+            id: 7,
+            command: "touch new-file".into(),
+        }]);
+        ready.recv().expect("thread ran");
+        turn.afk = true;
+        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        assert!(reason.is_none());
+        assert_eq!(
+            turn.approval_pending,
+            Some((7, "touch new-file".to_owned())),
+            "the prompt is up despite AFK"
+        );
+        assert_eq!(
+            gate_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+            "no decision was sent"
+        );
+    }
+
+    #[test]
+    fn afk_mutating_trusted_prefix_auto_approves_tagged() {
+        // The trust-prefix auto-approval that was inert under the default
+        // policy now matters: under AFK the gated mutating command is
+        // allowed without a prompt and tagged `⚙ auto-approved` (DC-030).
+        // `docker compose up` is mutating (not on the read-only list), so
+        // AFK gates it and the `docker compose` prefix rule auto-approves it.
+        let (gate_tx, gate_rx) = channel();
+        let (_describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![
+            AgentEvent::ApprovalRequested {
+                id: 1,
+                command: "docker compose up".into(),
+            },
+            AgentEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                display: "ran: docker compose up".into(),
+            },
+            AgentEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                ok: true,
+                output: "ok".into(),
+                duration_ms: 1,
+            },
+            AgentEvent::finished(FinishReason::FinalAnswer),
+        ]);
+        ready.recv().expect("thread ran");
+        turn.afk = true;
+        turn.trust.add("docker compose");
+        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        assert_eq!(reason, Some(FinishReason::FinalAnswer));
+        assert_eq!(gate_rx.try_recv(), Ok(ApprovalDecision::Allow));
+        assert!(turn.approval_pending.is_none(), "no prompt was shown");
+        assert!(turn.activity[0].auto, "tagged as trust auto-approved");
+        assert!(!turn.activity[0].afk_auto, "the trust tag wins the slot");
+    }
+
+    #[test]
+    fn afk_destructive_always_prompts_even_with_a_prefix() {
+        // The hard-deny set asks under AFK too, even with a matching prefix
+        // (task 025, DC-030).
+        let (gate_tx, gate_rx) = channel();
+        let (_describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![AgentEvent::ApprovalRequested {
+            id: 1,
+            command: "git push --force".into(),
+        }]);
+        ready.recv().expect("thread ran");
+        turn.afk = true;
+        turn.trust
+            .push_rule(crate::ai::trust::TrustRule::new(vec!["git".into()]));
+        let (reason, _dirty) = drain_events(&mut turn, Some(&gate_tx), &describe_rx);
+        assert!(reason.is_none());
+        assert_eq!(
+            turn.approval_pending,
+            Some((1, "git push --force".to_owned()))
+        );
+        assert_eq!(
+            gate_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+    }
+
+    #[test]
+    fn afk_tag_renders_as_a_dim_span() {
+        let entry = ActivityEntry {
+            call_id: "c1".into(),
+            display: "ran: ls -la".into(),
+            ok: Some(true),
+            auto: false,
+            afk_auto: true,
+        };
+        let lines = head_lines(false, std::slice::from_ref(&entry), &[]);
+        let line = head_line_to_line(&lines[0]);
+        assert_eq!(line.spans.len(), 2, "{line:?}");
+        assert!(line.spans[1].style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(line.spans[1].content.as_ref(), AFK_TAG);
+        // The trust tag wins the slot when (never) both would be set.
+        let entry = ActivityEntry {
+            auto: true,
+            afk_auto: true,
+            ..entry
+        };
+        let lines = head_lines(false, std::slice::from_ref(&entry), &[]);
+        let line = head_line_to_line(&lines[0]);
+        assert_eq!(line.spans[1].content.as_ref(), AUTO_TAG);
     }
 
     #[test]
@@ -7088,6 +7462,7 @@ mod tests {
             display: "ran: git status".into(),
             ok: Some(true),
             auto: true,
+            afk_auto: false,
         }];
         let lines = head_lines(false, &entries, &[]);
         assert_eq!(lines.len(), 1);
@@ -7107,6 +7482,7 @@ mod tests {
             display: "ran: ls".into(),
             ok: Some(true),
             auto: false,
+            afk_auto: false,
         }];
         let lines = head_lines(false, &entries, &[]);
         let line = head_line_to_line(&lines[0]);

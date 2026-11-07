@@ -71,6 +71,11 @@ pub struct SessionRecord {
     /// compatible).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// The AFK episodes of the conversation (task 025, DC-030): entered/
+    /// exited RFC 3339 timestamps. Records saved before task 025 have no
+    /// such key and load as empty (backward compatible).
+    #[serde(default)]
+    pub afk_windows: Vec<crate::ai::session::AfkWindow>,
 }
 
 /// One row of the `:resume` picker (task 020): a record plus its file
@@ -298,7 +303,7 @@ fn now_rfc3339() -> String {
 
 /// Build a [`SessionRecord`] from a live conversation: the full buffer as
 /// `messages`, the derived command list, the auto title, and the given
-/// start/model/read-only/cwd metadata.
+/// start/model/read-only/cwd/AFK-window metadata.
 #[must_use]
 pub fn record_from_state(
     state: &ConversationState,
@@ -306,6 +311,7 @@ pub fn record_from_state(
     model: &str,
     read_only: bool,
     cwd: Option<&str>,
+    afk_windows: &[crate::ai::session::AfkWindow],
 ) -> SessionRecord {
     SessionRecord {
         id: state.session_id.clone(),
@@ -318,6 +324,7 @@ pub fn record_from_state(
         commands: commands_from_buffer(state.buffer()),
         cwd: cwd.map(str::to_owned),
         summary: state.rolling_summary.clone(),
+        afk_windows: afk_windows.to_vec(),
     }
 }
 
@@ -431,6 +438,7 @@ mod tests {
             }],
             cwd: cwd.map(str::to_owned),
             summary: None,
+            afk_windows: Vec::new(),
         }
     }
 
@@ -620,6 +628,7 @@ mod tests {
             "gpt-4o",
             true,
             Some("/dev/api"),
+            &[],
         );
         assert_eq!(r.id, "conv-t");
         assert_eq!(r.title, "hello agent");
@@ -673,6 +682,49 @@ mod tests {
         let loaded = read_one(&dir.join("conv-1.json")).expect("it loads");
         assert_eq!(loaded, r);
         assert_eq!(loaded.cwd.as_deref(), Some("/dev/api"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn afk_windows_round_trip_through_the_record() {
+        use crate::ai::session::AfkWindow;
+        let windows = vec![
+            AfkWindow {
+                entered: "2026-11-07T09:00:00Z".to_owned(),
+                exited: Some("2026-11-07T09:05:00Z".to_owned()),
+            },
+            AfkWindow {
+                entered: "2026-11-07T09:10:00Z".to_owned(),
+                exited: None, // an episode cut off mid-turn
+            },
+        ];
+        let state = state_with_user("hello");
+        let r = record_from_state(&state, "2026-11-07T08:00:00Z", "m", false, None, &windows);
+        let dir = temp_dir("afk-windows");
+        save(&r, &dir).unwrap();
+        let loaded = read_one(&dir.join(format!("{}.json", r.id))).expect("it loads");
+        assert_eq!(loaded.afk_windows, windows);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_without_afk_windows_key_loads_as_empty() {
+        // A record saved before task 025 has no `afk_windows` key at all.
+        let dir = temp_dir("no-afk-windows");
+        let json = r#"{
+            "id": "conv-old-afk",
+            "title": "old style",
+            "started_at": "2026-11-01T08:00:00Z",
+            "updated_at": "2026-11-01T08:05:00Z",
+            "model": "gpt-4o",
+            "read_only": false,
+            "messages": [],
+            "commands": []
+        }"#;
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("conv-old-afk.json"), json).unwrap();
+        let loaded = read_one(&dir.join("conv-old-afk.json")).expect("it loads");
+        assert!(loaded.afk_windows.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -737,6 +789,7 @@ mod tests {
             "gpt-4o",
             true,
             Some("/dev/api"),
+            &[],
         );
         let restored = state_from_record(&record, "a fresh system prompt", 128_000);
         assert_eq!(restored.session_id, "conv-resume");
@@ -767,7 +820,7 @@ mod tests {
         state.push_message(ChatMessage::user("old question"));
         state.push_message(ChatMessage::assistant("old answer"));
         state.rolling_summary = Some("the folded history".to_owned());
-        let saved = record_from_state(&state, "2026-11-07T10:00:00Z", "m", false, None);
+        let saved = record_from_state(&state, "2026-11-07T10:00:00Z", "m", false, None, &[]);
         assert_eq!(saved.summary.as_deref(), Some("the folded history"));
         let restored = state_from_record(&saved, "sp", 64);
         assert_eq!(

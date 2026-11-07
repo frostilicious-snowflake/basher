@@ -736,6 +736,7 @@ mod tests {
             commands: Vec::new(),
             cwd: None,
             summary: None,
+            afk_windows: Vec::new(),
         };
         let from_record = ExportSource::from_record(&rec);
         assert!(from_record.read_only);
