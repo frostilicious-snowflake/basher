@@ -9,6 +9,34 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **One-key "explain the last output": `Ctrl+X` / `:explain` (task 017).**
+  From the shell prompt, `Ctrl+X` (or `:explain`) starts an AI turn whose
+  input is `Explain the last command output` plus the captured context: the
+  current directory, the last exit code *when the seam already knows one*
+  (127 — the command-not-found path; general exit codes are deferred to a
+  future shell-integration card), and the last 40 stripped PTY lines
+  between `---` fences. The rolling capture is fed from the **same PTY
+  drain tap** (after the filter, so filtered 127 lines are never captured
+  twice — and the choice-release path feeds it too, so the red 127 line
+  revealed on "keep in terminal" is captured exactly once, on reveal). The
+  buffer captures what the user actually saw: stripped of ANSI/OSC, blank
+  lines dropped, the in-progress prompt line never included. Key routing:
+  shell prompt only — in AI mode the key does nothing (AI-mode users
+  already have the conversation), and it is swallowed while a turn runs.
+  Empty buffer → a one-line notice, no turn. **Key choice:** `Ctrl+X` is
+  unbound in bash by default (in Emacs readline mode it is a transient
+  prefix — taken anyway; no practical loss). The transcript renders like
+  any AI turn; `Esc` stops it mid-stream.
+  **Overlay fix found in E2E:** with the prompt on the grid's last row
+  (full screen) the inline overlay had zero rows below the cursor, so the
+  not-found modal and the live transcript were invisible — the anchor now
+  clamps to the cursor row itself, so the overlay's last line is always
+  visible.
+  Verified end-to-end against a stub LLM (16/16 checks: fresh-prompt
+  explain, seq-output explain, 127-explain with exit code, mid-turn guard,
+  `:explain`, commits); no real-LLM turn (one allowed, skipped on a loaded
+  box — unit + stub E2E per the card's flaky clause).
+
 - **Bottom status strip: mode · context · tokens · cwd (task 016).**
   A read-only strip on the bottom row shows
   `basher  ai:OFF  ctx ▯▯▯▯▯   0%  $—  ~/dev/basher`.
