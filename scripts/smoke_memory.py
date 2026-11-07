@@ -1,13 +1,27 @@
 #!/usr/bin/env python3
-"""PTY smoke test for the NL→command memory (task 023).
+"""PTY smoke test for the memory drift guard (task 028).
 
-No LLM is involved: a config file is pre-seeded (so the first-launch wizard
-is skipped) and a phrase→command pair is pre-seeded into
-<config_home>/basher/journal/memory.jsonl (the same isolation trick as the
-unit tests' temp dirs). Typing the phrase must produce the remembered
-command as ghost text *instantly* (no spinner, no model request — the
-memory tier short-circuits before the debounce), Tab accepts it, and the
-`:memory` / `:memory rm` built-ins list and delete the entry.
+No LLM is involved: a config file is pre-seeded (so the first-launch
+wizard is skipped) with a *dead* LLM endpoint (`http://127.0.0.1:9`) so
+any model fall-through fails locally with a connection refusal — zero
+real LLM calls. Two phrase→command pairs are pre-seeded into
+<config_home>/basher/journal/memory.jsonl, both with cwd = $HOME (Basher's
+PTY spawn starts there; `tools.memory.same_cwd_only` defaults to true, so
+a cross-cwd seed would never fire):
+
+1. A STALE pair: the command references /tmp/afolder-XXXX which the
+   driver creates and then deletes. Typing its phrase must NOT produce an
+   instant remembered ghost (all embedded paths missing → miss → the
+   model path is tried and dies on the dead endpoint).
+2. A HEALTHY pair: `ls -d /tmp/basher-smoke-*` (a glob over the run's
+   own temp dir — nothing to probe, cwd-only validation → `Fresh`).
+   Typing its phrase must produce the remembered command as ghost text
+   instantly, tagged `· remembered`, with no spinner (no model call).
+   Tab accepts it and the command runs.
+
+`:memory` lists both entries, with exactly one `⚠ stale?` mark on the
+stale pair. The terminal is 160 columns so the two-entry listing line is
+not truncated by the notice bar.
 
 Protocol notes (learned the hard way):
 - The splash plays out with NO keys: a key typed after the grace window
@@ -21,6 +35,7 @@ import os
 import pty
 import re
 import select
+import secrets
 import shutil
 import subprocess
 import sys
@@ -29,8 +44,15 @@ import time
 
 BIN = os.path.join(os.path.dirname(__file__), "..", "target", "release", "basher")
 
-PHRASE = "what is my current folder"
-COMMAND = "pwd"
+PHRASE_STALE = "open the afolder report"
+PHRASE_HEALTHY = "list the tmp files"
+# A glob, not a fixed path: the run's own XDG_CONFIG_HOME temp dir is
+# what the glob matches, and the output is short (a full `ls /tmp` would
+# scroll past the 40-row screen, and ratatui only diff-renders the final
+# screen state). The glob is unexpandable for the tokenizer, so the pair
+# carries no embedded absolute path to probe (cwd probe only) — still
+# `Fresh`.
+CMD_HEALTHY = "ls -d /tmp/basher-smoke-*"
 
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -78,11 +100,9 @@ def send(fd, text):
 def type_slow(fd, text, settle=0.08):
     """Type character by character, draining the master after each key.
 
-    Each character is a keystroke the line watcher must mirror; the
-    remembered ghost can already appear mid-phrase (the fuzzy tier hits
-    on a growing prefix), so the drained bytes are returned for
-    inspection. The per-key drain keeps the PTY buffers from filling up
-    and dropping input.
+    The per-key drain keeps the PTY buffers from filling up and dropping
+    input. The remembered ghost appears ~350 ms after the last keystroke
+    (post-debounce), so the drain after typing is where it lands.
     """
     typed = b""
     for ch in text:
@@ -109,20 +129,21 @@ def drive_until(fd, text, marker, total=20.0, interval=0.8):
 
 
 def seed_config(config_home):
-    """A minimal config (all defaults): skips the first-launch wizard and
-    leaves the LLM mode at `openai_compatible`, so the ghost pipeline —
-    and with it the memory tier — is armed."""
+    """A minimal config that skips the first-launch wizard and points the
+    LLM at a dead endpoint: a model fall-through (the stale pair's miss)
+    dies with a local connection refusal — no real LLM call is possible."""
     basher = os.path.join(config_home, "basher")
     os.makedirs(basher, exist_ok=True)
     with open(os.path.join(basher, "config.json"), "w") as f:
-        f.write("{}")
+        f.write(json.dumps({"llm": {"base_url": "http://127.0.0.1:9",
+                                    "api_key": "sk-dead"}}))
 
 
 def make_clean_shell(config_home):
-    """A wrapper shell: `bash --norc --noprofile --rcfile <rc>` with a
-    fixed `PROMPT> ` prompt. The user's real .bashrc would print a
-    paginated MOTD in the small test terminal (the pager swallows the
-    test's keystrokes) and override the prompt, so both are excluded.
+    """A wrapper shell: `bash --noprofile --rcfile <rc>` with a fixed
+    `PROMPT> ` prompt. The user's real .bashrc would print a paginated
+    MOTD in the small test terminal (the pager swallows the test's
+    keystrokes) and override the prompt, so both are excluded.
 
     Basher appends its own `-i -l` to `$SHELL`; the `-l` would make the
     shell a *login* shell, and login shells ignore `--rcfile` (they read
@@ -141,29 +162,48 @@ def make_clean_shell(config_home):
     return wrapper
 
 
-def seed_memory(config_home):
-    """Write one remembered pair into <config_home>/basher/journal/."""
+def seed_memory(config_home, afolder, home):
+    """Write the two remembered pairs into <config_home>/basher/journal/.
+
+    Both carry cwd = $HOME (the PTY's starting directory — under
+    same_cwd_only a cross-cwd seed would never fire). The stale pair's
+    target directory is created by the caller and deleted before the app
+    starts."""
     journal = os.path.join(config_home, "basher", "journal")
     os.makedirs(journal, exist_ok=True)
     now_ms = int(time.time() * 1000)
-    record = {
-        "kind": "remember",
-        "phrase": PHRASE,
-        "command": COMMAND,
-        "cwd": os.path.expanduser("~/dev/nl-memory"),
-        "ts": now_ms - 3_600_000,
-        "last_used": now_ms - 3_600_000,
-    }
+    records = [
+        {
+            "kind": "remember",
+            "phrase": PHRASE_STALE,
+            "command": f"ls {afolder}",
+            "cwd": home,
+            "ts": now_ms - 3_600_000,
+            "last_used": now_ms - 3_600_000,
+        },
+        {
+            "kind": "remember",
+            "phrase": PHRASE_HEALTHY,
+            "command": CMD_HEALTHY,
+            "cwd": home,
+            "ts": now_ms - 1_800_000,
+            "last_used": now_ms - 1_800_000,
+        },
+    ]
     with open(os.path.join(journal, "memory.jsonl"), "w") as f:
-        f.write(json.dumps(record) + "\n")
+        for record in records:
+            f.write(json.dumps(record) + "\n")
 
 
 def main():
     config_home = tempfile.mkdtemp(prefix="basher-smoke-memory-")
-    seed_config(config_home)
-    seed_memory(config_home)
-    shell = make_clean_shell(config_home)
     home = os.path.expanduser("~")
+    afolder = os.path.join("/tmp", "afolder-" + secrets.token_hex(4))
+    os.makedirs(afolder)
+    seed_config(config_home)
+    seed_memory(config_home, afolder, home)
+    os.rmdir(afolder)  # the stale pair's target is now gone
+    shell = make_clean_shell(config_home)
 
     env = dict(os.environ)
     env["SHELL"] = shell
@@ -174,7 +214,9 @@ def main():
     import struct
     import termios
 
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    # 160 columns: the two-entry `:memory` listing line must not be
+    # truncated by the notice bar.
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
 
     proc = subprocess.Popen(
         [BIN, "--splash"],
@@ -195,18 +237,28 @@ def main():
         if b"PROMPT> " in seen:
             break
 
-    # 2) Type the phrase: the remembered command must ghost instantly —
-    #    no spinner, no model request (the memory tier hits before the
-    #    debounce even starts). The ghost can appear mid-phrase (the
-    #    fuzzy tier matches a growing prefix), so the bytes drained while
-    #    typing are part of the ghost window.
-    mark_phase("typing")
-    typed = type_slow(master, PHRASE)
-    ghost_phase = typed + read_available(master, 2.5)
+    # 2) Type the STALE phrase: the remembered pair must NOT ghost (all
+    #    embedded paths missing → miss). The model fall-through is tried
+    #    and dies on the dead endpoint (a spinner may flash — that is the
+    #    model path, not the memory tier; no real LLM call happens).
+    mark_phase("stale-typing")
+    typed_stale = type_slow(master, PHRASE_STALE)
+    stale_phase = typed_stale + read_available(master, 3.0)
+    stale_text = strip_ansi(stale_phase.decode("utf-8", errors="replace"))
+    # Clear the line (backspaces) so the next phrase starts clean.
+    send(master, "\x7f" * (len(PHRASE_STALE) + 2))
+    read_available(master, 0.6)
+
+    # 3) Type the HEALTHY phrase: the remembered command must ghost
+    #    instantly, tagged `· remembered`, with no spinner (no model call).
+    mark_phase("healthy-typing")
+    typed_healthy = type_slow(master, PHRASE_HEALTHY)
+    ghost_phase = typed_healthy + read_available(master, 2.5)
     ghost_text = strip_ansi(ghost_phase.decode("utf-8", errors="replace"))
 
-    # 3) Tab accepts the ghost, Enter runs it: `pwd` prints the shell's
-    #    starting directory ($HOME — Basher's PTY spawn starts there).
+    # 4) Tab accepts the ghost, Enter runs it: the glob expands to this
+    #    run's own XDG_CONFIG_HOME temp dir (basher-smoke-memory-XXXX
+    #    under /tmp).
     mark_phase("accept")
     send(master, "\t")
     read_available(master, 0.6)
@@ -214,25 +266,13 @@ def main():
     ran = read_available(master, 2.0)
     ran_text = strip_ansi(ran.decode("utf-8", errors="replace"))
 
-    # 4) `:memory` lists the entry (the re-accepted pair stays a single
-    #    entry — the acceptance refreshed last_used, not a duplicate).
+    # 5) `:memory` lists both entries; the stale pair carries the
+    #    `⚠ stale?` mark, the healthy one does not.
     mark_phase("listing")
-    listing = drive_until(master, ":memory\r", "what is my current folder")
+    listing = drive_until(master, ":memory\r", "afolder")
     listing_text = strip_ansi(listing.decode("utf-8", errors="replace"))
 
-    # 5) `:memory rm 1` deletes it … (markers are single words: ratatui
-    # diff-renders the notice line, so only the *changed* cells of a
-    # replaced notice are re-emitted — "memory: " shared with the
-    # previous notice never re-appears in the raw stream)
-    mark_phase("removed")
-    removed = drive_until(master, ":memory rm 1\r", "removed")
-    removed_text = strip_ansi(removed.decode("utf-8", errors="replace"))
-    # … 6) a second `:memory` shows it gone.
-    mark_phase("gone")
-    gone = drive_until(master, ":memory\r", "empty")
-    gone_text = strip_ansi(gone.decode("utf-8", errors="replace"))
-
-    # 7) Exit the shell with status 0, then quit Basher.
+    # 6) Exit the shell with status 0, then quit Basher.
     send(master, "exit 0\r")
     read_available(master, 1.0)
     send(master, "\x11")  # Ctrl+Q quits Basher
@@ -248,27 +288,36 @@ def main():
     print("=== phase offsets ===")
     for name, off in phase_marks:
         print(f"{name}: {off}")
-    for word in ("· remembered", "removed", "empty"):
+    for word in ("· remembered", "⚠ stale?"):
         print(word, "->", [m.start() for m in re.finditer(re.escape(word), all_data.decode("utf-8", "replace"))])
     shutil.rmtree(config_home, ignore_errors=True)
 
+    print("=== stale phase (last 600 chars) ===\n" + stale_text[-600:] + "\n")
     print("=== ghost phase (last 600 chars) ===\n" + ghost_text[-600:] + "\n")
     print("=== run phase (last 400 chars) ===\n" + ran_text[-400:] + "\n")
-    print("=== listing (last 400 chars) ===\n" + listing_text[-400:] + "\n")
-    print("=== remove (last 400 chars) ===\n" + removed_text[-400:] + "\n")
-    print("=== gone (last 400 chars) ===\n" + gone_text[-400:] + "\n")
+    print("=== listing (last 600 chars) ===\n" + listing_text[-600:] + "\n")
 
+    stale_command = f"ls {afolder}"
     checks = {
-        "ghost shows the remembered command": COMMAND in ghost_text,
-        "ghost is tagged '· remembered'": "· remembered" in ghost_text,
-        "no spinner in the ghost phase (no model call)": not any(
+        "stale pair: no remembered ghost": "· remembered" not in stale_text,
+        "stale pair: no ghost command text": stale_command not in stale_text,
+        "healthy pair: ghost shows the remembered command": CMD_HEALTHY in ghost_text,
+        "healthy pair: ghost is tagged '· remembered'": "· remembered" in ghost_text,
+        "healthy pair: no '⚠ stale?' on the healthy ghost": "⚠ stale?" not in ghost_text,
+        "healthy pair: no spinner (no model call)": not any(
             frame in ghost_text for frame in SPINNER_FRAMES
         ),
-        "pwd ran (shell's starting dir printed)": home in ran_text,
-        "listing shows the entry": "what is my current folder → pwd" in listing_text,
+        "command ran (run's own temp dir listed)": "basher-smoke-memory-" in ran_text,
+        "listing shows the stale pair": "open the afolder report" in listing_text,
+        "listing shows the healthy pair": "list the tmp files" in listing_text,
         "listing shows the delete hint": "memory rm" in listing_text,
-        "rm removed the entry": "removed" in removed_text,
-        "second listing is empty": "empty" in gone_text,
+        "listing has exactly one stale mark": listing_text.count("⚠ stale?") == 1,
+        "stale mark sits on the stale pair's segment": (
+            "⚠ stale?" in listing_text
+            and "open the afolder report" in listing_text
+            and listing_text.find("⚠ stale?") > listing_text.find("open the afolder report")
+            and listing_text.find("⚠ stale?") < listing_text.find("(:memory rm")
+        ),
     }
 
     ok = True
