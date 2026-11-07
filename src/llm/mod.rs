@@ -215,6 +215,37 @@ impl ToolSpec {
     }
 }
 
+/// Token usage reported by the provider for a streamed chat completion
+/// (the `usage` field, requested via `stream_options.include_usage`).
+/// Providers that do not support streaming usage simply omit it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+impl Usage {
+    /// Parse the `usage` object of a chat-completion chunk. Missing numbers
+    /// count as zero; a missing object (or non-object) yields `None`.
+    #[must_use]
+    pub fn from_value(value: &serde_json::Value) -> Option<Self> {
+        let usage = value.get("usage")?;
+        let get = |key: &str| {
+            usage
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        Some(Self {
+            prompt_tokens: get("prompt_tokens"),
+            completion_tokens: get("completion_tokens"),
+            total_tokens: get("total_tokens"),
+        })
+    }
+}
+
 /// A structured event from a streaming chat completion (DC-015).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
@@ -229,8 +260,12 @@ pub enum StreamEvent {
         name: String,
         args: String,
     },
-    /// The stream ended.
-    Done { finish_reason: String },
+    /// The stream ended. `usage` is the provider's token accounting for the
+    /// whole stream when it was reported (task 016).
+    Done {
+        finish_reason: String,
+        usage: Option<Usage>,
+    },
 }
 
 /// The classification of one SSE line (see [`parse_sse_line`]).
@@ -280,6 +315,9 @@ pub struct ChatStreamParser {
     data_lines_seen: usize,
     data_lines_parsed: usize,
     last_finish_reason: Option<String>,
+    /// The provider's usage report, if the stream carried one (usually in a
+    /// final chunk that has no `choices`).
+    usage: Option<Usage>,
 }
 
 impl ChatStreamParser {
@@ -322,6 +360,12 @@ impl ChatStreamParser {
             return Vec::new();
         };
         self.data_lines_parsed += 1;
+
+        // The usage report can arrive in its own chunk (no `choices`), so it
+        // must be read before the choices early-return below.
+        if let Some(usage) = Usage::from_value(&value) {
+            self.usage = Some(usage);
+        }
 
         let mut events = Vec::new();
         let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) else {
@@ -378,7 +422,10 @@ impl ChatStreamParser {
             .last_finish_reason
             .clone()
             .unwrap_or_else(|| "stop".to_owned());
-        events.push(StreamEvent::Done { finish_reason });
+        events.push(StreamEvent::Done {
+            finish_reason,
+            usage: self.usage.take(),
+        });
         events
     }
 
@@ -545,6 +592,32 @@ impl LlmClient {
         })
     }
 
+    /// Build the JSON body of a streaming chat completion request. Pure, so
+    /// the wire shape (including `stream_options.include_usage`, which asks
+    /// the provider to report token usage in the final chunk) is unit-testable
+    /// without a network.
+    pub fn chat_stream_body(
+        model: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        tool_choice: Option<String>,
+    ) -> Result<serde_json::Value, AppError> {
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        if !tools.is_empty() {
+            body["tools"] = serde_json::to_value(tools)
+                .map_err(|err| AppError::Llm(format!("failed to serialize tools: {err}")))?;
+        }
+        if let Some(choice) = tool_choice {
+            body["tool_choice"] = serde_json::Value::String(choice);
+        }
+        Ok(body)
+    }
+
     /// Open a streaming chat completion (DC-015): `POST
     /// {base_url}/chat/completions` with `stream: true` and return a
     /// [`ChatStream`] that yields [`StreamEvent`]s as the SSE stream
@@ -566,18 +639,7 @@ impl LlmClient {
             ));
         }
 
-        let mut body = serde_json::json!({
-            "model": self.model,
-            "messages": messages,
-            "stream": true,
-        });
-        if !tools.is_empty() {
-            body["tools"] = serde_json::to_value(tools)
-                .map_err(|err| AppError::Llm(format!("failed to serialize tools: {err}")))?;
-        }
-        if let Some(choice) = tool_choice {
-            body["tool_choice"] = serde_json::Value::String(choice);
-        }
+        let body = Self::chat_stream_body(&self.model, messages, tools, tool_choice)?;
 
         let url = format!("{}/chat/completions", self.base_url);
         let mut request = self.stream_http.post(&url).json(&body);
@@ -929,7 +991,8 @@ mod tests {
                 StreamEvent::ContentDelta("Hel".to_owned()),
                 StreamEvent::ContentDelta("lo".to_owned()),
                 StreamEvent::Done {
-                    finish_reason: "stop".to_owned()
+                    finish_reason: "stop".to_owned(),
+                    usage: None,
                 },
             ]
         );
@@ -953,7 +1016,8 @@ mod tests {
                 StreamEvent::Reasoning("hmm ".to_owned()),
                 StreamEvent::Reasoning("more".to_owned()),
                 StreamEvent::Done {
-                    finish_reason: "stop".to_owned()
+                    finish_reason: "stop".to_owned(),
+                    usage: None,
                 },
             ]
         );
@@ -995,7 +1059,8 @@ mod tests {
         assert_eq!(
             events.last(),
             Some(&StreamEvent::Done {
-                finish_reason: "stop".to_owned()
+                finish_reason: "stop".to_owned(),
+                usage: None,
             })
         );
     }
@@ -1017,7 +1082,8 @@ mod tests {
             vec![
                 StreamEvent::ContentDelta("ok".to_owned()),
                 StreamEvent::Done {
-                    finish_reason: "stop".to_owned()
+                    finish_reason: "stop".to_owned(),
+                    usage: None,
                 },
             ]
         );
@@ -1111,7 +1177,8 @@ mod tests {
                     args: "{}".to_owned(),
                 },
                 StreamEvent::Done {
-                    finish_reason: "stop".to_owned()
+                    finish_reason: "stop".to_owned(),
+                    usage: None,
                 },
             ]
         );
@@ -1130,9 +1197,96 @@ mod tests {
         assert_eq!(
             events.last(),
             Some(&StreamEvent::Done {
-                finish_reason: "length".to_owned()
+                finish_reason: "length".to_owned(),
+                usage: None,
             })
         );
+    }
+
+    #[test]
+    fn sse_usage_in_final_chunk_without_choices() {
+        // Providers that honor `stream_options.include_usage` send the token
+        // accounting in a final chunk that has no `choices`.
+        let mut parser = ChatStreamParser::new();
+        let events = feed(
+            &mut parser,
+            &[
+                r#"data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+                r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert_eq!(
+            events.last(),
+            Some(&StreamEvent::Done {
+                finish_reason: "stop".to_owned(),
+                usage: Some(Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 4,
+                    total_tokens: 14,
+                }),
+            })
+        );
+    }
+
+    #[test]
+    fn sse_missing_usage_reports_none() {
+        let mut parser = ChatStreamParser::new();
+        let events = feed(
+            &mut parser,
+            &[
+                r#"data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert_eq!(
+            events.last(),
+            Some(&StreamEvent::Done {
+                finish_reason: "stop".to_owned(),
+                usage: None,
+            })
+        );
+    }
+
+    #[test]
+    fn usage_from_value_handles_missing_and_partial() {
+        assert_eq!(Usage::from_value(&serde_json::json!({"choices": []})), None);
+        // A usage object with missing fields counts them as zero.
+        assert_eq!(
+            Usage::from_value(&serde_json::json!({"usage": {"total_tokens": 7}})),
+            Some(Usage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 7,
+            })
+        );
+    }
+
+    #[test]
+    fn chat_stream_body_requests_stream_usage() {
+        let body = LlmClient::chat_stream_body("m1", &[ChatMessage::user("hello")], &[], None)
+            .expect("body");
+        assert_eq!(body["model"], "m1");
+        assert_eq!(body["stream"], serde_json::Value::Bool(true));
+        assert_eq!(
+            body["stream_options"],
+            serde_json::json!({"include_usage": true})
+        );
+        assert!(body.get("tools").is_none());
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn chat_stream_body_includes_tools_and_choice_when_given() {
+        let body = LlmClient::chat_stream_body(
+            "m1",
+            &[ChatMessage::user("hello")],
+            &[ToolSpec::function("t", "d", serde_json::json!({}))],
+            Some("auto".to_owned()),
+        )
+        .expect("body");
+        assert_eq!(body["tools"][0]["function"]["name"], "t");
+        assert_eq!(body["tool_choice"], "auto");
     }
 
     #[test]

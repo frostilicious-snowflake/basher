@@ -173,6 +173,7 @@ mod tests {
                     StreamEvent::ContentDelta(self.answer.clone()),
                     StreamEvent::Done {
                         finish_reason: "stop".to_owned(),
+                        usage: None,
                     },
                 ]
                 .into_iter(),
