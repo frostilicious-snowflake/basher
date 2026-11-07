@@ -35,7 +35,7 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::error::AppError;
-use crate::llm::{ChatMessage, StreamEvent, ToolCallRecord};
+use crate::llm::{ChatMessage, StreamEvent, ToolCallRecord, Usage};
 use crate::tools::{ToolContext, ToolRegistry, ToolResult};
 
 pub use gate::ChannelGate;
@@ -274,6 +274,11 @@ pub struct ConversationState {
     /// The estimated token total of the last assembled (compressed) view —
     /// what the context ring shows.
     pub last_view_tokens: usize,
+    /// Prompt tokens reported by the provider across all rounds so far
+    /// (feeds the status-strip usage total, task 016).
+    pub used_prompt_tokens: u64,
+    /// Completion tokens reported by the provider across all rounds so far.
+    pub used_completion_tokens: u64,
     /// The append-only message history with per-message token counts.
     buffer: context::ConversationBuffer,
 }
@@ -288,6 +293,8 @@ impl ConversationState {
             rolling_summary: None,
             context_size: 0,
             last_view_tokens: 0,
+            used_prompt_tokens: 0,
+            used_completion_tokens: 0,
             buffer: context::ConversationBuffer::new(),
         }
     }
@@ -369,6 +376,14 @@ impl ConversationState {
     #[must_use]
     pub fn buffer(&self) -> &context::ConversationBuffer {
         &self.buffer
+    }
+
+    /// Total tokens the provider reported across all rounds so far
+    /// (prompt + completion). `0` when the provider reported nothing.
+    #[must_use]
+    pub fn used_total_tokens(&self) -> u64 {
+        self.used_prompt_tokens
+            .saturating_add(self.used_completion_tokens)
     }
 }
 
@@ -499,6 +514,7 @@ impl Agent {
             // exhausted (the `Done` event is just a marker).
             let mut content = String::new();
             let mut tool_calls: Vec<(String, String, String)> = Vec::new();
+            let mut round_usage: Option<Usage> = None;
             while let Some(event) = source.next_event() {
                 match event {
                     StreamEvent::Reasoning(text) => {
@@ -512,8 +528,19 @@ impl Agent {
                         tool_calls.push((id, name, args));
                     }
                     // A marker; exhaustion of the source ends the round.
-                    StreamEvent::Done { .. } => {}
+                    StreamEvent::Done { usage, .. } => {
+                        round_usage = usage;
+                    }
                 }
+            }
+            // Accumulate the provider's usage for this round (task 016
+            // status strip). Providers that omit usage contribute nothing.
+            if let Some(usage) = round_usage {
+                state.used_prompt_tokens =
+                    state.used_prompt_tokens.saturating_add(usage.prompt_tokens);
+                state.used_completion_tokens = state
+                    .used_completion_tokens
+                    .saturating_add(usage.completion_tokens);
             }
 
             // No tool calls: this is (or must be) the final answer.
@@ -818,6 +845,7 @@ mod tests {
             StreamEvent::ContentDelta(text.to_owned()),
             StreamEvent::Done {
                 finish_reason: "stop".to_owned(),
+                usage: None,
             },
         ]
     }
@@ -831,6 +859,7 @@ mod tests {
             },
             StreamEvent::Done {
                 finish_reason: "tool_calls".to_owned(),
+                usage: None,
             },
         ]
     }
@@ -1003,6 +1032,7 @@ mod tests {
                     },
                     StreamEvent::Done {
                         finish_reason: "tool_calls".to_owned(),
+                        usage: None,
                     },
                 ],
                 round_content("done"),
@@ -1045,6 +1075,71 @@ mod tests {
         let summary = events_summary(&h.events);
         let started = summary.iter().filter(|s| s.starts_with("started:")).count();
         assert_eq!(started, 2);
+    }
+
+    /// A round whose provider reported `usage` (task 016 status strip).
+    fn round_content_with_usage(text: &str, prompt: u64, completion: u64) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::ContentDelta(text.to_owned()),
+            StreamEvent::Done {
+                finish_reason: "stop".to_owned(),
+                usage: Some(Usage {
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    total_tokens: prompt + completion,
+                }),
+            },
+        ]
+    }
+
+    #[test]
+    fn usage_accumulates_across_rounds() {
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "alpha", "{}"),
+                round_content_with_usage("done", 100, 40),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("alpha", true, "out"));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "go",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        // The tool-call round reported no usage; only the final round counts.
+        assert_eq!(state.used_prompt_tokens, 100);
+        assert_eq!(state.used_completion_tokens, 40);
+        assert_eq!(state.used_total_tokens(), 140);
+    }
+
+    #[test]
+    fn usage_stays_zero_when_provider_reports_none() {
+        let mut h = harness(
+            MockTransport::new(vec![round_content("done")]),
+            ToolRegistry::new(),
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            final_answer(),
+            &mut state,
+            "go",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        assert_eq!(state.used_total_tokens(), 0);
     }
 
     #[test]
@@ -1210,6 +1305,7 @@ mod tests {
                 },
                 StreamEvent::Done {
                     finish_reason: "tool_calls".to_owned(),
+                    usage: None,
                 },
             ]]),
             {
@@ -1632,6 +1728,7 @@ mod tests {
             MockTransport::new(vec![
                 vec![StreamEvent::Done {
                     finish_reason: "stop".to_owned(),
+                    usage: None,
                 }],
                 round_content("here it is"),
             ]),
@@ -1664,9 +1761,11 @@ mod tests {
             MockTransport::new(vec![
                 vec![StreamEvent::Done {
                     finish_reason: "stop".to_owned(),
+                    usage: None,
                 }],
                 vec![StreamEvent::Done {
                     finish_reason: "stop".to_owned(),
+                    usage: None,
                 }],
             ]),
             ToolRegistry::new(),
@@ -1724,6 +1823,7 @@ mod tests {
                 StreamEvent::ContentDelta("answer".to_owned()),
                 StreamEvent::Done {
                     finish_reason: "stop".to_owned(),
+                    usage: None,
                 },
             ]]),
             ToolRegistry::new(),

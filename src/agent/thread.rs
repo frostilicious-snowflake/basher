@@ -141,6 +141,7 @@ mod tests {
                     },
                     StreamEvent::Done {
                         finish_reason: "tool_calls".to_owned(),
+                        usage: None,
                     },
                 ],
                 vec![
@@ -148,6 +149,7 @@ mod tests {
                     StreamEvent::ContentDelta("answer".to_owned()),
                     StreamEvent::Done {
                         finish_reason: "stop".to_owned(),
+                        usage: None,
                     },
                 ],
             ]);

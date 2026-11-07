@@ -195,6 +195,7 @@ mod tests {
         let tools = vec![ToolSpec::function("t", "d", serde_json::json!({}))];
         let mut mock = MockTransport::new(vec![vec![StreamEvent::Done {
             finish_reason: "stop".to_owned(),
+            usage: None,
         }]]);
 
         mock.stream(&messages, &tools, Some("auto".to_owned()))
