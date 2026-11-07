@@ -8,8 +8,13 @@
 //! The tool list is honest (task 026): the caller passes the
 //! `(name, description)` pairs of the tools that are actually registered for
 //! the turn, so the model never advertises a tool it does not have.
+//!
+//! Skills (DC-023, task 012): [`system_prompt_with_skills`] adds one
+//! bounded section — the compact skill index (`name — description`
+//! lines) — and only when skills exist.
 
 use crate::config::Config;
+use crate::skills::Skill;
 
 /// The system prompt injected as the first message of every round.
 ///
@@ -18,6 +23,19 @@ use crate::config::Config;
 /// tools).
 #[must_use]
 pub fn system_prompt(cfg: &Config, tools: &[(String, String)]) -> String {
+    system_prompt_with_skills(cfg, tools, &[])
+}
+
+/// The system prompt with the compact skill index (DC-023): one
+/// `name — description` line per skill, injected **only when skills
+/// exist** — an empty `skills` slice yields a prompt byte-identical to
+/// [`system_prompt`].
+#[must_use]
+pub fn system_prompt_with_skills(
+    cfg: &Config,
+    tools: &[(String, String)],
+    skills: &[Skill],
+) -> String {
     let tool_lines = if tools.is_empty() {
         " - (no tools are registered for this conversation — answer from the \
          conversation and the shell output)"
@@ -28,12 +46,25 @@ pub fn system_prompt(cfg: &Config, tools: &[(String, String)]) -> String {
             .map(|(name, description)| format!(" - {name}: {description}"))
             .collect()
     };
+    let skills_block = if skills.is_empty() {
+        String::new()
+    } else {
+        let lines = skills
+            .iter()
+            .map(|skill| format!(" - {} — {}", skill.name, skill.description))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "\n\nSkills (recipes for recurring tasks — call the `load_skill` tool \
+             with one of these names when the task matches):\n{lines}"
+        )
+    };
     format!(
         r#"You are Basher's AI, living inside a terminal. You can inspect and act on the
 user's real machine through tools.
 
 Tools:
-{tool_lines}
+{tool_lines}{skills_block}
 
 How to work:
 - Read a file before editing it.
@@ -123,6 +154,48 @@ mod tests {
     #[test]
     fn prompt_mentions_read_only_mode() {
         assert!(system_prompt(&config(), &sample_tools()).contains("read-only"));
+    }
+
+    fn sample_skills() -> Vec<crate::skills::Skill> {
+        vec![
+            crate::skills::Skill {
+                name: "explain".to_owned(),
+                description: "Explain the last output in plain language".to_owned(),
+                prompt: "Explain it.".to_owned(),
+                tools: vec!["read_file".to_owned()],
+            },
+            crate::skills::Skill {
+                name: "commit".to_owned(),
+                description: "Write a conventional commit message".to_owned(),
+                prompt: "Write it.".to_owned(),
+                tools: vec!["read_file".to_owned()],
+            },
+        ]
+    }
+
+    #[test]
+    fn skill_index_is_injected_only_when_skills_exist() {
+        let tools = sample_tools();
+        let without = system_prompt(&config(), &tools);
+        assert!(!without.contains("Skills ("), "no skills, no section");
+        let with = system_prompt_with_skills(&config(), &tools, &sample_skills());
+        assert!(with.contains("Skills (recipes for recurring tasks"));
+        assert!(with.contains(" - explain — Explain the last output in plain language"));
+        assert!(with.contains(" - commit — Write a conventional commit message"));
+        // The rest of the prompt is untouched: the tools section and the
+        // working agreement survive the insertion.
+        let tool_section = &without[..without.find("How to work:").expect("anchor")];
+        assert!(with.starts_with(tool_section.trim_end_matches('\n')));
+        assert!(with.contains("How to work:"));
+    }
+
+    #[test]
+    fn empty_skill_slice_yields_the_plain_prompt() {
+        let tools = sample_tools();
+        assert_eq!(
+            system_prompt_with_skills(&config(), &tools, &[]),
+            system_prompt(&config(), &tools)
+        );
     }
 
     #[test]
