@@ -233,6 +233,22 @@ impl LineWatcher {
         self.line = line.to_owned();
         self.armed = true;
     }
+
+    /// Re-arm the mirror at an empty line: the shell is at a fresh prompt.
+    ///
+    /// Called when a turn's transcript is committed: the commit writes one
+    /// newline to the shell, so readline is at an empty line regardless of
+    /// what the user pressed while the turn or a choice owned the keyboard.
+    /// Several of those keys (`Esc`, arrows, `Ctrl+C`, ...) disarm the
+    /// conservative mirror, and a disarmed mirror would forward the next
+    /// `:`-command to bash instead of intercepting it (observed as
+    /// `bash: :settings: command not found` right after a turn committed).
+    /// This is the *inverse* of the usual miss-not-misfire direction: the
+    /// caller knows the shell state (a committed turn leaves an empty
+    /// line), so re-arming cannot falsely fire.
+    pub fn rearm_at_prompt(&mut self) {
+        self.sync("");
+    }
 }
 
 #[cfg(test)]
@@ -699,6 +715,36 @@ mod tests {
         // The mirror now tracks from the synced line.
         assert!(watcher.observe(&press(KeyCode::Backspace)).is_none());
         assert_eq!(watcher.line(), "ls -l");
+    }
+
+    /// The post-turn invariant (DC-032 family): after a line was submitted,
+    /// a key that disarms the mirror, and a turn commit that leaves the shell
+    /// at a fresh prompt, the *first* next submitted line must hit the
+    /// builtin path. Without the re-arm the `:settings` would leak to bash.
+    #[test]
+    fn after_a_disarm_and_a_turn_commit_the_next_builtin_intercepts() {
+        let mut watcher = LineWatcher::new();
+        // The user submits an ordinary phrase (the 404/turn trigger).
+        type_str(&mut watcher, "what is my current folder");
+        assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
+        assert_eq!(
+            watcher.take_submitted_line(),
+            Some("what is my current folder".to_owned())
+        );
+        // A key that reached the mirror while the turn/choice was up (an Esc
+        // to stop the run, a Ctrl+C, an arrow) disarms it.
+        assert!(watcher.observe(&press(KeyCode::Esc)).is_none());
+        assert!(!watcher.armed());
+        // The commit knows the shell is at an empty fresh prompt and re-arms.
+        watcher.rearm_at_prompt();
+        assert!(watcher.armed());
+        assert_eq!(watcher.line(), "");
+        // The next line is a built-in: it is intercepted like any other.
+        type_str(&mut watcher, ":settings");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Settings)
+        );
     }
 
     #[test]
