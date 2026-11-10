@@ -188,7 +188,7 @@ fn animation_loop() -> Result<Vec<u8>, AppError> {
                 // terminal profile (light profiles would show a white screen).
                 let area = f.area();
                 f.buffer_mut()
-                    .set_style(area, Style::default().bg(theme::BG));
+                    .set_style(area, Style::default().bg(theme::bg()));
                 render_frame(f, &mut particles, &mut rng, width, height, frame);
             })
             .map_err(AppError::Io)?;

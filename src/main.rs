@@ -109,6 +109,9 @@ fn main() -> Result<(), AppError> {
     // Load the config (defaults when the file is missing — that is also what
     // "first launch" means) and let it drive the splash decision.
     let mut config = Config::load()?;
+    // The active palette (task 048): the config's `ui.theme`, resolved before
+    // anything paints.
+    theme::set_by_name(&config.ui.theme);
     let first_launch = config::first_launch();
     trace::log(format!(
         "config loaded (first launch: {first_launch}, theme {}, text width {}, llm {:?}, open_terminal {}, searxng {}{})",
@@ -178,7 +181,9 @@ fn main() -> Result<(), AppError> {
             }
             WizardOutcome::Aborted => {
                 // The user aborted: exit quietly without launching the shell.
-                // On first launch the next launch re-runs the wizard.
+                // On first launch the next launch re-runs the wizard. Any
+                // theme the wizard previewed is rolled back first (task 048).
+                theme::set_by_name(&config.ui.theme);
                 return Ok(());
             }
         }

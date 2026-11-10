@@ -95,11 +95,11 @@ pub fn shorten_path(path: &std::path::Path, home: Option<&std::path::Path>) -> S
 #[must_use]
 pub fn ctx_color(percent: usize) -> Color {
     if percent > RED_PERCENT {
-        theme::ANSI[1] // red
+        theme::ansi(1) // red
     } else if percent > AMBER_PERCENT {
-        theme::ANSI[3] // amber
+        theme::ansi(3) // amber
     } else {
-        theme::ANSI[2] // green
+        theme::ansi(2) // green
     }
 }
 
@@ -108,7 +108,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     let dim = |fg: Color| {
         Style::default()
             .fg(fg)
-            .bg(theme::BG)
+            .bg(theme::bg())
             .add_modifier(Modifier::DIM)
     };
 
@@ -116,14 +116,14 @@ fn items(state: &StripState) -> Vec<StripItem> {
         StripItem {
             label: "ai:ON".to_owned(),
             // The dim-red active family (DC-021).
-            style: dim(theme::ANSI[1]),
+            style: dim(theme::ansi(1)),
             start: 0,
             end: 0,
         }
     } else {
         StripItem {
             label: "ai:OFF".to_owned(),
-            style: dim(theme::ANSI[8]),
+            style: dim(theme::ansi(8)),
             start: 0,
             end: 0,
         }
@@ -132,7 +132,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     let mut out = vec![
         StripItem {
             label: "basher".to_owned(),
-            style: Style::default().fg(theme::FG).bg(theme::BG).bold(),
+            style: Style::default().fg(theme::fg()).bg(theme::bg()).bold(),
             start: 0,
             end: 0,
         },
@@ -144,7 +144,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     if state.afk {
         out.push(StripItem {
             label: AFK_BANNER.to_owned(),
-            style: dim(theme::ANSI[3]),
+            style: dim(theme::ansi(3)),
             start: 0,
             end: 0,
         });
@@ -155,7 +155,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
             label: format!("ctx {}", ring::gauge(used, total)),
             style: Style::default()
                 .fg(ctx_color(ring::percent(used, total)))
-                .bg(theme::BG),
+                .bg(theme::bg()),
             start: 0,
             end: 0,
         });
@@ -167,13 +167,13 @@ fn items(state: &StripState) -> Vec<StripItem> {
     out.push(match state.used_tokens {
         Some(n) => StripItem {
             label: format!("{} tok", format_tokens(n)),
-            style: Style::default().fg(theme::FG).bg(theme::BG),
+            style: Style::default().fg(theme::fg()).bg(theme::bg()),
             start: 0,
             end: 0,
         },
         None => StripItem {
             label: "$—".to_owned(),
-            style: dim(theme::ANSI[8]),
+            style: dim(theme::ansi(8)),
             start: 0,
             end: 0,
         },
@@ -182,7 +182,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     if let Some(cwd) = &state.cwd {
         out.push(StripItem {
             label: cwd.clone(),
-            style: Style::default().fg(theme::FG).bg(theme::BG),
+            style: Style::default().fg(theme::fg()).bg(theme::bg()),
             start: 0,
             end: 0,
         });
@@ -262,7 +262,7 @@ pub fn draw(f: &mut ratatui::Frame, area: Rect, state: &StripState) {
         return;
     }
     f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::BG));
+        .set_style(area, Style::default().bg(theme::bg()));
     for item in segments(area.width as usize, state) {
         f.buffer_mut().set_stringn(
             area.x.saturating_add(item.start),
@@ -328,12 +328,12 @@ mod tests {
 
     #[test]
     fn ctx_color_thresholds() {
-        assert_eq!(ctx_color(0), theme::ANSI[2]);
-        assert_eq!(ctx_color(70), theme::ANSI[2]);
-        assert_eq!(ctx_color(71), theme::ANSI[3]);
-        assert_eq!(ctx_color(90), theme::ANSI[3]);
-        assert_eq!(ctx_color(91), theme::ANSI[1]);
-        assert_eq!(ctx_color(100), theme::ANSI[1]);
+        assert_eq!(ctx_color(0), theme::ansi(2));
+        assert_eq!(ctx_color(70), theme::ansi(2));
+        assert_eq!(ctx_color(71), theme::ansi(3));
+        assert_eq!(ctx_color(90), theme::ansi(3));
+        assert_eq!(ctx_color(91), theme::ansi(1));
+        assert_eq!(ctx_color(100), theme::ansi(1));
     }
 
     #[test]
@@ -384,7 +384,7 @@ mod tests {
             ]
         );
         let banner = label(&segs, "AFK").expect("banner present");
-        assert_eq!(banner.style.fg, Some(theme::ANSI[3]));
+        assert_eq!(banner.style.fg, Some(theme::ansi(3)));
         assert!(banner.style.add_modifier.contains(Modifier::DIM));
     }
 
@@ -424,11 +424,11 @@ mod tests {
         );
         let mode = label(&segs, "ai:").expect("mode present");
         assert_eq!(mode.label, "ai:ON");
-        assert_eq!(mode.style.fg, Some(theme::ANSI[1]));
+        assert_eq!(mode.style.fg, Some(theme::ansi(1)));
         assert!(mode.style.add_modifier.contains(Modifier::DIM));
         let off_segs = segments(80, &state());
         let off = label(&off_segs, "ai:").expect("mode present");
-        assert_eq!(off.style.fg, Some(theme::ANSI[8]));
+        assert_eq!(off.style.fg, Some(theme::ansi(8)));
     }
 
     #[test]
@@ -441,7 +441,7 @@ mod tests {
             },
         );
         let cost = label(&segs, "$—").expect("placeholder present");
-        assert_eq!(cost.style.fg, Some(theme::ANSI[8]));
+        assert_eq!(cost.style.fg, Some(theme::ansi(8)));
         assert!(cost.style.add_modifier.contains(Modifier::DIM));
     }
 
@@ -570,7 +570,7 @@ mod tests {
         // The whole row carries the strip background.
         for x in 0..80u16 {
             let cell = buffer.cell((x, 23)).expect("cell in bounds");
-            assert_eq!(cell.bg, theme::BG, "cell {x}");
+            assert_eq!(cell.bg, theme::bg(), "cell {x}");
         }
         // The first column shows the `basher` label.
         assert_eq!(buffer.cell((0, 23)).expect("cell").symbol(), "b");

@@ -306,14 +306,24 @@ impl SettingsPanel {
                 },
                 Section {
                     title: "Behavior".to_owned(),
-                    rows: vec![SettingsRow::new(
-                        "Read-only",
-                        RowKind::Toggle,
-                        Some(RowAction::ToggleReadOnly),
-                        "",
-                        None,
-                        self.read_only,
-                    )],
+                    rows: vec![
+                        SettingsRow::new(
+                            "Theme",
+                            RowKind::Action,
+                            Some(RowAction::CycleTheme),
+                            crate::theme::current().name,
+                            Some(crate::theme::current().description.to_owned()),
+                            false,
+                        ),
+                        SettingsRow::new(
+                            "Read-only",
+                            RowKind::Toggle,
+                            Some(RowAction::ToggleReadOnly),
+                            "",
+                            None,
+                            self.read_only,
+                        ),
+                    ],
                 },
             ],
             buttons: vec![
@@ -522,6 +532,15 @@ impl SettingsPanel {
                 self.searxng = Some(SearxngSetup::starting_detection(candidates));
                 self.subflow_hovered = None;
                 self.subflow_scroll = 0;
+                None
+            }
+            Some(RowAction::CycleTheme) => {
+                // Task 048: cycle the palette and repaint immediately, so the
+                // panel itself is the preview.
+                let themes = crate::theme::THEMES;
+                let next = (crate::theme::active_index() + 1) % themes.len();
+                self.draft.ui.theme = themes[next].name.to_owned();
+                crate::theme::set_by_name(&self.draft.ui.theme);
                 None
             }
             Some(RowAction::ToggleReadOnly) => {
@@ -1002,7 +1021,7 @@ impl SettingsPanel {
             2,
             0,
             "basher — settings",
-            Style::default().fg(theme::ANSI[15]).bold(),
+            Style::default().fg(theme::ansi(15)).bold(),
         );
         let items = model.content_items();
         for (i, item) in items.iter().enumerate() {
@@ -1015,7 +1034,7 @@ impl SettingsPanel {
                     2,
                     y,
                     &model.sections[*si].title,
-                    Style::default().fg(theme::ANSI[15]).bold(),
+                    Style::default().fg(theme::ansi(15)).bold(),
                 ),
                 ContentItem::Gap => {}
                 ContentItem::Row(r) => self.render_row(f, &rows, &lay, *r, y),
@@ -1025,12 +1044,12 @@ impl SettingsPanel {
             let save_style = if self.focus == first {
                 focused_style()
             } else {
-                Style::default().fg(theme::ANSI[15]).bold()
+                Style::default().fg(theme::ansi(15)).bold()
             };
             let cancel_style = if self.focus == first + 1 {
                 focused_style()
             } else {
-                Style::default().fg(theme::ANSI[15]).bold()
+                Style::default().fg(theme::ansi(15)).bold()
             };
             draw(f, lay.save_rect.x, lay.save_rect.y, "[ Save ]", save_style);
             draw(
@@ -1070,7 +1089,7 @@ impl SettingsPanel {
             RowKind::Toggle => {
                 let chip = if row.on { "[ ON ]" } else { "[ OFF ]" };
                 let mut chip_style = if row.on {
-                    Style::default().fg(theme::ANSI[2])
+                    Style::default().fg(theme::ansi(2))
                 } else {
                     dim_style()
                 };
@@ -1115,7 +1134,7 @@ impl SettingsPanel {
                     rect.x,
                     rect.y,
                     "[Test]",
-                    Style::default().fg(theme::ANSI[6]).bold(),
+                    Style::default().fg(theme::ansi(6)).bold(),
                 );
             }
         }
@@ -1185,7 +1204,7 @@ pub fn run_modal(
 fn paint_background(f: &mut Frame) {
     let area = f.area();
     f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::BG));
+        .set_style(area, Style::default().bg(theme::bg()));
 }
 
 /// A one-line text draw (clipped at the screen edge, never panics).
@@ -1201,18 +1220,18 @@ fn draw(f: &mut Frame, x: u16, y: u16, text: &str, style: Style) {
 /// The focused/hovered style (reversed — the topbar hover convention).
 fn focused_style() -> Style {
     Style::default()
-        .fg(theme::ANSI[15])
+        .fg(theme::ansi(15))
         .add_modifier(Modifier::REVERSED)
 }
 
 /// The plain text style.
 fn plain_style() -> Style {
-    Style::default().fg(theme::FG)
+    Style::default().fg(theme::fg())
 }
 
 /// The dim (secondary text) style.
 fn dim_style() -> Style {
-    Style::default().fg(theme::ANSI[8])
+    Style::default().fg(theme::ansi(8))
 }
 
 #[cfg(test)]
@@ -1375,15 +1394,21 @@ mod tests {
             .position(|r| r.action == Some(RowAction::ToggleSearch))
             .expect("web search row");
         assert_eq!(p.focus, web);
+        // Behavior's first focusable row is the theme (task 048), then
+        // read-only. Assert on the focused row's *action* rather than its
+        // index, so adding a row cannot silently shift the expectation.
+        let focused = |p: &SettingsPanel| {
+            p.model()
+                .flat_rows()
+                .get(p.focus)
+                .and_then(|row| row.action)
+        };
         press(&mut p, KeyCode::Tab);
-        let ro = rows
-            .iter()
-            .position(|r| r.action == Some(RowAction::ToggleReadOnly))
-            .expect("read-only row");
-        assert_eq!(p.focus, ro);
-        // Shift+Tab goes back.
+        assert_eq!(focused(&p), Some(RowAction::CycleTheme));
+        // Shift+Tab goes back to the Tools section.
         let _ = p.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
-        assert_eq!(p.focus, web);
+        assert_eq!(focused(&p), Some(RowAction::ToggleSearch));
+        let _ = web;
     }
 
     #[test]

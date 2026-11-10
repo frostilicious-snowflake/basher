@@ -1,37 +1,273 @@
-//! Basher's default dark theme (Tokyo Night-inspired).
+//! Basher's themes (task 048).
 //!
-//! Used everywhere Basher paints "empty" or "default-colored" surface: the PTY
-//! grid's default cells (`terminal/render.rs`), the splash screen, HUD, and the
-//! shell-exited screen. Without an explicit dark background, plain text cells
-//! would inherit the parent terminal's colors and are unreadable on light
-//! terminal profiles (white-on-white).
+//! Until now the palette was three compile-time constants — the owner's
+//! `ui.theme` setting was written to the config and never read. Now there are
+//! four palettes (two dark, one warm dark, one light), selected by name at
+//! startup and whenever the config is saved, behind accessors the render paths
+//! already ask for:
 //!
-//! Palette: `#1a1b26` background, `#c0caf5` foreground, with the full 16-color
-//! ANSI ramp themed after Tokyo Night so shell prompt colors stay coherent.
+//! ```
+//! theme::set_by_name(&config.ui.theme);
+//! let background = theme::bg();
+//! let red = theme::ansi(1);
+//! ```
+//!
+//! The active palette lives in an atomic index: `bg()`/`fg()`/`ansi()` are a
+//! relaxed load and an array index, so they are safe to call per cell in the
+//! terminal renderer. A theme change takes effect on the next frame — the
+//! terminal grid, the HUD, the strip, the wizard and every overlay read the
+//! same accessors.
 
 use ratatui::style::Color as UiColor;
 
-/// Base background for all Basher surfaces.
-pub const BG: UiColor = UiColor::Rgb(26, 27, 38);
-/// Default text color.
-pub const FG: UiColor = UiColor::Rgb(192, 202, 245);
+/// One palette: a background, a foreground, and the 16-color ANSI ramp the
+/// terminal grid and the HUD use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    /// The name written in `ui.theme`.
+    pub name: &'static str,
+    /// A one-line description for the picker.
+    pub description: &'static str,
+    /// Base background for every Basher surface.
+    pub bg: UiColor,
+    /// Default text color.
+    pub fg: UiColor,
+    /// The 16-color ANSI ramp (0..7 normal, 8..15 bright).
+    pub ansi: [UiColor; 16],
+}
 
-/// The 16-color ANSI ramp (indices 0..7 normal, 8..15 bright), Tokyo Night-styled.
-pub const ANSI: [UiColor; 16] = [
-    UiColor::Rgb(50, 52, 74),    // 0  black
-    UiColor::Rgb(255, 117, 127), // 1  red
-    UiColor::Rgb(195, 232, 141), // 2  green
-    UiColor::Rgb(255, 203, 107), // 3  yellow
-    UiColor::Rgb(130, 170, 255), // 4  blue
-    UiColor::Rgb(199, 146, 234), // 5  magenta
-    UiColor::Rgb(134, 211, 206), // 6  cyan
-    UiColor::Rgb(192, 202, 245), // 7  white
-    UiColor::Rgb(97, 102, 164),  // 8  bright black
-    UiColor::Rgb(255, 117, 127), // 9  bright red
-    UiColor::Rgb(195, 232, 141), // 10 bright green
-    UiColor::Rgb(255, 203, 107), // 11 bright yellow
-    UiColor::Rgb(130, 170, 255), // 12 bright blue
-    UiColor::Rgb(199, 146, 234), // 13 bright magenta
-    UiColor::Rgb(134, 211, 206), // 14 bright cyan
-    UiColor::Rgb(232, 236, 249), // 15 bright white
-];
+/// Tokyo Night-inspired dark (the original palette, and the default).
+const TOKYO_NIGHT: Theme = Theme {
+    name: "tokyo-night",
+    description: "cool blue-grey dark",
+    bg: UiColor::Rgb(26, 27, 38),
+    fg: UiColor::Rgb(192, 202, 245),
+    ansi: [
+        UiColor::Rgb(50, 52, 74),
+        UiColor::Rgb(255, 117, 127),
+        UiColor::Rgb(195, 232, 141),
+        UiColor::Rgb(255, 203, 107),
+        UiColor::Rgb(130, 170, 255),
+        UiColor::Rgb(199, 146, 234),
+        UiColor::Rgb(134, 211, 206),
+        UiColor::Rgb(192, 202, 245),
+        UiColor::Rgb(97, 102, 164),
+        UiColor::Rgb(255, 117, 127),
+        UiColor::Rgb(195, 232, 141),
+        UiColor::Rgb(255, 203, 107),
+        UiColor::Rgb(130, 170, 255),
+        UiColor::Rgb(199, 146, 234),
+        UiColor::Rgb(134, 211, 206),
+        UiColor::Rgb(232, 236, 249),
+    ],
+};
+
+/// Gruvbox Dark: warm, low-contrast, easy on the eyes in a dark room.
+const GRUVBOX_DARK: Theme = Theme {
+    name: "gruvbox-dark",
+    description: "warm amber dark",
+    bg: UiColor::Rgb(40, 40, 40),
+    fg: UiColor::Rgb(235, 219, 178),
+    ansi: [
+        UiColor::Rgb(60, 56, 54),
+        UiColor::Rgb(204, 36, 29),
+        UiColor::Rgb(152, 151, 26),
+        UiColor::Rgb(215, 153, 33),
+        UiColor::Rgb(69, 133, 136),
+        UiColor::Rgb(177, 98, 134),
+        UiColor::Rgb(104, 157, 106),
+        UiColor::Rgb(168, 153, 132),
+        UiColor::Rgb(146, 131, 116),
+        UiColor::Rgb(251, 73, 52),
+        UiColor::Rgb(184, 187, 38),
+        UiColor::Rgb(250, 189, 47),
+        UiColor::Rgb(131, 165, 152),
+        UiColor::Rgb(211, 134, 155),
+        UiColor::Rgb(142, 192, 124),
+        UiColor::Rgb(235, 219, 178),
+    ],
+};
+
+/// Nord: cool, desaturated, blue-leaning.
+const NORD: Theme = Theme {
+    name: "nord",
+    description: "cool desaturated dark",
+    bg: UiColor::Rgb(46, 52, 64),
+    fg: UiColor::Rgb(216, 222, 233),
+    ansi: [
+        UiColor::Rgb(59, 66, 82),
+        UiColor::Rgb(191, 97, 106),
+        UiColor::Rgb(163, 190, 140),
+        UiColor::Rgb(235, 203, 139),
+        UiColor::Rgb(129, 161, 193),
+        UiColor::Rgb(180, 142, 173),
+        UiColor::Rgb(136, 192, 208),
+        UiColor::Rgb(216, 222, 233),
+        UiColor::Rgb(76, 86, 106),
+        UiColor::Rgb(191, 97, 106),
+        UiColor::Rgb(163, 190, 140),
+        UiColor::Rgb(235, 203, 139),
+        UiColor::Rgb(129, 161, 193),
+        UiColor::Rgb(180, 142, 173),
+        UiColor::Rgb(143, 188, 187),
+        UiColor::Rgb(236, 239, 244),
+    ],
+};
+
+/// Solarized Light: the light theme — a light background with a dark
+/// foreground, for daylight rooms and projectors.
+const SOLARIZED_LIGHT: Theme = Theme {
+    name: "solarized-light",
+    description: "light background",
+    bg: UiColor::Rgb(253, 246, 227),
+    fg: UiColor::Rgb(88, 110, 117),
+    ansi: [
+        UiColor::Rgb(238, 232, 213),
+        UiColor::Rgb(220, 50, 47),
+        UiColor::Rgb(133, 153, 0),
+        UiColor::Rgb(181, 137, 0),
+        UiColor::Rgb(38, 139, 210),
+        UiColor::Rgb(211, 54, 130),
+        UiColor::Rgb(42, 161, 152),
+        UiColor::Rgb(88, 110, 117),
+        UiColor::Rgb(147, 161, 161),
+        UiColor::Rgb(220, 50, 47),
+        UiColor::Rgb(133, 153, 0),
+        UiColor::Rgb(181, 137, 0),
+        UiColor::Rgb(38, 139, 210),
+        UiColor::Rgb(211, 54, 130),
+        UiColor::Rgb(42, 161, 152),
+        UiColor::Rgb(7, 54, 66),
+    ],
+};
+
+/// Every theme, in picker order (the first is the default).
+pub const THEMES: [Theme; 4] = [TOKYO_NIGHT, GRUVBOX_DARK, NORD, SOLARIZED_LIGHT];
+
+/// The index of the active palette in [`THEMES`].
+static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The index of a theme by name, accepting the historical `dark`/`light`
+/// aliases (configs written before the themes existed) and any unknown name
+/// (which falls back to the default rather than failing).
+#[must_use]
+pub fn index_of(name: &str) -> usize {
+    let wanted = name.trim().to_ascii_lowercase();
+    if let Some(index) = THEMES.iter().position(|theme| theme.name == wanted) {
+        return index;
+    }
+    match wanted.as_str() {
+        // The old placeholder names, mapped to a sensible palette.
+        "dark" | "" => 0,
+        "light" => 3,
+        // Anything else: the default.
+        _ => 0,
+    }
+}
+
+/// Select the active palette by name (unknown names fall back to the
+/// default). Cheap: an atomic store.
+pub fn set_by_name(name: &str) {
+    ACTIVE.store(index_of(name), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The active palette.
+#[must_use]
+pub fn current() -> &'static Theme {
+    let index = ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+    THEMES.get(index).unwrap_or(&THEMES[0])
+}
+
+/// The active palette's index in [`THEMES`].
+#[must_use]
+pub fn active_index() -> usize {
+    ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Base background for all Basher surfaces.
+#[must_use]
+pub fn bg() -> UiColor {
+    current().bg
+}
+
+/// Default text color.
+#[must_use]
+pub fn fg() -> UiColor {
+    current().fg
+}
+
+/// One entry of the active 16-color ANSI ramp (`index` wraps around 16, so an
+/// out-of-range value can never panic in a render path).
+#[must_use]
+pub fn ansi(index: usize) -> UiColor {
+    let ramp = &current().ansi;
+    ramp[index % ramp.len()]
+}
+
+/// The whole active ANSI ramp (the terminal renderer copies it in bulk).
+#[must_use]
+pub fn ansi_ramp() -> [UiColor; 16] {
+    current().ansi
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_theme_has_a_name_and_sixteen_colors() {
+        let mut names: Vec<&str> = Vec::new();
+        for theme in THEMES.iter() {
+            assert_eq!(theme.ansi.len(), 16);
+            assert!(!theme.name.is_empty());
+            assert!(!theme.description.is_empty());
+            assert!(!names.contains(&theme.name), "duplicate {}", theme.name);
+            names.push(theme.name);
+        }
+    }
+
+    #[test]
+    fn the_default_is_the_first_theme_and_matches_the_old_palette() {
+        set_by_name("tokyo-night");
+        assert_eq!(bg(), UiColor::Rgb(26, 27, 38));
+        assert_eq!(fg(), UiColor::Rgb(192, 202, 245));
+        assert_eq!(ansi(1), UiColor::Rgb(255, 117, 127));
+        assert_eq!(active_index(), 0);
+    }
+
+    #[test]
+    fn names_resolve_with_aliases_and_fall_back_to_the_default() {
+        set_by_name("nord");
+        assert_eq!(current().name, "nord");
+        set_by_name("Gruvbox-Dark"); // case-insensitive
+        assert_eq!(current().name, "gruvbox-dark");
+        set_by_name("light"); // the pre-048 placeholder
+        assert_eq!(current().name, "solarized-light");
+        set_by_name("dark");
+        assert_eq!(current().name, "tokyo-night");
+        set_by_name("nonsense");
+        assert_eq!(current().name, "tokyo-night");
+        set_by_name("");
+        assert_eq!(current().name, "tokyo-night");
+    }
+
+    #[test]
+    fn a_light_theme_has_a_light_background() {
+        let index = index_of("solarized-light");
+        let theme = THEMES[index];
+        let UiColor::Rgb(r, g, b) = theme.bg else {
+            panic!("expected an rgb background");
+        };
+        assert!(
+            u16::from(r) + u16::from(g) + u16::from(b) > 600,
+            "not light"
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_ansi_index_wraps_instead_of_panicking() {
+        set_by_name("tokyo-night");
+        assert_eq!(ansi(16), ansi(0));
+        assert_eq!(ansi(99), ansi(99 % 16));
+    }
+}

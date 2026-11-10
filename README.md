@@ -195,6 +195,9 @@ and the onboarding wizard writes the file when you finish (or skip).
   compaction).
 - `tools.journal` — the terminal-undo journal (see Safety above).
 - `ui.splash` — `first_launch`, `always`, or `never`; `--splash` always forces it.
+- `ui.theme` — `tokyo-night` (default), `gruvbox-dark`, `nord`, or
+  `solarized-light`. Picked in the wizard's appearance step (live preview) or in
+  `:settings`; `dark`/`light` are accepted as aliases for the first and last.
 - `ui.text_width` — the maximum visible width of the AI's text (default `100`
   columns); `0` uses the whole terminal width. Long answers wrap here instead of
   running the full width of a wide terminal.

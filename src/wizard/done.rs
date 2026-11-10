@@ -26,7 +26,7 @@ impl Done {
     pub fn render(&self, f: &mut Frame) {
         draw_header(f, Screen::Done);
         let mid = f.area().height / 2;
-        let ok = Style::default().fg(theme::ANSI[2]).bold();
+        let ok = Style::default().fg(theme::ansi(2)).bold();
         draw_centered(f, mid.saturating_sub(1), "✓ You're all set!", ok);
         draw_centered(f, mid.saturating_add(1), "(press any key)", dim_style());
         draw_footer(f, DONE_HINTS, 0);

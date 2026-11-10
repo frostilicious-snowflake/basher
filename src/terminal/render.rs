@@ -14,7 +14,7 @@ use crate::theme;
 /// and 232..255 are actual colors emitted by programs and must match xterm.
 fn xterm_palette() -> [ratatui::style::Color; 256] {
     let mut palette = [ratatui::style::Color::Black; 256];
-    palette[..16].copy_from_slice(&theme::ANSI);
+    palette[..16].copy_from_slice(&theme::ansi_ramp());
 
     // Color cube: 6x6x6.
     let steps: [u8; 6] = [0, 95, 135, 175, 215, 255];
@@ -81,27 +81,27 @@ fn to_ui_color(color: &Color) -> ratatui::style::Color {
     match color {
         Color::Spec(Rgb { r, g, b }) => ratatui::style::Color::Rgb(*r, *g, *b),
         Color::Indexed(index) => palette()[*index as usize],
-        Color::Named(NamedColor::Foreground) => theme::FG,
-        Color::Named(NamedColor::DimForeground) => theme::ANSI[8],
-        Color::Named(NamedColor::BrightForeground) => theme::ANSI[15],
-        Color::Named(NamedColor::Background) => theme::BG,
-        Color::Named(NamedColor::Cursor) => theme::FG,
-        Color::Named(NamedColor::Black | NamedColor::DimBlack) => theme::ANSI[0],
-        Color::Named(NamedColor::Red | NamedColor::DimRed) => theme::ANSI[1],
-        Color::Named(NamedColor::Green | NamedColor::DimGreen) => theme::ANSI[2],
-        Color::Named(NamedColor::Yellow | NamedColor::DimYellow) => theme::ANSI[3],
-        Color::Named(NamedColor::Blue | NamedColor::DimBlue) => theme::ANSI[4],
-        Color::Named(NamedColor::Magenta | NamedColor::DimMagenta) => theme::ANSI[5],
-        Color::Named(NamedColor::Cyan | NamedColor::DimCyan) => theme::ANSI[6],
-        Color::Named(NamedColor::White | NamedColor::DimWhite) => theme::ANSI[7],
-        Color::Named(NamedColor::BrightBlack) => theme::ANSI[8],
-        Color::Named(NamedColor::BrightRed) => theme::ANSI[9],
-        Color::Named(NamedColor::BrightGreen) => theme::ANSI[10],
-        Color::Named(NamedColor::BrightYellow) => theme::ANSI[11],
-        Color::Named(NamedColor::BrightBlue) => theme::ANSI[12],
-        Color::Named(NamedColor::BrightMagenta) => theme::ANSI[13],
-        Color::Named(NamedColor::BrightCyan) => theme::ANSI[14],
-        Color::Named(NamedColor::BrightWhite) => theme::ANSI[15],
+        Color::Named(NamedColor::Foreground) => theme::fg(),
+        Color::Named(NamedColor::DimForeground) => theme::ansi(8),
+        Color::Named(NamedColor::BrightForeground) => theme::ansi(15),
+        Color::Named(NamedColor::Background) => theme::bg(),
+        Color::Named(NamedColor::Cursor) => theme::fg(),
+        Color::Named(NamedColor::Black | NamedColor::DimBlack) => theme::ansi(0),
+        Color::Named(NamedColor::Red | NamedColor::DimRed) => theme::ansi(1),
+        Color::Named(NamedColor::Green | NamedColor::DimGreen) => theme::ansi(2),
+        Color::Named(NamedColor::Yellow | NamedColor::DimYellow) => theme::ansi(3),
+        Color::Named(NamedColor::Blue | NamedColor::DimBlue) => theme::ansi(4),
+        Color::Named(NamedColor::Magenta | NamedColor::DimMagenta) => theme::ansi(5),
+        Color::Named(NamedColor::Cyan | NamedColor::DimCyan) => theme::ansi(6),
+        Color::Named(NamedColor::White | NamedColor::DimWhite) => theme::ansi(7),
+        Color::Named(NamedColor::BrightBlack) => theme::ansi(8),
+        Color::Named(NamedColor::BrightRed) => theme::ansi(9),
+        Color::Named(NamedColor::BrightGreen) => theme::ansi(10),
+        Color::Named(NamedColor::BrightYellow) => theme::ansi(11),
+        Color::Named(NamedColor::BrightBlue) => theme::ansi(12),
+        Color::Named(NamedColor::BrightMagenta) => theme::ansi(13),
+        Color::Named(NamedColor::BrightCyan) => theme::ansi(14),
+        Color::Named(NamedColor::BrightWhite) => theme::ansi(15),
     }
 }
 
@@ -192,21 +192,21 @@ mod tests {
     #[test]
     fn default_background_is_dark() {
         let bg = to_ui_color(&Color::Named(NamedColor::Background));
-        assert_eq!(bg, theme::BG);
+        assert_eq!(bg, theme::bg());
     }
 
     /// Regression: default-foreground text must be the theme's light color.
     #[test]
     fn default_foreground_is_theme_fg() {
         let fg = to_ui_color(&Color::Named(NamedColor::Foreground));
-        assert_eq!(fg, theme::FG);
+        assert_eq!(fg, theme::fg());
     }
 
     /// Every named color must map to the themed ANSI ramp, not a fixed value.
     #[test]
     fn named_colors_are_themed() {
         for index in 0..16u8 {
-            let expected = theme::ANSI[index as usize];
+            let expected = theme::ansi(index as usize);
             let named = super::index_to_named(index);
             assert_eq!(to_ui_color(&Color::Named(named)), expected);
         }
@@ -215,7 +215,7 @@ mod tests {
     /// Plain text and background must differ (legibility).
     #[test]
     fn fg_and_bg_differ() {
-        assert_ne!(theme::FG, theme::BG);
+        assert_ne!(theme::fg(), theme::bg());
     }
 
     /// Task 010 regression: a grid larger than the draw area (a resize that

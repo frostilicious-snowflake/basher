@@ -593,7 +593,7 @@ pub fn run_modal(
 fn paint_background(f: &mut ratatui::Frame) {
     let area = f.area();
     f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::BG));
+        .set_style(area, Style::default().bg(theme::bg()));
 }
 
 /// Draw `text` at (x, y); ratatui clips at the frame edges.
@@ -610,13 +610,13 @@ fn draw_centered(f: &mut ratatui::Frame, y: u16, text: &str, style: Style) {
 /// The style of a screen title in the header.
 #[must_use]
 fn title_style() -> Style {
-    Style::default().fg(theme::ANSI[15]).bold()
+    Style::default().fg(theme::ansi(15)).bold()
 }
 
 /// The style of the footer's primary action (the key that continues the flow).
 #[must_use]
 fn primary_style() -> Style {
-    Style::default().fg(theme::ANSI[15]).bold()
+    Style::default().fg(theme::ansi(15)).bold()
 }
 
 /// The spinner frames every "working…" indicator shares (card 037): the loop
@@ -763,26 +763,26 @@ pub(crate) fn draw_wrapped(
 #[must_use]
 fn focused_style() -> Style {
     Style::default()
-        .fg(theme::ANSI[15])
+        .fg(theme::ansi(15))
         .add_modifier(Modifier::REVERSED)
 }
 
 /// Style of an unfocused row.
 #[must_use]
 fn plain_style() -> Style {
-    Style::default().fg(theme::FG)
+    Style::default().fg(theme::fg())
 }
 
 /// Style for hints and secondary text.
 #[must_use]
 fn dim_style() -> Style {
-    Style::default().fg(theme::ANSI[8])
+    Style::default().fg(theme::ansi(8))
 }
 
 /// Style for errors.
 #[must_use]
 fn error_style() -> Style {
-    Style::default().fg(theme::ANSI[1])
+    Style::default().fg(theme::ansi(1))
 }
 
 /// A field row: `> label: value` when focused, `  label: value` otherwise.

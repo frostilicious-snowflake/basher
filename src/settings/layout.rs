@@ -38,6 +38,9 @@ pub enum RowAction {
     ToggleJournal,
     /// Open the SearXNG sub-flow (detect · fix · install).
     SetupSearxng,
+    /// Cycle the theme (task 048); the change previews immediately and is
+    /// saved with the rest of the draft.
+    CycleTheme,
     /// Flip the Read-only chip.
     ToggleReadOnly,
     /// Save the draft (hot-reload, no restart).

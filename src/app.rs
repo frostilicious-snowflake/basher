@@ -406,9 +406,9 @@ fn preview_to_lines(
                     Style::default().add_modifier(Modifier::BOLD)
                 }
                 crate::journal::restore::PreviewKind::Removed => {
-                    Style::default().fg(theme::ANSI[1])
+                    Style::default().fg(theme::ansi(1))
                 }
-                crate::journal::restore::PreviewKind::Added => Style::default().fg(theme::ANSI[2]),
+                crate::journal::restore::PreviewKind::Added => Style::default().fg(theme::ansi(2)),
                 crate::journal::restore::PreviewKind::Context
                 | crate::journal::restore::PreviewKind::Note => {
                     Style::default().add_modifier(Modifier::DIM)
@@ -604,13 +604,13 @@ fn palette_view_lines(
     lines.push(Line::styled(
         header,
         Style::default()
-            .fg(theme::ANSI[15])
+            .fg(theme::ansi(15))
             .add_modifier(Modifier::BOLD),
     ));
     if palette.is_empty() {
         lines.push(Line::styled(
             format!("no command matches {:?}", palette.query()),
-            Style::default().fg(theme::ANSI[1]),
+            Style::default().fg(theme::ansi(1)),
         ));
         return lines;
     }
@@ -642,18 +642,18 @@ fn palette_view_lines(
         let text: String = text.chars().take(width).collect();
         let style = if is_selected {
             Style::default()
-                .fg(theme::BG)
-                .bg(theme::ANSI[4])
+                .fg(theme::bg())
+                .bg(theme::ansi(4))
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme::ANSI[7])
+            Style::default().fg(theme::ansi(7))
         };
         lines.push(Line::styled(text, style));
     }
     lines.push(Line::styled(
         "↑/↓ move · ⏎ run · F1/Ctrl+K are pressed, not run".to_owned(),
         Style::default()
-            .fg(theme::ANSI[8])
+            .fg(theme::ansi(8))
             .add_modifier(Modifier::DIM),
     ));
     // Pad to the previous frame's height so a narrowed list cannot leave the
@@ -725,8 +725,8 @@ fn history_view_lines(view: &HistoryView, width: usize, capacity: usize) -> Vec<
                 spans.push(Span::styled(" ⚙", dim));
             }
             match entry.exit {
-                Some(true) => spans.push(Span::styled(" ✓", base.fg(theme::ANSI[2]))),
-                Some(false) => spans.push(Span::styled(" ✗", base.fg(theme::ANSI[1]))),
+                Some(true) => spans.push(Span::styled(" ✓", base.fg(theme::ansi(2)))),
+                Some(false) => spans.push(Span::styled(" ✗", base.fg(theme::ansi(1)))),
                 None => {}
             }
             lines.push(Line::from(spans));
@@ -1273,7 +1273,7 @@ const AFK_TAG: &str = " ⚙ auto:";
 #[must_use]
 fn auto_tag_style() -> Style {
     Style::default()
-        .fg(theme::ANSI[8])
+        .fg(theme::ansi(8))
         .add_modifier(Modifier::DIM)
 }
 
@@ -1306,10 +1306,10 @@ fn head_line_to_line(t: &TLine) -> Line<'static> {
 #[must_use]
 fn approval_line(command: &str) -> Line<'static> {
     let base = Style::default()
-        .fg(theme::FG)
+        .fg(theme::fg())
         .add_modifier(Modifier::REVERSED);
     let danger = Style::default()
-        .fg(theme::ANSI[1])
+        .fg(theme::ansi(1))
         .add_modifier(Modifier::REVERSED)
         .bold();
     let dangers = crate::agent::danger_tokens(command);
@@ -1346,19 +1346,19 @@ fn approval_line(command: &str) -> Line<'static> {
 fn style_for(kind: TKind) -> Style {
     match kind {
         TKind::Reasoning => Style::default()
-            .fg(theme::ANSI[8])
+            .fg(theme::ansi(8))
             .add_modifier(Modifier::DIM),
-        TKind::ToolOk => Style::default().fg(theme::ANSI[2]),
-        TKind::ToolFail => Style::default().fg(theme::ANSI[1]),
+        TKind::ToolOk => Style::default().fg(theme::ansi(2)),
+        TKind::ToolFail => Style::default().fg(theme::ansi(1)),
         TKind::ToolRun => Style::default()
-            .fg(theme::ANSI[8])
+            .fg(theme::ansi(8))
             .add_modifier(Modifier::DIM),
         TKind::Notice => Style::default()
-            .fg(theme::ANSI[8])
+            .fg(theme::ansi(8))
             .add_modifier(Modifier::DIM),
-        TKind::Error => Style::default().fg(theme::ANSI[1]),
+        TKind::Error => Style::default().fg(theme::ansi(1)),
         TKind::Approval => Style::default()
-            .fg(theme::FG)
+            .fg(theme::fg())
             .add_modifier(Modifier::REVERSED),
     }
 }
@@ -3110,6 +3110,8 @@ impl App {
     /// up a new context size. Nothing requires a restart after a Save.
     fn apply_config(&mut self, config: Config) {
         self.config = config;
+        // A theme change takes effect on the next frame (task 048).
+        crate::theme::set_by_name(&self.config.ui.theme);
         self.filter
             .set_enabled(AiAvailability::from_config(&self.config).is_enabled());
         // Journal master switch (DC-024): hot-applied; retention/caps take
@@ -4275,7 +4277,7 @@ fn push_shell_log_entry(log: &mut Vec<String>, line: String) {
 /// badge.
 fn ai_prefix_style() -> Style {
     Style::default()
-        .fg(theme::ANSI[1])
+        .fg(theme::ansi(1))
         .add_modifier(Modifier::DIM)
 }
 
@@ -4433,7 +4435,7 @@ fn paint_ai_row_buf(buf: &mut Buffer, row: &AiRow, term_area: Rect) {
         while x < term_area.width {
             buf[(term_area.x + x, y)]
                 .set_char(' ')
-                .set_style(Style::default().bg(theme::BG));
+                .set_style(Style::default().bg(theme::bg()));
             x += 1;
         }
     }
@@ -4464,7 +4466,7 @@ fn paint_ghost_buf(buf: &mut Buffer, view: &GhostView, term_area: Rect) {
         return;
     }
     let style = Style::default()
-        .fg(theme::ANSI[8])
+        .fg(theme::ansi(8))
         .add_modifier(Modifier::DIM);
     if let Some(glyph) = &view.spinner {
         let x = term_area.x + term_area.width.saturating_sub(1);
@@ -5870,8 +5872,8 @@ impl App {
                     let y = term_area.y + term_area.height.saturating_sub(1);
                     let area = Rect::new(term_area.x, y, width, 1);
                     let style = Style::default()
-                        .fg(theme::ANSI[1])
-                        .bg(theme::BG)
+                        .fg(theme::ansi(1))
+                        .bg(theme::bg())
                         .add_modifier(Modifier::DIM);
                     // Left/right borders only: a one-row box has no room for
                     // top/bottom borders.
@@ -6232,14 +6234,14 @@ impl App {
             // terminal profile (the old version could paint white-on-white).
             let area = f.area();
             f.buffer_mut()
-                .set_style(area, Style::default().bg(theme::BG));
+                .set_style(area, Style::default().bg(theme::bg()));
             let msg = Line::styled(
                 "shell exited — press any key to quit",
-                Style::default().fg(Color::Yellow).bg(theme::BG).bold(),
+                Style::default().fg(Color::Yellow).bg(theme::bg()).bold(),
             );
             let block = Block::default()
                 .borders(Borders::ALL)
-                .style(Style::default().bg(theme::BG));
+                .style(Style::default().bg(theme::bg()));
             let inner = block.inner(area);
             f.render_widget(block, area);
             f.render_widget(
@@ -6652,7 +6654,7 @@ mod tests {
     fn the_ai_row_prefix_is_dim_red() {
         let (lines, _) = compose_ai_rows("P> ", "", 0, 80, 10);
         let style = ai_row_style_at(&lines[0], 0).expect("prefix cell");
-        assert_eq!(style.fg, Some(theme::ANSI[1]));
+        assert_eq!(style.fg, Some(theme::ansi(1)));
         assert!(style.add_modifier.contains(Modifier::DIM));
     }
 
@@ -7234,10 +7236,10 @@ mod tests {
 
     #[test]
     fn style_for_maps_kinds_to_theme_colors() {
-        assert_eq!(style_for(TKind::ToolOk).fg, Some(theme::ANSI[2]));
-        assert_eq!(style_for(TKind::ToolFail).fg, Some(theme::ANSI[1]));
-        assert_eq!(style_for(TKind::Error).fg, Some(theme::ANSI[1]));
-        assert_eq!(style_for(TKind::Reasoning).fg, Some(theme::ANSI[8]));
+        assert_eq!(style_for(TKind::ToolOk).fg, Some(theme::ansi(2)));
+        assert_eq!(style_for(TKind::ToolFail).fg, Some(theme::ansi(1)));
+        assert_eq!(style_for(TKind::Error).fg, Some(theme::ansi(1)));
+        assert_eq!(style_for(TKind::Reasoning).fg, Some(theme::ansi(8)));
         assert!(style_for(TKind::Approval)
             .add_modifier
             .contains(Modifier::REVERSED));
@@ -7479,7 +7481,7 @@ mod tests {
         // The dim hint style.
         let style = buf[(11, 5)].style();
         assert!(style.add_modifier.contains(Modifier::DIM));
-        assert_eq!(style.fg, Some(theme::ANSI[8]));
+        assert_eq!(style.fg, Some(theme::ansi(8)));
     }
 
     /// Task 018: the ghost is clipped at the row's edge (no wrap), and a row
@@ -9089,11 +9091,11 @@ mod tests {
     fn approval_line_highlights_destructive_tokens_in_red() {
         let line = approval_line("rm -rf /tmp/x");
         let danger = Style::default()
-            .fg(theme::ANSI[1])
+            .fg(theme::ansi(1))
             .add_modifier(Modifier::REVERSED)
             .bold();
         let base = Style::default()
-            .fg(theme::FG)
+            .fg(theme::fg())
             .add_modifier(Modifier::REVERSED);
         let spans = &line.spans;
         assert!(spans[0].content.to_string().ends_with("allow? [y/N/d/a] "));
@@ -9110,7 +9112,7 @@ mod tests {
     fn approval_line_without_danger_keeps_the_base_style() {
         let line = approval_line("ls -la");
         let base = Style::default()
-            .fg(theme::FG)
+            .fg(theme::fg())
             .add_modifier(Modifier::REVERSED);
         let spans = &line.spans;
         assert!(spans.len() >= 2);
