@@ -5307,8 +5307,7 @@ impl App {
         self.pending = PendingLine::new();
         self.shell_log.clear();
         self.notice = Some((
-            "new conversation started — the old one is saved (try :resume)"
-                .to_owned(),
+            "new conversation started — the old one is saved (try :resume)".to_owned(),
             Instant::now(),
         ));
         self.dirty = true;

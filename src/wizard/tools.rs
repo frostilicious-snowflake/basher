@@ -34,7 +34,8 @@ use crate::sidecar::SidecarStage;
 use crate::theme;
 
 use super::{
-    dim_style, draw, error_style, field_row, focused_style, plain_style, Flow, WizardShared,
+    dim_style, draw, draw_truncated, draw_wrapped, error_style, field_row, focused_style,
+    plain_style, Flow, WizardShared,
 };
 
 /// Default SearXNG base URL (matches the config schema default).
@@ -95,6 +96,9 @@ pub struct Tools {
     focus: usize,
     /// The open setup sub-flow (`None` = the plain rows).
     setup: Option<SearxngSetup>,
+    /// The focused option in the Choosing phase: the available install paths
+    /// in order, with the last option always "skip" (task 036).
+    choosing_focus: usize,
     /// The install-thread spawner (a function pointer so tests substitute a
     /// fake that never shells out).
     install_fn: fn(InstallChoice, PathBuf, Arc<Mutex<SetupProgress>>),
@@ -107,6 +111,7 @@ impl Tools {
         Self {
             focus: 1,
             setup: None,
+            choosing_focus: 0,
             install_fn: searxng::spawn_setup_install,
         }
     }
@@ -254,6 +259,8 @@ impl Tools {
         let Some(setup) = self.setup.as_mut() else {
             return Flow::Stay;
         };
+        // Entering the Choosing phase: focus the machine's preferred path.
+        let was_choosing = matches!(&setup.phase, SetupPhase::Choosing { .. });
         match searxng::setup_handle(setup, &mut shared.config, intent) {
             searxng::SetupHostAction::None => {}
             searxng::SetupHostAction::Close => self.close_setup_with(shared),
@@ -276,13 +283,177 @@ impl Tools {
                 }
             }
         }
+        if !was_choosing {
+            self.sync_choosing_focus();
+        }
         Flow::Stay
+    }
+
+    /// Focus the Choosing option that matches the machine's current path
+    /// (called when the phase enters Choosing, task 036).
+    fn sync_choosing_focus(&mut self) {
+        let Some(setup) = self.setup.as_ref() else {
+            return;
+        };
+        if let SetupPhase::Choosing {
+            choice,
+            docker_ok,
+            uv_ok,
+            git_ok,
+            ..
+        } = &setup.phase
+        {
+            let venv_ok = *uv_ok && *git_ok;
+            self.choosing_focus = match choice {
+                InstallChoice::Docker if *docker_ok => 0,
+                InstallChoice::Venv if venv_ok => usize::from(*docker_ok),
+                _ => 0,
+            };
+        }
+    }
+
+    /// The number of Choosing options: the available install paths (docker
+    /// first, then the uv venv path when BOTH uv and git exist) plus the
+    /// always-available skip (task 036).
+    fn choosing_option_count(&self) -> usize {
+        let mut count = 1; // the skip option
+        if let Some(setup) = self.setup.as_ref() {
+            if let SetupPhase::Choosing {
+                docker_ok,
+                uv_ok,
+                git_ok,
+                ..
+            } = &setup.phase
+            {
+                count += usize::from(*docker_ok) + usize::from(*uv_ok && *git_ok);
+            }
+        }
+        count
+    }
+
+    /// The install path of Choosing option `index`, if it is one (the last
+    /// option is always the skip).
+    fn choosing_option_at(&self, index: usize) -> Option<InstallChoice> {
+        let mut position = 0;
+        let mut found = None;
+        if let Some(setup) = self.setup.as_ref() {
+            if let SetupPhase::Choosing {
+                docker_ok,
+                uv_ok,
+                git_ok,
+                ..
+            } = &setup.phase
+            {
+                if *docker_ok {
+                    if index == position {
+                        found = Some(InstallChoice::Docker);
+                    }
+                    position += 1;
+                }
+                if *uv_ok && *git_ok && index == position {
+                    found = Some(InstallChoice::Venv);
+                }
+            }
+        }
+        found
+    }
+
+    /// The intent for a Choosing key (task 036): ↑/↓ walk the options
+    /// (install paths + skip), ←/→ switch the path on the machine, Enter
+    /// runs the focused option (or skips), and `s` skips from anywhere.
+    fn choosing_intent(&mut self, key: KeyEvent) -> SetupIntent {
+        let skip_index = self.choosing_option_count() - 1;
+        match key.code {
+            KeyCode::Char('s') | KeyCode::Char('S') => SetupIntent::Skip,
+            KeyCode::Up => {
+                self.choosing_focus = self.choosing_focus.saturating_sub(1);
+                self.choosing_focus_intent()
+            }
+            KeyCode::Down => {
+                self.choosing_focus = (self.choosing_focus + 1).min(skip_index);
+                self.choosing_focus_intent()
+            }
+            KeyCode::Left | KeyCode::Right => {
+                // Toggle on the machine, then re-focus its new path.
+                if let Some(setup) = self.setup.as_ref() {
+                    if let SetupPhase::Choosing {
+                        choice,
+                        docker_ok,
+                        uv_ok,
+                        git_ok,
+                        ..
+                    } = &setup.phase
+                    {
+                        let next = choice.toggle();
+                        let next_ok = match next {
+                            InstallChoice::Docker => *docker_ok,
+                            InstallChoice::Venv => *uv_ok && *git_ok,
+                        };
+                        if next_ok {
+                            if let Some(index) = self.choosing_index_of(next) {
+                                self.choosing_focus = index;
+                            }
+                        }
+                    }
+                }
+                SetupIntent::TogglePath
+            }
+            KeyCode::Enter => {
+                if self.choosing_focus == skip_index {
+                    SetupIntent::Skip
+                } else {
+                    SetupIntent::Activate
+                }
+            }
+            _ => SetupIntent::Noop,
+        }
+    }
+
+    /// When the focused option is an install path, make it the machine's
+    /// current path (so Enter runs exactly what is focused).
+    fn choosing_focus_intent(&self) -> SetupIntent {
+        if let Some(path) = self.choosing_option_at(self.choosing_focus) {
+            if let Some(setup) = self.setup.as_ref() {
+                if let SetupPhase::Choosing { choice, .. } = &setup.phase {
+                    if *choice != path {
+                        return SetupIntent::Choose(path);
+                    }
+                }
+            }
+        }
+        SetupIntent::Noop
+    }
+
+    /// The option index of an install path in the Choosing list.
+    fn choosing_index_of(&self, choice: InstallChoice) -> Option<usize> {
+        let mut index = 0;
+        if let Some(setup) = self.setup.as_ref() {
+            if let SetupPhase::Choosing {
+                docker_ok,
+                uv_ok,
+                git_ok,
+                ..
+            } = &setup.phase
+            {
+                if *docker_ok {
+                    if choice == InstallChoice::Docker {
+                        return Some(0);
+                    }
+                    index = 1;
+                }
+                if choice == InstallChoice::Venv && *uv_ok && *git_ok {
+                    return Some(index);
+                }
+            }
+        }
+        None
     }
 
     /// The shared intent for a sub-flow key (the settings panel maps its
     /// keys and mouse clicks to the same intents — one state machine, task
-    /// 027).
-    fn setup_intent(&self, key: KeyEvent) -> SetupIntent {
+    /// 027). `s` skips SearXNG from EVERY phase (task 036: web search is
+    /// optional, a bare machine must never be stuck).
+    fn setup_intent(&mut self, key: KeyEvent) -> SetupIntent {
         match &self.setup.as_ref().map(|setup| &setup.phase) {
             Some(SetupPhase::Found { results, .. }) => match key.code {
                 KeyCode::Up if results.len() > 1 => SetupIntent::MoveFocus(-1),
@@ -292,26 +463,30 @@ impl Tools {
                 KeyCode::Enter => SetupIntent::Activate,
                 // Explicit re-test of the focused candidate.
                 KeyCode::Char('r') | KeyCode::Char('R') => SetupIntent::Retest,
-                // Decline reuse: offer a fresh install instead.
+                // Decline reuse: offer a fresh install (or a skip) instead.
                 KeyCode::Char('n') | KeyCode::Char('N') => SetupIntent::DeclineReuse,
+                // Skip web search entirely.
+                KeyCode::Char('s') | KeyCode::Char('S') => SetupIntent::Skip,
                 _ => SetupIntent::Noop,
             },
-            Some(SetupPhase::Choosing { .. }) => match key.code {
-                KeyCode::Left | KeyCode::Right => SetupIntent::TogglePath,
-                // Consent: the exact commands shown above are what runs.
-                KeyCode::Enter => SetupIntent::Activate,
-                _ => SetupIntent::Noop,
-            },
+            Some(SetupPhase::Choosing { .. }) => self.choosing_intent(key),
             // Success/Failed: Enter closes (the machine turns Activate into
-            // Close on terminal phases); anything else is a no-op.
-            Some(SetupPhase::Success { .. } | SetupPhase::Failed { .. }) => {
-                if key.code == KeyCode::Enter {
-                    SetupIntent::Activate
+            // Close on terminal phases); `s` skips; anything else is a
+            // no-op.
+            Some(SetupPhase::Success { .. } | SetupPhase::Failed { .. }) => match key.code {
+                KeyCode::Enter => SetupIntent::Activate,
+                KeyCode::Char('s') | KeyCode::Char('S') => SetupIntent::Skip,
+                _ => SetupIntent::Noop,
+            },
+            // Skip is valid while an install runs too; anything else is a
+            // no-op (Esc closes via the Close intent in handle_setup_key).
+            Some(SetupPhase::Detecting | SetupPhase::Running { .. }) | None => {
+                if matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+                    SetupIntent::Skip
                 } else {
                     SetupIntent::Noop
                 }
             }
-            Some(SetupPhase::Detecting | SetupPhase::Running { .. }) | None => SetupIntent::Noop,
         }
     }
 
@@ -388,7 +563,13 @@ impl Tools {
         // SearXNG toggle (and URL when on).
         let on = shared.config.tools.searxng.enabled;
         let state = if on { "on" } else { "off" };
-        field_row(f, 5, "Web search (SearXNG)", state, self.focus == 1);
+        field_row(
+            f,
+            5,
+            "Web search (SearXNG, optional)",
+            state,
+            self.focus == 1,
+        );
         if on {
             let url = shared
                 .config
@@ -498,69 +679,108 @@ impl Tools {
                     f,
                     2,
                     bottom,
-                    "↑/↓ — select · Enter — reuse / re-test · r — re-test · n — install a new one · Esc — cancel",
+                    "↑/↓ — select · Enter — use / re-test · n — new · s — skip · Esc — back",
                     dim_style(),
                 );
             }
             SetupPhase::Choosing {
-                choice,
+                choice: _,
                 docker_ok,
                 uv_ok,
+                git_ok,
                 dir,
             } => {
+                // A decision screen (task 036): the available install paths
+                // plus the always-available skip — a bare machine can never
+                // be stuck here.
                 draw(
                     f,
                     2,
                     4,
-                    "No running SearXNG found — install one:",
+                    "No running SearXNG found — what would you like?",
                     plain_style(),
                 );
-                let docker_label = match *choice {
-                    InstallChoice::Docker => "> docker compose",
-                    InstallChoice::Venv => "  docker compose",
-                };
-                let venv_label = match *choice {
-                    InstallChoice::Docker => "  uv venv",
-                    InstallChoice::Venv => "> uv venv",
-                };
+                let venv_ok = *uv_ok && *git_ok;
+                let mut y: u16 = 5;
+                let mut path_index: usize = 0;
                 if *docker_ok {
+                    let focused = self.choosing_focus == path_index;
                     draw(
                         f,
                         4,
-                        5,
-                        docker_label,
-                        if *choice == InstallChoice::Docker {
+                        y,
+                        &format!(
+                            "{} Install SearXNG (docker compose)",
+                            if focused { ">" } else { " " }
+                        ),
+                        if focused {
                             focused_style()
                         } else {
                             plain_style()
                         },
                     );
+                    path_index += 1;
+                    y += 1;
                 }
-                if *uv_ok {
+                if venv_ok {
+                    let focused = self.choosing_focus == path_index;
                     draw(
                         f,
                         4,
-                        6,
-                        venv_label,
-                        if *choice == InstallChoice::Venv {
+                        y,
+                        &format!(
+                            "{} Install SearXNG (uv venv)",
+                            if focused { ">" } else { " " }
+                        ),
+                        if focused {
                             focused_style()
                         } else {
                             plain_style()
                         },
                     );
+                    path_index += 1;
+                    y += 1;
                 }
-                draw(f, 4, 7, &format!("install dir: {dir}"), dim_style());
-                // The exact commands, shown BEFORE anything runs (pure — no
+                // The skip option (always available — web search is optional).
+                let skip_index = path_index;
+                let focused = self.choosing_focus == skip_index;
+                draw(
+                    f,
+                    4,
+                    y,
+                    &format!(
+                        "{} Skip — no web search (s)",
+                        if focused { ">" } else { " " }
+                    ),
+                    if focused {
+                        focused_style()
+                    } else {
+                        plain_style()
+                    },
+                );
+                y += 1;
+                // The focused install option's details: the install dir and
+                // the exact commands, shown BEFORE anything runs (pure — no
                 // filesystem access in a render path).
-                let commands = searxng::install_commands(*choice, &PathBuf::from(dir.as_str()));
-                for (i, command) in commands.iter().enumerate().take(4) {
-                    draw(f, 4, 8 + i as u16, &format!("$ {command}"), dim_style());
+                if path_index > 0 && self.choosing_focus < skip_index {
+                    let shown = self
+                        .choosing_option_at(self.choosing_focus)
+                        .unwrap_or(InstallChoice::Docker);
+                    draw(f, 4, y, &format!("install dir: {dir}"), dim_style());
+                    y += 1;
+                    let uv = searxng::resolve_uv();
+                    let commands =
+                        searxng::install_commands(shown, &PathBuf::from(dir.as_str()), &uv);
+                    for command in commands.iter().take(3) {
+                        draw_truncated(f, 4, y, &format!("$ {command}"), dim_style());
+                        y += 1;
+                    }
                 }
                 draw(
                     f,
                     2,
                     bottom,
-                    "←/→ — choose path · Enter — run these commands · Esc — cancel",
+                    "↑/↓ — option · ←/→ — path · Enter — run · s — skip · Esc — back",
                     dim_style(),
                 );
             }
@@ -585,7 +805,7 @@ impl Tools {
                     f,
                     2,
                     bottom,
-                    "Esc — cancel (the thread keeps running in the background)",
+                    "s — skip web search · Esc — cancel (thread keeps running)",
                     dim_style(),
                 );
             }
@@ -609,16 +829,26 @@ impl Tools {
             }
             SetupPhase::Failed { message } => {
                 draw(f, 2, 4, "✗ SearXNG setup failed", error_style());
-                for (i, line) in message.lines().take(3).enumerate() {
-                    let line: String = line.chars().take(76).collect();
-                    draw(f, 4, 5 + i as u16, &line, error_style());
+                // Word-wrapped to the frame width (task 036): the message
+                // names what is missing AND the way out — it must stay
+                // fully readable, never hard-cut.
+                let width = area.width.saturating_sub(4).max(1);
+                let mut row: u16 = 5;
+                for line in searxng::wrap_detail(message) {
+                    row = draw_wrapped(f, 4, row, width, &line, error_style());
                 }
-                draw(f, 4, 8, "Your config was not changed.", dim_style());
+                draw(
+                    f,
+                    4,
+                    row.saturating_add(1),
+                    "Your config was not changed.",
+                    dim_style(),
+                );
                 draw(
                     f,
                     2,
                     bottom,
-                    "Enter — back to Tools · Esc — back to Tools",
+                    "s — skip web search · Enter — back to Tools · Esc — back",
                     dim_style(),
                 );
             }
@@ -900,6 +1130,7 @@ mod tests {
                 retesting: None,
                 docker_ok: true,
                 uv_ok: true,
+                git_ok: true,
             },
             progress: None,
         }
@@ -931,6 +1162,7 @@ mod tests {
                 retesting: None,
                 docker_ok: true,
                 uv_ok: true,
+                git_ok: true,
             },
             progress: None,
         }
@@ -1079,6 +1311,7 @@ mod tests {
             detail: String::new(),
             docker_ok: false,
             uv_ok: true,
+            git_ok: true,
             found: None,
             error: None,
             done: true,
@@ -1135,6 +1368,7 @@ mod tests {
         let screen = Tools {
             focus: 0,
             setup: Some(setup_found_mixed()),
+            choosing_focus: 0,
             install_fn: searxng::spawn_setup_install,
         };
         let shared = shared_searxng(false);
@@ -1209,6 +1443,7 @@ mod tests {
             detail: String::new(),
             docker_ok: true,
             uv_ok: true,
+            git_ok: true,
             results: Vec::new(),
             found: None,
             retest: Some((
@@ -1242,6 +1477,7 @@ mod tests {
                 retesting: Some(1),
                 docker_ok: true,
                 uv_ok: true,
+                git_ok: true,
             },
             progress: Some(progress),
         });
@@ -1266,6 +1502,7 @@ mod tests {
             detail: String::new(),
             docker_ok: true,
             uv_ok: true,
+            git_ok: true,
             results: vec![
                 (
                     "http://a".to_owned(),
@@ -1307,6 +1544,7 @@ mod tests {
             detail: String::new(),
             docker_ok: true,
             uv_ok: true,
+            git_ok: true,
             results: Vec::new(),
             found: None,
             retest: None,
@@ -1326,6 +1564,7 @@ mod tests {
                 retesting: Some(0),
                 docker_ok: true,
                 uv_ok: true,
+                git_ok: true,
             },
             progress: Some(progress),
         });
@@ -1417,17 +1656,20 @@ mod tests {
                 retesting: Some(1),
                 docker_ok: true,
                 uv_ok: true,
+                git_ok: true,
             },
             SetupPhase::Choosing {
                 choice: InstallChoice::Docker,
                 docker_ok: true,
                 uv_ok: true,
+                git_ok: true,
                 dir: "/tmp/basher-setup-render".to_owned(),
             },
             SetupPhase::Choosing {
                 choice: InstallChoice::Venv,
                 docker_ok: false,
                 uv_ok: true,
+                git_ok: true,
                 dir: "/tmp/basher-setup-render".to_owned(),
             },
             SetupPhase::Running {
@@ -1451,6 +1693,7 @@ mod tests {
                         ..Default::default()
                     }))),
                 }),
+                choosing_focus: 0,
                 install_fn: searxng::spawn_setup_install,
             };
             let shared = shared_searxng(false);
@@ -1460,5 +1703,150 @@ mod tests {
                 .draw(|f| screen.render(f, &shared, None))
                 .expect("draw");
         }
+    }
+
+    // --- task 036: the Choosing decision screen + the always-available skip ---
+
+    fn setup_choosing_all() -> SearxngSetup {
+        SearxngSetup {
+            phase: SetupPhase::Choosing {
+                choice: InstallChoice::Docker,
+                docker_ok: true,
+                uv_ok: true,
+                git_ok: true,
+                dir: "/tmp/basher-setup-choosing".to_owned(),
+            },
+            progress: None,
+        }
+    }
+
+    fn screen_text(screen: &Tools, shared: &WizardShared) -> String {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|f| screen.render(f, shared, None))
+            .expect("draw");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol().to_owned())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn choosing_lists_the_install_paths_and_the_skip() {
+        let screen = Tools {
+            focus: 0,
+            setup: Some(setup_choosing_all()),
+            choosing_focus: 0,
+            install_fn: searxng::spawn_setup_install,
+        };
+        let shared = shared_searxng(false);
+        let text = screen_text(&screen, &shared);
+        assert!(text.contains("what would you like?"), "screen: {text}");
+        assert!(
+            text.contains("Install SearXNG (docker compose)"),
+            "screen: {text}"
+        );
+        assert!(text.contains("Install SearXNG (uv venv)"), "screen: {text}");
+        assert!(text.contains("Skip — no web search (s)"), "screen: {text}");
+    }
+
+    #[test]
+    fn choosing_hides_the_unusable_paths_and_keeps_the_skip() {
+        let screen = Tools {
+            focus: 0,
+            setup: Some(SearxngSetup {
+                phase: SetupPhase::Choosing {
+                    choice: InstallChoice::Venv,
+                    docker_ok: false,
+                    uv_ok: true,
+                    git_ok: false, // no git → the venv path is unusable
+                    dir: "/tmp/x".to_owned(),
+                },
+                progress: None,
+            }),
+            choosing_focus: 0,
+            install_fn: searxng::spawn_setup_install,
+        };
+        let shared = shared_searxng(false);
+        let text = screen_text(&screen, &shared);
+        assert!(!text.contains("Install SearXNG"), "screen: {text}");
+        assert!(text.contains("Skip — no web search (s)"), "screen: {text}");
+    }
+
+    #[test]
+    fn choosing_enter_on_the_skip_row_skips_and_closes() {
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.setup = Some(setup_choosing_all());
+        screen.choosing_focus = 2; // the skip row
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
+        assert!(screen.setup.is_none(), "the sub-flow must close");
+        assert!(
+            !shared.config.tools.searxng.enabled,
+            "skip must disable the tool"
+        );
+    }
+
+    #[test]
+    fn choosing_s_skips_from_anywhere() {
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.setup = Some(setup_choosing_all());
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Char('s')), &mut shared),
+            Flow::Stay
+        );
+        assert!(screen.setup.is_none());
+        assert!(!shared.config.tools.searxng.enabled);
+    }
+
+    #[test]
+    fn choosing_down_walks_to_the_skip_option() {
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.setup = Some(setup_choosing_all());
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(screen.choosing_focus, 1, "docker → venv");
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(screen.choosing_focus, 2, "venv → skip");
+        // Focusing the venv option also makes it the machine's path.
+        assert!(matches!(
+            screen.setup.as_ref().map(|s| s.phase.clone()),
+            Some(SetupPhase::Choosing {
+                choice: InstallChoice::Venv,
+                ..
+            })
+        ));
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(screen.choosing_focus, 2, "the skip is the last option");
+    }
+
+    #[test]
+    fn found_and_running_phases_also_offer_the_skip() {
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.setup = Some(setup_found());
+        screen.handle_key(press(KeyCode::Char('s')), &mut shared);
+        assert!(screen.setup.is_none());
+        assert!(!shared.config.tools.searxng.enabled);
+
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.setup = Some(SearxngSetup {
+            phase: SetupPhase::Running {
+                choice: InstallChoice::Docker,
+            },
+            progress: None,
+        });
+        screen.handle_key(press(KeyCode::Char('s')), &mut shared);
+        assert!(screen.setup.is_none());
+        assert!(!shared.config.tools.searxng.enabled);
     }
 }

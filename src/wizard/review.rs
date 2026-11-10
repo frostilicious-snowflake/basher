@@ -8,7 +8,7 @@ use crate::config::{config_path, LlmMode};
 use crate::theme;
 
 use super::{
-    dim_style, draw,
+    dim_style, draw, draw_wrapped,
     llm::{context_text_to_u64, resolve_api_key},
     plain_style,
     prefs::splash_label,
@@ -43,8 +43,12 @@ impl Review {
         let saved_to = config_path()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "~/.config/basher/config.json".to_owned());
-        for (row, line) in summary_lines(shared, &saved_to).iter().enumerate() {
-            draw(f, 4, 2 + row as u16, line, plain_style());
+        // Word-wrapped to the frame width (task 036): the LLM line is often
+        // longer than a narrow terminal, and a hard cut reads as garbled.
+        let width = area.width.saturating_sub(4).max(1);
+        let mut row: u16 = 2;
+        for line in &summary_lines(shared, &saved_to) {
+            row = draw_wrapped(f, 4, row, width, line, plain_style());
         }
 
         let bottom = area.height.saturating_sub(2);
