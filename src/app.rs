@@ -1443,9 +1443,11 @@ struct App {
     last_hud: Instant,
     /// When the reasoning spinner last advanced (its animation tick clock).
     spinner_at: Instant,
-    /// The sticky AI conversation (DC-016); `None` = none active. It is
-    /// moved into the agent thread for the duration of a turn and moved
-    /// back when the turn ends.
+    /// The sticky AI conversation (DC-016, amended by DC-033); `None` =
+    /// none active. It persists across real shell commands for the app's
+    /// lifetime and is cleared only by `:new` (or `:resume` replacing it).
+    /// It is moved into the agent thread for the duration of a turn and
+    /// moved back when the turn ends.
     ai: Option<AiSession>,
     /// The context ring's `(used, total)` token counts: the last assembled
     /// view against the conversation's context size. `None` when there is
@@ -2124,10 +2126,16 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 // ask.
                                 app.toggle_afk();
                             }
+                            builtins::Builtin::New => {
+                                // A fresh conversation (task 034, DC-033):
+                                // the explicit reset — the current one is
+                                // saved, the AI state is cleared.
+                                app.start_new_conversation();
+                            }
                             builtins::Builtin::Unknown(name) => {
                                 app.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :trust, :afk"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :trust, :afk, :new"
                                     ),
                                     Instant::now(),
                                 ));
@@ -2142,17 +2150,14 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         app.ghost_input_changed();
                         // A completed line (Enter on a non-empty, non-
                         // builtin line): sticky-conversation bookkeeping
-                        // (DC-016). A real command the shell accepts
-                        // expires the previous pending line and ends the AI
-                        // conversation.
+                        // (DC-016, amended by DC-033). The line is recorded
+                        // as pending for the 127 seam, and the conversation
+                        // keeps running — a real command no longer clears
+                        // it; `:new` is the explicit reset.
                         let mut intercepted = false;
                         let mut submitted: Option<String> = None;
                         if let Some(line) = app.watcher.take_submitted_line() {
-                            let expired = app.pending.submit(&line);
-                            if expired && app.ai.is_some() {
-                                app.ai = None;
-                                app.context_usage = None;
-                            }
+                            app.pending.submit(&line);
                             // DC-020: an unterminated quote would swallow
                             // the Enter into bash's PS2 continuation — ask
                             // before handing the Enter over.
@@ -5255,6 +5260,55 @@ impl App {
             } else {
                 "AFK off".to_owned()
             },
+            Instant::now(),
+        ));
+        self.dirty = true;
+    }
+
+    /// Start a fresh conversation (task 034, DC-033) via `:new`: the
+    /// explicit reset that replaces the real-command expiry DC-016 had.
+    ///
+    /// Semantics:
+    /// - AI disabled → a notice, nothing to reset.
+    /// - A running turn owns the keyboard: `:new` mid-turn is refused —
+    ///   Esc stops the turn, then `:new` works.
+    /// - With a conversation: it is persisted first (so `:resume` can find
+    ///   it), then the sticky session, its context gauge, the pending line,
+    ///   and the shell log are cleared — the next turn starts fresh.
+    /// - Without one: a notice that there is nothing to clear.
+    fn start_new_conversation(&mut self) {
+        if !AiAvailability::from_config(&self.config).is_enabled() {
+            self.notice = Some((
+                "AI is not configured — :new needs it".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        if self.turn.is_some() {
+            self.notice = Some((
+                "a turn is running — press Esc to stop it, then :new".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        if self.ai.is_none() {
+            self.notice = Some((
+                "no conversation to clear — the next turn starts fresh".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        self.persist_conversation();
+        self.ai = None;
+        self.context_usage = None;
+        self.pending = PendingLine::new();
+        self.shell_log.clear();
+        self.notice = Some((
+            "new conversation started — the old one is saved (try :resume)"
+                .to_owned(),
             Instant::now(),
         ));
         self.dirty = true;

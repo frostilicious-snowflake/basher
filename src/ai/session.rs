@@ -1,9 +1,12 @@
-//! AI session state and the sticky-conversation decision helpers (DC-016).
+//! AI session state and the sticky-conversation decision helpers (DC-016,
+//! amended by DC-033).
 //!
 //! Pure logic only: the app owns the state machine and calls into these.
 //! The seam's `command not found` detection starts an AI turn; consecutive
-//! unrecognized inputs continue the same conversation; a *real* command
-//! (one the shell accepted) exits AI mode and clears the context.
+//! unrecognized inputs continue the same conversation. Since DC-033 a
+//! *real* command (one the shell accepted) no longer clears the context —
+//! the conversation runs for the app's lifetime and `:new` is the explicit
+//! reset.
 
 use super::trust::TrustRules;
 use crate::agent::{ApprovalPolicy, ConversationState};
@@ -85,8 +88,9 @@ pub struct AfkWindow {
     pub exited: Option<String>,
 }
 
-/// The sticky AI conversation (DC-016): it survives across turns until a
-/// real command is submitted (which clears it) — `None` in the app means no
+/// The sticky AI conversation (DC-016, amended by DC-033): it survives
+/// across turns *and* real shell commands for the app's lifetime — only
+/// `:new` (or `:resume` replacing it) clears it. `None` in the app means no
 /// conversation is active.
 #[derive(Debug, Clone)]
 pub struct AiSession {
@@ -136,9 +140,10 @@ impl PendingLine {
     }
 
     /// Register a newly submitted line. Returns `true` when a *previous*
-    /// pending line expired (it was submitted and never produced a
-    /// `command not found`) — in that case the caller clears the AI
-    /// conversation: a real command exits AI mode.
+    /// pending line was replaced without having produced a `command not
+    /// found` — the bookkeeping signal of "a real command ran". Since
+    /// DC-033 the app does not clear the conversation on it (`:new` is the
+    /// reset); the value is kept for the seam's tests.
     pub fn submit(&mut self, line: &str) -> bool {
         let expired = self.line.is_some();
         self.line = Some(line.to_owned());
@@ -227,7 +232,8 @@ mod tests {
         let mut pending = PendingLine::new();
         pending.submit("ls");
         // The next line submits without the previous one having 127'd:
-        // the previous line was a real command → clear signal.
+        // the previous line was a real command → the "a real command ran"
+        // signal (DC-033: the conversation is no longer cleared on it).
         assert!(pending.submit("git status"));
         assert_eq!(pending.peek(), Some("git status"));
     }
