@@ -16,7 +16,9 @@ Covered per size:
      and its percentage is used/total (not a stale 0% after a turn).
   5. The builtin mirror is re-armed after a turn commit: `:trust` is
      intercepted, not leaked to bash.
-  6. Unterminated quotes keep the `[y/N]` choice; declining reaches PS2.
+  6. Unterminated quotes that start with a command keep the `[y/N]` choice;
+     declining reaches PS2 (task 051: a quoted *phrase* is prose and goes to
+     the assistant without asking).
      With AI disabled both the 404 and the quote paths are plain shell
      errors / PS2 with no Basher UI.
   7. Ghost text renders after the debounce (live confirmation with the real
@@ -388,7 +390,10 @@ def run_stub_matrix(width, height, stub):
         session.pump(0.5)
 
         # ---- Defect 6 (quotes keep the choice; decline -> PS2) ----
-        session.send("what's the time\r")
+        # Task 051: the quote question now only fires when the line *starts
+        # with a command* — otherwise a quoted phrase is prose and goes
+        # straight to the assistant. `echo` makes it the ambiguous case.
+        session.send('echo "the time\r')
         session.wait_for(
             lambda s: "unterminated quote" in s.text() and "[y/N]" in s.text(),
             timeout=6,

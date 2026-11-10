@@ -327,7 +327,11 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                 setup.phase = Phase::Connect {
                     address,
                     port,
-                    focus: if delta >= 0 { focus.other() } else { focus.other() },
+                    focus: if delta >= 0 {
+                        focus.other()
+                    } else {
+                        focus.other()
+                    },
                     state,
                 };
                 HostAction::None
@@ -381,9 +385,7 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                                     address,
                                     port,
                                     focus,
-                                    state: ConnectState::Failed(
-                                        "type an address first".to_owned(),
-                                    ),
+                                    state: ConnectState::Failed("type an address first".to_owned()),
                                 };
                                 HostAction::None
                             }
@@ -562,15 +564,12 @@ mod tests {
     #[test]
     fn the_url_is_composed_without_double_ports() {
         assert_eq!(compose_url("localhost", "11235"), "http://localhost:11235");
+        assert_eq!(compose_url("http://box:9999", "11235"), "http://box:11235");
+        assert_eq!(compose_url("http://box:9999", ""), "http://box:9999");
         assert_eq!(
-            compose_url("http://box:9999", "11235"),
-            "http://box:11235"
+            compose_url("https://crawl.example", ""),
+            "https://crawl.example"
         );
-        assert_eq!(
-            compose_url("http://box:9999", ""),
-            "http://box:9999"
-        );
-        assert_eq!(compose_url("https://crawl.example", ""), "https://crawl.example");
         assert_eq!(compose_url("", "11235"), "");
         assert_eq!(compose_url("box", "11235"), "http://box:11235");
     }
@@ -660,7 +659,10 @@ mod tests {
                 url: "http://localhost:11235".to_owned()
             }
         );
-        assert!(!config.tools.fetch.enabled, "an untested address never saves");
+        assert!(
+            !config.tools.fetch.enabled,
+            "an untested address never saves"
+        );
 
         // A passing test then saves on Enter.
         apply_test(
@@ -735,10 +737,18 @@ mod tests {
                 focus: Field::Address,
                 state: ConnectState::Untested,
             },
-            Phase::Consent { dir: "/tmp".to_owned() },
-            Phase::Installing { detail: String::new() },
-            Phase::Success { detail: String::new() },
-            Phase::Failed { message: "boom".to_owned() },
+            Phase::Consent {
+                dir: "/tmp".to_owned(),
+            },
+            Phase::Installing {
+                detail: String::new(),
+            },
+            Phase::Success {
+                detail: String::new(),
+            },
+            Phase::Failed {
+                message: "boom".to_owned(),
+            },
         ];
         for phase in phases {
             let mut config = Config::default();

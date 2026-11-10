@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""PTY E2E for intent routing (task 051).
+
+Before: every line went to the shell first, so a phrase cost a bash round trip
+and flashed `command not found`. Now:
+
+  1. a phrase (first word not a command) goes **straight to the assistant** —
+     no shell error line, no round trip;
+  2. a real command runs in the shell and starts no turn;
+  3. a command-shaped *sentence* (`ls vi har många filer här`) **asks**:
+     `y` sends it to the assistant, `n`/Enter runs it in the shell;
+  4. an unterminated quote with a command first word still asks (DC-020).
+
+Stub LLM only: no real calls.
+"""
+import os
+import sys
+import tempfile
+import shutil
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from smoke_ai_output import Session, StubServer, reap_children  # noqa: E402
+
+ANSWER = "Understood — here is my answer."
+
+
+def main():
+    root = tempfile.mkdtemp(prefix="basher-smoke-intent-")
+    stub = StubServer([ANSWER], 0.0)
+    session = Session(
+        os.path.join(root, "p"),
+        100,
+        30,
+        {
+            "mode": "openai_compatible",
+            "base_url": stub.base_url(),
+            "api_key": "sk-stub",
+            "model": "stub",
+            "context_size": 5_000,
+        },
+    )
+    checks = []
+    try:
+        session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
+
+        # 1. A phrase: straight to the assistant, no shell error.
+        session.send("explain the widget\r")
+        answered = session.wait_for(lambda s: ANSWER in s.text(), timeout=20)
+        text = session.text()
+        checks.append(
+            (
+                "a phrase reaches the assistant without `command not found`",
+                answered and "command not found" not in text,
+                text[-300:],
+            )
+        )
+
+        # 2. A real command: the shell runs it, no turn.
+        session.send("seq 1 3\r")
+        ran = session.wait_for(lambda s: "\n3" in s.text(), timeout=10)
+        session.pump(1.5)
+        checks.append(
+            (
+                "a real command still runs in the shell (and starts no turn)",
+                ran and ANSWER not in session.text().split("seq 1 3")[-1],
+                session.text()[-300:],
+            )
+        )
+
+        # 3. A command-shaped sentence asks; `n` gives it to the shell.
+        session.send("ls vi har många filer här\r")
+        asked = session.wait_for(
+            lambda s: "reads like a sentence" in s.text(), timeout=10
+        )
+        session.send("n")
+        session.pump(1.5)
+        shell_ran = "ls: cannot access" in session.text() or "cannot access" in session.text()
+        checks.append(
+            (
+                "a command-shaped sentence asks, and `n` runs it in the shell",
+                asked and shell_ran,
+                session.text()[-400:],
+            )
+        )
+
+        # 4. The same sentence with `y`: the assistant gets it.
+        session.send("ls vi har många filer här\r")
+        session.wait_for(lambda s: "reads like a sentence" in s.text(), timeout=10)
+        session.send("y")
+        answered2 = session.wait_for(lambda s: ANSWER in s.text(), timeout=20)
+        checks.append(
+            ("`y` on that question sends the line to the assistant", answered2,
+             session.text()[-300:])
+        )
+
+        # 5. An unterminated quote with a command first word still asks.
+        session.send("echo \"hello\r")
+        quoted = session.wait_for(
+            lambda s: "unterminated quote" in s.text(), timeout=10
+        )
+        session.send("n")
+        session.pump(1.5)
+        checks.append(
+            ("an unterminated quote with a command first word still asks (DC-020)",
+             quoted, session.text()[-300:])
+        )
+    finally:
+        session.quit()
+        stub.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+    ok = True
+    for name, passed, detail in checks:
+        print(f"[{'PASS' if passed else 'FAIL'}] {name}")
+        if not passed:
+            print(f"       {detail}")
+        ok = ok and passed
+    print(f"\n{len(checks)} checks, {'ALL PASSED' if ok else 'FAILURES'}")
+    if not ok:
+        sys.exit(1)
+    print("\nINTENT-ROUTING SMOKE TEST PASSED")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        reap_children()

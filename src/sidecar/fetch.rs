@@ -78,10 +78,7 @@ pub fn is_installed(paths: &FetchPaths) -> bool {
 /// Install the environment (uv bootstrap + venv + trafilatura). Idempotent and
 /// safe to call from a worker thread; `stage` receives one human-readable line
 /// per step so the wizard can show progress.
-pub fn ensure_installed(
-    paths: &FetchPaths,
-    stage: &mut dyn FnMut(&str),
-) -> Result<(), AppError> {
+pub fn ensure_installed(paths: &FetchPaths, stage: &mut dyn FnMut(&str)) -> Result<(), AppError> {
     if is_installed(paths) {
         return Ok(());
     }
@@ -138,10 +135,7 @@ pub fn ensure_installed(
 /// CLI predates that flag is retried without it (plain text) rather than
 /// failing the whole feature on a flag name.
 pub fn fetch(paths: &FetchPaths, url: &str) -> Result<String, AppError> {
-    let attempts: [&[&str]; 2] = [
-        &["-u", url, "--output-format", "markdown"],
-        &["-u", url],
-    ];
+    let attempts: [&[&str]; 2] = [&["-u", url, "--output-format", "markdown"], &["-u", url]];
     let mut last_error = String::new();
     for args in attempts {
         match run_fetch(paths, args) {
@@ -220,7 +214,10 @@ mod tests {
     fn paths_point_at_the_environment() {
         let p = paths(Path::new("/tmp/x"));
         assert_eq!(p.venv(), PathBuf::from("/tmp/x/fetch/venv"));
-        assert_eq!(p.fetcher(), PathBuf::from("/tmp/x/fetch/venv/bin/trafilatura"));
+        assert_eq!(
+            p.fetcher(),
+            PathBuf::from("/tmp/x/fetch/venv/bin/trafilatura")
+        );
     }
 
     #[test]
@@ -241,7 +238,10 @@ mod tests {
         // ensure_installed short-circuits without touching uv.
         let mut stages: Vec<String> = Vec::new();
         assert!(ensure_installed(&p, &mut |s| stages.push(s.to_owned())).is_ok());
-        assert!(stages.is_empty(), "an installed environment installs nothing");
+        assert!(
+            stages.is_empty(),
+            "an installed environment installs nothing"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

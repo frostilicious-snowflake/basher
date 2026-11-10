@@ -278,9 +278,10 @@ impl Tools {
                     setup.progress = Some(progress.clone());
                 }
                 std::thread::spawn(move || {
-                    let result = crate::sidecar::fetch::FetchPaths::default_dirs().ok_or_else(
-                        || "no home directory: the fetcher cannot be installed".to_owned(),
-                    );
+                    let result =
+                        crate::sidecar::fetch::FetchPaths::default_dirs().ok_or_else(|| {
+                            "no home directory: the fetcher cannot be installed".to_owned()
+                        });
                     let outcome = match result {
                         Ok(paths) => {
                             let mut report = |stage: &str| {
@@ -583,7 +584,12 @@ impl Tools {
             )
         };
         draw_truncated(f, 4, 11, &fetch_detail, dim_style());
-        action_row(f, 13, "Set up page fetching…", self.focus == Self::fetch_row());
+        action_row(
+            f,
+            13,
+            "Set up page fetching…",
+            self.focus == Self::fetch_row(),
+        );
 
         continue_row(f, "Continue", self.focus == Self::continue_row());
         draw_footer(f, TOOLS_HINTS, PRIMARY_TOOLS);
@@ -594,7 +600,13 @@ impl Tools {
         use crate::setup::fetch::{ConnectState, Field, Phase, MODES};
 
         let area = f.area();
-        draw(f, 2, 3, "Page fetching: read a web page as Markdown", plain_style());
+        draw(
+            f,
+            2,
+            3,
+            "Page fetching: read a web page as Markdown",
+            plain_style(),
+        );
 
         match &setup.phase {
             Phase::Choosing { focus } => {
@@ -675,7 +687,12 @@ impl Tools {
                     }
                 }
                 let y = area.height.saturating_sub(8);
-                action_row(f, y, "Use this server", matches!(state, ConnectState::Ok(_)));
+                action_row(
+                    f,
+                    y,
+                    "Use this server",
+                    matches!(state, ConnectState::Ok(_)),
+                );
                 action_row(f, y + 1, "Continue without page fetching        (s)", false);
                 draw_footer(
                     f,
@@ -731,11 +748,7 @@ impl Tools {
                     "a few MB, once — later pages start instantly",
                     dim_style(),
                 );
-                draw_footer(
-                    f,
-                    &[("s", "no page fetching"), ("Esc", "back")],
-                    0,
-                );
+                draw_footer(f, &[("s", "no page fetching"), ("Esc", "back")], 0);
             }
             Phase::Success { detail } => {
                 draw(
@@ -755,7 +768,13 @@ impl Tools {
                 draw_footer(f, &[("⏎", "continue"), ("Esc", "back")], 0);
             }
             Phase::Failed { message } => {
-                draw(f, 2, 5, "✗ Page fetching could not be set up", error_style());
+                draw(
+                    f,
+                    2,
+                    5,
+                    "✗ Page fetching could not be set up",
+                    error_style(),
+                );
                 let width = area.width.saturating_sub(4).max(1);
                 let mut row: u16 = 6;
                 for line in searxng::wrap_detail(message) {
