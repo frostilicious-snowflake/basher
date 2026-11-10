@@ -9,6 +9,21 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **The wizard no longer traps you on a new machine (task 036, DC-035).** On a
+  bare box the SearXNG setup showed two `✗ unreachable` rows for instances
+  that were never installed, the only escape (`n`) was buried in a hint that
+  truncated at 80 columns, and declining dead-ended at "neither docker nor uv
+  is available". Now: detection goes straight to a decision screen when
+  nothing is running (no dead rows); **web search is optional — `s` skips it
+  from every phase** (wizard and settings panel); the uv-venv path accepts
+  the sidecar's managed `uv` and names its git prerequisite when missing;
+  every failure message says what is missing, how to get it, and the way out.
+  The wizard's rendering is width-aware too: long lines word-wrap or clip
+  with an ellipsis instead of cutting mid-sentence (LLM screen errors,
+  Review summary, setup failure messages, all hint lines fit 80 columns).
+  E2E: `scripts/smoke_wizard_searxng.py` walks the whole wizard in a
+  bare-machine PTY simulation (no docker/uv/git/curl) and skips to the shell.
+
 - **The AI conversation survives real shell commands (task 034, DC-033 amends DC-016).**
   Owner-reported: after an AI turn, a short shell detour killed the
   conversation — the second real command cleared the context. Root cause:
@@ -107,6 +122,14 @@ and this project adheres to semantic versioning.
   clears the session, context meter, and shell-log buffer: "new conversation
   started — the old one is saved (try :resume)". Refused while a turn is
   running (Esc first); notices when the AI is disabled or nothing is active.
+
+- **Skip web search from the SearXNG setup (task 036, DC-035).** The wizard's
+  "No running SearXNG found" screen is now a decision: the available install
+  paths (docker compose / uv venv) plus an explicit **"Skip — no web search
+  (s)"** option that is always listed; `s` also works in every other phase
+  (detecting, candidates, installing, success, failure) and in the
+  settings-panel sub-flow, where the install paths now show their missing
+  prerequisites ("needs git (the clone step)").
 
 - **`scripts/dist.sh` — single-binary distribution (task 035, DC-034).**
   `./scripts/dist.sh` builds `dist/basher` (glibc; recent distros),
