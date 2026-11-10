@@ -33,7 +33,24 @@ and this project adheres to semantic versioning.
   SIGTERM to its **process group** (granian's worker dies too), pre-warmed at
   app start and stopped on exit — verified live: `/healthz` answers `OK`, the
   JSON search API returns results, the second launch reuses the same port, and
-  Ctrl+Q leaves nothing listening (≈150 MB on disk, no root).
+  Ctrl+Q leaves nothing listening (≈165 MB on disk for the instance, no root).
+
+  A fresh instance's **first search** can be slow — SearXNG waits for every
+  engine, and one hanging engine routinely pushes it past the probe timeout.
+  That is not an install failure: the "is it usable" check now retries the
+  search and, if it still does not answer in time, accepts the server as
+  running when `/healthz` is green (the wizard's promise is "installed and
+  running", never "every engine is fast today"). An instance that genuinely
+  refuses to answer still fails, with the reason and the log path.
+
+  Two more defects surfaced by driving that install for real. (1) The setup's
+  shared progress report kept its `done` flag after detection finished, so the
+  install's very first tick could read the *previous* job's finished report and
+  fail instantly ("the install ended without reporting a result") — the report
+  is now cleared whenever a job starts. (2) The app gated the private instance
+  on the AI being configured (like the Open Terminal sidecar), so with no model
+  set it stopped the instance seconds after the wizard had promised "it starts
+  and stops with Basher"; an installed instance is now honored either way.
 
 - **The wizard no longer garbles itself and no longer freezes (task 037, DC-036).**
   Two separate defects. (1) The `uv` bootstrap inherited the terminal, so the
