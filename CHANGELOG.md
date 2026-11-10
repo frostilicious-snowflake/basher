@@ -22,8 +22,13 @@ and this project adheres to semantic versioning.
   indentation intact, a soft break reflows as a space, GFM tables render as
   aligned columns under a dashed header rule, and a quote gets a `>` marker.
   A separator space is plain too, so a space before a link no longer inherits
-  the link's underline. Verified by `scripts/smoke_markdown.py` (8 checks
-  asserting the visible structure at 80×24).
+  the link's underline. Tables are laid out in **screen columns** (a CJK glyph
+  or an emoji is two cells, a variation selector selects the emoji presentation
+  and occupies none itself — measuring by chars is what garbled the owner's
+  screenshot), and a table wider than the terminal is shrunk column by column
+  and its cells cut with a visible `…` instead of being wrapped into a mess.
+  Verified by `scripts/smoke_markdown.py` (10 checks asserting the visible
+  structure at 80×24, including emoji/CJK columns and an over-long cell).
 
 - **Startup work moved off the critical path (task 047).** `journal::init`
   (retention rewrites the entire journal and walks the snapshot tree — O of

@@ -5426,18 +5426,21 @@ impl App {
         if let Some(note) = &turn.compaction {
             body.insert(0, note.line());
         }
-        let answer_md = crate::ai::markdown::parse(&turn.answer);
         // Task 011: the answer block is indented (the head's tool-step and
         // reasoning markers are not — the indent marks the model's text). The
         // wrap happens at the reduced width first, so every indented line
         // (continuations included) still fits the row — the same agreement
         // the overlay keeps.
         let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
+        let render_width = width.saturating_sub(indent);
+        // The table layout needs the width it will be rendered at (task 052):
+        // a table wider than the terminal must be shrunk, not wrapped.
+        let answer_md = crate::ai::markdown::parse_with_width(&turn.answer, render_width);
         // Task 052: the wrapping (with hanging indents for list items, code
         // lines and quotes) happens inside the renderer, so the scrollback copy
         // matches the live overlay row for row.
         let answer_wrapped: Vec<String> =
-            crate::ai::markdown::to_ansi_lines_wrapped(&answer_md, width.saturating_sub(indent));
+            crate::ai::markdown::to_ansi_lines_wrapped(&answer_md, render_width);
         body.extend(crate::ai::markdown::indent_ansi_lines(answer_wrapped));
         if let Some(tail) = tail_line(error) {
             body.push(tail.text);
@@ -6195,13 +6198,16 @@ impl App {
             .max(capacity)
             + 4;
         let answer_tail = crate::ai::markdown::overlay_tail(&turn.answer, horizon);
-        let answer_md = crate::ai::markdown::parse(answer_tail);
         // Task 011: the answer block is indented (the head's tool-step and
         // reasoning markers are not — the indent marks the model's text). The
         // wrap is done at the reduced width so the indented lines still fit.
         let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
+        let render_width = width.saturating_sub(indent);
+        // The same width the commit will use (task 052), so a table is laid
+        // out identically while the answer streams and after it lands.
+        let answer_md = crate::ai::markdown::parse_with_width(answer_tail, render_width);
         lines.extend(crate::ai::markdown::indent_ratatui_lines(
-            crate::ai::markdown::to_ratatui_lines(&answer_md, width.saturating_sub(indent)),
+            crate::ai::markdown::to_ratatui_lines(&answer_md, render_width),
         ));
         if let Some(tail) = tail_line(error) {
             lines.push(Line::styled(tail.text, style_for(tail.kind)));
@@ -7123,12 +7129,13 @@ mod tests {
             .into_iter()
             .map(|line| line.text)
             .collect();
-        let md = crate::ai::markdown::parse(answer);
         // Task 011: the answer block is indented, wrapped at the reduced
         // width first (as in `commit_transcript`).
         let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
+        let render_width = width.saturating_sub(indent);
+        let md = crate::ai::markdown::parse_with_width(answer, render_width);
         let answer_wrapped: Vec<String> =
-            crate::ai::markdown::to_ansi_lines_wrapped(&md, width.saturating_sub(indent));
+            crate::ai::markdown::to_ansi_lines_wrapped(&md, render_width);
         body.extend(crate::ai::markdown::indent_ansi_lines(answer_wrapped));
         if let Some(tail) = tail_line(error) {
             body.push(tail.text);

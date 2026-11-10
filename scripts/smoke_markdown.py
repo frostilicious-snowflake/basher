@@ -15,6 +15,7 @@ import re
 import shutil
 import sys
 import tempfile
+import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from smoke_ai_output import Session, StubServer, reap_children  # noqa: E402
@@ -48,10 +49,33 @@ fn main() {
 | --- | --- |
 | a | alpha |
 
+| feature | state | notes |
+| :--- | :---: | ---: |
+| plain | ok | ascii row |
+| sidecar | ✅ | starts and stops |
+| fetch | ⚠️ | a note long enough that it cannot fit beside the others, so it must be cut |
+| tables | 日本語 | ワイド文字 |
+
 ---
 
 tail line
 """
+
+
+def dwidth(text):
+    """The text's screen width: wide/fullwidth glyphs are two cells, a
+    variation selector selects the emoji presentation (two cells) and occupies
+    none itself. Mirrors unicode-width, which the renderer measures with."""
+    chars = list(text)
+    total = 0
+    for index, char in enumerate(chars):
+        if char == "\ufe0f":
+            continue
+        width = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if index + 1 < len(chars) and chars[index + 1] == "\ufe0f":
+            width = 2
+        total += width
+    return total
 
 
 def main():
@@ -122,6 +146,40 @@ def main():
         checks.append(
             ("a horizontal rule renders and blocks are separated by blank lines",
              "  ────────────────" in body and "\n\n" in body, body[-400:])
+        )
+
+        # ---- a table with wide glyphs, emoji and an over-long cell ----
+        # Alignment is measured on the ASCII-prefixed rows only: pyte drops
+        # the zero-width variation selector, so re-measuring a wide-glyph row
+        # in Python under-counts by a column (the renderer's own width rules
+        # are covered by the unit tests). What this asserts on the wide rows
+        # is that their content survives intact rather than garbling.
+        # The header and the ASCII-only body row put their third column in
+        # the same place (both prefixes are ASCII, so the char index *is* the
+        # screen column).
+        header_at = next(
+            (r.index("notes") for r in rows if r.strip().startswith("feature")), -1
+        )
+        # (The first table's header is measured by the earlier check.)
+        body_at = next(
+            (r.index("ascii row") for r in rows if "ascii row" in r), -1
+        )
+        survived = (
+            any("ワイド文字" in r for r in rows)
+            and any("sidecar" in r and "starts and stops" in r for r in rows)
+            and any("tables" in r and "日本語" in r for r in rows)
+        )
+        assert "ascii row" in body, body[-400:]
+        checks.append(
+            ("a table with emoji/CJK cells keeps its columns and its content",
+             header_at > 0 and header_at == body_at and survived,
+             f"header col {header_at}, body col {body_at}, survived: {survived}")
+        )
+        cut = [r for r in rows if "note long enough" in r]
+        checks.append(
+            ("an over-long cell is cut with a visible ellipsis",
+             bool(cut) and "…" in cut[0],
+             cut[0] if cut else body[-300:])
         )
     finally:
         session.quit()

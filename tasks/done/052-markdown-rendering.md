@@ -71,3 +71,23 @@ the live overlay are row-for-row identical.
 - [x] Session summary appended to CHANGELOG.md `[Unreleased]`
 - [x] ADR written: DC-045
 - [x] Task card moved to `tasks/done/`
+
+## Follow-up (same day, after the owner's screenshot)
+
+The owner's garbled table was not the *parsing* of tables (that never worked)
+but their **layout**: cells were padded by `chars().count()`, so any wide glyph
+(a CJK character, an emoji, `✅`/`⚠️`) shifted every following column, and a
+cell longer than the hard 32-char cap was cut with no indication at all.
+
+Fixed by measuring in screen columns (`unicode-width`, a new direct dependency —
+pure Rust, so the static artifact is unaffected) and by laying a table out to
+the width it will actually be rendered at: `parse_with_width` is now what the
+app calls (the commit and the live overlay pass the same render width), the
+widest columns shrink one cell at a time when the natural layout does not fit
+(never below 6 columns), and any cell that must be cut ends with `…`. A table
+therefore never wraps — the wrap was the garbling.
+
+Also corrected: a table row's *own* cell text with a newline is impossible in
+GFM (one row per line), so the branch that handled it was removed along with
+the invalid test that justified it; and the display-width tests now pin the two
+facts that matter (`⚠` is one cell, `⚠️` is two, the selector alone is none).
