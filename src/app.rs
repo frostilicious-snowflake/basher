@@ -61,6 +61,7 @@ use crate::input::{self, builtins, editor::AiEditor, ghost, InputAction};
 use crate::journal;
 use crate::llm::{ChatMessage, LlmClient};
 use crate::settings;
+use crate::sidecar::searxng::SearxngSidecar;
 use crate::sidecar::{Sidecar, SidecarInfo};
 use crate::terminal::liveness::{self, Wait as InputWait};
 use crate::terminal::pty::Pty;
@@ -1471,6 +1472,9 @@ struct App {
     sidecar: Option<Sidecar>,
     /// Info about the running sidecar instance (set by the first turn).
     sidecar_info: Option<SidecarInfo>,
+    /// The managed web-search manager (DC-037): present only while
+    /// `tools.searxng.managed` is on.
+    searxng: Option<SearxngSidecar>,
     /// The UI side of the approval channel of the running turn; `None` when
     /// no turn is active (dropping it makes the gates default to Deny).
     gate_sender: Option<Sender<ApprovalDecision>>,
@@ -1687,6 +1691,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         pending: PendingLine::new(),
         sidecar: None,
         sidecar_info: None,
+        searxng: None,
         gate_sender: None,
         read_only: false,
         afk: false,
@@ -1736,6 +1741,29 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                 let _ = sidecar.ensure_running();
             });
         }
+    }
+
+    // Pre-warm the managed web-search service the same way (DC-037): the
+    // owner's rule is that both services start with Basher and die with it.
+    // Only when web search is on AND Basher manages the instance — a
+    // connected instance is the user's own server, never touched.
+    if config.tools.searxng.enabled
+        && config.tools.searxng.managed
+        && AiAvailability::from_config(config).is_enabled()
+    {
+        if let Some(searxng) = SearxngSidecar::new() {
+            app.searxng = Some(searxng.clone());
+            std::thread::spawn(move || {
+                let _ = searxng.ensure_running();
+            });
+        }
+    } else if let Some(searxng) = SearxngSidecar::new() {
+        // Basher does not manage web search any more, but a previous session
+        // recorded an instance in the state file: that process is Basher's
+        // own (we only ever record what we started), so stop it instead of
+        // leaving it running for good. A connected instance has no state file
+        // and is never touched.
+        searxng.terminate();
     }
 
     loop {
@@ -4359,7 +4387,11 @@ impl App {
         if self.sidecar.is_none() {
             self.sidecar = Sidecar::new();
         }
+        if self.searxng.is_none() {
+            self.searxng = SearxngSidecar::new();
+        }
         let sidecar = self.sidecar.clone();
+        let searxng = self.searxng.clone();
         let config = self.config.clone();
         let read_only = session.read_only;
         let policy = session.policy;
@@ -4409,6 +4441,13 @@ impl App {
             if notice_start {
                 notify(AgentEvent::notice("starting the terminal service…"));
             }
+            // The same courtesy for the managed web-search service.
+            let notice_searxng = config.tools.searxng.enabled
+                && config.tools.searxng.managed
+                && !matches!(&searxng, Some(s) if s.healthy_instance().is_some());
+            if notice_searxng {
+                notify(AgentEvent::notice("starting web search…"));
+            }
 
             // The sidecar is only needed when the Open Terminal tools are
             // enabled; starting it downloads uv + Python + the pinned
@@ -4443,6 +4482,39 @@ impl App {
             } else {
                 None
             };
+
+            // The managed web-search instance (DC-037): ensure it is up and
+            // point `web_search` at its live port.
+            let searxng_info = if config.tools.searxng.enabled && config.tools.searxng.managed {
+                match searxng {
+                    Some(searxng) => match searxng.ensure_running() {
+                        Ok(info) => Some(info),
+                        Err(err) => {
+                            notify(AgentEvent::notice(format!(
+                                "web search is unavailable: {err}"
+                            )));
+                            None
+                        }
+                    },
+                    None => {
+                        notify(AgentEvent::notice(
+                            "no home directory: web search cannot be managed".to_owned(),
+                        ));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            // The registry reads `base_url`: for a managed instance that is
+            // the live port (dynamic), for a connected one the configured
+            // URL. With neither, the tool is simply absent.
+            let mut config = config;
+            if let Some(url) =
+                crate::sidecar::searxng::resolved_base_url(&config, searxng_info.as_ref())
+            {
+                config.tools.searxng.base_url = Some(url);
+            }
 
             // Harmonize locations (fixed bug): the sidecar keeps a per-session
             // cwd that its tools resolve relative paths against, and it is NOT
@@ -5885,6 +5957,11 @@ impl App {
         self.gate_sender = None;
         if let Some(sidecar) = &self.sidecar {
             sidecar.terminate();
+        }
+        // The managed web-search instance dies with Basher (DC-037): the
+        // owner's rule is that both services are Basher's, not the user's.
+        if let Some(searxng) = &self.searxng {
+            searxng.terminate();
         }
         if let Err(err) = self.pty.kill() {
             eprintln!("warning: failed to kill PTY child: {err}");
