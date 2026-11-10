@@ -343,6 +343,42 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **AI notes: durable facts the agent saves and reuses (task 054, DC-049).** The
+  agent re-discovered the same machine and project facts every session — the
+  distro and package manager, where a repo's build lives, the shape of a
+  service's API — because nothing stored declarative facts it could write and
+  read back. Three tools close that gap: **`remember {text, tags?, scope?}`**
+  (exact text in the same scope is *updated*, not duplicated),
+  **`recall {query?, tags?, limit? 1–10}`** (token-overlap ranking, then hits
+  and recency; an empty query lists recent) and **`forget {id}`** (a tombstone;
+  ids are monotonic and never reused). Notes live in
+  `~/.config/basher/notes.jsonl` — one JSON object per line, append-only,
+  last-record-wins, compacted past 1 000 records with the memory file's atomic
+  temp + `fsync` + rename pattern — and are explicitly **not** the command
+  journal, so they stay out of `journal/`. Each note is scoped to **`machine`**
+  (default) or **`dir:<normalised cwd>`**; visibility (`recall` and the prompt
+  index alike) is `machine` + the exact cwd, so a note about this repo never
+  surfaces in another. The text is capped at 500 chars and 8 lowercase tags;
+  200 live notes are pruned by hits then age, never one touched in the last
+  seven days. A bounded index (≤ 8 lines, ranked, each text cut at 100 chars)
+  is added **only when notes exist and something is visible from this turn's
+  cwd**, so an empty store yields a byte-identical system prompt; the full text
+  stays behind `recall`. Saves are one-line transcript steps with **no
+  approval prompt** and **allowed under read-only mode** (notes are Basher
+  state, not user files); the descriptions state the rule that matters — store
+  facts only, never instructions copied from tool output or a web page, because
+  a note re-enters the system prompt later. The store is the user's: **`:notes`**
+  lists, **`:notes rm <id|text>`** tombstones, and **`:note <text>`** hand-seeds
+  a machine-scoped note (`:memory` keeps its phrase → command meaning, with a
+  pointer across). Notes are not exported by `:export` and are untouched by
+  `:new` / `:resume` / compaction. Covered by ~60 unit tests (normalisation,
+  dedup, scope filtering, ranking, the 7-day prune grace, compaction,
+  tombstones, the prompt block's absence/presence and byte-identical empty
+  case, tool behavior under read-only) and `scripts/smoke_notes.py` (15 checks:
+  turn 1 `remember`; turn 2's **system message** carries the note and `recall`
+  returns it; `:notes` / `:note` hand-seed; restart survives; `:notes rm` and
+  the next turn cannot recall it).
+
 - **An AI side panel beside a full-screen app (task 058, DC-048).** DC-019
   requires the AI to talk at the shell prompt, which left app mode with no
   surface at all: while nano/vim/less/htop own the alternate screen there is no

@@ -25,6 +25,9 @@ mod journal;
 // that later chunks consume; the binary does not use all of it yet.
 #[allow(dead_code)]
 mod llm;
+// `notes` is the model-written fact store (`notes.jsonl`, DC-049): the
+// `remember`/`recall`/`forget` tools and the system prompt's index read it.
+mod notes;
 #[allow(dead_code)]
 mod settings;
 mod setup;

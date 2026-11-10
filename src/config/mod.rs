@@ -143,6 +143,23 @@ impl Default for MemoryConfig {
     }
 }
 
+/// AI-notes settings (task 054, DC-049): the `remember`/`recall`/`forget`
+/// tools and the notes index in the system prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct NotesConfig {
+    /// Whether the model may write and read durable notes. Default **true**:
+    /// the store is small, local, user-inspectable (`:notes`) and is what makes
+    /// facts survive a session.
+    pub enabled: bool,
+}
+
+impl Default for NotesConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 /// Per-tool toggles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
@@ -154,6 +171,8 @@ pub struct ToolsConfig {
     pub fetch: FetchConfig,
     pub journal: JournalConfig,
     pub memory: MemoryConfig,
+    /// AI notes (task 054, DC-049). On by default.
+    pub notes: NotesConfig,
 }
 
 /// Page fetching (task 050): either Basher's own browserless fetcher
@@ -189,6 +208,7 @@ impl Default for ToolsConfig {
             fetch: FetchConfig::default(),
             journal: JournalConfig::default(),
             memory: MemoryConfig::default(),
+            notes: NotesConfig::default(),
         }
     }
 }

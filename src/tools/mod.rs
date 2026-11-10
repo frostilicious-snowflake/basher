@@ -11,10 +11,11 @@
 //! filesystem via the sidecar), `web_search` (SearXNG), `subagent`
 //! (offloading a sub-task; the real runner arrives with the agent loop),
 //! `load_skill` (skill recipes, DC-023; registered only when skills
-//! exist).
+//! exist), `notes` (the model-written fact store, DC-049).
 
 pub mod fetch_url;
 pub mod load_skill;
+pub mod notes;
 pub mod open_terminal;
 pub mod subagent;
 pub mod undo;
@@ -260,6 +261,15 @@ pub fn build_default_registry(cfg: &Config, sidecar: Option<&SidecarInfo>) -> To
         registry.register(Box::new(undo::UndoTool));
     }
 
+    // AI notes (task 054, DC-049): durable facts the model writes and reads
+    // back. Local state in `<config>/notes.jsonl`, no sidecar — the store is
+    // loaded per call, so building the registry does no I/O.
+    if cfg.tools.notes.enabled {
+        registry.register(Box::new(notes::RememberTool));
+        registry.register(Box::new(notes::RecallTool));
+        registry.register(Box::new(notes::ForgetTool));
+    }
+
     registry
 }
 
@@ -366,25 +376,53 @@ mod tests {
     }
 
     #[test]
-    fn build_default_registry_without_sidecar_registers_only_undo() {
+    fn build_default_registry_without_sidecar_registers_only_local_tools() {
         let cfg = Config::default();
         let registry = build_default_registry(&cfg, None);
-        // The undo tool is local (journal-based): it registers without a
-        // sidecar when journaling is enabled (the default).
+        // The undo tool is local (journal-based) and the notes tools are local
+        // (notes.jsonl): both register without a sidecar on the defaults.
         let names: Vec<String> = registry
             .build_tools_spec()
             .iter()
             .map(|s| s.function.name.clone())
             .collect();
-        assert_eq!(names, vec!["undo"]);
+        assert_eq!(names, vec!["undo", "remember", "recall", "forget"]);
     }
 
     #[test]
     fn build_default_registry_registers_undo_only_when_journaling_is_enabled() {
         let mut cfg = Config::default();
         cfg.tools.journal.enabled = false;
+        cfg.tools.notes.enabled = false;
         let registry = build_default_registry(&cfg, None);
         assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn build_default_registry_registers_the_notes_tools_by_default() {
+        let cfg = Config::default();
+        let registry = build_default_registry(&cfg, None);
+        let names: Vec<String> = registry
+            .build_tools_spec()
+            .iter()
+            .map(|s| s.function.name.clone())
+            .collect();
+        assert!(names.contains(&"remember".to_owned()));
+        assert!(names.contains(&"recall".to_owned()));
+        assert!(names.contains(&"forget".to_owned()));
+    }
+
+    #[test]
+    fn build_default_registry_respects_the_notes_toggle() {
+        let mut cfg = Config::default();
+        cfg.tools.notes.enabled = false;
+        let registry = build_default_registry(&cfg, None);
+        let names: Vec<String> = registry
+            .build_tools_spec()
+            .iter()
+            .map(|s| s.function.name.clone())
+            .collect();
+        assert_eq!(names, vec!["undo"]);
     }
 
     #[test]
@@ -410,7 +448,10 @@ mod tests {
                 "write_file",
                 "list_dir",
                 "search",
-                "undo"
+                "undo",
+                "remember",
+                "recall",
+                "forget"
             ]
         );
     }
@@ -431,7 +472,7 @@ mod tests {
             .iter()
             .map(|s| s.function.name.clone())
             .collect();
-        assert_eq!(names, vec!["undo"]);
+        assert_eq!(names, vec!["undo", "remember", "recall", "forget"]);
     }
 
     #[test]
@@ -444,7 +485,10 @@ mod tests {
             .iter()
             .map(|s| s.function.name.clone())
             .collect();
-        assert_eq!(names, vec!["web_search", "undo"]);
+        assert_eq!(
+            names,
+            vec!["web_search", "undo", "remember", "recall", "forget"]
+        );
     }
 
     #[test]
@@ -458,6 +502,6 @@ mod tests {
             .iter()
             .map(|s| s.function.name.clone())
             .collect();
-        assert_eq!(names, vec!["undo"]);
+        assert_eq!(names, vec!["undo", "remember", "recall", "forget"]);
     }
 }

@@ -619,7 +619,9 @@ impl Memory {
     }
 
     /// The `:memory` listing: one line, fresh first, with age and a delete
-    /// hint (task 023, req 3/4). Capped at the first five entries.
+    /// hint (task 023, req 3/4). Capped at the first five entries. The hint
+    /// also points at `:notes` (task 054): two stores, two names — the phrases
+    /// live here, the AI's durable facts live there.
     #[must_use]
     pub fn render_listing(&self) -> String {
         let entries = self.entries_sorted();
@@ -653,7 +655,7 @@ impl Memory {
         if entries.len() > 5 {
             line.push_str(&format!(" · … +{} more", entries.len() - 5));
         }
-        line.push_str("  (:memory rm <n> to delete)");
+        line.push_str("  (:memory rm <n> · AI facts: :notes)");
         line
     }
 }
@@ -1383,7 +1385,8 @@ mod tests {
         let first_pos = line.find("1) second phrase here → pwd").unwrap();
         let second_pos = line.find("2) first phrase here → ls").unwrap();
         assert!(first_pos < second_pos, "freshest first: {line}");
-        assert!(line.contains("to delete"), "{line}");
+        assert!(line.contains("memory rm <n>"), "{line}");
+        assert!(line.contains(":notes"), "points at the AI notes: {line}");
         assert!(!memory.render_listing().contains("empty"));
         let _ = std::fs::remove_dir_all(&dir);
     }
