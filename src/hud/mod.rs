@@ -59,6 +59,12 @@ pub struct TopbarState {
     pub ai_active: bool,
     /// The AI is configured: the `AI` segment is clickable only when true.
     pub ai_enabled: bool,
+    /// A full-screen app owns the alternate screen (task 057, DC-047): shows
+    /// the compact `APP · Ctrl+Alt+B` hint in the right info block, so the
+    /// one Basher escape chord is discoverable while every other key belongs
+    /// to the app. Task 058 replaces it with a persistent clickable
+    /// `Panel(Ctrl+Alt+B)` segment.
+    pub app_owns_screen: bool,
 }
 
 /// The clickable segments, in menu order, with their state styles. Column
@@ -141,6 +147,21 @@ fn right_items(state: &TopbarState) -> Vec<(String, Style)> {
         ),
         Style::default().fg(accent()).bg(theme::bar_bg()).bold(),
     )];
+    if state.app_owns_screen {
+        // Task 057: the app owns the keyboard, so the escape chord must be
+        // visible. Placed before the state badges so narrow rows drop it
+        // last among the conditional items, and after the version block so
+        // the always-kept block never moves.
+        //
+        // Task 058 hook: replace this hint with the clickable
+        // `Panel(Ctrl+Alt+B)` segment (its click target already exists via
+        // `TopbarAction`), and keep it visible while the app owns the
+        // screen.
+        items.push((
+            "APP · Ctrl+Alt+B".to_owned(),
+            Style::default().fg(accent()).bg(theme::bar_bg()).bold(),
+        ));
+    }
     if state.ai_active {
         items.push((
             "(AI active)".to_owned(),
@@ -181,7 +202,8 @@ fn segs_width(segs: &[Segment]) -> u16 {
 /// palette entry point — is the last left segment to survive; if the row
 /// is still too small, info items are dropped from the right — the
 /// version·RAM·clock block is always kept (it is clipped only if the row
-/// is narrower than it).
+/// is narrower than it). The app-mode hint (task 057) is a conditional
+/// *right* item, so it is dropped before the version block.
 #[must_use]
 pub fn segments(width: usize, state: &TopbarState) -> Vec<Segment> {
     let width = width as u16;
@@ -290,6 +312,7 @@ mod tests {
             read_only: false,
             ai_active: false,
             ai_enabled: true,
+            app_owns_screen: false,
         }
     }
 
@@ -356,6 +379,7 @@ mod tests {
             read_only: true,
             ai_active: true,
             ai_enabled: true,
+            app_owns_screen: false,
         };
         terminal
             .draw(|f| draw(f, Rect::new(0, 0, 100, 1), &state, None))
@@ -588,6 +612,51 @@ mod tests {
         assert!(labels.last().map(String::as_str) == Some("RO"));
     }
 
+    #[test]
+    fn the_app_mode_hint_advertises_the_escape_chord() {
+        // Task 057: no hint at the shell prompt.
+        assert!(!right_items(&full_state())
+            .iter()
+            .any(|(label, _)| label.contains("Ctrl+Alt+B")));
+        let state = TopbarState {
+            app_owns_screen: true,
+            ..full_state()
+        };
+        let labels: Vec<String> = right_items(&state)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        assert!(
+            labels.iter().any(|label| label == "APP · Ctrl+Alt+B"),
+            "the escape chord must be visible while the app owns the screen: {labels:?}"
+        );
+        // On a wide row the hint is painted as plain (non-clickable) info
+        // and does not disturb the left group's `Commands(F1)` first slot.
+        let segs = layout(140, &state);
+        let hint = label_at(&segs, "APP · Ctrl+Alt+B").expect("hint present");
+        assert_eq!(hint.action, None);
+        assert_eq!(hit(&segs, 0), Some(TopbarAction::Commands));
+    }
+
+    #[test]
+    fn the_app_mode_hint_is_dropped_before_the_always_kept_block() {
+        // Narrow-safe: the hint is a conditional right item, so it goes
+        // before the version·RAM·clock block rather than pushing it out.
+        let state = TopbarState {
+            app_owns_screen: true,
+            ..full_state()
+        };
+        let narrow = layout(40, &state);
+        assert!(label_at(&narrow, "APP · Ctrl+Alt+B").is_none());
+        assert!(
+            narrow
+                .last()
+                .is_some_and(|seg| seg.label.starts_with("basher v")),
+            "the version block must survive the hint: {:?}",
+            narrow.iter().map(|s| s.label.as_str()).collect::<Vec<_>>()
+        );
+    }
+
     /// Task 056: the palette hint moved into the clickable segment, so the
     /// right block must not print `F1 commands` a second time.
     #[test]
@@ -598,6 +667,7 @@ mod tests {
                 read_only: true,
                 ai_active: true,
                 ai_enabled: true,
+                app_owns_screen: false,
             },
         ] {
             let joined = right_items(&state)
@@ -629,6 +699,7 @@ mod tests {
                 read_only: true,
                 ai_active: true,
                 ai_enabled: true,
+                app_owns_screen: false,
             },
         ] {
             let labels: String = right_items(&state)

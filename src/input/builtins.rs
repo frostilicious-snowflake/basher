@@ -297,6 +297,18 @@ impl LineWatcher {
     pub fn rearm_at_prompt(&mut self) {
         self.sync("");
     }
+
+    /// Disarm the mirror and forget the mirrored line (task 057).
+    ///
+    /// Called when a full-screen app takes the alternate screen: its keys
+    /// are not shell input, the shell's line editor is not visible, and the
+    /// mirror must never treat the app's typing plus Enter as a submitted
+    /// shell line. A later Enter can only miss, never falsely fire.
+    pub fn disarm(&mut self) {
+        self.line.clear();
+        self.armed = false;
+        self.submitted = None;
+    }
 }
 
 #[cfg(test)]
@@ -858,6 +870,27 @@ mod tests {
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Settings)
         );
+    }
+
+    #[test]
+    fn disarm_forgets_the_line_and_the_pending_submission() {
+        // Task 057: an app taking the alternate screen must not leave a
+        // half-typed shell line, or a just-submitted one, alive in the
+        // mirror — app keys are not shell input.
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "rm -rf build");
+        assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
+        assert_eq!(
+            watcher.take_submitted_line(),
+            Some("rm -rf build".to_owned())
+        );
+        type_str(&mut watcher, "half typed");
+        watcher.disarm();
+        assert!(!watcher.armed());
+        assert_eq!(watcher.line(), "");
+        // Nothing is reported as submitted while disarmed.
+        assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
+        assert_eq!(watcher.take_submitted_line(), None);
     }
 
     #[test]

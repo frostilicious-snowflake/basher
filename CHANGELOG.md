@@ -9,6 +9,32 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **A full-screen app now owns the keyboard (task 057, DC-047).** Basher
+  applied its hotkeys and its line mirror to every key event, with no notion
+  that nano/vim/less/htop had taken the alternate screen — the owner's report:
+  "trying to exit [nano] with ctrl+x started the agent ... I can't exit nano."
+  `Ctrl+X` ran *explain last output* (whose byte-stream capture cannot
+  represent a cursor-addressed screen, hence the hallucinated answer),
+  `Ctrl+Q` quit Basher, and typed text plus Enter could be read as a shell
+  line — starting an AI turn, running a `:`-builtin, or polluting
+  `shell_log`/the journal with the app's keystrokes. Basher now reads the
+  alternate-screen bit from its own terminal state (`TermMode::ALT_SCREEN`,
+  set live by `ESC[?1049h`/cleared by `ESC[?1049l`) and, while it is set,
+  forwards every key to the app verbatim: `Ctrl+Q` is 0x11, `Ctrl+X` is 0x18,
+  `F1` is the app's help, Alt/Meta arrives with its `ESC` prefix, paste is raw
+  app input, and no ghost text, line mirror, intent routing, `KILL_LINE`, or
+  shell/journal bookkeeping runs. The single reserved chord is
+  **`Ctrl+Alt+B`**, which opens the Basher menu (the palette for now; task 058
+  turns the same chord into the side panel); the topbar shows
+  `APP · Ctrl+Alt+B` while an app owns the screen and stays clickable. On the
+  app's exit the line mirror re-arms at the empty prompt and every Basher key
+  returns immediately. `Ctrl+X` is unreachable in app mode, so an
+  `OutputCapture` is never attached to a turn started over an app. Verified by
+  unit tests (predicate, app-mode encoder, the "only Ctrl+Alt+B" invariant)
+  and `scripts/smoke_app_mode.py`, which drives a deterministic mock
+  alt-screen program (12 checks: keys reach it, no LLM call, palette chord,
+  exit, restoration, journal hygiene).
+
 - **Page fetching can actually be set up now (task 055).** Four defects sat on
   one row of the wizard's Tools screen: the page-fetching row was drawn with
   its focus marker hard-coded off (the cursor could never reach it), it wore a
@@ -1581,3 +1607,52 @@ intact AI-mode prompt, single strip ring with a nonzero correct percentage,
 row edge, AI-off plain errors — all PASS; one live ghost call at 44 columns
 (z-ai/glm-5.3-flash) rendered the suggestion in 4.2 s. No real LLM turns were
 used for the defect-1/2/3/4/6 paths (stub server).
+
+### Session — 2026-11-10 (task 057: full-screen apps own the keyboard)
+
+The nano bug is closed. `TerminalState::app_owns_screen()` reads
+`TermMode::ALT_SCREEN` (the same live bitfield DC-022 uses for the mouse;
+alacritty_terminal 0.26 maps only DECSET 1049 — `?47h` is untracked, and a
+unit test says so). `App::sync_app_mode()` runs after each PTY drain and on
+every transition disarms the line mirror + drops the pending line (entry),
+re-arms at an empty prompt (exit), and aborts ghost text on both. The router
+(`Event::Key`) keeps the already-open Basher modals first — the palette is
+moved *above* the new gate so `Ctrl+Alt+B` can open it over an app and its
+keys stay its own — then hands every app-mode key to one pure function,
+`input::app_mode_key_action(key) -> AppKeyAction` (`BasherMenu` for
+`Ctrl+Alt+B`, `Forward(bytes)` for everything else, `None` for releases).
+The encoder is a dedicated `app_key_to_bytes`: `ESC` prefix + the unmodified
+key bytes (`Alt+x` = `ESC x`, `Ctrl+Alt+b` = `ESC 0x02`, `Ctrl+Space` = NUL,
+`Ctrl+Alt+Up` = `ESC ESC [ A`); the shared `key_to_bytes` is untouched so the
+normal shell's Alt behavior does not change. Paste is raw to the PTY when an
+app owns the screen, and `compose_ai_row_view`/`compose_ghost_view` refuse to
+paint over an app. The topbar gains `TopbarState::app_owns_screen` and shows
+`APP · Ctrl+Alt+B` as a conditional right item (dropped before the
+version·RAM·clock block; the clickable `Panel` item is left for task 058).
+
+New tests: the state predicate (`?1049h`/`?1049l`, `?47` untracked), the
+app-mode encoder (Ctrl+Q→0x11, Ctrl+X→0x18, Ctrl+R/K/Space, Alt letters,
+Alt+Enter, Meta+Backspace, Ctrl+Alt+Up, plain text/Enter, F1), the "only
+Ctrl+Alt+B is Basher's" invariant including the Alt+S/A/R hotkeys, release
+events, `LineWatcher::disarm`, and the topbar hint's presence/narrow-safety/
+`Commands(F1)` ordering. `cargo test`: 1061 passed, 0 failed, 1 ignored.
+`cargo clippy --all-targets` reports only the two pre-existing
+`large_enum_variant` warnings in `src/settings/mod.rs`; `cargo fmt` clean.
+
+E2E: `scripts/smoke_app_mode.py` (12/12 PASS) launches a deterministic mock
+alt-screen program (enters `ESC[?1049h`, paints `MOCK-APP-READY`, reports
+each read chunk as `EV:<hex>` with cursor addressing, exits on Ctrl+X). It
+asserts the `APP · Ctrl+Alt+B` hint and `Commands(F1)`; Ctrl+Q arrives as
+0x11 with Basher still alive; `hello\r` arrives verbatim with **zero** stub
+LLM calls, no answer, no `command not found`; Ctrl+Alt+B opens the palette
+over the app and Esc returns to it; Ctrl+X arrives as 0x18 and exits; after
+exit the prompt returns, the hint is gone, `F1` and `:help` work, and Ctrl+Q
+quits; the journal contains no app keystrokes. No real LLM calls were made.
+Also re-ran `smoke_palette` (7/7), `smoke_intent_routing` (5/5) and
+`smoke_chrome` (4/4) — all pass. `smoke_mobile_ux` has one failing check
+("wrap: the committed answer rows are the word-wrapped rows": the topbar's
+right-aligned row starts with spaces and is counted as an answer row); it
+fails identically on a clean `HEAD` worktree, so it is pre-existing and
+unrelated. DC-047 records the decision (extends DC-022 from mouse to
+keyboard); README gained a "Full-screen apps" section and the
+`Ctrl+Alt+B`/`Ctrl+Q` keyboard rows.

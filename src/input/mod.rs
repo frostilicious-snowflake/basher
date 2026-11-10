@@ -69,6 +69,98 @@ pub fn from_paste(text: &str) -> InputAction {
     InputAction::Raw(text.as_bytes().to_vec())
 }
 
+/// What a key press does while a full-screen app owns the alternate screen
+/// (task 057, DC-047).
+///
+/// In app mode the app owns the keyboard: exactly one chord is Basher's
+/// ([`AppKeyAction::BasherMenu`]) and everything else is the app's, byte for
+/// byte. The router turns this into either a PTY write or the one Basher
+/// action; the type exists so that "what is forwarded in app mode" is one
+/// pure, unit-tested function instead of an scattered set of key gates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppKeyAction {
+    /// The one reserved escape gesture — `Ctrl+Alt+B` — opens the Basher
+    /// menu. It never reaches the app. (Task 058 will turn the same chord
+    /// into the side-panel toggle; task 057 opens the existing palette as
+    /// the interim menu.)
+    BasherMenu,
+    /// Forward these bytes to the app's PTY verbatim.
+    Forward(Vec<u8>),
+    /// Nothing to forward (a release event, or a chord that has no byte
+    /// encoding).
+    None,
+}
+
+/// Whether the key is Basher's one reserved escape gesture in app mode
+/// (task 057, DC-047): `Ctrl+Alt+B`.
+///
+/// The `Ctrl+Alt+*` namespace is already Basher's terminal-level space
+/// (Ctrl+Alt+Up/Down scrollback), and nano/vim/less/htop do not bind it.
+/// `F1` was rejected (many TUIs use it for help) and double-Esc was rejected
+/// (vim and readline both claim `Esc`). SHIFT is tolerated because some
+/// terminals report Ctrl+Alt+Shift+B as a shifted code point.
+#[must_use]
+pub fn is_app_menu_key(key: &KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B'))
+}
+
+/// Translate a key event for a full-screen app (task 057, DC-047): the one
+/// reserved Basher chord, or the bytes the app receives.
+///
+/// This is the whole app-mode keyboard policy in one pure place:
+/// - `Ctrl+Alt+B` → [`AppKeyAction::BasherMenu`] (never forwarded);
+/// - every other press → [`AppKeyAction::Forward`] with the app encoder's
+///   bytes — including `Ctrl+Q` (0x11, never `InputAction::Quit`) and
+///   `Ctrl+X` (0x18, never "explain");
+/// - releases → [`AppKeyAction::None`], exactly like a real terminal.
+#[must_use]
+pub fn app_mode_key_action(key: &KeyEvent) -> AppKeyAction {
+    if key.kind != KeyEventKind::Press {
+        return AppKeyAction::None;
+    }
+    if is_app_menu_key(key) {
+        return AppKeyAction::BasherMenu;
+    }
+    match app_key_to_bytes(key.code, key.modifiers) {
+        Some(bytes) if !bytes.is_empty() => AppKeyAction::Forward(bytes),
+        _ => AppKeyAction::None,
+    }
+}
+
+/// Encode a key for a full-screen app, preserving the ALT modifier as
+/// Meta's ESC prefix (task 057).
+///
+/// [`key_to_bytes`] silently drops ALT for `Alt+letter` (it falls through to
+/// the plain character). That is harmless at the shell prompt, where ALT is
+/// either a Basher hotkey or unused, but a full-screen app expects a real
+/// terminal: vim/emacs/nano and readline users bind Alt/Meta, and the
+/// conventional encoding is `ESC` followed by the unmodified key bytes
+/// (`Alt+x` = `ESC x`, `Ctrl+Alt+b` = `ESC 0x02`, `Alt+Enter` = `ESC CR`).
+///
+/// A dedicated encoder rather than a change to [`key_to_bytes`]: fixing the
+/// shared mapper would silently change what Alt+letter types at the normal
+/// shell prompt (today the bare letter). The shell path keeps its behavior;
+/// the app path gets the verbatim one.
+fn app_key_to_bytes(code: KeyCode, mods: KeyModifiers) -> Option<Vec<u8>> {
+    if !mods.contains(KeyModifiers::ALT) {
+        return key_to_bytes(code, mods);
+    }
+    let without_alt = mods - KeyModifiers::ALT;
+    let bytes = key_to_bytes(code, without_alt)
+        // A control chord with no byte of its own (e.g. Ctrl+Alt+Up, which
+        // is Basher's scrollback chord in shell mode) is still the app's
+        // key: fall back to the unmodified sequence, so the app receives
+        // `ESC ESC [ A` (Meta+Up) instead of nothing.
+        .or_else(|| key_to_bytes(code, without_alt - KeyModifiers::CONTROL))?;
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    out.push(0x1b);
+    out.extend_from_slice(&bytes);
+    Some(out)
+}
+
 /// Whether the key toggles AI mode (DC-021): Ctrl+Space.
 ///
 /// Crossterm parses the Ctrl+Space byte (0x00) as `Char(' ')` with the
@@ -308,6 +400,10 @@ fn ctrl_char(c: char) -> Vec<u8> {
     match c {
         'a'..='z' => vec![c as u8 - b'a' + 1],
         'A'..='Z' => vec![c.to_ascii_lowercase() as u8 - b'a' + 1],
+        // Ctrl+Space is NUL, as every terminal sends it. At the prompt the
+        // key is Basher's AI-mode toggle and never reaches this mapper; in
+        // app mode (task 057) it must reach the app verbatim.
+        ' ' => vec![0x00],
         // Common non-letter Ctrl combos.
         '[' => vec![0x1b],
         '\\' => vec![0x1c],
@@ -736,5 +832,168 @@ mod tests {
             false,
             false
         ));
+    }
+
+    fn app_forward(key: KeyEvent) -> Vec<u8> {
+        match app_mode_key_action(&key) {
+            AppKeyAction::Forward(bytes) => bytes,
+            other => panic!("expected a forward, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn app_mode_forwards_control_keys_verbatim() {
+        // The owner's nano bug: Ctrl+X must be the editor's exit, not
+        // "explain last output"; Ctrl+Q must be 0x11, not Basher's quit.
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            vec![0x11]
+        );
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            vec![0x18]
+        );
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            vec![0x12]
+        );
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
+            vec![0x0b]
+        );
+        // Ctrl+Space is NUL, as a real terminal sends it.
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)),
+            vec![0x00]
+        );
+    }
+
+    #[test]
+    fn app_mode_preserves_alt_as_the_meta_escape_prefix() {
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)),
+            b"\x1bx".to_vec()
+        );
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::ALT)),
+            b"\x1bX".to_vec()
+        );
+        // Ctrl+Alt+letter = ESC + the control byte.
+        assert_eq!(
+            app_forward(KeyEvent::new(
+                KeyCode::Char('a'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            vec![0x1b, 0x01]
+        );
+        // Meta+Enter / Meta+Backspace.
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+            vec![0x1b, 0x0d]
+        );
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT)),
+            vec![0x1b, 0x7f]
+        );
+        // A control chord with no control byte still reaches the app
+        // (Meta+Up), rather than vanishing.
+        assert_eq!(
+            app_forward(KeyEvent::new(
+                KeyCode::Up,
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            b"\x1b\x1b[A".to_vec()
+        );
+    }
+
+    #[test]
+    fn app_mode_leaves_plain_input_unchanged() {
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            b"a".to_vec()
+        );
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            vec![0x0d]
+        );
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+            vec![0x7f]
+        );
+        // F1 belongs to the app in app mode (many TUIs bind it to help).
+        assert_eq!(
+            app_forward(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)),
+            b"\x1bOP".to_vec()
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_b_is_the_only_basher_key_in_app_mode() {
+        for key in [
+            KeyEvent::new(
+                KeyCode::Char('b'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            // Some terminals report the shifted code point.
+            KeyEvent::new(
+                KeyCode::Char('B'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            KeyEvent::new(
+                KeyCode::Char('b'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+            ),
+        ] {
+            assert_eq!(app_mode_key_action(&key), AppKeyAction::BasherMenu);
+        }
+        // Plain Alt+B is the app's Meta-b, not the menu.
+        assert_eq!(
+            app_mode_key_action(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
+            AppKeyAction::Forward(b"\x1bb".to_vec())
+        );
+        // The old Basher chords are app input now.
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Char('q'),
+            KeyCode::Char('r'),
+            KeyCode::Char('k'),
+        ] {
+            assert!(
+                matches!(
+                    app_mode_key_action(&KeyEvent::new(code, KeyModifiers::CONTROL)),
+                    AppKeyAction::Forward(_)
+                ),
+                "{code:?} must reach the app"
+            );
+        }
+        assert!(matches!(
+            app_mode_key_action(&KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)),
+            AppKeyAction::Forward(_)
+        ));
+        // The topbar hotkeys (Alt+S/A/R) are Meta-letters for the app.
+        for c in ['s', 'a', 'r'] {
+            assert_eq!(
+                app_mode_key_action(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)),
+                AppKeyAction::Forward(vec![0x1b, c as u8])
+            );
+        }
+        // Typed text and Enter reach the app exactly as typed.
+        assert_eq!(
+            app_mode_key_action(&KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)),
+            AppKeyAction::Forward(b"l".to_vec())
+        );
+    }
+
+    #[test]
+    fn app_mode_ignores_releases() {
+        let mut key = KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        key.kind = KeyEventKind::Release;
+        assert_eq!(app_mode_key_action(&key), AppKeyAction::None);
+        let mut plain = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        plain.kind = KeyEventKind::Release;
+        assert_eq!(app_mode_key_action(&plain), AppKeyAction::None);
     }
 }

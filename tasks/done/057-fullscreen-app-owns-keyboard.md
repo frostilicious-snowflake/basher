@@ -213,3 +213,49 @@ the panel.
   `src/input/builtins.rs` `LineWatcher`; `src/terminal/state.rs`;
   `src/ai/capture.rs`
 - Task 058 (the split-panel alternative)
+## Verification (2026-11-10)
+
+- **Predicate**: `TerminalState::app_owns_screen()` reads
+  `TermMode::ALT_SCREEN`; tested with `\x1b[?1049h` / `\x1b[?1049l`, plus a
+  test pinning that alacritty_terminal 0.26 does not track `?47h`/`?47l`.
+- **Router**: after Basher's already-open modals and the palette (moved above
+  the gate so `Ctrl+Alt+B` can open it *over* an app), a single branch hands
+  every app-mode key to the pure `input::app_mode_key_action(key) ->
+  AppKeyAction` helper: `BasherMenu` for `Ctrl+Alt+B`, `Forward(bytes)` for
+  everything else, `None` for releases. The PTY write is the only side effect;
+  no watcher, ghost, intent, shell-log, journal, or `KILL_LINE` work happens.
+- **Encoder**: a dedicated `app_key_to_bytes` keeps the shared
+  `key_to_bytes` (and thus normal shell Alt behavior) untouched; ALT becomes
+  an `ESC` prefix, `Ctrl+Space` becomes NUL.
+- **Transitions**: `App::sync_app_mode()` runs after each PTY drain; entering
+  disarms the line mirror and drops the pending line, leaving re-arms at an
+  empty prompt (`rearm_at_prompt()`), and ghost text is aborted on both.
+- **Paste** goes raw to the PTY while an app owns the screen.
+- **Discoverability**: `TopbarState::app_owns_screen` adds a conditional
+  `APP · Ctrl+Alt+B` right item (dropped before the version·RAM·clock block);
+  task 058's `Panel(Ctrl+Alt+B)` hook is commented in `src/hud/mod.rs` and the
+  router.
+- **Tests**: `cargo test` — 1061 passed, 0 failed, 1 ignored. New unit tests
+  cover the predicate, the encoder (Ctrl+Q→0x11, Ctrl+X→0x18, Ctrl+R/K/Space,
+  Alt+letter, Alt+Enter, Ctrl+Alt+letter/Up, plain text/Enter, F1), the "only
+  `Ctrl+Alt+B` reaches Basher" invariant (including Alt+S/A/R), releases, and
+  `LineWatcher::disarm`; the topbar hint's presence, narrow-safety and
+  `Commands(F1)` ordering. `cargo clippy --all-targets` shows only the two
+  pre-existing `large_enum_variant` warnings in `src/settings/mod.rs`;
+  `cargo fmt` clean.
+- **E2E**: `scripts/smoke_app_mode.py` — 12/12 PASS against a deterministic
+  mock alt-screen program (no nano): `Ctrl+Q` arrives as 0x11 without quitting
+  Basher, `hello\r` arrives verbatim with zero stub LLM calls (no answer, no
+  `command not found`), `Ctrl+Alt+B` opens the palette over the app, `Ctrl+X`
+  arrives as 0x18 and exits it, the app's keys never reach the journal, and
+  after exit the prompt/hint/F1/:help/Ctrl+Q all behave normally. Re-ran
+  `smoke_palette` 7/7, `smoke_intent_routing` 5/5, `smoke_chrome` 4/4. The one
+  `smoke_mobile_ux` failure ("wrap: the committed answer rows…") reproduces on
+  a clean `HEAD` worktree, so it is pre-existing and unrelated.
+- **ADR**: DC-047 (extends DC-022's priority from mouse to keyboard). README
+  gained a "Full-screen apps" section and the `Ctrl+Alt+B`/`Ctrl+Q` rows;
+  CHANGELOG `[Unreleased]` has the user-facing fix and the session summary.
+- Not verified by hand: a real `nano` session (the deterministic mock covers
+  the contract); `Ctrl+Alt+B` under every window manager/outer terminal (the
+  chord is in Basher's existing `Ctrl+Alt+*` namespace; if a WM swallows it,
+  the topbar remains the mouse path, per the card's open question).
