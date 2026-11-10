@@ -133,7 +133,10 @@ plain shell errors. And when you want full AI control, **AI-mode**
   humans. Seeded with `explain`, `commit`, `summarize`.
 - **🐍 Managed services** — the Open Terminal sidecar installs, pins, and tears
   itself down; SearXNG gets a guided setup (existing-instance detection, docker or
-  uv install paths, always showing the commands before running them).
+  uv install paths, always showing the commands before running them). Web search is
+  **optional**: the setup never blocks the wizard — a bare machine lands on a
+  decision screen (install via docker / uv, or **Skip — no web search**) and `s`
+  skips it from any phase (wizard and `:settings`).
 
 ## Keyboard reference
 
