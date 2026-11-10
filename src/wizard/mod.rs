@@ -542,6 +542,60 @@ fn draw_centered(f: &mut ratatui::Frame, y: u16, text: &str, style: Style) {
     draw(f, x, y, text, style);
 }
 
+/// Draw `text` at (x, y), clipped to the frame width with a trailing `…`
+/// when it does not fit (task 036: no more silent mid-sentence truncation).
+pub(crate) fn draw_truncated(f: &mut ratatui::Frame, x: u16, y: u16, text: &str, style: Style) {
+    let width = f.area().width.saturating_sub(x).max(1);
+    if text.chars().count() <= width as usize {
+        draw(f, x, y, text, style);
+        return;
+    }
+    let clipped: String = text.chars().take(width as usize - 1).collect();
+    draw(f, x, y, &format!("{clipped}…"), style);
+}
+
+/// Word-wrap `text` starting at (x, y), fitting each line into `width`
+/// columns, and return the first free row after the wrapped text (task 036:
+/// long messages stay readable instead of hard-cut at a fixed column).
+pub(crate) fn draw_wrapped(
+    f: &mut ratatui::Frame,
+    x: u16,
+    y: u16,
+    width: u16,
+    text: &str,
+    style: Style,
+) -> u16 {
+    let mut row = y;
+    for line in text.split('\n') {
+        let mut current = String::new();
+        for word in line.split_inclusive(' ') {
+            if !current.is_empty()
+                && current.chars().count() + word.chars().count() > width as usize
+            {
+                draw(f, x, row, current.trim_end(), style);
+                row += 1;
+                current = word.trim_start().to_owned();
+            } else {
+                current.push_str(word);
+            }
+            // A single word wider than the row: hard-break it.
+            while current.chars().count() > width as usize {
+                let cut: String = current.chars().take(width as usize).collect();
+                draw(f, x, row, &cut, style);
+                row += 1;
+                current = current.chars().skip(width as usize).collect();
+            }
+        }
+        if !current.trim().is_empty() {
+            draw(f, x, row, current.trim_end(), style);
+            row += 1;
+        } else if line.is_empty() {
+            row += 1;
+        }
+    }
+    row
+}
+
 /// Style of a focused row (reversed; bright text stays legible both ways).
 #[must_use]
 fn focused_style() -> Style {

@@ -17,7 +17,8 @@ use crate::theme;
 use crate::widgets::combobox::Combobox;
 
 use super::{
-    dim_style, draw, error_style, field_row, focused_style, plain_style, Flow, WizardShared,
+    dim_style, draw, draw_truncated, error_style, field_row, focused_style, plain_style, Flow,
+    WizardShared,
 };
 
 /// The LLM screen's fields, in focus order.
@@ -384,7 +385,7 @@ impl LlmScreen {
                 );
             }
             if let Some(err) = &shared.fetch_error {
-                draw(f, 4, 6, err, error_style());
+                draw_truncated(f, 4, 6, err, error_style());
             }
         }
 
@@ -429,13 +430,14 @@ impl LlmScreen {
             }
         };
         let marker = if test_focused { ">" } else { " " };
-        draw(f, 2, y, &format!("{marker} Test: {test_text}"), test_style);
+        draw_truncated(f, 2, y, &format!("{marker} Test: {test_text}"), test_style);
 
-        // Bottom: actions, then the inline validation error.
+        // Bottom: actions, then the inline validation error (clipped to the
+        // frame width — task 036).
         let bottom = area.height.saturating_sub(2);
         draw(f, 2, bottom, "Enter — Continue · Esc — Back", dim_style());
         if let Some(err) = &self.error {
-            draw(f, 2, bottom + 1, err, error_style());
+            draw_truncated(f, 2, bottom + 1, err, error_style());
         }
     }
 
@@ -473,7 +475,7 @@ impl LlmScreen {
         let bottom = area.height.saturating_sub(2);
         draw(f, 2, bottom, "Enter — Continue · Esc — Back", dim_style());
         if let Some(err) = &self.error {
-            draw(f, 2, bottom + 1, err, error_style());
+            draw_truncated(f, 2, bottom + 1, err, error_style());
         }
     }
 }
