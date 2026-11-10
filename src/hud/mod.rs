@@ -26,6 +26,8 @@ const SEP: &str = "  ";
 /// and the Alt-key hotkeys, so the two can never drift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopbarAction {
+    /// Open the command palette (the `F1` / `:help` surface, task 056).
+    Commands,
     /// Open the settings wizard (the `:settings` path).
     Settings,
     /// Toggle AI mode (the Ctrl+Space path, DC-021).
@@ -61,6 +63,10 @@ pub struct TopbarState {
 
 /// The clickable segments, in menu order, with their state styles. Column
 /// ranges are filled in by [`segments`].
+///
+/// `Commands(F1)` is first on purpose: [`segments`] drops the left group
+/// from the *right*, so the palette entry point is the last survivor on a
+/// narrow row — losing `RO`/`AI` first is the accepted trade (task 056).
 fn left_segments(state: &TopbarState) -> Vec<Segment> {
     let dim = Style::default().fg(theme::ansi(8)).bg(theme::bar_bg());
     let ai_style = if !state.ai_enabled {
@@ -83,6 +89,16 @@ fn left_segments(state: &TopbarState) -> Vec<Segment> {
         dim
     };
     vec![
+        Segment {
+            // The key rides the label so the click affordance and the
+            // shortcut teach each other (task 056). It opens the palette
+            // directly — never a synthesized F1 key press.
+            label: "Commands(F1)".to_owned(),
+            style: Style::default().fg(theme::fg()).bg(theme::bar_bg()),
+            action: Some(TopbarAction::Commands),
+            start: 0,
+            end: 0,
+        },
         Segment {
             label: "Settings(S)".to_owned(),
             style: Style::default().fg(theme::fg()).bg(theme::bar_bg()),
@@ -111,12 +127,14 @@ fn left_segments(state: &TopbarState) -> Vec<Segment> {
 /// the `(AI active)` badge, the read-only badge. The context ring lives in
 /// the bottom status strip only (one gauge, one percentage — task 016
 /// originally showed it in both rows).
+///
+/// The passive `F1 commands` hint (task 046) is gone: task 056 moved the
+/// palette into the clickable `Commands(F1)` segment, and printing the same
+/// fact twice was noise (the card's open question #3).
 fn right_items(state: &TopbarState) -> Vec<(String, Style)> {
     let mut items = vec![(
         format!(
-            // The palette hint rides the always-kept info block
-            // (task 046): every command and key binding is one key away.
-            "{}{SEP}{}{SEP}{}{SEP}F1 commands",
+            "{}{SEP}{}{SEP}{}",
             badges::version_badge(),
             ram::badge(),
             clock::now_hms()
@@ -159,10 +177,11 @@ fn segs_width(segs: &[Segment]) -> u16 {
 /// The topbar layout for a row of `width` columns: clickable segments
 /// left-aligned at the row start, system info right-aligned at the row
 /// end. When the row is too narrow, clickable segments are dropped from
-/// the right first (RO, then AI, then Settings); if the row is still too
-/// small, info items are dropped from the right — the version·RAM·clock
-/// block is always kept (it is clipped only if the row is narrower than
-/// it).
+/// the right first (RO, then AI, then Settings), so `Commands(F1)` — the
+/// palette entry point — is the last left segment to survive; if the row
+/// is still too small, info items are dropped from the right — the
+/// version·RAM·clock block is always kept (it is clipped only if the row
+/// is narrower than it).
 #[must_use]
 pub fn segments(width: usize, state: &TopbarState) -> Vec<Segment> {
     let width = width as u16;
@@ -355,9 +374,14 @@ mod tests {
     #[test]
     fn segments_are_left_aligned_and_info_is_right_aligned() {
         let segs = layout(80, &full_state());
-        let settings = label_at(&segs, "Settings(S)").expect("settings present");
-        assert_eq!(settings.start, 0);
-        assert_eq!(settings.action, Some(TopbarAction::Settings));
+        let commands = label_at(&segs, "Commands(F1)").expect("commands present");
+        assert_eq!(commands.start, 0);
+        assert_eq!(commands.action, Some(TopbarAction::Commands));
+        assert_eq!(
+            commands.style,
+            Style::default().fg(theme::fg()).bg(theme::bar_bg()),
+            "the palette segment wears the normal interactive style"
+        );
         // The last segment is the version·RAM·clock block, anchored to the
         // row end.
         let info = segs.last().expect("info present");
@@ -367,20 +391,34 @@ mod tests {
     }
 
     #[test]
+    fn the_commands_segment_is_first_in_the_left_group() {
+        let segs = layout(80, &full_state());
+        let labels: Vec<&str> = segs
+            .iter()
+            .filter(|s| s.action.is_some())
+            .map(|s| s.label.as_str())
+            .collect();
+        // Menu order: the discovery entry point leads, then the stateful
+        // toggles. This order is also what makes Commands survive longest.
+        assert_eq!(labels, ["Commands(F1)", "Settings(S)", "AI(A)", "RO(R)"]);
+    }
+
+    #[test]
     fn separators_between_segments_are_not_clickable() {
         let segs = layout(80, &full_state());
+        let commands = label_at(&segs, "Commands(F1)").expect("commands present");
         let settings = label_at(&segs, "Settings(S)").expect("settings present");
-        let ai = label_at(&segs, "AI(A)").expect("ai present");
-        // The two gap columns between Settings and AI.
-        assert_eq!(hit(&segs, settings.end), None);
-        assert_eq!(hit(&segs, settings.end + 1), None);
-        assert_eq!(ai.start, settings.end + 2);
+        // The two gap columns between Commands and Settings.
+        assert_eq!(hit(&segs, commands.end), None);
+        assert_eq!(hit(&segs, commands.end + 1), None);
+        assert_eq!(settings.start, commands.end + 2);
+        assert_eq!(hit(&segs, settings.start), Some(TopbarAction::Settings));
     }
 
     #[test]
     fn hit_maps_each_segment_to_its_action() {
         let segs = layout(80, &full_state());
-        assert_eq!(hit(&segs, 0), Some(TopbarAction::Settings));
+        assert_eq!(hit(&segs, 0), Some(TopbarAction::Commands));
         for seg in &segs {
             if let Some(action) = seg.action {
                 assert_eq!(hit(&segs, seg.start), Some(action));
@@ -391,10 +429,42 @@ mod tests {
         assert_eq!(hit(&segs, 999u16), None);
     }
 
+    /// The narrowest row width at which `label` is still laid out. Because
+    /// the left group is dropped from its right end, the segment with the
+    /// smallest such width is the last survivor.
+    fn first_width_showing(label: &str, state: &TopbarState) -> usize {
+        (0..=200usize)
+            .find(|&width| label_at(&layout(width, state), label).is_some())
+            .expect("label is laid out at some width")
+    }
+
+    #[test]
+    fn the_commands_segment_is_the_last_left_survivor() {
+        let state = full_state();
+        let commands = first_width_showing("Commands(F1)", &state);
+        let settings = first_width_showing("Settings(S)", &state);
+        let ai = first_width_showing("AI(A)", &state);
+        let ro = first_width_showing("RO(R)", &state);
+        assert!(
+            commands < settings,
+            "Commands({commands}) must outlive Settings({settings})"
+        );
+        assert!(
+            settings <= ai && ai <= ro,
+            "the old drop order stays: Settings({settings}) ≥ AI({ai}) ≥ RO({ro})"
+        );
+        // And at a width where the whole left group is present, the click
+        // target sits inside the row.
+        let segs = layout(200, &state);
+        let commands = label_at(&segs, "Commands(F1)").expect("commands present");
+        assert!(commands.end <= 200);
+    }
+
     #[test]
     fn narrow_rows_drop_segments_from_the_right() {
-        // Wide enough for all three.
+        // Wide enough for all four.
         let segs = layout(80, &full_state());
+        assert!(label_at(&segs, "Commands(F1)").is_some());
         assert!(label_at(&segs, "RO(R)").is_some());
         assert!(label_at(&segs, "AI(A)").is_some());
         assert!(label_at(&segs, "Settings(S)").is_some());
@@ -516,6 +586,36 @@ mod tests {
         assert!(labels[0].starts_with("basher v"), "version block first");
         assert!(labels.iter().any(|l| l == "(AI active)"));
         assert!(labels.last().map(String::as_str) == Some("RO"));
+    }
+
+    /// Task 056: the palette hint moved into the clickable segment, so the
+    /// right block must not print `F1 commands` a second time.
+    #[test]
+    fn the_passive_palette_hint_is_gone_from_the_right_block() {
+        for state in [
+            full_state(),
+            TopbarState {
+                read_only: true,
+                ai_active: true,
+                ai_enabled: true,
+            },
+        ] {
+            let joined = right_items(&state)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                !joined.contains("F1 commands"),
+                "the right block repeats the palette hint: {joined:?}"
+            );
+        }
+        let buffer = draw_row_to_buffer(80);
+        let row: String = (0..80u16)
+            .map(|x| buffer.cell((x, 0)).map(|c| c.symbol()).unwrap_or(" "))
+            .collect();
+        assert!(!row.contains("F1 commands"), "{row:?}");
+        assert!(row.contains("Commands(F1)"), "{row:?}");
     }
 
     /// The context ring lives only in the bottom strip (owner decision):

@@ -2,13 +2,16 @@
 """PTY E2E for the command palette and AI-mode `:`-commands (task 046).
 
 Checks:
-  1. `F1` opens the palette: the header and `:compress` are listed.
-  2. Typing filters it (a subsequence match), and `Esc` closes it.
-  3. `Enter` on a typed command runs it (via the same dispatch the prompt
+  1. Clicking the topbar's `Commands(F1)` segment opens the palette (task 056:
+     the bar item is a real click target, not just a hint).
+  2. `F1` opens the palette: the header and `:compress` are listed.
+  3. Typing filters it (a subsequence match), and `Esc` closes it.
+  4. `Enter` on a typed command runs it (via the same dispatch the prompt
      uses).
-  4. In AI mode a `:`-line runs as a built-in instead of being sent to the
+  5. In AI mode a `:`-line runs as a built-in instead of being sent to the
      model — the exact defect that made `:compress` "answer with a summary of
      the conversation and evict nothing".
+  6. `:help` opens the same list in AI mode.
 
 Stub LLM only: no real calls.
 """
@@ -27,6 +30,9 @@ import shutil  # noqa: E402
 
 F1 = "\x1bOP"
 CTRL_SPACE = "\x00"
+# SGR mouse: left press + release on the topbar's first cell (1-based column
+# 1, row 1). `Commands(F1)` is the leftmost segment, so this lands inside it.
+CLICK_COMMANDS = "\x1b[<0;1;1M\x1b[<0;1;1m"
 
 ANSWER = "I have answered your question."
 
@@ -50,7 +56,22 @@ def main():
     try:
         session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
 
-        # ---- 1. F1 opens the palette. ----
+        # ---- 1. The topbar's `Commands(F1)` segment opens it (task 056). ----
+        # The segment is the first left item, so a click on column 1 (1-based)
+        # is inside it. This is the click path; `F1` itself is checked next.
+        labelled = "Commands(F1)" in session.text()
+        session.send(CLICK_COMMANDS)
+        clicked = session.wait_for(
+            lambda s: "commands — type to filter" in s.text(), timeout=8
+        )
+        checks.append(
+            ("clicking the topbar's Commands(F1) segment opens the palette",
+             labelled and clicked, session.text()[:300])
+        )
+        session.send("\x1b")
+        session.wait_for(lambda s: "commands — " not in s.text(), timeout=5)
+
+        # ---- 2. F1 opens the palette. ----
         session.send(F1)
         opened = session.wait_for(
             lambda s: "commands — type to filter" in s.text(), timeout=8
@@ -62,7 +83,7 @@ def main():
              text[-400:])
         )
 
-        # ---- 2. Typing filters; Esc closes. ----
+        # ---- 3. Typing filters; Esc closes. ----
         session.send("res")
         filtered = session.wait_for(
             lambda s: "filter: res" in s.text() and ":resume" in s.text(),
@@ -80,7 +101,7 @@ def main():
         )
         checks.append(("Esc closes the palette", closed, session.text()[-200:]))
 
-        # ---- 3. Enter runs the selected typed command. ----
+        # ---- 4. Enter runs the selected typed command. ----
         # A conversation is needed for `:new`'s notice, so start one with a
         # 404 phrase (a turn against the stub) first.
         session.send("explain the widget\r")
@@ -99,7 +120,7 @@ def main():
              ran, session.text()[-300:])
         )
 
-        # ---- 4. AI mode: a `:`-line runs as a built-in, not as chat. ----
+        # ---- 5. AI mode: a `:`-line runs as a built-in, not as chat. ----
         # Another turn first, so there is a conversation to clear.
         session.send("explain the widget\r")
         session.wait_for(lambda s: ANSWER in s.text(), timeout=20)
@@ -128,7 +149,7 @@ def main():
              session.text()[-400:])
         )
 
-        # ---- 5. `:help` in AI mode opens the palette too. ----
+        # ---- 6. `:help` in AI mode opens the palette too. ----
         session.send(":help")
         session.pump(0.3)
         session.send("\r")
