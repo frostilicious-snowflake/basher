@@ -2791,6 +2791,12 @@ impl App {
     /// segments and the Alt-key hotkeys.
     fn activate_topbar_action(&mut self, action: TopbarAction) -> Result<TopbarOutcome, AppError> {
         match action {
+            // The `Commands(F1)` segment (task 056): the same `open_palette`
+            // the F1 key and `:help` use — one surface, never a faked key.
+            TopbarAction::Commands => {
+                self.open_palette();
+                Ok(TopbarOutcome::None)
+            }
             TopbarAction::Settings => {
                 if self.open_settings() {
                     Ok(TopbarOutcome::Quit)

@@ -317,6 +317,21 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **The command palette is a real topbar item now (task 056).** Task 046 built
+  the overlay but left only a passive `F1 commands` string at the far right of
+  the bar — `action: None`, not clickable, easy to miss. The bar's left group
+  now starts with **`Commands(F1)`**, the label carrying the shortcut so the
+  click and the key teach each other; clicking it calls the same
+  `open_palette()` the `F1` key and `:help` use (never a synthesized key press),
+  and hovering it inverts like `Settings(S)`/`AI(A)`/`RO(R)`. It is the **last
+  survivor** when the row narrows — segments are still dropped from the right
+  (`RO`, then `AI`, then `Settings`), so the discovery entry point outlives
+  them — and because the topbar row always belongs to Basher (DC-022) it is the
+  mouse way into the palette while `nano`/`vim`/`htop` own the grid. The
+  duplicate right-side `F1 commands` hint is gone (one fact, printed once).
+  Covered by new `hud` layout/hit tests (label, action, ordering, narrow-width
+  survival) and a `scripts/smoke_palette.py` step that clicks the segment.
+
 - **The top and bottom bars are Basher's chrome (task 053, DC-046).** Each bar
   takes a subtle step from the terminal's background (lighter on the dark
   themes, darker on the light one) and one row of *terminal* background

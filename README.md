@@ -130,10 +130,14 @@ plain shell errors. And when you want full AI control, **AI-mode**
 - **⚙️ Settings panel** — `:settings` (or click **Settings** in the topbar) opens a
   single-page panel (AI / Tools / Behavior) with mouse + keyboard parity and
   explicit Save (hot-reload) / Cancel. First launch keeps the step-by-step wizard.
-- **🧭 Command palette** — `F1` (or `:help`) opens every command and key binding
-  in one filterable overlay: type to narrow, Enter to run.
-- **🖱️ Interactive topbar** — `Settings(S)  AI(A)  RO(R)` clickable segments with
-  hover feedback, plus `Alt+S`/`Alt+A`/`Alt+R` hotkeys. Uniform full-width bar.
+- **🧭 Command palette** — `F1`, `:help`, or clicking **Commands(F1)** in the topbar
+  opens every command and key binding in one filterable overlay: type to
+  narrow, Enter to run.
+- **🖱️ Interactive topbar** — `Commands(F1)  Settings(S)  AI(A)  RO(R)` clickable
+  segments with hover feedback, plus `Alt+S`/`Alt+A`/`Alt+R` hotkeys. Uniform
+  full-width bar; on a narrow terminal the segments drop from the right, leaving
+  `Commands(F1)` last. The bar always belongs to Basher, so it stays clickable
+  (the way into the palette) while `nano`/`vim`/`htop` own the grid.
 - **🧠 Skills** — `~/.config/basher/skills/*.toml` recipes (name, description,
   prompt, tool allowlist) made available **to the AI**: the agent sees a compact
   index and pulls the full recipe with `load_skill`. `:skills` lists them for
@@ -166,7 +170,7 @@ plain shell errors. And when you want full AI control, **AI-mode**
 | `Ctrl+R` / `Alt+Enter` | Fuzzy history picker / insert + run |
 | `Ctrl+X` | Explain the last output |
 | `Ctrl+K` | Compact the conversation now (steering prompt) |
-| `F1` | Command palette: every command and key binding, filterable |
+| `F1` | Command palette: every command and key binding, filterable (same as clicking `Commands(F1)` in the topbar) |
 | `Tab` (in a turn) | Expand/collapse reasoning |
 | `Esc` | Stop a running turn / dismiss pickers |
 | `Alt+S` / `Alt+A` / `Alt+R` | Settings / AI toggle / read-only |
