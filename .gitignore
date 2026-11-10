@@ -1,6 +1,7 @@
 # Rust artifacts
 target/
 **/*.rs.bak
+dist/
 
 # Python
 __pycache__/
