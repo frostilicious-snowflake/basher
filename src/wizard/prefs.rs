@@ -7,8 +7,7 @@ use ratatui::Frame;
 use crate::config::SplashMode;
 
 use super::{
-    dim_style, draw, draw_footer, draw_header, focused_style, plain_style, Flow, Screen,
-    WizardShared,
+    choice_row, continue_row, dim_style, draw, draw_footer, draw_header, Flow, Screen, WizardShared,
 };
 
 /// The footer legend ([`PRIMARY_PREFS`] is rendered bright).
@@ -21,6 +20,9 @@ const PREFS_HINTS: &[(&str, &str)] = &[
 
 /// Index of the footer hint that continues the flow.
 const PRIMARY_PREFS: usize = 2;
+
+/// The focus index of the screen's continue action (task 044).
+const CONTINUE_ROW: usize = 2;
 
 /// The theme options, in cycle order (placeholder: stored but no effect yet).
 const THEMES: [&str; 3] = ["light", "dark", "auto"];
@@ -51,7 +53,7 @@ impl Prefs {
                 Flow::Stay
             }
             KeyCode::Down => {
-                self.focus = (self.focus + 1).min(1);
+                self.focus = (self.focus + 1).min(CONTINUE_ROW);
                 Flow::Stay
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -113,47 +115,31 @@ impl Prefs {
         }
     }
 
-    /// Paint the screen: the two options, the "more coming" line, and the
-    /// action hints.
+    /// Paint the screen: the two options, the "more coming" line, the
+    /// continue action, and the action hints.
     pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
         draw_header(f, Screen::Prefs);
 
-        let marker = if self.focus == 0 { ">" } else { " " };
-        let style = if self.focus == 0 {
-            focused_style()
-        } else {
-            plain_style()
-        };
-        draw(
+        // The theme's real palettes arrive with task 045; until then the row
+        // says what it is.
+        choice_row(
             f,
             2,
-            2,
-            &format!(
-                "{marker} Theme: {} (placeholder — themes come later)",
-                shared.config.ui.theme
-            ),
-            style,
+            "Theme",
+            &format!("{} (no effect yet)", shared.config.ui.theme),
+            self.focus == 0,
         );
-
-        let marker = if self.focus == 1 { ">" } else { " " };
-        let style = if self.focus == 1 {
-            focused_style()
-        } else {
-            plain_style()
-        };
-        draw(
+        choice_row(
             f,
-            2,
             3,
-            &format!(
-                "{marker} Splash intro: {}",
-                splash_label(shared.config.ui.splash)
-            ),
-            style,
+            "Splash intro",
+            splash_label(shared.config.ui.splash),
+            self.focus == 1,
         );
 
         draw(f, 2, 5, "(more options coming soon)", dim_style());
 
+        continue_row(f, "Continue", self.focus == CONTINUE_ROW);
         draw_footer(f, PREFS_HINTS, PRIMARY_PREFS);
     }
 }
@@ -223,8 +209,13 @@ mod tests {
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         screen.handle_key(press(KeyCode::Down), &mut shared);
         assert_eq!(screen.focus, 1);
-        // Two rows only: Down from the last row clamps instead of falling off.
+        // The continue action is the last focus position (task 044): Down
+        // reaches it and clamps there instead of falling off.
         screen.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(screen.focus, CONTINUE_ROW);
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(screen.focus, CONTINUE_ROW);
+        screen.handle_key(press(KeyCode::Up), &mut shared);
         assert_eq!(screen.focus, 1);
         screen.handle_key(press(KeyCode::Up), &mut shared);
         assert_eq!(screen.focus, 0);

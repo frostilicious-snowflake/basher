@@ -29,8 +29,9 @@ use crate::sidecar::SidecarStage;
 use crate::theme;
 
 use super::{
-    dim_style, draw, draw_footer, draw_header, draw_truncated, draw_wrapped, error_style,
-    field_row, focused_style, plain_style, spinner, Flow, Screen, WizardShared,
+    action_row, continue_row, dim_style, draw, draw_footer, draw_header, draw_truncated,
+    draw_wrapped, error_style, field_row, focused_style, plain_style, spinner, Flow, Screen,
+    WizardShared,
 };
 
 /// Spinner frames for in-progress install status (the wizard repaints ~10
@@ -38,7 +39,12 @@ use super::{
 const SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
 
 /// The footer legend of the plain Tools rows.
-const TOOLS_HINTS: &[(&str, &str)] = &[("↑/↓", "row"), ("⏎", "open / change"), ("Esc", "back")];
+const TOOLS_HINTS: &[(&str, &str)] = &[
+    ("↑/↓", "row"),
+    ("⏎", "open / continue"),
+    ("s", "skip web search"),
+    ("Esc", "back"),
+];
 /// The index of the primary hint in [`TOOLS_HINTS`].
 const PRIMARY_TOOLS: usize = 1;
 
@@ -95,24 +101,30 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// A new screen focused on the web-search row.
+    /// A new screen focused on the continue action: hammering Enter walks
+    /// the wizard forward (task 044).
     #[must_use]
     pub fn new() -> Self {
         Self {
-            focus: 1,
+            focus: Self::continue_row(),
             setup: None,
             install_fn: searxng::spawn_private_install,
         }
     }
 
-    /// The number of rows (the setup action is always last).
+    /// The number of rows (the continue action is always last).
     fn row_count() -> usize {
-        3
+        4
     }
 
-    /// The focus index of the "Set up web search…" row (always last).
+    /// The focus index of the "Set up web search…" row.
     fn setup_row() -> usize {
-        Self::row_count() - 1
+        2
+    }
+
+    /// The focus index of the continue action.
+    fn continue_row() -> usize {
+        3
     }
 
     /// Translate a key press into a [`Flow`].
@@ -127,9 +139,8 @@ impl Tools {
             return self.handle_setup_key(key, shared);
         }
 
-        let searxng = &mut shared.config.tools.searxng;
-        let on = searxng.enabled;
-
+        // Task 044: this screen never changes a value — the row below only
+        // opens the sub-flow, and Enter continues the flow.
         match key.code {
             KeyCode::Up | KeyCode::Tab if !key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.move_focus(-1);
@@ -139,22 +150,17 @@ impl Tools {
                 self.move_focus(1);
                 Flow::Stay
             }
-            // Enter toggles on the web-search row, opens the setup on its row,
-            // and advances anywhere else.
+            // Enter only ever moves forward (task 044): it opens the setup
+            // sub-flow on its row and continues the flow from anywhere else.
+            // Changing *what* web search is happens in the sub-flow, never
+            // by pressing Enter on a row here (the old trap).
             KeyCode::Enter => {
-                if self.focus == 1 {
-                    searxng.enabled = !searxng.enabled;
-                    Flow::Stay
-                } else if self.focus == Self::setup_row() {
+                if self.focus == Self::setup_row() {
                     self.start_setup(shared);
                     Flow::Stay
                 } else {
                     Flow::Next
                 }
-            }
-            KeyCode::Left | KeyCode::Right if self.focus == 1 => {
-                searxng.enabled = !on;
-                Flow::Stay
             }
             KeyCode::Esc => Flow::Back,
             _ => Flow::Stay,
@@ -396,15 +402,17 @@ impl Tools {
         };
         draw_truncated(f, 4, 6, &detail, dim_style());
 
-        // The guided setup action (always the last row).
-        field_row(
+        // The guided setup action (task 044: the row that *opens* the
+        // sub-flow — never a toggle, so Enter can never leave the user
+        // flipping a boolean on the spot).
+        action_row(
             f,
             8,
-            "Set up web search…",
-            "connect, install a private instance, or turn it off",
+            "Set up web search…        connect, install, or turn it off",
             self.focus == Self::setup_row(),
         );
 
+        continue_row(f, "Continue", self.focus == Self::continue_row());
         draw_footer(f, TOOLS_HINTS, PRIMARY_TOOLS);
     }
 
@@ -748,26 +756,39 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_searxng_row_toggles() {
+    fn enter_never_toggles_the_web_search_row() {
+        // Task 044: the row is informational and Enter always moves forward
+        // — the old behaviour toggled the tool on the spot, which is how a
+        // user could press Enter forever without leaving the screen.
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
-        assert_eq!(screen.focus, 1);
+        screen.focus = 1;
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
-            Flow::Stay
+            Flow::Next
         );
-        assert!(shared.config.tools.searxng.enabled);
+        assert!(!shared.config.tools.searxng.enabled);
+
+        // From the continue row too.
+        let mut screen = Tools::new();
+        assert_eq!(screen.focus, Tools::continue_row());
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Next
+        );
+        assert!(!shared.config.tools.searxng.enabled);
     }
 
     #[test]
-    fn left_right_toggles_searxng() {
+    fn left_right_does_not_change_web_search() {
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
+        screen.focus = 1;
         assert_eq!(
             screen.handle_key(press(KeyCode::Left), &mut shared),
             Flow::Stay
         );
-        assert!(shared.config.tools.searxng.enabled);
+        assert!(!shared.config.tools.searxng.enabled);
     }
 
     #[test]

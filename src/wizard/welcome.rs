@@ -7,7 +7,8 @@ use ratatui::Frame;
 use crate::theme;
 
 use super::{
-    dim_style, draw_centered, draw_footer, draw_header, plain_style, Flow, Screen, WizardShared,
+    continue_row, dim_style, draw_centered, draw_footer, draw_header, plain_style, Flow, Screen,
+    WizardShared,
 };
 
 /// The footer legend ([`PRIMARY_START`] is rendered bright).
@@ -75,6 +76,7 @@ impl Welcome {
             dim_style(),
         );
 
+        continue_row(f, "Start setup", true);
         draw_footer(f, WELCOME_HINTS, PRIMARY_START);
     }
 }

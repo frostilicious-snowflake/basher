@@ -187,7 +187,7 @@ def main():
             ("tools: the screen shows Open Terminal and the web-search setup row",
              tools_up, session.text()[-400:])
         )
-        session.send("\x1b[B")  # Down: web-search row → setup row
+        session.send("\x1b[A")  # Up: continue action → the setup row
         session.pump(0.3)
         session.send("\r")  # Enter on the setup row → detection
 
