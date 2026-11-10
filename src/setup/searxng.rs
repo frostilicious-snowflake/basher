@@ -22,6 +22,13 @@
 //! `docker`/`git`/`uv` CLIs — Linux (tier 1) and macOS (tier 2). Windows
 //! (tier 3, no POSIX shell by default) is out of scope for the install path;
 //! detection and config wiring are pure HTTP/JSON and portable.
+//!
+//! SearXNG is OPTIONAL (task 036): every phase of the sub-flow offers an
+//! explicit skip (`SetupIntent::Skip` disables the tool and closes), so a
+//! bare machine with no docker/uv/git can always finish the wizard. The uv
+//! venv path reuses Basher's own sidecar `uv` (DC-014) when `uv` is not on
+//! the PATH, and requires `git` (the clone step) — both are checked, and the
+//! failure messages name what is missing and how to get out (skip).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -90,8 +97,10 @@ pub struct SetupProgress {
     pub detail: String,
     /// `docker` is available and its daemon answers (detected by the thread).
     pub docker_ok: bool,
-    /// `uv` is on the PATH (detected by the thread).
+    /// `uv` is usable: on the PATH or Basher's sidecar copy (task 036).
     pub uv_ok: bool,
+    /// `git` is available (the uv venv path clones SearXNG; task 036).
+    pub git_ok: bool,
     /// The per-candidate probe results, in candidate order (task 026: the
     /// wizard shows a status row per candidate).
     pub results: Vec<(String, ProbeOutcome)>,
@@ -293,10 +302,41 @@ pub fn docker_available() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// Whether `uv` is on the PATH.
+/// Basher's own `uv` copy, bootstrapped by the Open Terminal sidecar
+/// (DC-014): `dirs::data_dir()/basher/uv/uv` (`~/.local/share/basher/uv/uv`
+/// on Linux).
+#[must_use]
+pub fn sidecar_uv_path() -> Option<PathBuf> {
+    dirs::data_dir().map(|dir| dir.join("basher").join("uv").join("uv"))
+}
+
+/// Resolve a usable `uv` binary: the PATH `uv` first, then Basher's sidecar
+/// copy when it exists (task 036: a machine that already runs Basher's
+/// sidecar can install SearXNG without installing uv separately).
+#[must_use]
+pub fn resolve_uv() -> Option<PathBuf> {
+    if Command::new("uv")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return Some(PathBuf::from("uv"));
+    }
+    sidecar_uv_path().filter(|path| path.is_file())
+}
+
+/// Whether `uv` is usable (PATH or sidecar copy; task 036).
 #[must_use]
 pub fn uv_available() -> bool {
-    Command::new("uv")
+    resolve_uv().is_some()
+}
+
+/// Whether the `git` CLI is available (the uv venv path clones SearXNG).
+#[must_use]
+pub fn git_available() -> bool {
+    Command::new("git")
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -364,9 +404,15 @@ services:
 /// The shell commands to bring a `choice` install in `dir` up — in order.
 ///
 /// Pure (no filesystem access): the wizard shows these lines BEFORE consent,
-/// and the install thread runs exactly them.
+/// and the install thread runs exactly them. `uv` is the resolved `uv`
+/// binary (PATH or Basher's sidecar copy, task 036); `None` falls back to a
+/// bare `uv` on the PATH.
 #[must_use]
-pub fn install_commands(choice: InstallChoice, dir: &Path) -> Vec<String> {
+pub fn install_commands(choice: InstallChoice, dir: &Path, uv: &Option<PathBuf>) -> Vec<String> {
+    let uv_bin = uv
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "uv".to_owned());
     match choice {
         InstallChoice::Docker => {
             let compose = dir.join("docker-compose.yml");
@@ -384,9 +430,9 @@ pub fn install_commands(choice: InstallChoice, dir: &Path) -> Vec<String> {
                     "test -d {src} || git clone --depth 1 https://github.com/searxng/searxng {src}",
                     src = src.display()
                 ),
-                format!("uv venv {}", dir.join("venv").display()),
+                format!("{uv_bin} venv {}", dir.join("venv").display()),
                 format!(
-                    "uv pip install --python {py} -r {reqs}",
+                    "{uv_bin} pip install --python {py} -r {reqs}",
                     py = venv_python.display(),
                     reqs = src.join("requirements.txt").display()
                 ),
@@ -409,7 +455,11 @@ pub fn install_commands(choice: InstallChoice, dir: &Path) -> Vec<String> {
 /// The settings/compose files are written by Basher (not by the shell) so
 /// the shown commands stay minimal and copy-pasteable. Called by the install
 /// thread, after consent.
-pub fn write_install_files(choice: InstallChoice, dir: &Path) -> Result<Vec<String>, String> {
+pub fn write_install_files(
+    choice: InstallChoice,
+    dir: &Path,
+    uv: &Option<PathBuf>,
+) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|err| {
         format!(
             "could not create the install directory {}: {err}",
@@ -425,7 +475,7 @@ pub fn write_install_files(choice: InstallChoice, dir: &Path) -> Result<Vec<Stri
         std::fs::write(&compose, docker_compose_yaml())
             .map_err(|err| format!("could not write {}: {err}", compose.display()))?;
     }
-    Ok(install_commands(choice, dir))
+    Ok(install_commands(choice, dir, uv))
 }
 
 /// Run shell commands in order, each via `sh -c` (POSIX — Linux/macOS; see
@@ -500,7 +550,8 @@ pub fn run_setup_install(
         }
     };
 
-    let commands = match write_install_files(choice, dir) {
+    let uv = resolve_uv();
+    let commands = match write_install_files(choice, dir, &uv) {
         Ok(commands) => commands,
         Err(err) => {
             finish(None, Some(err));
@@ -568,6 +619,7 @@ pub enum SetupPhase {
         retesting: Option<usize>,
         docker_ok: bool,
         uv_ok: bool,
+        git_ok: bool,
     },
     /// No instance: the install paths and their exact commands are shown;
     /// running them requires consent (Activate).
@@ -575,6 +627,7 @@ pub enum SetupPhase {
         choice: InstallChoice,
         docker_ok: bool,
         uv_ok: bool,
+        git_ok: bool,
         dir: String,
     },
     /// The consented install runs in a background thread.
@@ -611,6 +664,12 @@ pub enum SetupIntent {
     DeclineReuse,
     /// Switch the install path (Choosing, when both paths are available).
     TogglePath,
+    /// Set the install path to a specific one (Choosing; applied only when
+    /// that path is available — task 036's option focus drives this).
+    Choose(InstallChoice),
+    /// Skip SearXNG entirely: disable the tool in the draft config and close
+    /// (task 036: web search is optional, from ANY phase).
+    Skip,
     /// Close the sub-flow.
     Close,
     /// Nothing (keys the current phase does not bind).
@@ -643,6 +702,13 @@ pub fn setup_handle(
     if intent == SetupIntent::Close {
         return SetupHostAction::Close;
     }
+    // Skip is the explicit "no web search": it disables the tool in the
+    // draft config (saved when the wizard finishes) and closes — valid from
+    // ANY phase, so a bare machine can never be stuck (task 036).
+    if intent == SetupIntent::Skip {
+        config.tools.searxng.enabled = false;
+        return SetupHostAction::Close;
+    }
     match &setup.phase {
         SetupPhase::Detecting | SetupPhase::Running { .. } => SetupHostAction::None,
         SetupPhase::Found {
@@ -650,6 +716,7 @@ pub fn setup_handle(
             focus,
             docker_ok,
             uv_ok,
+            git_ok,
             ..
         } => {
             let count = results.len().max(1);
@@ -684,9 +751,9 @@ pub fn setup_handle(
                 },
                 // Explicit re-test of the focused candidate.
                 SetupIntent::Retest => SetupHostAction::Retest { index: *focus, url },
-                // Decline reuse: offer a fresh install instead.
+                // Decline reuse: offer a fresh install (or a skip) instead.
                 SetupIntent::DeclineReuse => {
-                    to_choosing(setup, *docker_ok, *uv_ok);
+                    to_choosing(setup, *docker_ok, *uv_ok, *git_ok);
                     SetupHostAction::None
                 }
                 _ => SetupHostAction::None,
@@ -696,11 +763,25 @@ pub fn setup_handle(
             choice,
             docker_ok,
             uv_ok,
+            git_ok,
             dir,
         } => match intent {
-            SetupIntent::TogglePath if *docker_ok && *uv_ok => {
+            // The venv path needs BOTH uv and git (the clone step).
+            SetupIntent::TogglePath if *docker_ok && *uv_ok && *git_ok => {
                 if let SetupPhase::Choosing { choice, .. } = &mut setup.phase {
                     *choice = choice.toggle();
+                }
+                SetupHostAction::None
+            }
+            SetupIntent::Choose(requested) => {
+                let available = match requested {
+                    InstallChoice::Docker => *docker_ok,
+                    InstallChoice::Venv => *uv_ok && *git_ok,
+                };
+                if available {
+                    if let SetupPhase::Choosing { choice, .. } = &mut setup.phase {
+                        *choice = requested;
+                    }
                 }
                 SetupHostAction::None
             }
@@ -770,8 +851,15 @@ pub fn setup_tick(setup: &mut SearxngSetup, config: &mut Config) {
             } else {
                 report.results.clone()
             };
-            if results.is_empty() {
-                to_choosing(setup, report.docker_ok, report.uv_ok);
+            // A list of all-dead rows is noise, not information (task 036):
+            // a usable instance is Up or JSON-blocked (fixable); when every
+            // candidate is unreachable, go straight to the install/skip
+            // decision.
+            let any_usable = results.iter().any(|(_, outcome)| {
+                outcome.is_up() || matches!(outcome, ProbeOutcome::JsonBlocked { .. })
+            });
+            if results.is_empty() || !any_usable {
+                to_choosing(setup, report.docker_ok, report.uv_ok, report.git_ok);
             } else {
                 let focus = results
                     .iter()
@@ -783,6 +871,7 @@ pub fn setup_tick(setup: &mut SearxngSetup, config: &mut Config) {
                     retesting: None,
                     docker_ok: report.docker_ok,
                     uv_ok: report.uv_ok,
+                    git_ok: report.git_ok,
                 };
             }
         }
@@ -887,14 +976,19 @@ pub fn wrap_detail(text: &str) -> Vec<String> {
 
 /// Move the sub-flow into the choosing (or failed) phase: docker is the
 /// preferred path when it is available, venv next, and a clear message when
-/// neither install path exists (the config is untouched in all cases).
-fn to_choosing(setup: &mut SearxngSetup, docker_ok: bool, uv_ok: bool) {
-    match (docker_ok, uv_ok, install_dir()) {
+/// no install path exists (the config is untouched in all cases). The
+/// failure messages name WHAT is missing and how to GET OUT (skip, task
+/// 036) — a bare machine must never hit a dead end.
+fn to_choosing(setup: &mut SearxngSetup, docker_ok: bool, uv_ok: bool, git_ok: bool) {
+    // The venv path needs BOTH uv and git (the clone step) — task 036.
+    let venv_ok = uv_ok && git_ok;
+    match (docker_ok, venv_ok, install_dir()) {
         (true, _, Some(dir)) => {
             setup.phase = SetupPhase::Choosing {
                 choice: InstallChoice::Docker,
                 docker_ok,
                 uv_ok,
+                git_ok,
                 dir: dir.display().to_string(),
             };
         }
@@ -903,21 +997,29 @@ fn to_choosing(setup: &mut SearxngSetup, docker_ok: bool, uv_ok: bool) {
                 choice: InstallChoice::Venv,
                 docker_ok,
                 uv_ok,
+                git_ok,
                 dir: dir.display().to_string(),
             };
         }
-        (false, false, _) => {
+        (false, false, Some(_)) if uv_ok => {
             setup.phase = SetupPhase::Failed {
-                message: "neither docker nor uv is available — install SearXNG \
-                          manually (https://docs.searxng.org) and set its URL on \
-                          the Web search row"
+                message: "the uv venv path needs git — install it (e.g. \
+                          `apt install git`) and retry, or press s to skip web search"
+                    .to_owned(),
+            };
+        }
+        (false, false, Some(_)) => {
+            setup.phase = SetupPhase::Failed {
+                message: "neither docker nor uv is available — install one \
+                          (e.g. `apt install docker.io`) and retry, or press s to \
+                          skip web search"
                     .to_owned(),
             };
         }
         (_, _, None) => {
             setup.phase = SetupPhase::Failed {
                 message: "no resolvable state directory for the install \
-                          (is $HOME set?)"
+                          (is $HOME set?) — press s to skip web search"
                     .to_owned(),
             };
         }
@@ -942,6 +1044,7 @@ fn spawn_detection(candidates: Vec<String>, progress: Arc<Mutex<SetupProgress>>)
             current.found = found;
             current.docker_ok = docker_available();
             current.uv_ok = uv_available();
+            current.git_ok = git_available();
             current.done = true;
         }
     });
@@ -1234,7 +1337,8 @@ mod tests {
     #[test]
     fn docker_install_writes_compose_and_settings() {
         let dir = temp_dir("docker");
-        let commands = write_install_files(InstallChoice::Docker, &dir).expect("write files");
+        let commands =
+            write_install_files(InstallChoice::Docker, &dir, &None).expect("write files");
         assert_eq!(commands.len(), 1);
         assert!(
             commands[0].contains("docker compose"),
@@ -1252,7 +1356,7 @@ mod tests {
     #[test]
     fn venv_install_commands_cover_clone_venv_and_server() {
         let dir = temp_dir("venv");
-        let commands = write_install_files(InstallChoice::Venv, &dir).expect("write files");
+        let commands = write_install_files(InstallChoice::Venv, &dir, &None).expect("write files");
         let all = commands.join("\n");
         assert!(commands.len() == 4, "commands: {all}");
         assert!(
@@ -1310,6 +1414,240 @@ mod tests {
     fn wait_healthy_times_out_cleanly() {
         let urls = vec!["http://127.0.0.1:1".to_owned()];
         assert_eq!(wait_healthy(&urls, Duration::from_millis(1500)), None);
+    }
+
+    // --- task 036: optional web search, bare-machine robustness ---
+
+    #[test]
+    fn venv_commands_use_the_resolved_uv_binary() {
+        let dir = temp_dir("uv-resolved");
+        let uv = PathBuf::from("/home/u/.local/share/basher/uv/uv");
+        let commands = install_commands(InstallChoice::Venv, &dir, &Some(uv));
+        let all = commands.join("\n");
+        assert!(
+            all.contains("/home/u/.local/share/basher/uv/uv venv "),
+            "the sidecar uv must be used: {all}"
+        );
+        assert!(
+            all.contains("/home/u/.local/share/basher/uv/uv pip install"),
+            "the sidecar uv must be used: {all}"
+        );
+        // `None` falls back to a bare PATH lookup.
+        let bare = install_commands(InstallChoice::Venv, &dir, &None).join("\n");
+        assert!(
+            bare.contains("\nuv venv ") || bare.contains(" uv venv "),
+            "{bare}"
+        );
+    }
+
+    #[test]
+    fn sidecar_uv_path_points_at_the_managed_copy() {
+        let path = sidecar_uv_path().expect("data dir resolves in tests");
+        assert!(
+            path.ends_with("basher/uv/uv"),
+            "the sidecar uv lives under basher/uv/: {path:?}"
+        );
+    }
+
+    fn any_setup(phase: SetupPhase) -> SearxngSetup {
+        SearxngSetup {
+            phase,
+            progress: None,
+        }
+    }
+
+    #[test]
+    fn skip_disables_the_tool_and_closes_from_every_phase() {
+        let phases = [
+            SetupPhase::Detecting,
+            SetupPhase::Found {
+                results: vec![(
+                    "http://localhost:8888".to_owned(),
+                    ProbeOutcome::Up {
+                        sample: "s".to_owned(),
+                    },
+                )],
+                focus: 0,
+                retesting: None,
+                docker_ok: true,
+                uv_ok: true,
+                git_ok: true,
+            },
+            SetupPhase::Choosing {
+                choice: InstallChoice::Docker,
+                docker_ok: true,
+                uv_ok: true,
+                git_ok: true,
+                dir: "/tmp/x".to_owned(),
+            },
+            SetupPhase::Running {
+                choice: InstallChoice::Docker,
+            },
+            SetupPhase::Success {
+                base_url: "http://localhost:8888".to_owned(),
+                sample: "s".to_owned(),
+            },
+            SetupPhase::Failed {
+                message: "x".to_owned(),
+            },
+        ];
+        for phase in phases {
+            let mut setup = any_setup(phase);
+            let mut config = Config::default();
+            config.tools.searxng.enabled = true;
+            let action = setup_handle(&mut setup, &mut config, SetupIntent::Skip);
+            assert_eq!(action, SetupHostAction::Close, "skip must close");
+            assert!(
+                !config.tools.searxng.enabled,
+                "skip must disable the tool in the draft config"
+            );
+        }
+    }
+
+    #[test]
+    fn all_down_results_skip_the_found_phase_and_go_to_choosing() {
+        let progress = Arc::new(Mutex::new(SetupProgress {
+            detail: String::new(),
+            docker_ok: true,
+            uv_ok: true,
+            git_ok: true,
+            results: vec![
+                (
+                    "http://localhost:8080".to_owned(),
+                    ProbeOutcome::Down {
+                        reason: "nothing is listening".to_owned(),
+                    },
+                ),
+                (
+                    "http://localhost:8888".to_owned(),
+                    ProbeOutcome::Down {
+                        reason: "nothing is listening".to_owned(),
+                    },
+                ),
+            ],
+            found: None,
+            retest: None,
+            error: None,
+            done: true,
+        }));
+        let mut setup = SearxngSetup {
+            phase: SetupPhase::Detecting,
+            progress: Some(progress),
+        };
+        let mut config = Config::default();
+        setup_tick(&mut setup, &mut config);
+        // Two dead candidates must not produce two dead rows — the decision
+        // (install / skip) is the Choosing phase.
+        assert!(
+            matches!(setup.phase, SetupPhase::Choosing { .. }),
+            "all-down must land in Choosing, got {:?}",
+            setup.phase
+        );
+    }
+
+    #[test]
+    fn a_json_blocked_candidate_still_renders_the_found_phase() {
+        let progress = Arc::new(Mutex::new(SetupProgress {
+            detail: String::new(),
+            docker_ok: true,
+            uv_ok: true,
+            git_ok: true,
+            results: vec![(
+                "http://localhost:8080".to_owned(),
+                ProbeOutcome::JsonBlocked {
+                    fix: json_blocked_message(),
+                },
+            )],
+            found: None,
+            retest: None,
+            error: None,
+            done: true,
+        }));
+        let mut setup = SearxngSetup {
+            phase: SetupPhase::Detecting,
+            progress: Some(progress),
+        };
+        let mut config = Config::default();
+        setup_tick(&mut setup, &mut config);
+        assert!(
+            matches!(setup.phase, SetupPhase::Found { .. }),
+            "a fixable (403) instance must show its row, got {:?}",
+            setup.phase
+        );
+    }
+
+    #[test]
+    fn choosing_without_git_names_git_and_the_skip() {
+        let mut setup = any_setup(SetupPhase::Detecting);
+        to_choosing(&mut setup, false, true, false);
+        match setup.phase {
+            SetupPhase::Failed { message } => {
+                assert!(message.contains("git"), "msg: {message}");
+                assert!(message.contains("skip"), "msg: {message}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn choosing_without_any_path_names_the_missing_tools_and_the_skip() {
+        let mut setup = any_setup(SetupPhase::Detecting);
+        to_choosing(&mut setup, false, false, false);
+        match setup.phase {
+            SetupPhase::Failed { message } => {
+                assert!(message.contains("neither docker nor uv"), "msg: {message}");
+                assert!(message.contains("skip"), "msg: {message}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn choose_intent_switches_only_to_available_paths() {
+        let mut setup = any_setup(SetupPhase::Choosing {
+            choice: InstallChoice::Docker,
+            docker_ok: true,
+            uv_ok: false,
+            git_ok: true,
+            dir: "/tmp/x".to_owned(),
+        });
+        let mut config = Config::default();
+        // Venv is not available (no uv): the choice must stay Docker.
+        setup_handle(
+            &mut setup,
+            &mut config,
+            SetupIntent::Choose(InstallChoice::Venv),
+        );
+        match setup.phase {
+            SetupPhase::Choosing { choice, .. } => {
+                assert_eq!(choice, InstallChoice::Docker);
+            }
+            other => panic!("expected Choosing, got {other:?}"),
+        }
+        // Docker is available: the switch applies.
+        setup_handle(
+            &mut setup,
+            &mut config,
+            SetupIntent::Choose(InstallChoice::Docker),
+        );
+        let mut setup2 = any_setup(SetupPhase::Choosing {
+            choice: InstallChoice::Venv,
+            docker_ok: true,
+            uv_ok: true,
+            git_ok: true,
+            dir: "/tmp/x".to_owned(),
+        });
+        setup_handle(
+            &mut setup2,
+            &mut config,
+            SetupIntent::Choose(InstallChoice::Docker),
+        );
+        match setup2.phase {
+            SetupPhase::Choosing { choice, .. } => {
+                assert_eq!(choice, InstallChoice::Docker);
+            }
+            other => panic!("expected Choosing, got {other:?}"),
+        }
     }
 
     #[test]
