@@ -1,13 +1,14 @@
 # Basher — Working Conventions
 
-> **Effective 2026-11-04.** This file contains *how we work*. Decision history and rationale live in `DECISIONS.md`. The CHANGELOG tracks user-facing changes. At conflict, this file wins for process questions; DECISIONS.md wins for architectural decisions.
+> This file contains *how we work*. Decision history and rationale live in `DECISIONS.md`. The CHANGELOG tracks user-facing changes. At conflict, this file wins for process questions; DECISIONS.md wins for architectural decisions; `AGENTS.md` is the map.
 
 ## Reading Order (Always, Every Session)
 
-1. `CONVENTIONS.md` (this file)
-2. `DECISIONS.md` — binding decisions. Never run against a decision without writing a new ADR that supersedes it.
-3. `README.md` — project vision and architecture overview.
-4. Relevant plan in `plans/` for what you're about to build.
+1. `AGENTS.md` — repo entry point (what lives where, portability, token tracking).
+2. `CONVENTIONS.md` (this file).
+3. `DECISIONS.md` — binding decisions. Never run against a decision without writing a new ADR that supersedes it.
+4. `README.md` — project vision and architecture overview.
+5. Relevant plan in `plans/` or task card in `tasks/` for what you're about to build.
 
 ## Workflow Per Session
 
@@ -24,7 +25,8 @@
 
 - **Large work is scoped**: work affecting multiple files or a roadmap item is documented as a task card in `tasks/`; completed cards move to `tasks/done/`.
 - **One LLM client path**: all AI calls go through a single abstraction (OpenAI-compatible `/chat/completions`). No direct HTTP calls to LLM providers from app code.
-- **Shell-first**: the core UX principle — every input is attempted against the local shell first; only unrecognized commands fall back to the LLM. This is not just a feature, it's the design north star.
+- **Route before the shell**: the line router decides first — a command goes to the real shell, prose goes straight to the assistant, and only a command-shaped sentence or an unterminated quote asks. The real shell is still the executor for commands and the `command not found` (127) seam remains as a safety net (DC-044). This supersedes the original "always try the shell first" framing (DC-003).
+- **Configuration parity**: anything the onboarding wizard can set up must be editable from `:settings` afterwards. The wizard is the guided first-run path; the panel is the permanent surface. A new configurable option is not done until it has a `:settings` row/action, unless it is deliberately file-only and documented as such. See DC-050.
 - **No secrets in git**: API keys, endpoints stored in config (`~/.config/basher/config.json`) or environment. `.env` is gitignored; `.env.example` is the template.
 - **Failures are data**: if something went wrong, log it in the session summary with the exact error and how it was resolved. This is raw material for understanding what works and what doesn't.
 - **Rust safety**: no `.unwrap()` or `.expect()` in production code paths. Use `?`, `Result`, and proper error types. Panics are only acceptable in unrecoverable initialization (e.g., config file unreadable).
@@ -32,8 +34,10 @@
 ## Definition of Done (Per Task)
 
 - [ ] Code written and run (smoke test verified)
-- [ ] All affected tests pass
+- [ ] All affected tests pass; `cargo fmt --check` clean
+- [ ] Relevant `scripts/smoke_*.py` harnesses run for the touched surfaces
 - [ ] `CONVENTIONS.md` rules respected (no unwrap, single LLM client, etc.)
+- [ ] New config options are reachable from `:settings` (configuration parity, DC-050)
 - [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
 - [ ] ADR written if a decision was made or changed
 - [ ] Task card moved to `tasks/done/`
@@ -42,6 +46,7 @@
 
 ```
 basher/
+├── AGENTS.md              # AI agent entry point (what lives where)
 ├── README.md              # Project vision and architecture
 ├── CONVENTIONS.md         # This file — working rules
 ├── DECISIONS.md           # Binding architectural decisions (DC-xxx)
@@ -50,13 +55,16 @@ basher/
 │   ├── MALL.md            # Template for new task cards
 │   └── done/              # Completed cards
 ├── plans/                 # Feature plans for larger work items
-├── scripts/               # Utility scripts (tokens.py, etc.)
-├── data/                  # Generated/runtime data (tokens.json, gitignored)
-│                       .gitignore includes tokens.json
+├── scripts/               # tokens.py + smoke_*.py E2E harnesses
+├── dist/                  # Built self-contained binaries (gitignored)
+├── data/                  # Generated/runtime data, tokens.json (gitignored)
 └── src/                   # Rust source code
     ├── main.rs            # Entry point
     └── ...
 ```
+
+Config, sessions, skills, notes, the journal and snapshots live under
+`~/.config/basher/` — the README's Configuration section is the full layout.
 
 ## Token Tracking
 
@@ -115,5 +123,5 @@ Providers treated as **local** (not counted as cloud cost): `ollama`, `lmstudio`
 
 - Small commits, one logical change per commit.
 - English commit messages.
-- Imperative mood: "add shell-first command dispatcher", not "added ...".
+- Imperative mood: "route the line before the shell", not "routed ...".
 - Prefix with module if relevant: `[tui] add prompt rendering`, `[config] parse JSON config`.
