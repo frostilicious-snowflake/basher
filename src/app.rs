@@ -5433,10 +5433,11 @@ impl App {
         // (continuations included) still fits the row — the same agreement
         // the overlay keeps.
         let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
-        let answer_wrapped: Vec<String> = crate::ai::markdown::to_ansi_lines(&answer_md)
-            .into_iter()
-            .flat_map(|line| wrap_ansi_line(&line, width.saturating_sub(indent)))
-            .collect();
+        // Task 052: the wrapping (with hanging indents for list items, code
+        // lines and quotes) happens inside the renderer, so the scrollback copy
+        // matches the live overlay row for row.
+        let answer_wrapped: Vec<String> =
+            crate::ai::markdown::to_ansi_lines_wrapped(&answer_md, width.saturating_sub(indent));
         body.extend(crate::ai::markdown::indent_ansi_lines(answer_wrapped));
         if let Some(tail) = tail_line(error) {
             body.push(tail.text);
@@ -7126,10 +7127,8 @@ mod tests {
         // Task 011: the answer block is indented, wrapped at the reduced
         // width first (as in `commit_transcript`).
         let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
-        let answer_wrapped: Vec<String> = crate::ai::markdown::to_ansi_lines(&md)
-            .into_iter()
-            .flat_map(|line| wrap_ansi_line(&line, width.saturating_sub(indent)))
-            .collect();
+        let answer_wrapped: Vec<String> =
+            crate::ai::markdown::to_ansi_lines_wrapped(&md, width.saturating_sub(indent));
         body.extend(crate::ai::markdown::indent_ansi_lines(answer_wrapped));
         if let Some(tail) = tail_line(error) {
             body.push(tail.text);
@@ -7206,15 +7205,26 @@ mod tests {
     fn notices_and_answer_lines_are_included() {
         let notes = vec!["(compressing: 3 messages)".to_owned()];
         let lines = commit_body(false, &[], &notes, "line one\nline two", None);
-        // Task 011: the answer lines carry the indent; the notice does not.
+        // The answer carries the indent; the notice does not. Task 052: a
+        // single newline in the source is a CommonMark *soft break*, so the
+        // two source lines reflow into one rendered line instead of being
+        // chopped (the model's own wrapping must not show up as hard breaks).
         assert_eq!(
             lines,
             vec![
                 "· (compressing: 3 messages)".to_owned(),
-                "  line one".to_owned(),
-                "  line two".to_owned(),
+                "  line one line two".to_owned(),
             ]
         );
+        // A blank line still separates paragraphs, and a hard break (two
+        // trailing spaces) still breaks.
+        let lines = commit_body(false, &[], &[], "one\n\ntwo", None);
+        assert_eq!(
+            lines,
+            vec!["  one".to_owned(), "".to_owned(), "  two".to_owned()]
+        );
+        let lines = commit_body(false, &[], &[], "one  \ntwo", None);
+        assert_eq!(lines, vec!["  one".to_owned(), "  two".to_owned()]);
     }
 
     #[test]

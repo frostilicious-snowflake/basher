@@ -249,7 +249,19 @@ impl Tools {
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let intent = match key.code {
-            KeyCode::Esc => Intent::Close,
+            // Esc steps back out of the inner screens (as the web-search
+            // sub-flow does) and leaves the sub-flow from the chooser.
+            KeyCode::Esc => {
+                let inner = matches!(
+                    self.fetch_setup.as_ref().map(|setup| &setup.phase),
+                    Some(flow::Phase::Connect { .. } | flow::Phase::Consent { .. })
+                );
+                if inner {
+                    Intent::Back
+                } else {
+                    Intent::Close
+                }
+            }
             KeyCode::Up => Intent::MoveFocus(-1),
             KeyCode::Down | KeyCode::Tab => Intent::MoveFocus(1),
             KeyCode::Enter => Intent::Activate,
