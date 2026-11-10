@@ -134,6 +134,10 @@ plain shell errors. And when you want full AI control, **AI-mode**
   prompt, tool allowlist) made available **to the AI**: the agent sees a compact
   index and pulls the full recipe with `load_skill`. `:skills` lists them for
   humans. Seeded with `explain`, `commit`, `summarize`.
+- **📄 Page fetching** — `fetch_url` reads a page and hands the AI clean Markdown:
+  Basher's own fetcher (trafilatura in a private environment, ≈20 MB, no
+  browser) or a **crawl4ai** server you run, which also renders JavaScript.
+  Set it up in the wizard's Tools step or in `:settings`.
 - **🐍 Managed services** — the Open Terminal sidecar installs, pins, and tears
   itself down, and **web search** works the same way: either **connect** to a
   SearXNG you already run (address + port, tested like the LLM endpoint, with the
@@ -195,6 +199,9 @@ and the onboarding wizard writes the file when you finish (or skip).
   compaction).
 - `tools.journal` — the terminal-undo journal (see Safety above).
 - `ui.splash` — `first_launch`, `always`, or `never`; `--splash` always forces it.
+- `tools.fetch` — page fetching: `enabled`, `managed` (Basher's own trafilatura
+  environment), `base_url` (a crawl4ai server, preferred when set and also used
+  for JavaScript pages) and `api_key` (its bearer token, if it needs one).
 - `ui.theme` — `tokyo-night` (default), `gruvbox-dark`, `nord`, or
   `solarized-light`. Picked in the wizard's appearance step (live preview) or in
   `:settings`; `dark`/`light` are accepted as aliases for the first and last.

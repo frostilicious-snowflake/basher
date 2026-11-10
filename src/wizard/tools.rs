@@ -29,9 +29,9 @@ use crate::sidecar::SidecarStage;
 use crate::theme;
 
 use super::{
-    action_row, continue_row, dim_style, draw, draw_footer, draw_header, draw_truncated,
-    draw_wrapped, error_style, field_row, focused_style, plain_style, spinner, Flow, Screen,
-    WizardShared,
+    action_row, choice_row, continue_row, dim_style, draw, draw_footer, draw_header,
+    draw_truncated, draw_wrapped, error_style, field_row, focused_style, plain_style, spinner,
+    text_field_row, Flow, Screen, WizardShared,
 };
 
 /// Spinner frames for in-progress install status (the wizard repaints ~10
@@ -94,10 +94,54 @@ type InstallFn = fn(SearxngSidecar, Arc<Mutex<SetupProgress>>);
 /// 1 = web search, last = "Set up web search…").
 pub struct Tools {
     focus: usize,
-    /// The open setup sub-flow (`None` = the plain rows).
+    /// The open web-search sub-flow (`None` = the plain rows).
     setup: Option<SearxngSetup>,
+    /// The open page-fetching sub-flow (task 050).
+    fetch_setup: Option<crate::setup::fetch::FetchSetup>,
     /// The install-thread spawner.
     install_fn: InstallFn,
+}
+
+/// The in-flight connect probe's result (task 050): a worker writes it, the
+/// wizard's tick drains it. A `static` because the wizard has exactly one
+/// instance per process (the sidecar locks use the same pattern), and it keeps
+/// the probe off the UI thread — the wizard must never block on the network.
+static FETCH_TEST: Mutex<Option<(String, Result<String, String>)>> = Mutex::new(None);
+
+/// Probe a crawl4ai server on a worker thread and stash the result for the
+/// wizard to pick up.
+fn spawn_fetch_test(url: String) {
+    std::thread::spawn(move || {
+        let result = probe_crawl4ai(&url);
+        if let Ok(mut slot) = FETCH_TEST.lock() {
+            *slot = Some((url, result));
+        }
+    });
+}
+
+/// Probe a crawl4ai server: its `/health` endpoint, then its playground, then
+/// the root — the first success wins, a transport error is reported as is.
+fn probe_crawl4ai(base_url: &str) -> Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|err| err.to_string())?;
+    let mut last = String::new();
+    for path in ["/health", "/playground/", "/"] {
+        match client.get(format!("{base_url}{path}")).send() {
+            Ok(response) if response.status().is_success() => {
+                return Ok(format!("answered {}{path}", response.status()));
+            }
+            Ok(response) => last = format!("{} answered {}", base_url, response.status()),
+            Err(err) => return Err(format!("{base_url}: {err}")),
+        }
+    }
+    Err(if last.is_empty() {
+        format!("{base_url} did not answer a crawl4ai health check")
+    } else {
+        last
+    })
 }
 
 impl Tools {
@@ -108,13 +152,14 @@ impl Tools {
         Self {
             focus: Self::continue_row(),
             setup: None,
+            fetch_setup: None,
             install_fn: searxng::spawn_private_install,
         }
     }
 
     /// The number of rows (the continue action is always last).
     fn row_count() -> usize {
-        4
+        6
     }
 
     /// The focus index of the "Set up web search…" row.
@@ -122,9 +167,14 @@ impl Tools {
         2
     }
 
+    /// The focus index of the "Set up page fetching…" row.
+    fn fetch_row() -> usize {
+        4
+    }
+
     /// The focus index of the continue action.
     fn continue_row() -> usize {
-        3
+        5
     }
 
     /// Translate a key press into a [`Flow`].
@@ -134,9 +184,12 @@ impl Tools {
             return Flow::Abort;
         }
 
-        // While the setup sub-flow is open, it owns the keyboard.
+        // While a sub-flow is open, it owns the keyboard.
         if self.setup.is_some() {
             return self.handle_setup_key(key, shared);
+        }
+        if self.fetch_setup.is_some() {
+            return self.handle_fetch_key(key, shared);
         }
 
         // Task 044: this screen never changes a value — the row below only
@@ -158,6 +211,9 @@ impl Tools {
                 if self.focus == Self::setup_row() {
                     self.start_setup(shared);
                     Flow::Stay
+                } else if self.focus == Self::fetch_row() {
+                    self.start_fetch_setup();
+                    Flow::Stay
                 } else {
                     Flow::Next
                 }
@@ -172,6 +228,81 @@ impl Tools {
         self.setup = Some(SearxngSetup::starting_detection(searxng::candidates(
             &shared.config,
         )));
+    }
+
+    /// Open the page-fetching sub-flow (task 050).
+    fn start_fetch_setup(&mut self) {
+        self.fetch_setup = Some(crate::setup::fetch::FetchSetup::starting(
+            crate::setup::fetch::managed_installed(),
+        ));
+    }
+
+    /// Close it; focus lands back on its row.
+    fn close_fetch_setup(&mut self) {
+        self.fetch_setup = None;
+        self.focus = Self::fetch_row();
+    }
+
+    /// Translate a key into the fetch flow's intent and run the host side.
+    fn handle_fetch_key(&mut self, key: KeyEvent, shared: &mut WizardShared) -> Flow {
+        use crate::setup::fetch::{self as flow, Intent};
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let intent = match key.code {
+            KeyCode::Esc => Intent::Close,
+            KeyCode::Up => Intent::MoveFocus(-1),
+            KeyCode::Down | KeyCode::Tab => Intent::MoveFocus(1),
+            KeyCode::Enter => Intent::Activate,
+            KeyCode::Backspace => Intent::Backspace,
+            KeyCode::Char('t') | KeyCode::Char('T') if ctrl => Intent::Test,
+            KeyCode::Char('s') | KeyCode::Char('S') => Intent::Skip,
+            KeyCode::Char('c') | KeyCode::Char('C') => Intent::ConnectInstead,
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                Intent::Input(c)
+            }
+            _ => Intent::None,
+        };
+        let Some(setup) = self.fetch_setup.as_mut() else {
+            return Flow::Stay;
+        };
+        match flow::handle(setup, &mut shared.config, intent) {
+            flow::HostAction::None => {}
+            flow::HostAction::Close => self.close_fetch_setup(),
+            flow::HostAction::StartInstall => {
+                let progress = Arc::new(Mutex::new(flow::Progress {
+                    detail: "starting…".to_owned(),
+                    done: false,
+                    error: None,
+                }));
+                if let Some(setup) = self.fetch_setup.as_mut() {
+                    setup.progress = Some(progress.clone());
+                }
+                std::thread::spawn(move || {
+                    let result = crate::sidecar::fetch::FetchPaths::default_dirs().ok_or_else(
+                        || "no home directory: the fetcher cannot be installed".to_owned(),
+                    );
+                    let outcome = match result {
+                        Ok(paths) => {
+                            let mut report = |stage: &str| {
+                                if let Ok(mut state) = progress.lock() {
+                                    state.detail = stage.to_owned();
+                                }
+                            };
+                            crate::sidecar::fetch::ensure_installed(&paths, &mut report)
+                                .map_err(|err| err.to_string())
+                        }
+                        Err(err) => Err(err),
+                    };
+                    if let Ok(mut state) = progress.lock() {
+                        state.detail = "done".to_owned();
+                        state.done = true;
+                        state.error = outcome.err();
+                    }
+                });
+            }
+            flow::HostAction::TestConnect { url } => spawn_fetch_test(url),
+        }
+        Flow::Stay
     }
 
     /// Close the sub-flow; focus lands back on the setup row.
@@ -325,6 +456,17 @@ impl Tools {
         if let Some(setup) = self.setup.as_mut() {
             searxng::setup_tick(setup, &mut shared.config);
         }
+        // A finished connect probe (task 050) lands here.
+        if let Ok(mut slot) = FETCH_TEST.lock() {
+            if let Some((url, result)) = slot.take() {
+                if let Some(setup) = self.fetch_setup.as_mut() {
+                    crate::setup::fetch::apply_test(setup, &url, result);
+                }
+            }
+        }
+        if let Some(setup) = self.fetch_setup.as_mut() {
+            crate::setup::fetch::tick(setup, &mut shared.config);
+        }
     }
 
     /// Whether the sub-flow is waiting on a background thread (the wizard
@@ -332,6 +474,10 @@ impl Tools {
     #[must_use]
     pub fn setup_in_flight(&self) -> bool {
         searxng::setup_in_flight(&self.setup)
+            || self
+                .fetch_setup
+                .as_ref()
+                .is_some_and(crate::setup::fetch::in_flight)
     }
 
     fn move_focus(&mut self, delta: isize) {
@@ -348,6 +494,10 @@ impl Tools {
 
         if let Some(setup) = &self.setup {
             self.render_setup(f, setup);
+            return;
+        }
+        if let Some(setup) = &self.fetch_setup {
+            self.render_fetch(f, setup);
             return;
         }
 
@@ -412,8 +562,221 @@ impl Tools {
             self.focus == Self::setup_row(),
         );
 
+        // Page fetching (task 050): the same shape as web search above.
+        let fetch = &shared.config.tools.fetch;
+        let fetch_state = if !fetch.enabled {
+            "off".to_owned()
+        } else if fetch.managed {
+            "Basher's own fetcher".to_owned()
+        } else {
+            "connected".to_owned()
+        };
+        choice_row(f, 10, "Page fetching", &fetch_state, false);
+        let fetch_detail = if !fetch.enabled {
+            "the AI works from search snippets only".to_owned()
+        } else if fetch.managed {
+            "trafilatura in a private environment · ready on the first page".to_owned()
+        } else {
+            format!(
+                "crawl4ai at {}",
+                fetch.base_url.as_deref().unwrap_or("(no address)")
+            )
+        };
+        draw_truncated(f, 4, 11, &fetch_detail, dim_style());
+        action_row(f, 13, "Set up page fetching…", self.focus == Self::fetch_row());
+
         continue_row(f, "Continue", self.focus == Self::continue_row());
         draw_footer(f, TOOLS_HINTS, PRIMARY_TOOLS);
+    }
+
+    /// Paint the open page-fetching sub-flow (task 050).
+    fn render_fetch(&self, f: &mut Frame, setup: &crate::setup::fetch::FetchSetup) {
+        use crate::setup::fetch::{ConnectState, Field, Phase, MODES};
+
+        let area = f.area();
+        draw(f, 2, 3, "Page fetching: read a web page as Markdown", plain_style());
+
+        match &setup.phase {
+            Phase::Choosing { focus } => {
+                let mut y: u16 = 5;
+                for (index, mode) in MODES.iter().enumerate() {
+                    let (label, note) = crate::setup::fetch::mode_line(*mode);
+                    let focused = index == *focus;
+                    action_row(f, y, label, focused);
+                    draw_truncated(f, 6, y + 1, note, dim_style());
+                    y += 3;
+                }
+                draw_footer(
+                    f,
+                    &[
+                        ("↑/↓", "option"),
+                        ("⏎", "choose"),
+                        ("s", "no page fetching"),
+                        ("Esc", "back"),
+                    ],
+                    1,
+                );
+            }
+            Phase::Connect {
+                address,
+                port,
+                focus,
+                state,
+            } => {
+                let caret = |field: Field| if *focus == field { "▊" } else { "" };
+                text_field_row(
+                    f,
+                    5,
+                    "Address",
+                    &format!("{address}{}", caret(Field::Address)),
+                    *focus == Field::Address,
+                    (*focus == Field::Address).then_some("type to edit"),
+                );
+                text_field_row(
+                    f,
+                    6,
+                    "Port",
+                    &format!("{port}{}", caret(Field::Port)),
+                    *focus == Field::Port,
+                    (*focus == Field::Port).then_some("digits only"),
+                );
+                let url = crate::setup::fetch::compose_url(address, port);
+                draw_truncated(f, 2, 8, &format!("Base URL: {url}"), dim_style());
+                match state {
+                    ConnectState::Untested => {
+                        draw_truncated(f, 2, 10, "Connection: — not tested yet", dim_style());
+                    }
+                    ConnectState::Testing => {
+                        draw_truncated(
+                            f,
+                            2,
+                            10,
+                            &format!("Connection: {}  testing {url} …", spinner()),
+                            plain_style(),
+                        );
+                    }
+                    ConnectState::Ok(message) => {
+                        draw_truncated(
+                            f,
+                            2,
+                            10,
+                            &format!("Connection: ✓ {message}"),
+                            Style::default().fg(theme::ansi(2)),
+                        );
+                    }
+                    ConnectState::Failed(message) => {
+                        draw_truncated(
+                            f,
+                            2,
+                            10,
+                            &format!("Connection: ✗ {message}"),
+                            error_style(),
+                        );
+                    }
+                }
+                let y = area.height.saturating_sub(8);
+                action_row(f, y, "Use this server", matches!(state, ConnectState::Ok(_)));
+                action_row(f, y + 1, "Continue without page fetching        (s)", false);
+                draw_footer(
+                    f,
+                    &[
+                        ("↑/↓", "field"),
+                        ("Ctrl+T", "test"),
+                        ("⏎", "next / use"),
+                        ("Esc", "back"),
+                    ],
+                    2,
+                );
+            }
+            Phase::Consent { dir } => {
+                draw(f, 2, 5, "Install Basher's page fetcher", plain_style());
+                draw_truncated(f, 4, 6, &format!("install dir: {dir}"), dim_style());
+                draw_truncated(
+                    f,
+                    4,
+                    7,
+                    "uv + a private Python environment running trafilatura",
+                    dim_style(),
+                );
+                draw_truncated(f, 4, 8, "≈20 MB on disk · no browser", dim_style());
+                draw_truncated(
+                    f,
+                    4,
+                    9,
+                    "reads articles and documentation · for JavaScript pages, connect a crawl4ai server",
+                    dim_style(),
+                );
+                let y = area.height.saturating_sub(7);
+                action_row(f, y, "Install and continue", true);
+                action_row(f, y + 1, "Continue without page fetching        (s)", false);
+                draw_footer(
+                    f,
+                    &[("⏎", "install"), ("s", "no page fetching"), ("Esc", "back")],
+                    0,
+                );
+            }
+            Phase::Installing { detail } => {
+                draw(
+                    f,
+                    2,
+                    5,
+                    &format!("{}  installing the page fetcher…", spinner()),
+                    plain_style(),
+                );
+                draw_truncated(f, 4, 6, detail, dim_style());
+                draw_truncated(
+                    f,
+                    4,
+                    8,
+                    "a few MB, once — later pages start instantly",
+                    dim_style(),
+                );
+                draw_footer(
+                    f,
+                    &[("s", "no page fetching"), ("Esc", "back")],
+                    0,
+                );
+            }
+            Phase::Success { detail } => {
+                draw(
+                    f,
+                    2,
+                    5,
+                    &format!("✓ {detail}"),
+                    Style::default().fg(theme::ansi(2)),
+                );
+                draw_truncated(
+                    f,
+                    4,
+                    7,
+                    "the AI can now read a page with fetch_url",
+                    dim_style(),
+                );
+                draw_footer(f, &[("⏎", "continue"), ("Esc", "back")], 0);
+            }
+            Phase::Failed { message } => {
+                draw(f, 2, 5, "✗ Page fetching could not be set up", error_style());
+                let width = area.width.saturating_sub(4).max(1);
+                let mut row: u16 = 6;
+                for line in searxng::wrap_detail(message) {
+                    row = draw_wrapped(f, 4, row, width, &line, error_style());
+                }
+                let y = area.height.saturating_sub(7);
+                action_row(f, y, "Retry the install", true);
+                action_row(f, y + 1, "Connect to a crawl4ai server        (c)", false);
+                action_row(f, y + 2, "Continue without page fetching        (s)", false);
+                draw_footer(
+                    f,
+                    &[
+                        ("⏎", "retry"),
+                        ("c", "connect instead"),
+                        ("s", "no page fetching"),
+                        ("Esc", "back"),
+                    ],
+                    0,
+                );
+            }
+        }
     }
 
     /// Paint the open setup sub-flow (replaces the plain rows).
