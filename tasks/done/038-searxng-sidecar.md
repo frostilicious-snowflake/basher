@@ -72,13 +72,25 @@ Mirror the Open Terminal sidecar (`src/sidecar/mod.rs`, DC-014) exactly.
 5. Tests: command construction, env construction, reuse/terminate with a stub,
    `version_frozen` content, no fixed port anywhere.
 
+## Verification
+
+- `cargo test --bin basher searxng_real -- --ignored --nocapture`: the real
+  install (uv → source tarball → unpack → venv → upstream requirement files →
+  granian) came up healthy in seconds, `/healthz` answered `OK`, the JSON search
+  API returned a `results` array, a second `ensure_running` reused the same port
+  without installing, and `terminate()` stopped the listener.
+- `python3 scripts/smoke_searxng_real.py` drives the same chain through the
+  wizard and asserts teardown on Ctrl+Q.
+- 975 unit tests pass; `cargo clippy --all-targets` and `cargo fmt --check` are
+  clean.
+
 ## Definition of done
 
-- [ ] Code implemented and run end-to-end
-- [ ] All affected tests pass; clippy + fmt clean
-- [ ] ADR DC-037 (supersedes the docker path from DC-035)
-- [ ] CHANGELOG `[Unreleased]` entry
-- [ ] Card moved to `tasks/done/`
+- [x] Code implemented and run end-to-end
+- [x] All affected tests pass; clippy + fmt clean
+- [x] ADR DC-037 (supersedes the docker path from DC-035)
+- [x] CHANGELOG `[Unreleased]` entry
+- [x] Card moved to `tasks/done/`
 
 ## References
 
