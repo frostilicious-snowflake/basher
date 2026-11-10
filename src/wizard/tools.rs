@@ -561,11 +561,13 @@ impl Tools {
             }
             SetupPhase::Consent { dir } => {
                 draw(f, 2, 3, "Install Basher's private SearXNG", plain_style());
+                // Task 049: the owner's correction — say what it *is*, not
+                // what it does not need.
                 draw(
                     f,
                     4,
                     5,
-                    "one path, no docker: uv + a private Python environment",
+                    "uv + a private Python environment, run by granian",
                     dim_style(),
                 );
                 draw_truncated(f, 4, 6, &format!("install dir: {dir}"), dim_style());
@@ -573,7 +575,7 @@ impl Tools {
                     f,
                     4,
                     7,
-                    "≈450 MB on disk · no root · starts and stops with Basher",
+                    "≈450 MB on disk · starts and stops with Basher",
                     dim_style(),
                 );
                 draw(
@@ -586,13 +588,14 @@ impl Tools {
                 for (y, line) in (9_u16..).zip(self.install_preview()) {
                     draw_truncated(f, 4, y, &format!("$ {line}"), dim_style());
                 }
+                // The two ways forward, as rows (task 049): the primary
+                // action and the honest alternative — no hidden key needed.
+                let row = 9 + self.install_preview().len() as u16 + 1;
+                action_row(f, row, "Install and continue", true);
+                action_row(f, row + 1, "Continue without web search        (s)", false);
                 draw_footer(
                     f,
-                    &[
-                        ("⏎", "install now"),
-                        ("s", "skip web search"),
-                        ("Esc", "back"),
-                    ],
+                    &[("⏎", "install"), ("s", "no web search"), ("Esc", "back")],
                     0,
                 );
             }
@@ -651,12 +654,16 @@ impl Tools {
                     &format!("install dir: {dir} — the log is searxng.log next to it"),
                     dim_style(),
                 );
+                // Three explicit ways out (task 049), always visible.
+                action_row(f, y + 3, "Retry the install", true);
+                action_row(f, y + 4, "Connect to an instance I run      (c)", false);
+                action_row(f, y + 5, "Continue without web search       (s)", false);
                 draw_footer(
                     f,
                     &[
                         ("⏎", "retry"),
                         ("c", "connect instead"),
-                        ("s", "skip web search"),
+                        ("s", "no web search"),
                         ("Esc", "back"),
                     ],
                     0,
@@ -1070,7 +1077,12 @@ mod tests {
         let mut shared = shared_searxng(false);
         let text = rendered_text(&screen, &shared);
         assert!(text.contains("Install Basher's private SearXNG"), "{text}");
-        assert!(text.contains("no docker"), "{text}");
+        assert!(
+            !text.contains("no docker") && !text.contains("no root"),
+            "the consent must not advertise what it does not need: {text}"
+        );
+        assert!(text.contains("Install and continue"), "{text}");
+        assert!(text.contains("Continue without web search"), "{text}");
         assert!(text.contains("install dir: /tmp/searxng"), "{text}");
         assert!(text.contains("starts and stops with Basher"), "{text}");
         assert!(text.contains("$ "), "the commands are shown: {text}");
@@ -1195,8 +1207,11 @@ mod tests {
             screen.setup = Some(SearxngSetup::with_paths(phase, None, false));
             let mut shared = shared_searxng(true);
             let text = rendered_text(&screen, &shared);
+            // Every phase names the way out on screen — either as an
+            // action row ("Continue without web search") or in the hint
+            // line ("s — skip web search").
             assert!(
-                text.contains("skip web search"),
+                text.contains("without web search") || text.contains("skip web search"),
                 "phase {label} must offer the skip:\n{text}"
             );
             assert_eq!(
