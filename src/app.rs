@@ -2663,6 +2663,27 @@ impl App {
         self.dirty = true;
     }
 
+    /// Scroll the terminal grid up by `rows` (task 043): the streaming AI
+    /// transcript grows downward like real output, so the content above it
+    /// (the shell prompt included) moves up and the freed rows carry the
+    /// newest lines. `CSI S` scrolls the screen without moving the cursor;
+    /// the cursor then follows the scrolled content so the overlay's anchor
+    /// (which is derived from the cursor row) keeps tracking the prompt.
+    fn scroll_grid_up(&mut self, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        let before = self.cursor_viewport_row();
+        self.state.feed(format!("\x1b[{rows}S").as_bytes());
+        // Defensive: alacritty's SU leaves the cursor where it was, but if a
+        // future version moved it with the content, moving it again here
+        // would double-count — so only move it when it did not move.
+        if self.cursor_viewport_row() >= before {
+            self.state.feed(format!("\x1b[{rows}A").as_bytes());
+        }
+        self.dirty = true;
+    }
+
     /// The topbar's state — the single input to the segment layout, the
     /// renderer and the click mapper, so they cannot drift.
     fn topbar_state(&self) -> hud::TopbarState {
@@ -5137,7 +5158,11 @@ impl App {
         // steps, notices), the model's answer rendered as markdown (ANSI/SGR
         // bytes the grid themes automatically), and — on a failed turn — the
         // final error line.
-        let width = usize::from(self.terminal.size().map(|s| s.width).unwrap_or(80)).max(1);
+        let width = usize::from(
+            self.config
+                .ui
+                .content_width(self.terminal.size().map(|s| s.width).unwrap_or(80)),
+        );
         let mut body: Vec<String> = head_lines(turn.reasoning, &turn.activity, &turn.notes)
             .into_iter()
             .map(|line| line.text)
@@ -5720,18 +5745,12 @@ impl App {
             .map(|viewport| viewport.line)
             .unwrap_or(0);
 
-        let anchor_row = overlay_anchor_clamped(
+        let mut anchor_row = overlay_anchor_clamped(
             overlay_anchor_row(cursor_row, editor_extra_rows),
             term_area.height,
         );
         // Rows available between the anchor and the bottom of the terminal area.
-        let capacity = term_area.height.saturating_sub(anchor_row as u16) as usize;
-        if capacity == 0 {
-            return Some(Overlay {
-                anchor_row,
-                lines: Vec::new(),
-            });
-        }
+        let mut capacity = term_area.height.saturating_sub(anchor_row as u16) as usize;
 
         // The undo list (DC-024): anchored below the shell cursor like the
         // other overlays, clamped to the terminal bottom by the caller.
@@ -5766,7 +5785,7 @@ impl App {
         // The compacted-context note (task 022): the one-line marker below
         // the cursor, the full summary below it when expanded (Tab).
         if let Some(note) = &self.compact_note {
-            let width = term_area.width as usize;
+            let width = usize::from(self.config.ui.content_width(term_area.width)).max(1);
             let mut lines = vec![Line::styled(note.line(), auto_tag_style())];
             if note.expanded {
                 for piece in wrapped_reasoning_lines(&note.summary, width) {
@@ -5791,7 +5810,7 @@ impl App {
         // The transcript as ratatui lines: the styled head (reasoning marker,
         // tool steps, notices), the model's answer rendered as markdown, and —
         // on a failed turn — the final error line.
-        let width = term_area.width as usize;
+        let width = usize::from(self.config.ui.content_width(term_area.width)).max(1);
         let error = error_of(turn.reason.as_ref());
         let mut head = head_lines(turn.reasoning, &turn.activity, &turn.notes);
         if let Some(marker) = head.first_mut() {
@@ -5832,8 +5851,17 @@ impl App {
         // bounded suffix of it (from a block boundary): a full re-parse of
         // the whole answer on every draw made the streaming paint lag grow
         // with the answer size (measured ~100 ms per frame at 150k chars).
-        let answer_tail =
-            crate::ai::markdown::overlay_tail(&turn.answer, capacity.saturating_add(4));
+        //
+        // Task 043: the horizon is a whole screenful, not the (pre-scroll)
+        // free rows — the overlay scrolls the terminal to make room while a
+        // turn streams, so anything less would render a transcript too short
+        // to be worth scrolling for. Still bounded by the screen, so the
+        // per-frame cost stays flat no matter how long the answer grows.
+        let horizon = usize::from(term_area.height)
+            .saturating_sub(1)
+            .max(capacity)
+            + 4;
+        let answer_tail = crate::ai::markdown::overlay_tail(&turn.answer, horizon);
         let answer_md = crate::ai::markdown::parse(answer_tail);
         // Task 011: the answer block is indented (the head's tool-step and
         // reasoning markers are not — the indent marks the model's text). The
@@ -5862,6 +5890,26 @@ impl App {
                 DescribeState::Idle => {}
             }
             lines.push(approval_line(command));
+        }
+        // Task 043: make the streaming transcript behave like real output.
+        // When the text needs more rows than are free below the shell cursor,
+        // scroll the terminal content (the shell prompt included) up instead
+        // of overwriting the last row: the newest line always lands on a
+        // fresh row, exactly as if the output had been printed. Never while
+        // the user is scrolled back through history.
+        if lines.len() > capacity && self.state.term().grid().display_offset() == 0 {
+            let deficit = lines.len() - capacity;
+            // Keep at least one row above the transcript (the prompt's own
+            // row), so the scrolled-away content stays anchored on screen.
+            let delta = deficit.min(anchor_row.saturating_sub(1));
+            if delta > 0 {
+                self.scroll_grid_up(delta);
+                anchor_row = overlay_anchor_clamped(
+                    overlay_anchor_row(self.cursor_viewport_row(), editor_extra_rows),
+                    term_area.height,
+                );
+                capacity = term_area.height.saturating_sub(anchor_row as u16) as usize;
+            }
         }
         // Show the tail (newest at the bottom) when there are more lines than
         // fit.

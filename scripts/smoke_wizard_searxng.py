@@ -192,17 +192,19 @@ def main():
         session.send("\r")  # Enter on the setup row → detection
 
         # ---- 4. Detection reaches the decision screen — never stuck. ----
-        detecting = session.wait_for(
+        # The Detecting phase itself can legitimately complete before the
+        # screen is sampled (a closed port refuses instantly), so only the
+        # decision screen is asserted; the transient phase is awaited, not
+        # required.
+        session.wait_for(
             lambda s: "checking for a running SearXNG" in s.text(), timeout=8
         )
         mode = session.wait_for(
             lambda s: "Where should web search come from?" in s.text(), timeout=20
         )
         checks.append(
-            ("setup: detection started and reached the web-search decision "
-             "screen (never stuck)",
-             detecting and mode,
-             session.text()[-400:])
+            ("setup: detection reached the web-search decision screen "
+             "(never stuck)", mode, session.text()[-400:])
         )
 
         # ---- 5. The decision screen lists the ways forward. ----

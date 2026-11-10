@@ -9,6 +9,20 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **The AI's answer is readable, and it streams like real output (task 043,
+  DC-038).** Two defects on a wide terminal: (1) every line of the answer ran
+  the full width — on a 200-column terminal that meant 200-column prose — and
+  (2) once the answer reached the bottom of the screen, the text piled up on
+  the last row (only the rows below the shell prompt were ever used, and only
+  at turn end did the display scroll). Now a new `ui.text_width` (default 100
+  columns; `0` = the terminal width) caps everything the AI writes — the live
+  transcript, the reasoning, the tool steps and the committed scrollback — and
+  the streaming transcript **scrolls the terminal content up as it grows**,
+  exactly as if the output had been printed: the newest line always lands on a
+  fresh row, the shell prompt moves up with the text, and the end of the turn
+  no longer reflows the screen. Verified by `scripts/smoke_ai_output.py`, which
+  fails on all four assertions without the fix.
+
 - **Web search installs, starts, and stops with Basher — on any machine (tasks
   038/039, DC-037).** The old guided install could not work on a bare box, for
   five verified reasons: the server was launched from the wrong directory with
