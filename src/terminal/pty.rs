@@ -8,10 +8,12 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use portable_pty::{CommandBuilder, PtySize};
 
 use crate::error::AppError;
+use crate::terminal::wake::Wake;
 
 /// Default shell used when `$SHELL` is unset.
 const DEFAULT_SHELL: &str = "/bin/bash";
@@ -33,12 +35,20 @@ pub struct Pty {
     pub receiver: Receiver<Vec<u8>>,
     /// Signaled exactly once when the reader thread finishes (shell gone).
     exit_rx: Receiver<()>,
+    /// Poked by the reader thread whenever output arrives, so the main loop
+    /// wakes immediately instead of waiting out a poll timeout (task 063).
+    wake: Wake,
+    /// When bytes were last written to the PTY. The main loop takes it on the
+    /// first output chunk to log the keystroke→echo latency (task 063).
+    last_write: Arc<Mutex<Option<Instant>>>,
 }
 
 /// Handle for writing input into the PTY. Cheap to clone (shares the writer).
 #[derive(Clone)]
 pub struct PtyWriter {
     inner: Arc<Mutex<dyn Write + Send>>,
+    /// Shared with [`Pty`]: stamped on every successful write.
+    last_write: Arc<Mutex<Option<Instant>>>,
 }
 
 impl PtyWriter {
@@ -51,7 +61,13 @@ impl PtyWriter {
         guard
             .write_all(bytes)
             .and_then(|()| guard.flush())
-            .map_err(|err| AppError::Spawn(format!("failed to write to PTY: {err}")))
+            .map_err(|err| AppError::Spawn(format!("failed to write to PTY: {err}")))?;
+        // Record the write time for the keystroke→echo trace (task 063). A
+        // poisoned lock is non-fatal: the trace simply loses one sample.
+        if let Ok(mut at) = self.last_write.lock() {
+            *at = Some(Instant::now());
+        }
+        Ok(())
     }
 }
 
@@ -101,7 +117,10 @@ impl Pty {
 
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let (exit_tx, exit_rx) = mpsc::channel::<()>();
-        spawn_reader_thread(reader, tx, exit_tx);
+        // The wake pipe: the reader thread pokes it on every chunk so the main
+        // loop never waits out a poll timeout for shell output (task 063).
+        let wake = Wake::new();
+        spawn_reader_thread(reader, tx, exit_tx, wake.clone());
 
         Ok(Self {
             child,
@@ -109,6 +128,8 @@ impl Pty {
             writer: Arc::new(Mutex::new(writer)),
             receiver: rx,
             exit_rx,
+            wake,
+            last_write: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -135,7 +156,22 @@ impl Pty {
     pub fn writer(&self) -> PtyWriter {
         PtyWriter {
             inner: Arc::clone(&self.writer),
+            last_write: Arc::clone(&self.last_write),
         }
+    }
+
+    /// The wake pipe the reader thread pokes on output (task 063). The main
+    /// loop polls its read end alongside the tty.
+    #[must_use]
+    pub fn wake(&self) -> &Wake {
+        &self.wake
+    }
+
+    /// Take the timestamp of the last PTY write, if any (task 063). Called on
+    /// the first drained chunk to log the keystroke→echo latency.
+    #[must_use]
+    pub fn take_write_at(&self) -> Option<Instant> {
+        self.last_write.lock().ok().and_then(|mut at| at.take())
     }
 
     /// Resize the PTY (sends SIGWINCH to the shell).
@@ -172,9 +208,14 @@ impl Pty {
 }
 
 /// Start a background thread that reads the PTY master until EOF, forwards
-/// each chunk to `tx`, and sends a one-shot sentinel on `exit_tx` when it
-/// finishes.
-fn spawn_reader_thread(mut reader: Box<dyn Read + Send>, tx: Sender<Vec<u8>>, exit_tx: Sender<()>) {
+/// each chunk to `tx` (poking `wake` so the main loop returns from its wait
+/// immediately), and sends a one-shot sentinel on `exit_tx` when it finishes.
+fn spawn_reader_thread(
+    mut reader: Box<dyn Read + Send>,
+    tx: Sender<Vec<u8>>,
+    exit_tx: Sender<()>,
+    wake: Wake,
+) {
     let result = std::thread::Builder::new()
         .name("pty-reader".to_owned())
         .spawn(move || {
@@ -186,6 +227,8 @@ fn spawn_reader_thread(mut reader: Box<dyn Read + Send>, tx: Sender<Vec<u8>>, ex
                         if tx.send(buf[..n].to_vec()).is_err() {
                             break;
                         }
+                        // Wake the main loop now that a chunk is queued.
+                        wake.signal();
                     }
                     Err(_) => break,
                 }

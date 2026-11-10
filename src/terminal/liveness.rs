@@ -39,6 +39,7 @@ use std::time::Duration;
 use crossterm::event::{self, Event};
 
 use crate::error::AppError;
+use crate::terminal::wake::Wake;
 
 /// What a [`wait`] call observed.
 #[derive(Debug)]
@@ -47,6 +48,9 @@ pub enum Wait {
     Event(Event),
     /// The timeout elapsed with no event.
     Timeout,
+    /// The wake pipe fired: the PTY reader thread has queued output. The
+    /// caller drains the output channel on its next pass (task 063).
+    Wake,
     /// The driving terminal is gone: no user exists anymore.
     Lost,
 }
@@ -71,16 +75,47 @@ pub fn install() {
 /// Wait for one terminal event, treating a vanished driver as [`Wait::Lost`]
 /// rather than an I/O error (or, with crossterm 0.29, rather than never
 /// returning).
-pub fn wait(timeout: Duration) -> Result<Wait, AppError> {
+///
+/// When `wake` is a live pipe (unix), this blocks on **both** the tty and the
+/// wake's read end, so PTY output returns immediately as [`Wait::Wake`]
+/// instead of waiting out `timeout` (task 063). Without a wake — non-unix, or
+/// a pipe that failed to create — it is a plain timeout poll, as before.
+pub fn wait(timeout: Duration, wake: Option<&Wake>) -> Result<Wait, AppError> {
+    // crossterm may already hold a buffered event (or the tty may be
+    // readable): take it before our own poll so a rapid key burst is never
+    // delayed by crossterm's internal parser buffer.
+    if event::poll(Duration::ZERO).map_err(AppError::Io)? {
+        return read_event();
+    }
+
+    #[cfg(unix)]
+    if let Some(wake) = wake {
+        if wake.read_fd().is_some() {
+            return unix::wait_with_wake(timeout, wake);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = wake;
+
+    plain_wait(timeout)
+}
+
+/// The pre-wake behavior: a plain timeout poll on the tty.
+fn plain_wait(timeout: Duration) -> Result<Wait, AppError> {
     match event::poll(timeout) {
-        Ok(true) => match event::read() {
-            Ok(event) => Ok(Wait::Event(event)),
-            Err(err) if is_lost_error(&err) => Ok(Wait::Lost),
-            Err(err) => Err(AppError::Io(err)),
-        },
+        Ok(true) => read_event(),
         // A timeout is also the point where the guard may have just acted.
         Ok(false) if lost() => Ok(Wait::Lost),
         Ok(false) => Ok(Wait::Timeout),
+        Err(err) if is_lost_error(&err) => Ok(Wait::Lost),
+        Err(err) => Err(AppError::Io(err)),
+    }
+}
+
+/// Read one crossterm event, mapping a vanished terminal to [`Wait::Lost`].
+fn read_event() -> Result<Wait, AppError> {
+    match event::read() {
+        Ok(event) => Ok(Wait::Event(event)),
         Err(err) if is_lost_error(&err) => Ok(Wait::Lost),
         Err(err) => Err(AppError::Io(err)),
     }
@@ -133,6 +168,14 @@ fn tty_hung_up() -> bool {
 mod unix {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
+    use std::time::Duration;
+
+    use crossterm::event;
+
+    use crate::error::AppError;
+    use crate::terminal::wake::Wake;
+
+    use super::{read_event, Wait};
 
     /// Set by the guard thread once the hang-up has been handled (fd 0
     /// neutralized). After that the tty fd no longer reports the hang-up, so
@@ -187,6 +230,65 @@ mod unix {
                 .name("tty-guard".to_owned())
                 .spawn(move || guard(fd));
         });
+    }
+
+    /// Block on `{tty, wake}` until either is readable or `timeout` elapses
+    /// (task 063). The wake is checked first: PTY output is the
+    /// latency-critical path, and the loop drains the queued chunk on its next
+    /// pass.
+    pub(super) fn wait_with_wake(timeout: Duration, wake: &Wake) -> Result<Wait, AppError> {
+        let Some(wake_fd) = wake.read_fd() else {
+            // No pipe (should not happen: the caller checked): plain timeout.
+            return super::plain_wait(timeout);
+        };
+        // `-1` disables the tty slot when there is no tty to watch; the wake
+        // still works on its own.
+        let tty_fd = input_fd().unwrap_or(-1);
+        let mut fds = [
+            libc::pollfd {
+                fd: tty_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: two valid pollfds and a millisecond timeout.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            // A signal (e.g. SIGWINCH) interrupts the poll: report a timeout
+            // so the loop re-checks and crossterm can deliver the Resize.
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(Wait::Timeout);
+            }
+            return Err(AppError::Io(err));
+        }
+        if rc == 0 {
+            return Ok(if super::lost() {
+                Wait::Lost
+            } else {
+                Wait::Timeout
+            });
+        }
+        // The wake fired: drain it and let the loop's next pass read the PTY
+        // channel.
+        if fds[1].revents != 0 {
+            wake.drain();
+            return Ok(Wait::Wake);
+        }
+        if fds[0].revents != 0 {
+            // The tty has bytes: crossterm owns the parser, so let it read.
+            if event::poll(Duration::ZERO).map_err(AppError::Io)? {
+                return read_event();
+            }
+            return Ok(Wait::Timeout);
+        }
+        Ok(Wait::Timeout)
     }
 
     /// Block until the tty hangs up, then make the event source return.
@@ -293,9 +395,9 @@ mod tests {
         // Only exercise the event-source path when there is no tty to wait
         // on; in a test harness stdin is usually /dev/null and crossterm's
         // source fails to initialize, which is the "real error" path.
-        let result = wait(Duration::from_millis(1));
+        let result = wait(Duration::from_millis(1), None);
         match result {
-            Ok(Wait::Timeout) | Ok(Wait::Lost) | Err(_) => {}
+            Ok(Wait::Timeout) | Ok(Wait::Lost) | Ok(Wait::Wake) | Err(_) => {}
             Ok(Wait::Event(_)) => panic!("unexpected event in a unit test"),
         }
     }

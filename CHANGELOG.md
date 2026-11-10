@@ -9,6 +9,20 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Typing lag: shell output now wakes the event loop instead of waiting out a
+  poll timeout (task 063, DC-051).** The main loop blocked in a crossterm poll
+  on the tty and drained the PTY reader thread's channel only at the top of
+  each iteration, so shell output was noticed only at the next poll timeout
+  (16 ms) — a one-shot 2 ms "echo poll" helped only when the echo landed inside
+  2 ms. Measured: a controlled in-shell app that echoes each key after 5 ms
+  came back at **~19 ms** (the poll stacked on the response), and Enter →
+  command output was ~10 ms. A per-PTY wake pipe now makes output event-driven:
+  the reader thread pokes it, `liveness::wait` polls the tty and the wake
+  together, and the loop drains immediately. Re-measured: key → echo **1.6 ms**
+  (from 3.2), the 5 ms app **6.75 ms** (from 19.4), command output event-driven.
+  The one-shot echo poll is gone; `BASHER_TRACE=1` now logs a real
+  `write→echo` line when a response exceeds 10 ms.
+
 - **A managed page-fetching install now actually enables the tool (task 059).**
   The install worker finished, the page-fetching screen said "Basher's own
   fetcher is ready", and the saved config stayed `enabled: false` — the flow
@@ -1946,3 +1960,43 @@ tool stayed off. Fixed in `tick`, with a unit test. Not verified here: a real
 crawl4ai server and a real model endpoint (stubs only). DC-050 records the
 parity decision; README's settings bullet and the Configuration section note the
 panel now covers the wizard's config.
+
+### Session — 2026-11-10 (task 063: the typing lag was a poll-bound event loop)
+
+The owner's "small delay when typing" turned out to be an event-loop defect,
+not a render cost. Measured with a PTY harness (pyte for the visible echo): on
+a fast local shell key → echo was already ~3 ms and per-keystroke output was
+only 73 bytes (the ratatui diff is tight) at 0.83 % idle CPU — but a controlled
+in-shell app echoing each key after a 5 ms "render" came back at **19.4 ms**,
+and Enter → command output at ~10 ms. The cause: the loop blocked in
+`liveness::wait` (a crossterm poll on the *tty only*) and drained the reader
+thread's channel only at the top of the next iteration — nothing connected the
+two, so output was noticed at the next poll timeout (16 ms), and the one-shot
+2 ms `ECHO_POLL_TIMEOUT` only helped when the echo landed inside 2 ms.
+
+Fix (DC-051): a per-PTY unix **self-pipe** (`src/terminal/wake.rs`) — the
+reader thread writes one byte after each chunk and `liveness::wait` polls
+`{tty fd, wake read end}` with `libc::poll`, returning a new `Wait::Wake` the
+moment output lands. `ECHO_POLL_TIMEOUT`/`echo_pending` are removed;
+`POLL_TIMEOUT` (16 ms) is now only the periodic-tick fallback. The wake is a
+separate fd, so DC-013's single-consumer invariant on the output channel is
+untouched; off unix the wake is a no-op (Windows is tier 3, DC-025).
+
+Re-measured with the same harness: key → echo median **1.61 ms** (from 3.23;
+min 0.36, p90 2.01, max 2.26), the 5 ms app **6.75 ms** (from 19.37; p90 7.12),
+command output event-driven, idle CPU unchanged. The `trace.rs` doc's promised
+keystroke → echo measurement is now real: `PtyWriter::write` stamps the write
+and the loop logs `write→echo` (threshold 10 ms); verified it fires
+(`SLOW write→echo: 20 ms` for a 20 ms app, exactly the response — not 36 ms).
+
+Verification: `cargo test` 1147 passed / 0 failed / 1 ignored; `cargo fmt`
+clean; `cargo clippy --all-targets` reports only the two pre-existing
+`large_enum_variant` warnings. New unit tests: the wake pipe signals/drains and
+is a safe no-op when disabled. New E2E `scripts/smoke_latency.py` (2/2 PASS)
+guards both properties: fast echo p90 ≤ 8 ms, and a 5 ms app's overhead ≤ 12 ms
+(fails at ~14 ms on the pre-fix poll). Re-ran `smoke_interactive` (3/3),
+`smoke_terminal_loss` (2/2), `smoke_chrome` (4/4), `smoke_ai_output` (5/5),
+`smoke_intent_routing` (5/5), `smoke_app_mode` (15/15) — all green.
+`smoke_test.py` fails identically with and without this change (it drives the
+real `~/.config`/model and checks a stderr marker that DC-013 redirects to
+`basher.log`), so it is pre-existing and unrelated.
