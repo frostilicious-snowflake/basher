@@ -5,8 +5,13 @@
   memories. This can be useful for example when the agent does some research on
   the current OS and can save that as a memory. Investigate a good architecture
   for this, save the card and present it to me.")
-- **Status**: **proposal — not implemented.** Reviewed with the owner before
-  any code is written.
+- **Status**: **approved for the 2026-11-10 sprint** — not implemented. Unless
+  the owner says otherwise, implementation takes the recommended answers in
+  "Open questions": the feature is called *notes* (`:notes` / `:note`), the
+  tools are `remember` / `recall` / `forget`, the filtered index is
+  auto-injected into the system prompt, scopes are `machine` + `dir:<cwd>`,
+  saves are silent with a transcript stamp, and hand-seeding via `:note`
+  exists.
 
 ## The problem, stated precisely
 
