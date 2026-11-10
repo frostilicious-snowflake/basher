@@ -17,6 +17,12 @@ pulldown-cmark = { version = "0.13", default-features = false }
 portable-pty = "0.9.0"
 ratatui = "0.30.2"
 sha2 = "0.10"
+# The SearXNG sidecar (DC-037) unpacks the pinned upstream source tarball
+# itself: pure-Rust gzip + tar, so no system `tar` is needed (and
+# `rust_backend` keeps libz-sys — a C dependency — out of the build, which
+# the static musl artifact depends on).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
 # rustls-tls (not the default native-tls): pure-Rust TLS, no system OpenSSL
 # dependency, so Basher builds on machines without libssl-dev/pkg-config.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

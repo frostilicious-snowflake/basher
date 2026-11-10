@@ -10,6 +10,7 @@
 //! ones (mirroring the config module's `load`/`load_from` split).
 
 pub mod client;
+pub mod searxng;
 pub mod uv;
 
 use std::io::Read;
@@ -91,6 +92,7 @@ impl SidecarPaths {
     }
 
     /// Explicit paths (used by tests with temp directories).
+    #[cfg(test)]
     #[must_use]
     pub fn for_dirs(uv_dir: PathBuf, state_file: PathBuf, log_file: PathBuf) -> Self {
         Self {
@@ -159,12 +161,14 @@ impl Sidecar {
     }
 
     /// A manager with explicit paths (tests use temp directories).
+    #[cfg(test)]
     #[must_use]
     pub fn with_paths(paths: SidecarPaths) -> Self {
         Self { paths }
     }
 
     /// The paths this manager works with.
+    #[cfg(test)]
     #[must_use]
     pub fn paths(&self) -> &SidecarPaths {
         &self.paths
@@ -371,7 +375,7 @@ fn state_from_info(info: &SidecarInfo) -> SidecarState {
 
 /// Open (and create) the sidecar log file in append mode; `None` when it
 /// cannot be created (the process then logs to null).
-fn open_log_file(path: &Path) -> Option<std::fs::File> {
+pub(crate) fn open_log_file(path: &Path) -> Option<std::fs::File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok()?;
     }
