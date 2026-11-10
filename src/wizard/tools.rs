@@ -102,79 +102,10 @@ pub struct Tools {
     install_fn: InstallFn,
 }
 
-/// The in-flight connect probe's result (task 050): a worker writes it, the
-/// wizard's tick drains it. A `static` because the wizard has exactly one
-/// instance per process (the sidecar locks use the same pattern), and it keeps
-/// the probe off the UI thread — the wizard must never block on the network.
-static FETCH_TEST: Mutex<Option<(String, Result<String, String>)>> = Mutex::new(None);
-
-/// Probe a crawl4ai server on a worker thread and stash the result for the
-/// wizard to pick up.
-fn spawn_fetch_test(url: String, token: String) {
-    std::thread::spawn(move || {
-        let result = probe_crawl4ai(&url, &token);
-        if let Ok(mut slot) = FETCH_TEST.lock() {
-            *slot = Some((url, result));
-        }
-    });
-}
-
-/// Probe a crawl4ai server: its `/health` endpoint, then its playground, then
-/// the root — the first success wins, a transport error is reported as is.
-fn probe_crawl4ai(base_url: &str, token: &str) -> Result<String, String> {
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(2))
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|err| err.to_string())?;
-    // The real contract is `POST /md` (what `fetch_url` uses), not a health
-    // probe: a server can answer `/health` cheerfully and have no `/md` at
-    // all — the owner met exactly one of those, and a green test there is a
-    // trap. `example.com` is the smallest real page there is.
-    let endpoint = format!("{base_url}/md");
-    let mut request = client
-        .post(&endpoint)
-        .json(&serde_json::json!({ "url": "https://example.com" }));
-    if !token.trim().is_empty() {
-        request = request.bearer_auth(token.trim());
-    }
-    match request.send() {
-        Ok(response) if response.status().is_success() => {
-            let body = response.text().unwrap_or_default();
-            let answered = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .map(|value| {
-                    value.get("markdown").is_some()
-                        || value.get("results").is_some()
-                        || value.get("success").is_some()
-                })
-                .unwrap_or(false);
-            if answered {
-                Ok("fetched example.com through /md".to_owned())
-            } else {
-                Err(format!(
-                    "{base_url}/md answered but not like crawl4ai (expected a `markdown` answer)"
-                ))
-            }
-        }
-        Ok(response) => {
-            let status = response.status();
-            let body = response.text().unwrap_or_default();
-            let head: String = body.chars().take(160).collect();
-            match status.as_u16() {
-                404 => Err(format!(
-                    "{base_url} has no /md endpoint — page fetching needs a crawl4ai server \
-                     there (or a bridge that exposes /md); it may still answer /health"
-                )),
-                401 | 403 => Err(format!(
-                    "{base_url}/md rejected the token ({status}) — check the API key"
-                )),
-                _ => Err(format!("{base_url}/md answered {status}: {head}")),
-            }
-        }
-        Err(err) => Err(format!("{base_url}: {err}")),
-    }
-}
+// The in-flight connect probe's result (task 050): its worker and the shared
+// slot now live in `crate::setup::fetch` (task 059), so the wizard's fetch
+// sub-flow and the settings panel's page-fetching [Test] share one
+// implementation.
 
 impl Tools {
     /// A new screen focused on the continue action: hammering Enter walks
@@ -334,40 +265,10 @@ impl Tools {
         match flow::handle(setup, &mut shared.config, intent) {
             flow::HostAction::None => {}
             flow::HostAction::Close => self.close_fetch_setup(),
-            flow::HostAction::StartInstall => {
-                let progress = Arc::new(Mutex::new(flow::Progress {
-                    detail: "starting…".to_owned(),
-                    done: false,
-                    error: None,
-                }));
-                if let Some(setup) = self.fetch_setup.as_mut() {
-                    setup.progress = Some(progress.clone());
-                }
-                std::thread::spawn(move || {
-                    let result =
-                        crate::sidecar::fetch::FetchPaths::default_dirs().ok_or_else(|| {
-                            "no home directory: the fetcher cannot be installed".to_owned()
-                        });
-                    let outcome = match result {
-                        Ok(paths) => {
-                            let mut report = |stage: &str| {
-                                if let Ok(mut state) = progress.lock() {
-                                    state.detail = stage.to_owned();
-                                }
-                            };
-                            crate::sidecar::fetch::ensure_installed(&paths, &mut report)
-                                .map_err(|err| err.to_string())
-                        }
-                        Err(err) => Err(err),
-                    };
-                    if let Ok(mut state) = progress.lock() {
-                        state.detail = "done".to_owned();
-                        state.done = true;
-                        state.error = outcome.err();
-                    }
-                });
+            flow::HostAction::StartInstall => crate::setup::fetch::spawn_install(setup),
+            flow::HostAction::TestConnect { url, token } => {
+                crate::setup::fetch::spawn_test(url, token)
             }
-            flow::HostAction::TestConnect { url, token } => spawn_fetch_test(url, token),
         }
         Flow::Stay
     }
@@ -523,12 +424,11 @@ impl Tools {
         if let Some(setup) = self.setup.as_mut() {
             searxng::setup_tick(setup, &mut shared.config);
         }
-        // A finished connect probe (task 050) lands here.
-        if let Ok(mut slot) = FETCH_TEST.lock() {
-            if let Some((url, result)) = slot.take() {
-                if let Some(setup) = self.fetch_setup.as_mut() {
-                    crate::setup::fetch::apply_test(setup, &url, result);
-                }
+        // A finished connect probe (task 050/059) lands here; the probe and its
+        // slot live in `crate::setup::fetch` now.
+        if let Some((url, result)) = crate::setup::fetch::take_test() {
+            if let Some(setup) = self.fetch_setup.as_mut() {
+                crate::setup::fetch::apply_test(setup, &url, result);
             }
         }
         if let Some(setup) = self.fetch_setup.as_mut() {

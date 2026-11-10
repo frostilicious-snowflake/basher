@@ -26,6 +26,8 @@ pub enum RowKind {
 pub enum RowAction {
     /// Flip the AI mode chip (ON ⇄ OFF).
     ToggleAi,
+    /// Start editing the endpoint base URL.
+    EditEndpoint,
     /// Start editing the model id.
     EditModel,
     /// Start editing the API key.
@@ -34,13 +36,25 @@ pub enum RowAction {
     EditContext,
     /// Flip the Web search chip.
     ToggleSearch,
+    /// Flip the page-fetching chip.
+    ToggleFetch,
     /// Flip the Journal chip (DC-024: command journal + snapshots).
     ToggleJournal,
+    /// Flip the Notes chip (DC-049: the AI's durable notebook).
+    ToggleNotes,
+    /// Flip the memory chip (scope long-term memory to the current directory).
+    ToggleMemory,
     /// Open the SearXNG sub-flow (detect · fix · install).
     SetupSearxng,
+    /// Open the page-fetching sub-flow (Basher's own fetcher, or crawl4ai).
+    SetupFetch,
     /// Cycle the theme (task 048); the change previews immediately and is
     /// saved with the rest of the draft.
     CycleTheme,
+    /// Cycle the splash intro (first launch → always → never).
+    CycleSplash,
+    /// Start editing the AI text width (`0` = full width).
+    EditTextWidth,
     /// Flip the Read-only chip.
     ToggleReadOnly,
     /// Save the draft (hot-reload, no restart).
@@ -66,6 +80,10 @@ pub struct SettingsRow {
     pub hint: Option<String>,
     /// Toggle rows: the current chip state.
     pub on: bool,
+    /// Whether the row carries an inline `[Test]` button on its right edge.
+    /// The button's meaning is the row's action (Web search probes the
+    /// instance, page fetching probes `/md`, the endpoint tests the model).
+    pub test: bool,
 }
 
 impl SettingsRow {
@@ -86,7 +104,15 @@ impl SettingsRow {
             value: value.into(),
             hint,
             on,
+            test: false,
         }
+    }
+
+    /// Mark this row as carrying an inline `[Test]` button.
+    #[must_use]
+    pub fn testing(mut self) -> Self {
+        self.test = true;
+        self
     }
 }
 
@@ -170,9 +196,9 @@ pub struct PanelLayout {
     pub scroll: u16,
     /// The x where row values start.
     pub value_x: u16,
-    /// The [Test] button rectangle on the Web search row (`None` when that
-    /// row is scrolled out).
-    pub test_rect: Option<Rect>,
+    /// The inline `[Test]` buttons, one per row that carries one, as
+    /// `(flat row index, rect)`. A row whose button is scrolled out is absent.
+    pub test_rects: Vec<(usize, Rect)>,
     /// The [Save] button rectangle.
     pub save_rect: Rect,
     /// The [Cancel] button rectangle.
@@ -181,8 +207,6 @@ pub struct PanelLayout {
     pub hint_y: u16,
     /// The hit rectangle of each flat row (`None` = not visible).
     pub row_rects: Vec<Option<Rect>>,
-    /// The flat index of the Web search row (the row that owns [Test]).
-    pub test_row: Option<usize>,
 }
 
 /// What a mouse position lands on.
@@ -190,8 +214,8 @@ pub struct PanelLayout {
 pub enum HitTarget {
     /// A row (its flat index).
     Row(usize),
-    /// The [Test] button on the Web search row.
-    Test,
+    /// An inline `[Test]` button (the flat index of the row that owns it).
+    Test(usize),
     /// The [Save] button.
     Save,
     /// The [Cancel] button.
@@ -239,37 +263,53 @@ pub fn layout(width: u16, height: u16, model: &PanelModel, scroll: u16) -> Panel
         row_rects[first + 1] = Some(cancel_rect);
     }
 
-    // The [Test] button rides the Web search row's right edge.
-    let test_row = rows
+    // Each row that carries a [Test] button gets one on its right edge.
+    let test_rects: Vec<(usize, Rect)> = rows
         .iter()
-        .position(|row| row.action == Some(RowAction::ToggleSearch));
-    let test_rect = test_row
-        .and_then(|r| row_rects[r])
-        .map(|row| Rect::new(row.x + row.width.saturating_sub(8), row.y, 6, 1));
+        .enumerate()
+        .filter(|(_, row)| row.test)
+        .filter_map(|(r, _)| {
+            row_rects[r].map(|row| {
+                (
+                    r,
+                    Rect::new(row.x + row.width.saturating_sub(8), row.y, 6, 1),
+                )
+            })
+        })
+        .collect();
 
     PanelLayout {
         item_y,
         scroll,
-        // The label column is 14 cells wide (x4..x18); 20 leaves a gap for
-        // the longest label ("Set up SearXNG…", 15 cells).
-        value_x: 20,
-        test_rect,
+        // The label column runs x4..(value_x-2). value_x must clear the
+        // longest label ("Set up page fetching…", 21 cells) with a gap, so the
+        // value/hint column never overwrites it.
+        value_x: 26,
+        test_rects,
         save_rect,
         cancel_rect,
         hint_y,
         row_rects,
-        test_row,
     }
 }
 
 impl PanelLayout {
-    /// What a mouse position lands on (the buttons first: the [Test] button
-    /// is a sub-rect of its row).
+    /// The `[Test]` button rectangle on a row, when it has one.
+    #[must_use]
+    pub fn test_rect(&self, row: usize) -> Option<Rect> {
+        self.test_rects
+            .iter()
+            .find(|(r, _)| *r == row)
+            .map(|(_, rect)| *rect)
+    }
+
+    /// What a mouse position lands on (the buttons first: a [Test] button is a
+    /// sub-rect of its row).
     #[must_use]
     pub fn hit_test(&self, x: u16, y: u16) -> HitTarget {
         let pos = Position { x, y };
-        if self.test_rect.is_some_and(|rect| rect.contains(pos)) {
-            return HitTarget::Test;
+        if let Some((r, _)) = self.test_rects.iter().find(|(_, rect)| rect.contains(pos)) {
+            return HitTarget::Test(*r);
         }
         if self.save_rect.contains(pos) {
             return HitTarget::Save;
@@ -305,6 +345,9 @@ mod tests {
 
     /// A small model shaped like the real panel (used by the layout tests).
     fn model() -> PanelModel {
+        let toggle = |label: &str, action: RowAction, on: bool| {
+            SettingsRow::new(label, RowKind::Toggle, Some(action), "http://x", None, on)
+        };
         PanelModel {
             sections: vec![
                 Section {
@@ -319,6 +362,15 @@ mod tests {
                             true,
                         ),
                         SettingsRow::new(
+                            "Endpoint",
+                            RowKind::Text,
+                            Some(RowAction::EditEndpoint),
+                            "http://x",
+                            None,
+                            false,
+                        )
+                        .testing(),
+                        SettingsRow::new(
                             "Model",
                             RowKind::Text,
                             Some(RowAction::EditModel),
@@ -332,20 +384,22 @@ mod tests {
                     title: "Tools".to_owned(),
                     rows: vec![
                         SettingsRow::new("Open Terminal", RowKind::Info, None, "on", None, false),
-                        SettingsRow::new(
-                            "Web search",
-                            RowKind::Toggle,
-                            Some(RowAction::ToggleSearch),
-                            "http://x",
-                            None,
-                            true,
-                        ),
+                        toggle("Web search", RowAction::ToggleSearch, true).testing(),
                         SettingsRow::new(
                             "Set up SearXNG…",
                             RowKind::Action,
                             Some(RowAction::SetupSearxng),
                             "",
                             Some("detect".to_owned()),
+                            false,
+                        ),
+                        toggle("Page fetching", RowAction::ToggleFetch, true).testing(),
+                        SettingsRow::new(
+                            "Set up page fetching…",
+                            RowKind::Action,
+                            Some(RowAction::SetupFetch),
+                            "",
+                            None,
                             false,
                         ),
                     ],
@@ -372,14 +426,17 @@ mod tests {
         }
     }
 
+    /// The flat indices the layout model puts a [Test] button on.
+    const TEST_ROWS: [usize; 3] = [1, 4, 6];
+
     #[test]
     fn flat_rows_walk_sections_then_buttons() {
         let rows = model().flat_rows();
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), 10);
         assert_eq!(rows[0].label, "Mode");
-        assert_eq!(rows[5].label, "Save");
-        assert_eq!(rows[6].label, "Cancel");
-        assert_eq!(model().first_button(), Some(5));
+        assert_eq!(rows[8].label, "Save");
+        assert_eq!(rows[9].label, "Cancel");
+        assert_eq!(model().first_button(), Some(8));
     }
 
     #[test]
@@ -391,10 +448,13 @@ mod tests {
             assert!(lay.cancel_rect.x + lay.cancel_rect.width <= width);
             assert_eq!(lay.save_rect.y, 22);
             assert_eq!(lay.cancel_rect.x, width - 10);
-            // The [Test] button rides the Web search row (flat index 3).
-            let test = lay.test_rect.expect("test rect present");
-            assert!(test.x + test.width <= width);
-            assert_eq!(lay.test_row, Some(3));
+            // Every [Test] button rides its row and stays on screen.
+            let test_rows: Vec<usize> = lay.test_rects.iter().map(|(r, _)| *r).collect();
+            assert_eq!(test_rows, TEST_ROWS);
+            for (_, rect) in &lay.test_rects {
+                assert!(rect.x + rect.width <= width);
+                assert_eq!(rect.width, 6);
+            }
         }
     }
 
@@ -428,9 +488,10 @@ mod tests {
             lay.hit_test(lay.cancel_rect.x + 1, lay.cancel_rect.y),
             HitTarget::Cancel
         );
-        // The [Test] button beats its row.
-        let test = lay.test_rect.expect("test rect");
-        assert_eq!(lay.hit_test(test.x + 1, test.y), HitTarget::Test);
+        // Each [Test] button beats its row.
+        for (r, rect) in &lay.test_rects {
+            assert_eq!(lay.hit_test(rect.x + 1, rect.y), HitTarget::Test(*r));
+        }
         // Nothing.
         assert_eq!(lay.hit_test(0, 1), HitTarget::None);
     }
