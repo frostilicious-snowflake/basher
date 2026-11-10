@@ -12,6 +12,16 @@
 //! Skills (DC-023, task 012): [`system_prompt_with_skills`] adds one
 //! bounded section — the compact skill index (`name — description`
 //! lines) — and only when skills exist.
+//!
+//! Notes (DC-049, task 054): [`system_prompt_with_skills_and_notes`] adds a
+//! second bounded section — the notes index (at most
+//! [`crate::notes::PROMPT_INDEX_LIMIT`] `#id [tags] text` lines, filtered to
+//! the notes visible from the conversation's cwd) — and only when notes exist.
+//! An empty note slice yields a prompt byte-identical to
+//! [`system_prompt_with_skills`], which is what keeps every prompt test and
+//! every prompt-cost expectation valid for a store nobody has written to.
+
+use std::path::Path;
 
 use crate::config::Config;
 use crate::skills::Skill;
@@ -36,6 +46,25 @@ pub fn system_prompt_with_skills(
     tools: &[(String, String)],
     skills: &[Skill],
 ) -> String {
+    system_prompt_with_skills_and_notes(cfg, tools, skills, &[], None)
+}
+
+/// The system prompt with the skill index **and** the notes index (DC-049,
+/// task 054).
+///
+/// `notes` is the whole live note set (the caller does not pre-filter): the
+/// index is filtered to the notes visible from `cwd` (`machine` plus this
+/// exact directory) and ranked as `recall` ranks, so the two always agree.
+/// An empty `notes` slice — or one with nothing visible from `cwd` — yields a
+/// prompt byte-identical to [`system_prompt_with_skills`].
+#[must_use]
+pub fn system_prompt_with_skills_and_notes(
+    cfg: &Config,
+    tools: &[(String, String)],
+    skills: &[Skill],
+    notes: &[crate::notes::Note],
+    cwd: Option<&Path>,
+) -> String {
     let tool_lines = if tools.is_empty() {
         " - (no tools are registered for this conversation — answer from the \
          conversation and the shell output)"
@@ -59,12 +88,25 @@ pub fn system_prompt_with_skills(
              with one of these names when the task matches):\n{lines}"
         )
     };
+    let notes_block = {
+        let cwd = cwd.and_then(Path::to_str);
+        let lines = crate::notes::prompt_index_lines(notes, cwd);
+        if lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nNotes you saved about this machine/project (full text: the \
+                 recall tool; add one: remember):\n{}",
+                lines.join("\n")
+            )
+        }
+    };
     format!(
         r#"You are Basher's AI, living inside a terminal. You can inspect and act on the
 user's real machine through tools.
 
 Tools:
-{tool_lines}{skills_block}
+{tool_lines}{skills_block}{notes_block}
 
 How to work:
 - Read a file before editing it.
@@ -196,6 +238,121 @@ mod tests {
             system_prompt_with_skills(&config(), &tools, &[]),
             system_prompt(&config(), &tools)
         );
+    }
+
+    fn note(id: u64, scope: &str, text: &str) -> crate::notes::Note {
+        crate::notes::Note {
+            id,
+            text: text.to_owned(),
+            tags: vec!["os".to_owned()],
+            scope: scope.to_owned(),
+            created: "2026-11-10T10:00:00Z".to_owned(),
+            updated: None,
+            hits: 0,
+            last_hit: None,
+            source: crate::notes::NoteSource::default(),
+        }
+    }
+
+    #[test]
+    fn the_notes_index_appears_only_when_notes_exist() {
+        let tools = sample_tools();
+        let without = system_prompt_with_skills(&config(), &tools, &[]);
+        assert!(!without.contains("Notes you saved"), "no notes, no section");
+
+        let notes = vec![note(3, "machine", "Debian 13 (trixie): apt, systemd")];
+        let with = system_prompt_with_skills_and_notes(&config(), &tools, &[], &notes, None);
+        assert!(with.contains(
+            "Notes you saved about this machine/project (full text: the recall tool; \
+             add one: remember):"
+        ));
+        assert!(with.contains(" - #3 [os] Debian 13 (trixie): apt, systemd"));
+        // The rest of the prompt is untouched.
+        assert!(with.contains("How to work:"));
+        assert!(with.contains("- run_command: run shell commands"));
+    }
+
+    #[test]
+    fn an_empty_note_slice_yields_the_byte_identical_prompt() {
+        let tools = sample_tools();
+        let skills = sample_skills();
+        assert_eq!(
+            system_prompt_with_skills_and_notes(&config(), &tools, &skills, &[], None),
+            system_prompt_with_skills(&config(), &tools, &skills)
+        );
+        // A note invisible from this cwd changes nothing either.
+        let hidden = vec![note(1, "dir:/some/other/repo", "only there")];
+        assert_eq!(
+            system_prompt_with_skills_and_notes(
+                &config(),
+                &tools,
+                &skills,
+                &hidden,
+                Some(Path::new("/here"))
+            ),
+            system_prompt_with_skills(&config(), &tools, &skills)
+        );
+    }
+
+    #[test]
+    fn the_notes_index_is_bounded_ranked_and_scoped() {
+        let tools = sample_tools();
+        let mut notes: Vec<crate::notes::Note> = (1..=12)
+            .map(|id| note(id, "machine", &format!("machine fact {id}")))
+            .collect();
+        notes.push(note(
+            99,
+            "dir:/home/kh/dev/basher",
+            "this repo builds with cargo",
+        ));
+        let here = system_prompt_with_skills_and_notes(
+            &config(),
+            &tools,
+            &[],
+            &notes,
+            Some(Path::new("/home/kh/dev/basher")),
+        );
+        let index: Vec<&str> = here
+            .lines()
+            .skip_while(|line| !line.starts_with("Notes you saved"))
+            .skip(1)
+            .take_while(|line| line.starts_with(" - #"))
+            .collect();
+        assert_eq!(index.len(), crate::notes::PROMPT_INDEX_LIMIT, "8 lines max");
+        // Newest first when hits/recency tie: the dir note is the newest.
+        assert!(
+            index[0].contains("this repo builds with cargo"),
+            "{:?}",
+            index[0]
+        );
+        // From elsewhere the dir note is not advertised.
+        let elsewhere = system_prompt_with_skills_and_notes(
+            &config(),
+            &tools,
+            &[],
+            &notes,
+            Some(Path::new("/somewhere/else")),
+        );
+        assert!(!elsewhere.contains("this repo builds with cargo"));
+        assert!(elsewhere.contains("machine fact"));
+    }
+
+    #[test]
+    fn a_long_note_line_is_cut_so_the_index_stays_bounded() {
+        let tools = sample_tools();
+        let long = "x".repeat(crate::notes::MAX_TEXT_CHARS);
+        let notes = vec![note(1, "machine", &long)];
+        let prompt = system_prompt_with_skills_and_notes(&config(), &tools, &[], &notes, None);
+        let line = prompt
+            .lines()
+            .find(|line| line.starts_with(" - #1"))
+            .expect("the note line");
+        assert!(
+            line.chars().count() <= 120,
+            "line is {} chars: {line}",
+            line.chars().count()
+        );
+        assert!(line.ends_with('…'));
     }
 
     #[test]

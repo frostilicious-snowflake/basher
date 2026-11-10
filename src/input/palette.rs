@@ -86,6 +86,16 @@ pub const ENTRIES: &[Entry] = &[
         command: Some(":memory"),
     },
     Entry {
+        keys: ":notes",
+        help: "list the AI notes (:notes rm <id> to remove one)",
+        command: Some(":notes"),
+    },
+    Entry {
+        keys: ":note",
+        help: "save a note by hand: :note <text>",
+        command: Some(":note"),
+    },
+    Entry {
         keys: ":journal",
         help: "journal and snapshot stats",
         command: Some(":journal"),
@@ -309,6 +319,24 @@ mod tests {
     }
 
     #[test]
+    fn the_notes_rows_are_listed_and_runnable() {
+        let notes = ENTRIES
+            .iter()
+            .find(|entry| entry.keys == ":notes")
+            .expect("the notes listing row");
+        assert_eq!(notes.command, Some(":notes"));
+        assert!(
+            notes.help.contains(":notes rm"),
+            "the removal hint is visible"
+        );
+        let note = ENTRIES
+            .iter()
+            .find(|entry| entry.keys == ":note")
+            .expect("the hand-seed row");
+        assert_eq!(note.command, Some(":note"));
+    }
+
+    #[test]
     fn every_typed_command_parses_as_a_builtin() {
         // The palette runs its rows through the command parser, so every row
         // with a command must be a recognized built-in (not `Unknown`).
@@ -328,6 +356,8 @@ mod tests {
                         | Some(crate::input::builtins::Builtin::Export { .. })
                         | Some(crate::input::builtins::Builtin::Resume)
                         | Some(crate::input::builtins::Builtin::Memory { .. })
+                        | Some(crate::input::builtins::Builtin::Notes { .. })
+                        | Some(crate::input::builtins::Builtin::Note { .. })
                         | Some(crate::input::builtins::Builtin::Trust { .. })
                         | Some(crate::input::builtins::Builtin::Afk)
                         | Some(crate::input::builtins::Builtin::New)

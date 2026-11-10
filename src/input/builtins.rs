@@ -43,6 +43,13 @@ pub enum Builtin {
     /// one-line notice). `:memory rm <index-or-phrase>` deletes an entry
     /// (`rm: Some(target)`); the deletion is journaled as a tombstone.
     Memory { rm: Option<String> },
+    /// `:notes` (task 054, DC-049) — list the AI notes (a one-line notice).
+    /// `:notes rm <id|text>` tombstones one (`rm: Some(target)`).
+    Notes { rm: Option<String> },
+    /// `:note <text>` (task 054, DC-049) — hand-seed a note: the same store
+    /// and validation as the model's `remember` tool, machine-scoped. A bare
+    /// `:note` carries an empty text (the app prints the usage).
+    Note { text: String },
     /// `:trust` (task 021) — list the session's trust rules (a one-line
     /// notice). `:trust clear` removes all of them.
     Trust { clear: bool },
@@ -206,6 +213,39 @@ impl LineWatcher {
                             } else {
                                 Some(Builtin::Memory {
                                     rm: Some(target.to_owned()),
+                                })
+                            }
+                        } else if rest == "notes" {
+                            // The AI notes listing (task 054, DC-049): a
+                            // one-line notice. `:memory` stays the input
+                            // phrase store — two different stores, two names.
+                            Some(Builtin::Notes { rm: None })
+                        } else if let Some(target) = rest.strip_prefix("notes rm ") {
+                            // `:notes rm <id|text>`; a bare `:notes rm` is a
+                            // typo, not a delete.
+                            let target = target.trim();
+                            if target.is_empty() {
+                                Some(Builtin::Unknown("notes rm".to_owned()))
+                            } else {
+                                Some(Builtin::Notes {
+                                    rm: Some(target.to_owned()),
+                                })
+                            }
+                        } else if rest == "note" {
+                            // Bare `:note`: the app prints the usage.
+                            Some(Builtin::Note {
+                                text: String::new(),
+                            })
+                        } else if let Some(text) = rest.strip_prefix("note ") {
+                            // `:note <text>`: hand-seed a note (task 054).
+                            let text = text.trim();
+                            if text.is_empty() {
+                                Some(Builtin::Note {
+                                    text: String::new(),
+                                })
+                            } else {
+                                Some(Builtin::Note {
+                                    text: text.to_owned(),
                                 })
                             }
                         } else if rest == "trust" {
@@ -715,6 +755,64 @@ mod tests {
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Unknown("Memory".to_owned()))
         );
+    }
+
+    #[test]
+    fn notes_command_is_intercepted() {
+        assert_eq!(parse_line(":notes"), Some(Builtin::Notes { rm: None }));
+        assert_eq!(
+            parse_line(":notes rm 3"),
+            Some(Builtin::Notes {
+                rm: Some("3".to_owned())
+            })
+        );
+        assert_eq!(
+            parse_line(":notes rm debian uses systemd"),
+            Some(Builtin::Notes {
+                rm: Some("debian uses systemd".to_owned())
+            })
+        );
+        // A bare `:notes rm` is a typo, like `:memory rm`.
+        assert_eq!(
+            parse_line(":notes rm"),
+            Some(Builtin::Unknown("notes rm".to_owned()))
+        );
+        // Case-sensitive and exact, like every other built-in.
+        assert_eq!(
+            parse_line(":Notes"),
+            Some(Builtin::Unknown("Notes".to_owned()))
+        );
+    }
+
+    #[test]
+    fn note_command_is_intercepted_with_its_text() {
+        assert_eq!(
+            parse_line(":note debian uses apt"),
+            Some(Builtin::Note {
+                text: "debian uses apt".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_line(":note   the CPU has 8 cores  "),
+            Some(Builtin::Note {
+                text: "the CPU has 8 cores".to_owned()
+            })
+        );
+        // Bare `:note` (and a trailing space) parses to the usage case.
+        assert_eq!(
+            parse_line(":note"),
+            Some(Builtin::Note {
+                text: String::new()
+            })
+        );
+        assert_eq!(
+            parse_line(":note "),
+            Some(Builtin::Note {
+                text: String::new()
+            })
+        );
+        // `:notes` is a different command, not `:note` plus an s.
+        assert_eq!(parse_line(":notes"), Some(Builtin::Notes { rm: None }));
     }
 
     #[test]

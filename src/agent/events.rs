@@ -116,6 +116,20 @@ pub fn display_for_tool(name: &str, args: &Value) -> String {
         "spawn_subagent" => arg_str(args, "task")
             .map(|task| format!("subagent: {}", truncate_chars(task, 80)))
             .unwrap_or_else(|| name.to_owned()),
+        // AI notes (task 054, DC-049): the one-line transcript step that makes
+        // a silent note save visible.
+        "remember" => arg_str(args, "text")
+            .map(|text| format!("remember: {}", truncate_chars(text, 70)))
+            .unwrap_or_else(|| name.to_owned()),
+        "recall" => arg_str(args, "query")
+            .map(|query| format!("recall: {}", truncate_chars(query, 70)))
+            .unwrap_or_else(|| "recall (recent notes)".to_owned()),
+        "forget" => match args.get("id") {
+            Some(Value::Number(number)) => format!("forget #{number}"),
+            Some(Value::String(id)) => format!("forget #{id}"),
+            None => name.to_owned(),
+            _ => name.to_owned(),
+        },
         other => other.to_owned(),
     }
 }
@@ -198,6 +212,26 @@ mod tests {
             display_for_tool("spawn_subagent", &json!({"task": "count files"})),
             "subagent: count files"
         );
+    }
+
+    #[test]
+    fn display_notes_tools() {
+        assert_eq!(
+            display_for_tool("remember", &json!({"text": "debian uses apt"})),
+            "remember: debian uses apt"
+        );
+        let long = "x".repeat(200);
+        let display = display_for_tool("remember", &json!({"text": long}));
+        assert_eq!(display.len(), "remember: ".len() + 70 + "…".len());
+        assert_eq!(
+            display_for_tool("recall", &json!({"query": "debian"})),
+            "recall: debian"
+        );
+        assert_eq!(
+            display_for_tool("recall", &json!({})),
+            "recall (recent notes)"
+        );
+        assert_eq!(display_for_tool("forget", &json!({"id": 7})), "forget #7");
     }
 
     #[test]

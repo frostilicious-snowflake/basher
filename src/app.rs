@@ -39,7 +39,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Terminal;
 
 use crate::agent::{
-    prompt::{system_prompt, system_prompt_with_skills},
+    prompt::{system_prompt, system_prompt_with_skills_and_notes},
     subagent::LoopRunner,
     Agent, AgentConfig, AgentDeps, AgentEvent, AgentThread, ApprovalDecision, ApprovalPolicy,
     ChannelGate, ConversationState, FinishReason, LlmTransport,
@@ -4825,7 +4825,57 @@ impl App {
                         }
                         None => "memory: no such entry".to_owned(),
                     },
+                    // The store is two things now (task 054): the input
+                    // memory (its listing carries a pointer to `:notes`).
                     None => self.memory.render_listing(),
+                };
+                self.notice = Some((line, Instant::now()));
+                self.dirty = true;
+            }
+            builtins::Builtin::Notes { rm } => {
+                // AI notes (task 054, DC-049): a one-line
+                // listing notice, or a tombstone. A small
+                // file read, only when the user asks.
+                let notes = crate::notes::load_current();
+                let line = if !notes.is_enabled() {
+                    "notes: unavailable (no config directory)".to_owned()
+                } else {
+                    match rm {
+                        Some(target) => match notes.remove(&target) {
+                            Some(note) => format!(
+                                "notes: removed #{} — {}",
+                                note.id,
+                                truncate_line(&note.text, 60)
+                            ),
+                            None => format!("notes: no note matches '{target}'"),
+                        },
+                        None => crate::notes::render_listing(&notes.entries()),
+                    }
+                };
+                self.notice = Some((line, Instant::now()));
+                self.dirty = true;
+            }
+            builtins::Builtin::Note { text } => {
+                // Hand-seeding (`:note <text>`): the same store
+                // and validation as the model's `remember`
+                // tool, machine-scoped, with the shell's cwd
+                // as provenance.
+                let cwd = self.pty.cwd();
+                let cwd = cwd.as_deref().and_then(std::path::Path::to_str);
+                let notes = crate::notes::load_current();
+                let line = if text.trim().is_empty() {
+                    "notes: :note <text> — save a fact by hand".to_owned()
+                } else {
+                    let source = crate::notes::NoteSource::human(cwd);
+                    match notes.remember(&text, &[], crate::notes::MACHINE_SCOPE, &source) {
+                        Ok(outcome) => format!(
+                            "notes: {} #{} — {}",
+                            if outcome.created { "saved" } else { "updated" },
+                            outcome.note.id,
+                            truncate_line(&outcome.note.text, 60)
+                        ),
+                        Err(err) => format!("notes: {err}"),
+                    }
                 };
                 self.notice = Some((line, Instant::now()));
                 self.dirty = true;
@@ -4888,7 +4938,7 @@ impl App {
             builtins::Builtin::Unknown(name) => {
                 self.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :trust, :afk, :new, :compress"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :notes, :trust, :afk, :new, :compress"
                                     ),
                                     Instant::now(),
                                 ));
@@ -5867,9 +5917,25 @@ impl App {
 
             // The honest per-turn prompt (task 026 + 012): exactly the
             // tools registered for this turn (including `load_skill` when
-            // skills exist), plus the compact skill index.
-            state.system_prompt =
-                system_prompt_with_skills(&config, &registry.list(), &loaded_skills.skills);
+            // skills exist), plus the compact skill index. AI notes (task
+            // 054, DC-049): the store is re-read every turn (a note saved in
+            // the previous turn must be visible in this one) and its bounded
+            // index is added — filtered to what is visible from this turn's
+            // cwd (machine notes plus this exact directory). An empty store
+            // leaves the prompt byte-identical, and an unreadable or partly
+            // invalid file degrades to a notice: a broken note file never
+            // fails a turn.
+            let loaded_notes = crate::notes::load_current();
+            for warning in loaded_notes.warnings() {
+                notify(AgentEvent::notice(warning));
+            }
+            state.system_prompt = system_prompt_with_skills_and_notes(
+                &config,
+                &registry.list(),
+                &loaded_skills.skills,
+                &loaded_notes.entries(),
+                pty_cwd.as_deref(),
+            );
 
             // The journal (DC-024) resolves `run_command` paths against the
             // turn-start PTY cwd — the same value the sidecar session cwd
