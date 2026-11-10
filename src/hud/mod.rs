@@ -62,27 +62,30 @@ pub struct TopbarState {
 /// The clickable segments, in menu order, with their state styles. Column
 /// ranges are filled in by [`segments`].
 fn left_segments(state: &TopbarState) -> Vec<Segment> {
-    let dim = Style::default().fg(theme::ansi(8)).bg(theme::bg());
+    let dim = Style::default().fg(theme::ansi(8)).bg(theme::bar_bg());
     let ai_style = if !state.ai_enabled {
         dim
     } else if state.ai_active {
         // The dim-red active family (like the `(AI active)` badge).
         Style::default()
             .fg(theme::ansi(1))
-            .bg(theme::bg())
+            .bg(theme::bar_bg())
             .add_modifier(Modifier::DIM)
     } else {
         dim
     };
     let ro_style = if state.read_only {
-        Style::default().fg(theme::ansi(1)).bg(theme::bg()).bold()
+        Style::default()
+            .fg(theme::ansi(1))
+            .bg(theme::bar_bg())
+            .bold()
     } else {
         dim
     };
     vec![
         Segment {
             label: "Settings(S)".to_owned(),
-            style: Style::default().fg(theme::fg()).bg(theme::bg()),
+            style: Style::default().fg(theme::fg()).bg(theme::bar_bg()),
             action: Some(TopbarAction::Settings),
             start: 0,
             end: 0,
@@ -118,21 +121,24 @@ fn right_items(state: &TopbarState) -> Vec<(String, Style)> {
             ram::badge(),
             clock::now_hms()
         ),
-        Style::default().fg(accent()).bg(theme::bg()).bold(),
+        Style::default().fg(accent()).bg(theme::bar_bg()).bold(),
     )];
     if state.ai_active {
         items.push((
             "(AI active)".to_owned(),
             Style::default()
                 .fg(theme::ansi(1))
-                .bg(theme::bg())
+                .bg(theme::bar_bg())
                 .add_modifier(Modifier::DIM),
         ));
     }
     if let Some(ro) = badges::read_only_badge(state.read_only) {
         items.push((
             ro.to_owned(),
-            Style::default().fg(theme::ansi(1)).bg(theme::bg()).bold(),
+            Style::default()
+                .fg(theme::ansi(1))
+                .bg(theme::bar_bg())
+                .bold(),
         ));
     }
     items
@@ -229,7 +235,7 @@ pub fn draw(f: &mut ratatui::Frame, area: Rect, state: &TopbarState, hover: Opti
     // cover the cells they use, and the rest of the row would keep the
     // buffer's default black, making the bar look two-tone.
     f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::bg()));
+        .set_style(area, Style::default().bg(theme::bar_bg()));
     for seg in segments(area.width as usize, state) {
         let style = style_for(&seg, hover == seg.action);
         f.buffer_mut().set_stringn(
@@ -317,7 +323,7 @@ mod tests {
             let cell = buffer.cell((x, 0)).expect("cell in bounds");
             assert_eq!(
                 cell.bg,
-                theme::bg(),
+                theme::bar_bg(),
                 "cell {x} must share the HUD background"
             );
         }
@@ -340,7 +346,7 @@ mod tests {
             let cell = buffer.cell((x, 0)).expect("cell in bounds");
             assert_eq!(
                 cell.bg,
-                theme::bg(),
+                theme::bar_bg(),
                 "cell {x} must share the HUD background"
             );
         }
