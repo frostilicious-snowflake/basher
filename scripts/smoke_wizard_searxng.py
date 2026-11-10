@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PTY E2E for the wizard's SearXNG setup on a BARE machine (task 036, DC-035).
+"""PTY E2E for the wizard's web-search setup on a BARE machine (task 039).
 
 Reproduces the owner's stuck-on-a-new-machine complaint and proves the
 wizard is robust and web search is optional, end to end:
@@ -180,58 +180,51 @@ def main():
 
         # ---- 3. Tools screen: open the SearXNG setup. ----
         tools_up = session.wait_for(
-            lambda s: "Set up SearXNG" in s.text() and "Open Terminal" in s.text(),
+            lambda s: "Set up web search" in s.text() and "Open Terminal" in s.text(),
             timeout=8,
         )
         checks.append(
-            ("tools: the screen shows Open Terminal and the SearXNG setup row",
+            ("tools: the screen shows Open Terminal and the web-search setup row",
              tools_up, session.text()[-400:])
         )
-        session.send("\x1b[B")  # Down: SearXNG toggle row → setup row (off)
+        session.send("\x1b[B")  # Down: web-search row → setup row
         session.pump(0.3)
         session.send("\r")  # Enter on the setup row → detection
 
-        # ---- 4. Detection reaches a decision phase — never stuck. ----
+        # ---- 4. Detection reaches the decision screen — never stuck. ----
         detecting = session.wait_for(
             lambda s: "checking for a running SearXNG" in s.text(), timeout=8
         )
-        decision = session.wait_for(
-            lambda s: (
-                "SearXNG candidates:" in s.text()
-                or "No running SearXNG found" in s.text()
-                or "SearXNG setup failed" in s.text()
-            ),
-            timeout=20,
+        mode = session.wait_for(
+            lambda s: "Where should web search come from?" in s.text(), timeout=20
         )
         checks.append(
-            ("setup: detection started and reached a decision phase "
-             "(Found / Choosing / Failed — never stuck)",
-             detecting and decision,
+            ("setup: detection started and reached the web-search decision "
+             "screen (never stuck)",
+             detecting and mode,
              session.text()[-400:])
         )
 
-        # ---- 5. EVERY phase offers the skip. ----
+        # ---- 5. The decision screen lists the ways forward. ----
         text = session.text()
-        if "No running SearXNG found" in text:
-            skip_offered = "Skip — no web search (s)" in text
-            detail = "Choosing: the explicit skip option is listed"
-        elif "SearXNG setup failed" in text:
-            skip_offered = "skip web search" in text
-            detail = ("Failed: the message names what is missing AND the "
-                      "way out (press s to skip)")
-        else:
-            skip_offered = "s — skip" in text
-            detail = "Found: the hint line offers s — skip"
-        checks.append(("setup: the phase offers the skip (" + detail + ")",
-                       skip_offered, text[-400:]))
+        checks.append(
+            ("setup: the screen offers connect, a private install, and off",
+             "Connect to an instance" in text
+             and "Let Basher install and run its own SearXNG" in text
+             and "Turn web search off" in text,
+             text[-400:])
+        )
+        checks.append(
+            ("setup: the footer offers the skip from any phase",
+             "skip web search" in text,
+             text[-400:])
+        )
 
         # ---- 6. `s` skips: the sub-flow closes, the Tools rows are back. ----
         session.send("s")
         back = session.wait_for(
-            lambda s: "Set up SearXNG" in s.text()
-            and "SearXNG candidates:" not in s.text()
-            and "No running SearXNG found" not in s.text()
-            and "SearXNG setup failed" not in s.text(),
+            lambda s: "Set up web search" in s.text()
+            and "Where should web search come from?" not in s.text(),
             timeout=8,
         )
         checks.append(
@@ -240,7 +233,7 @@ def main():
         )
 
         # ---- 7. Continue: Tools (row 0) → Prefs → Review → Done. ----
-        session.send("\x1b[A")  # Up: setup row → SearXNG toggle row
+        session.send("\x1b[A")  # Up: setup row → web-search row
         session.pump(0.2)
         session.send("\x1b[A")  # Up: → Open Terminal row
         session.pump(0.2)
@@ -306,7 +299,7 @@ def main():
     print(f"\n{len(checks)} checks, {'ALL PASSED' if ok else 'FAILURES'}")
     if not ok:
         sys.exit(1)
-    print("\nWIZARD-SEARXNG SMOKE TEST PASSED")
+    print("\nWIZARD-WEB-SEARCH SMOKE TEST PASSED")
 
 
 if __name__ == "__main__":
