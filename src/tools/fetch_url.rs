@@ -222,7 +222,9 @@ mod tests {
             base_url: "http://localhost:11235".to_owned(),
             api_key: None,
         });
-        let missing = tool.execute(&serde_json::json!({}), &context()).expect("result");
+        let missing = tool
+            .execute(&serde_json::json!({}), &context())
+            .expect("result");
         assert!(!missing.ok);
         assert!(missing.output.contains("missing required argument"));
 
@@ -241,10 +243,17 @@ mod tests {
             api_key: Some("sk-test".to_owned()),
         });
         let result = tool
-            .execute(&serde_json::json!({"url": "https://example.com"}), &context())
+            .execute(
+                &serde_json::json!({"url": "https://example.com"}),
+                &context(),
+            )
             .expect("result");
         assert!(!result.ok);
-        assert!(result.output.contains("could not fetch"), "{}", result.output);
+        assert!(
+            result.output.contains("could not fetch"),
+            "{}",
+            result.output
+        );
     }
 
     #[test]

@@ -2190,25 +2190,51 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         let mut submitted: Option<String> = None;
                         if let Some(line) = app.watcher.take_submitted_line() {
                             app.pending.submit(&line);
-                            // DC-020: an unterminated quote would swallow
-                            // the Enter into bash's PS2 continuation — ask
-                            // before handing the Enter over.
-                            if input::has_unbalanced_quote(&line)
-                                && AiAvailability::from_config(&app.config).is_enabled()
-                            {
-                                let enter = match input::from_key(key) {
-                                    InputAction::Raw(bytes) => Some(bytes),
-                                    _ => None,
-                                };
-                                if let Some(enter) = enter {
+                            // Intent routing (task 051): decide where the
+                            // line goes *before* the shell sees it. A phrase
+                            // never costs a bash round trip (or a
+                            // `command not found` flash), a command-shaped
+                            // sentence asks (Enter = the shell), and with the
+                            // assistant off every line is the shell's, as
+                            // before.
+                            let ai_on = AiAvailability::from_config(&app.config).is_enabled();
+                            let route = input::intent::route(
+                                &line,
+                                &|word| app.executable_names.contains(word),
+                                ai_on,
+                            );
+                            let enter = match input::from_key(key) {
+                                InputAction::Raw(bytes) => Some(bytes),
+                                _ => None,
+                            };
+                            match (route, enter) {
+                                (input::intent::Route::Ai, Some(_)) => {
+                                    // Straight to the assistant: the line
+                                    // never reaches bash, so erase the
+                                    // half-typed text it echoed and start
+                                    // the turn on a clean prompt.
+                                    app.pending.take();
+                                    let _ = app.pty.writer().write(KILL_LINE);
+                                    app.watcher.rearm_at_prompt();
+                                    app.ghost.abort();
+                                    app.dirty = true;
+                                    app.start_turn(line.clone());
+                                    intercepted = true;
+                                }
+                                (input::intent::Route::Ask(reason), Some(enter)) => {
+                                    // The Enter is withheld until the user
+                                    // answers; declining hands it over, so
+                                    // the shell behaviour is one keypress
+                                    // away and never a surprise.
                                     app.quote_choice = Some(QuoteChoice {
-                                        prompt: quote_choice_line(&line),
+                                        prompt: input::intent::ask_line(reason, &line),
                                         line: line.clone(),
                                         release: enter,
                                     });
                                     app.dirty = true;
                                     intercepted = true;
                                 }
+                                _ => {}
                             }
                             submitted = Some(line);
                         }

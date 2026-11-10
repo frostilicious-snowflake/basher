@@ -107,11 +107,11 @@ plain shell errors. And when you want full AI control, **AI-mode**
   line goes to the agent (real commands run through its tools, results stream as
   transcript steps), the conversation never expires, and the shell lines you ran
   between turns are injected as context. `Esc`/`Ctrl+Space` returns to the shell.
-- **Choice flow (quotes only)** — a line with an unterminated quote is
-  intercepted before bash would swallow the Enter into `PS2`:
-  `unterminated quote: … — talk to the assistant? [y/N]`. Declining releases the
-  Enter (the usual `PS2` behavior); unrecognized commands no longer ask — they
-  start the AI turn directly.
+- **🧠 Line routing** — the first word decides: a command (or a path, or a
+  shell built-in) runs in the shell; anything else goes **straight to the
+  assistant**, with no `command not found` in between. A command-shaped
+  sentence (`vi höll på att gå igenom kodbasen här`) or an unterminated quote
+  **asks** first: `y` to the assistant, `n`/Enter to the shell.
 - **💰 Visible context meter** — the bottom status strip shows mode, context usage
   (amber >70%, red >90%), token totals, and cwd. The ring renders there only, and
   only when a context size is configured.

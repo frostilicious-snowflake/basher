@@ -211,6 +211,17 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Typing a phrase no longer goes through the shell first (task 051).** The
+  line is routed at Enter: if the first word is not a command (Basher's PATH
+  index, a shell built-in, or a path), it goes **straight to the assistant** —
+  no bash round trip, no `command not found` flash, the half-typed text erased
+  for a clean prompt. A line whose first word *is* a command runs in the shell
+  as always; if it reads like a sentence (`vi höll på att gå igenom kodbasen
+  här`) or has an unterminated quote, Basher **asks**: `y` sends it to the
+  assistant, `n`/Enter runs it in the shell. With the assistant off, nothing
+  changes. `VAR=value`, `sudo`, `env`-style prefixes, flags and paths are all
+  understood when finding the first word.
+
 - **Basher's private SearXNG now runs settings tuned for the agent (task 042, DC-037).**
   The managed instance is JSON-correct by construction, but the rest of its
   configuration was whatever upstream defaults to. Audited against upstream's

@@ -3,6 +3,7 @@
 pub mod builtins;
 pub mod editor;
 pub mod ghost;
+pub mod intent;
 pub mod palette;
 
 use crossterm::event::{

@@ -187,8 +187,11 @@ def main():
             ("tools: the screen shows Open Terminal and the web-search setup row",
              tools_up, session.text()[-400:])
         )
-        session.send("\x1b[A")  # Up: continue action → the setup row
-        session.pump(0.3)
+        # From Continue (row 5) up past the page-fetching rows to the
+        # web-search setup row (row 2).
+        for _ in range(3):
+            session.send("\x1b[A")
+            session.pump(0.2)
         session.send("\r")  # Enter on the setup row → detection
 
         # ---- 4. Detection reaches the decision screen — never stuck. ----
