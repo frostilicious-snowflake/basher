@@ -9,6 +9,19 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **The wizard no longer garbles itself and no longer freezes (task 037, DC-036).**
+  Two separate defects. (1) The `uv` bootstrap inherited the terminal, so the
+  installer's chatter (`everything's installed!`, `WARN: The following commands
+  are shadowed by other commands in your PATH: uv uvx`) printed *on top of* the
+  wizard's rows — the owner's "the text is garbled all over". It now captures
+  its output and reports only the tail when it fails (better diagnostics than
+  the old bare exit status). (2) The LLM connection test ran synchronously on
+  the UI thread: seconds of a frozen screen with no sign that anything was
+  happening. Tests and the model-list fetch now run on background threads and
+  report through a spinner line (`⟳ testing http://… 3s`) that becomes the
+  result (`✓ connected · 12 models · 84 ms`, or `✗ failed` plus the reason);
+  editing the address clears a stale result.
+
 - **The wizard no longer traps you on a new machine (task 036, DC-035).** On a
   bare box the SearXNG setup showed two `✗ unreachable` rows for instances
   that were never installed, the only escape (`n`) was buried in a hint that
@@ -110,12 +123,28 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **`Enter` always continues through the wizard (task 037, DC-036).** It never
+  has a side effect any more: `Ctrl+T` runs the connection test (a bare `t`
+  would be swallowed by the address and API-key fields) and `d` opens the model
+  picker. The LLM screen also offers honest modes now — "An OpenAI-compatible
+  endpoint" or "No AI" — instead of the `Native` placeholder that actually meant
+  *no AI at all* (`AiAvailability::Disabled`). A prefilled `native` config keeps
+  working, and leaving it is one keypress.
+
 - **Unrecognized commands go straight to the AI** when it is enabled (no
   `talk to the assistant? [y/N]` for 404s); the choice survives only for
   unterminated quotes, where the action is genuinely ambiguous. ADR DC-032
   amends DC-020 and reverts DC-019's filter suspension.
 
 ### Added
+
+- **A wizard shell you can read at a glance (task 037, DC-036).** Every screen
+  carries the same chrome: `Basher setup › <title>` and `step N of 5` on row 0,
+  a rule under it, a rule above the footer, and one footer legend line whose
+  primary action (`⏎ continue`) is highlighted while the rest stay dim. The
+  Review screen now also states what is actually running — Open Terminal's live
+  install state and the web-search choice — so the last thing you see before
+  finishing is facts, not intentions.
 
 - **`:new` — start a fresh conversation (task 034).** Persists the current
   conversation to `~/.config/basher/sessions/` (so `:resume` finds it), then

@@ -25,7 +25,7 @@ started, and the config is wired to `llm.mode: openai_compatible` +
 `base_url: http://127.0.0.1:<free_port>/v1` at runtime. Streaming, native tool
 calling (DC-015), ghost text, describe, and compaction all work unchanged.
 
-Mirrors the Open Terminal / SearXNG sidecars (DC-014, DC-036): dynamic free port,
+Mirrors the Open Terminal / SearXNG sidecars (DC-014, DC-037): dynamic free port,
 state file `~/.config/basher/llama.json`, log `~/.local/state/basher/llama.log`,
 install root `~/.local/state/basher/llama/`, reuse-if-healthy-and-same-model,
 SIGTERM teardown on Basher exit, pre-warm at launch when the local model is
