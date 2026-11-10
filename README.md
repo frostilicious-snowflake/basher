@@ -88,12 +88,12 @@ The shell remains the default executor and the old `command not found` seam rema
 
 ### Configuration and services
 
-- **⚙️ Settings panel** — `:settings` (or click **Settings** in the topbar) opens a single-page panel (AI / Tools / Behavior) with mouse + keyboard parity and explicit Save (hot-reload) / Cancel. First launch keeps the step-by-step wizard.
+- **⚙️ Settings panel** — `:settings` (or click **Settings** in the topbar) opens a single-page panel (AI / Tools / Behavior) with mouse + keyboard parity and explicit Save (hot-reload) / Cancel. First launch keeps the step-by-step wizard. The panel is the permanent control surface and covers **everything the wizard can set**: the AI **Endpoint** (`llm.base_url`) with a `Ctrl+T` connection test and a `d` model picker, **Page fetching** (a toggle, a `[Test]`, and the full set-up sub-flow), **Notes**, **Memory cwd scoping**, the **Splash intro**, and the **Text width**. A config option is not "done" until it is configurable here — parity is a hard rule (DC-050; the journal caps and `open_terminal.base_url` are deliberately file-only).
 - **🧭 Command palette** — `F1`, `:help`, `:commands`, or clicking **Commands(F1)** in the topbar opens every command and key binding in one filterable overlay: type to narrow, Enter to run.
 - **🖱️ Interactive topbar** — `Commands(F1)  Settings(S)  AI(A)  RO(R)` clickable segments with hover feedback, plus `Alt+S`/`Alt+A`/`Alt+R` hotkeys. In app mode a leading `Panel(Ctrl+Alt+B)` segment appears. Uniform full-width bar; on a narrow terminal the segments drop from the right, leaving the most important entry points last. The bar always belongs to Basher, so it stays clickable (the mouse way into the palette or panel) while `nano`/`vim`/`htop` own the grid.
 - **🎨 Themes** — `tokyo-night` (default), `gruvbox-dark`, `nord`, and `solarized-light`, selected live in the wizard's appearance step or in `:settings`. The top and bottom bars are a distinct chrome surface separated from the terminal by a row of terminal background (DC-042/DC-046).
 - **🧠 Skills** — `~/.config/basher/skills/*.toml` recipes (name, description, prompt, tool allowlist) made available **to the AI**: the agent sees a compact index and pulls the full recipe with `load_skill`. `:skills` lists them for humans. Seeded with `explain`, `commit`, `summarize`.
-- **📄 Page fetching** — `fetch_url` reads a page and hands the AI clean Markdown: Basher's own fetcher (trafilatura in a private environment, ≈20 MB, no browser) or a **crawl4ai** server you run, which also renders JavaScript. Set it up in the wizard's Tools step or in `:settings`.
+- **📄 Page fetching** — `fetch_url` reads a page and hands the AI clean Markdown: Basher's own fetcher (trafilatura in a private environment, ≈20 MB, no browser) or a **crawl4ai** server you run, which also renders JavaScript. Set it up in the wizard's Tools step or in `:settings` — the **Page fetching** row carries a toggle, a `[Test]` that exercises the real `POST /md` contract, and **Set up page fetching…** for the install-or-connect flow.
 - **🐍 Managed services** — the Open Terminal sidecar installs, pins, and tears itself down, and **web search** works the same way: either **connect** to a SearXNG you already run (address + port, tested like the LLM endpoint, with the 403 JSON-API fix spelled out) or let Basher **install and manage one** — a single path, no docker, no root: a pinned upstream source tree, a private `uv` Python, and the upstream `granian` server on a dynamically allocated port (≈450 MB on disk including uv, its managed Python and its shared package cache — ≈165 MB of that is the instance itself; starts and stops with Basher). Its settings are tuned for the agent rather than for a human browser: JSON output, a curated engine set, a 2.5 s per-engine timeout, and no metrics, autocomplete or favicon lookups. Web search is **optional** and skippable from every phase (`s`, wizard and `:settings`); a connection that fails its test is never saved — `Enter` then means "continue without web search".
 
 ## Full-screen apps
@@ -148,6 +148,8 @@ Exit the app and every Basher key returns immediately. `Ctrl+Q` resumes meaning 
 ## Configuration
 
 Basher uses a JSON configuration file stored in `~/.config/basher/config.json`. On first launch the file does not exist, Basher starts with built-in defaults, and the onboarding wizard writes the file when you finish (or skip).
+
+Every setting below is also editable in `:settings` after setup — parity with the wizard is a hard rule (DC-050). Two are deliberate exceptions that stay file-only: the `tools.journal` byte/time caps and `tools.open_terminal.base_url`.
 
 ```json
 {

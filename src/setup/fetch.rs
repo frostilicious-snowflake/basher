@@ -13,6 +13,125 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
 
+/// A crawl4ai server's default local address (its own convention is port
+/// 11235). Used when the panel switches page fetching on without a URL.
+pub const DEFAULT_LOCAL_URL: &str = "http://localhost:11235";
+
+/// The in-flight connect probe's result (task 050/059): a worker writes it,
+/// the host drains it with [`take_test`]. A `static` because there is exactly
+/// one fetch host per process (the wizard and the settings panel are never
+/// open at the same time), and it keeps the probe off the UI thread.
+static FETCH_TEST: Mutex<Option<(String, Result<String, String>)>> = Mutex::new(None);
+
+/// Probe a crawl4ai server on a worker thread and stash the result for the
+/// host to pick up with [`take_test`].
+pub fn spawn_test(url: String, token: String) {
+    std::thread::spawn(move || {
+        let result = probe(&url, &token);
+        if let Ok(mut slot) = FETCH_TEST.lock() {
+            *slot = Some((url, result));
+        }
+    });
+}
+
+/// Take a finished probe result, if any (the host calls this between frames).
+/// The wizard's fetch sub-flow and the panel's page-fetching [Test] both drain
+/// the same slot, so the probe lives here once (task 059).
+#[must_use]
+pub fn take_test() -> Option<(String, Result<String, String>)> {
+    FETCH_TEST.lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// Spawn the managed-install worker for an open flow: it writes into the
+/// flow's own progress handle (created here when absent), so the wizard and
+/// the panel share one implementation (task 059). A missing home directory is
+/// reported as a failure, never a panic.
+pub fn spawn_install(setup: &mut FetchSetup) {
+    let progress = Arc::new(Mutex::new(Progress {
+        detail: "starting…".to_owned(),
+        done: false,
+        error: None,
+    }));
+    setup.progress = Some(progress.clone());
+    std::thread::spawn(move || {
+        let result = crate::sidecar::fetch::FetchPaths::default_dirs()
+            .ok_or_else(|| "no home directory: the fetcher cannot be installed".to_owned());
+        let outcome = match result {
+            Ok(paths) => {
+                let mut report = |stage: &str| {
+                    if let Ok(mut state) = progress.lock() {
+                        state.detail = stage.to_owned();
+                    }
+                };
+                crate::sidecar::fetch::ensure_installed(&paths, &mut report)
+                    .map_err(|err| err.to_string())
+            }
+            Err(err) => Err(err),
+        };
+        if let Ok(mut state) = progress.lock() {
+            state.detail = "done".to_owned();
+            state.done = true;
+            state.error = outcome.err();
+        }
+    });
+}
+
+/// Probe a crawl4ai server for the real page-fetching contract: `POST /md`
+/// (what `fetch_url` uses), not a health probe. A server can answer `/health`
+/// cheerfully and have no `/md` at all — a green test there is a trap, and the
+/// owner met exactly one of those. `example.com` is the smallest real page
+/// there is.
+pub fn probe(base_url: &str, token: &str) -> Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|err| err.to_string())?;
+    let endpoint = format!("{base_url}/md");
+    let mut request = client
+        .post(&endpoint)
+        .json(&serde_json::json!({ "url": "https://example.com" }));
+    if !token.trim().is_empty() {
+        request = request.bearer_auth(token.trim());
+    }
+    match request.send() {
+        Ok(response) if response.status().is_success() => {
+            let body = response.text().unwrap_or_default();
+            let answered = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .map(|value| {
+                    value.get("markdown").is_some()
+                        || value.get("results").is_some()
+                        || value.get("success").is_some()
+                })
+                .unwrap_or(false);
+            if answered {
+                Ok("fetched example.com through /md".to_owned())
+            } else {
+                Err(format!(
+                    "{base_url}/md answered but not like crawl4ai (expected a `markdown` answer)"
+                ))
+            }
+        }
+        Ok(response) => {
+            let status = response.status();
+            let body = response.text().unwrap_or_default();
+            let head: String = body.chars().take(160).collect();
+            match status.as_u16() {
+                404 => Err(format!(
+                    "{base_url} has no /md endpoint — page fetching needs a crawl4ai server \
+                     there (or a bridge that exposes /md); it may still answer /health"
+                )),
+                401 | 403 => Err(format!(
+                    "{base_url}/md rejected the token ({status}) — check the API key"
+                )),
+                _ => Err(format!("{base_url}/md answered {status}: {head}")),
+            }
+        }
+        Err(err) => Err(format!("{base_url}: {err}")),
+    }
+}
+
 /// The three choices on the first screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -512,7 +631,7 @@ pub fn apply_test(setup: &mut FetchSetup, url: &str, result: Result<String, Stri
 }
 
 /// Apply the install worker's report (called between frames).
-pub fn tick(setup: &mut FetchSetup, _config: &mut Config) {
+pub fn tick(setup: &mut FetchSetup, config: &mut Config) {
     let Some(progress) = setup.progress.clone() else {
         return;
     };
@@ -531,6 +650,12 @@ pub fn tick(setup: &mut FetchSetup, _config: &mut Config) {
     match error {
         None => {
             setup.installed = true;
+            // Success is the ONLY path that enables the managed fetcher — the
+            // same rule the web-search install follows in
+            // `searxng::setup_tick`. Without this the flow ended on Success
+            // with the config still disabled (the install worked, the tool did
+            // not).
+            wire_managed(config);
             let dir = install_dir();
             setup.phase = Phase::Success {
                 detail: format!("Basher's own fetcher is ready ({dir})"),
@@ -900,6 +1025,36 @@ mod tests {
             Phase::Failed { message } if message.contains("uv pip")
         ));
         assert!(!in_flight(&setup));
+    }
+
+    #[test]
+    fn the_install_success_wires_the_managed_fetcher() {
+        // A finished install is the ONLY path that enables the managed
+        // fetcher — the same rule `searxng::setup_tick` follows. Without it
+        // the flow reached Success with the config still disabled (the install
+        // worked, the tool did not).
+        let mut config = Config::default();
+        config.tools.fetch.api_key = Some("stale".to_owned());
+        assert!(!config.tools.fetch.enabled);
+        let mut setup = FetchSetup {
+            token: String::new(),
+            phase: Phase::Installing {
+                detail: "starting…".to_owned(),
+            },
+            installed: false,
+            progress: Some(Arc::new(Mutex::new(Progress {
+                detail: "done".to_owned(),
+                done: true,
+                error: None,
+            }))),
+        };
+        tick(&mut setup, &mut config);
+        assert!(matches!(&setup.phase, Phase::Success { .. }));
+        assert!(setup.installed);
+        assert!(config.tools.fetch.enabled, "the install enables the tool");
+        assert!(config.tools.fetch.managed, "and marks it managed");
+        assert_eq!(config.tools.fetch.base_url, None);
+        assert_eq!(config.tools.fetch.api_key, None, "a stale key is cleared");
     }
 
     #[test]

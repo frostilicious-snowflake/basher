@@ -1,19 +1,32 @@
-//! The web-search sub-flow in the settings panel's visual language (task 027,
-//! reworked by task 039).
+//! The sub-flows in the settings panel's visual language (task 027, reworked
+//! by task 039 and generalised by task 059).
 //!
-//! The STATE MACHINE is the shared one from `crate::setup::searxng` (the
-//! first-run wizard and this view drive the same `SearxngSetup`); this
-//! module only owns the panel skin: a pure line model ([`SubflowLine`]), a
-//! pure layout ([`layout_subflow`]), a hit-test over that layout, and the
-//! renderer.
+//! The STATE MACHINES are the shared ones from `crate::setup::{searxng,fetch}`
+//! (the first-run wizard and this view drive the same `SearxngSetup` /
+//! `FetchSetup`); this module only owns the panel skin: a pure line model
+//! ([`SubflowLine`]), a pure layout ([`layout_subflow`]), a hit-test over that
+//! layout, and the renderer. [`Subflow`] is the panel-owned discriminator that
+//! routes keys, rendering, and hit-testing to the right machine (DC-050).
 
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 
+use crate::setup::fetch::{self, FetchSetup};
 use crate::setup::searxng::{self, ConnectField, ProbeOutcome, SearxngSetup, SetupPhase};
 use crate::sidecar::searxng::SearxngStage;
 use crate::theme;
+
+/// Which sub-flow is open in the panel. Owned by the panel (not the state
+/// machines, which live in `crate::setup`), so the panel can route its keys,
+/// render, and hit-test without knowing the phases at the call site.
+#[derive(Debug)]
+pub enum Subflow {
+    /// The web-search setup (detect · fix · install).
+    Searxng(SearxngSetup),
+    /// The page-fetching setup (Basher's own fetcher, or crawl4ai).
+    Fetch(FetchSetup),
+}
 
 /// One line of the sub-flow's scrollable area.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +50,7 @@ pub enum SubflowLine {
     Meta(String),
     /// An exact install command (`$ …`).
     Command(String),
-    /// The always-available "Skip — no web search (s)" row.
+    /// The always-available skip row.
     Skip,
     /// A terminal status line.
     Status { text: String, kind: StatusKind },
@@ -59,7 +72,7 @@ pub enum StatusKind {
 pub enum SubflowHit {
     /// An option row (its index in the mode screen's option list).
     Option(usize),
-    /// A connect-screen text field (0 = address, 1 = port).
+    /// A connect-screen text field (0 = address, 1 = port, 2 = API key).
     Field(usize),
     /// The skip row.
     Skip,
@@ -84,9 +97,19 @@ pub struct SubflowLayout {
     pub width: u16,
 }
 
-/// Build the sub-flow's line model for the current phase. Pure.
+/// Build the sub-flow's line model for the current phase. Pure. Dispatches to
+/// the right skin for the open machine.
 #[must_use]
-pub fn build_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
+pub fn build_lines(subflow: &Subflow) -> Vec<SubflowLine> {
+    match subflow {
+        Subflow::Searxng(setup) => build_searxng_lines(setup),
+        Subflow::Fetch(setup) => build_fetch_lines(setup),
+    }
+}
+
+/// The web-search sub-flow's line model.
+#[must_use]
+fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
     let mut lines = Vec::new();
     match &setup.phase {
         SetupPhase::Detecting => {
@@ -257,6 +280,131 @@ pub fn build_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
     lines
 }
 
+/// The page-fetching sub-flow's line model.
+#[must_use]
+fn build_fetch_lines(setup: &FetchSetup) -> Vec<SubflowLine> {
+    use fetch::{ConnectState, Field, Phase};
+
+    let mut lines = Vec::new();
+    match &setup.phase {
+        Phase::Choosing { .. } => {
+            lines.push(SubflowLine::Header(
+                "how should Basher fetch pages?".to_owned(),
+            ));
+            for (index, mode) in fetch::MODES.iter().enumerate() {
+                let (label, note) = fetch::mode_line(*mode);
+                lines.push(SubflowLine::Option {
+                    index,
+                    label: label.to_owned(),
+                    note: note.to_owned(),
+                });
+            }
+            lines.push(SubflowLine::Skip);
+        }
+        Phase::Connect {
+            address,
+            port,
+            focus,
+            state,
+        } => {
+            lines.push(SubflowLine::Header(
+                "connect to a crawl4ai server".to_owned(),
+            ));
+            lines.push(SubflowLine::Field {
+                index: 0,
+                label: "Address".to_owned(),
+                value: address.clone(),
+                focused: *focus == Field::Address,
+            });
+            lines.push(SubflowLine::Field {
+                index: 1,
+                label: "Port".to_owned(),
+                value: port.clone(),
+                focused: *focus == Field::Port,
+            });
+            lines.push(SubflowLine::Field {
+                index: 2,
+                label: "API key".to_owned(),
+                value: "*".repeat(setup.token.len()),
+                focused: *focus == Field::Token,
+            });
+            lines.push(SubflowLine::Meta(format!(
+                "URL: {}",
+                fetch::compose_url(address, port)
+            )));
+            match state {
+                ConnectState::Untested => lines.push(SubflowLine::Status {
+                    text: "— not tested yet (Ctrl+T tests /md)".to_owned(),
+                    kind: StatusKind::Busy,
+                }),
+                ConnectState::Testing => lines.push(SubflowLine::Status {
+                    text: format!("testing {}/md …", fetch::compose_url(address, port)),
+                    kind: StatusKind::Busy,
+                }),
+                ConnectState::Ok(message) => lines.push(SubflowLine::Status {
+                    text: format!("✓ {message}"),
+                    kind: StatusKind::Ok,
+                }),
+                ConnectState::Failed(message) => lines.push(SubflowLine::Status {
+                    text: format!("✗ {message}"),
+                    kind: StatusKind::Err,
+                }),
+            }
+            // Not an action row: while the fields own the keyboard `s` types,
+            // and Esc goes back to the chooser (where `s` turns it off).
+            lines.push(SubflowLine::Meta(
+                "Enter uses this server — only once it tested".to_owned(),
+            ));
+        }
+        Phase::Consent { dir } => {
+            lines.push(SubflowLine::Header(
+                "install Basher's page fetcher".to_owned(),
+            ));
+            lines.push(SubflowLine::Meta(
+                "trafilatura in a private uv environment · run on demand".to_owned(),
+            ));
+            lines.push(SubflowLine::Meta(format!("install dir: {dir}")));
+            lines.push(SubflowLine::Meta("≈20 MB on disk".to_owned()));
+            lines.push(SubflowLine::Skip);
+        }
+        Phase::Installing { detail } => {
+            lines.push(SubflowLine::Status {
+                text: "installing the page fetcher".to_owned(),
+                kind: StatusKind::Busy,
+            });
+            if !detail.is_empty() {
+                lines.push(SubflowLine::Meta(detail.clone()));
+            }
+            lines.push(SubflowLine::Skip);
+        }
+        Phase::Success { detail } => {
+            lines.push(SubflowLine::Status {
+                text: "✓ page fetching is ready".to_owned(),
+                kind: StatusKind::Ok,
+            });
+            lines.push(SubflowLine::Meta(detail.clone()));
+            lines.push(SubflowLine::Meta(
+                "enabled — saved with this panel".to_owned(),
+            ));
+        }
+        Phase::Failed { message } => {
+            lines.push(SubflowLine::Status {
+                text: "✗ the page fetcher could not be installed".to_owned(),
+                kind: StatusKind::Err,
+            });
+            for line in searxng::wrap_detail(message) {
+                lines.push(SubflowLine::Status {
+                    text: line,
+                    kind: StatusKind::Err,
+                });
+            }
+            lines.push(SubflowLine::Meta("your draft was not changed".to_owned()));
+            lines.push(SubflowLine::Skip);
+        }
+    }
+    lines
+}
+
 /// Compute the sub-flow geometry. Pure: same lines + size + scroll, same
 /// layout — consumed by the renderer and the hit-test.
 #[must_use]
@@ -316,10 +464,19 @@ impl SubflowLayout {
     }
 }
 
-/// The hint line for the current phase.
+/// The hint line for the open sub-flow.
 #[must_use]
-pub fn hint_line(setup: &SearxngSetup) -> String {
-    match &setup.phase {
+pub fn hint_line(subflow: &Subflow) -> String {
+    match subflow {
+        Subflow::Searxng(setup) => searxng_hint_line(&setup.phase),
+        Subflow::Fetch(setup) => fetch_hint_line(&setup.phase),
+    }
+}
+
+/// The hint line for the web-search phases.
+#[must_use]
+fn searxng_hint_line(phase: &SetupPhase) -> String {
+    match phase {
         SetupPhase::Detecting => "s — skip web search · Esc — back".to_owned(),
         SetupPhase::Mode { .. } => {
             "↑/↓ — option · Enter — choose · s — skip web search · Esc — back".to_owned()
@@ -338,23 +495,58 @@ pub fn hint_line(setup: &SearxngSetup) -> String {
     }
 }
 
+/// The hint line for the page-fetching phases.
+#[must_use]
+fn fetch_hint_line(phase: &fetch::Phase) -> String {
+    match phase {
+        fetch::Phase::Choosing { .. } => {
+            "↑/↓ — option · Enter — choose · s — skip page fetching · Esc — back".to_owned()
+        }
+        fetch::Phase::Connect { .. } => {
+            "↑/↓ — field · Ctrl+T — test · Enter — use (only once tested) · Esc — back".to_owned()
+        }
+        fetch::Phase::Consent { .. } => "Enter — install now · s — skip · Esc — back".to_owned(),
+        fetch::Phase::Installing { .. } => {
+            "s — skip · Esc — back (the install keeps running)".to_owned()
+        }
+        fetch::Phase::Success { .. } => "Enter — done · s — skip · Esc — back".to_owned(),
+        fetch::Phase::Failed { .. } => {
+            "Enter — retry · c — connect instead · s — skip · Esc — back".to_owned()
+        }
+    }
+}
+
 /// Paint the sub-flow. The line model and the layout are the single source
 /// of geometry (same pattern as the main panel).
 pub fn render_subflow(
     f: &mut Frame,
-    setup: &SearxngSetup,
+    subflow: &Subflow,
     lines: &[SubflowLine],
     layout: &SubflowLayout,
     hovered: Option<usize>,
 ) {
     let title = Style::default().fg(theme::ansi(15)).bold();
-    draw(f, 2, 0, "basher — web search", title);
-
-    let is_success = matches!(setup.phase, SetupPhase::Success { .. });
-    let focused_option = match &setup.phase {
-        SetupPhase::Mode { focus, .. } => Some(*focus),
-        _ => None,
+    let (title_text, is_success, focused_option, skip_label) = match subflow {
+        Subflow::Searxng(setup) => (
+            "basher — web search",
+            matches!(setup.phase, SetupPhase::Success { .. }),
+            match &setup.phase {
+                SetupPhase::Mode { focus, .. } => Some(*focus),
+                _ => None,
+            },
+            "  Skip — no web search (s)",
+        ),
+        Subflow::Fetch(setup) => (
+            "basher — page fetching",
+            matches!(setup.phase, fetch::Phase::Success { .. }),
+            match &setup.phase {
+                fetch::Phase::Choosing { focus } => Some(*focus),
+                _ => None,
+            },
+            "  Skip — no page fetching (s)",
+        ),
     };
+    draw(f, 2, 0, title_text, title);
 
     for (i, line) in lines.iter().enumerate() {
         let Some(y) = layout.line_y[i] else {
@@ -405,13 +597,7 @@ pub fn render_subflow(
                 );
             }
             SubflowLine::Skip => {
-                draw(
-                    f,
-                    2,
-                    y,
-                    "  Skip — no web search (s)",
-                    Style::default().fg(theme::fg()),
-                );
+                draw(f, 2, y, skip_label, Style::default().fg(theme::fg()));
             }
             SubflowLine::Status { text, kind } => {
                 let style = match kind {
@@ -437,7 +623,7 @@ pub fn render_subflow(
         f,
         2,
         layout.hint_y,
-        &hint_line(setup),
+        &hint_line(subflow),
         Style::default().fg(theme::ansi(8)),
     );
 }
@@ -465,8 +651,21 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn setup(phase: SetupPhase) -> SearxngSetup {
-        SearxngSetup::with_paths(phase, Some(PathBuf::from("/tmp/searxng")), false)
+    fn setup(phase: SetupPhase) -> Subflow {
+        Subflow::Searxng(SearxngSetup::with_paths(
+            phase,
+            Some(PathBuf::from("/tmp/searxng")),
+            false,
+        ))
+    }
+
+    fn fetch_setup(phase: fetch::Phase) -> Subflow {
+        Subflow::Fetch(FetchSetup {
+            phase,
+            token: String::new(),
+            installed: false,
+            progress: None,
+        })
     }
 
     #[test]
@@ -618,5 +817,82 @@ mod tests {
         assert!(lines.iter().any(
             |l| matches!(l, SubflowLine::Status { text, .. } if text.contains("installing dependencies"))
         ));
+    }
+
+    #[test]
+    fn fetch_choosing_lists_every_option_and_a_skip() {
+        let lines = build_lines(&fetch_setup(fetch::Phase::Choosing { focus: 0 }));
+        assert!(matches!(lines[0], SubflowLine::Header(_)));
+        let options = lines
+            .iter()
+            .filter(|l| matches!(l, SubflowLine::Option { .. }))
+            .count();
+        assert_eq!(options, 3, "own + connect + off");
+        assert!(lines.iter().any(|l| matches!(l, SubflowLine::Skip)));
+    }
+
+    #[test]
+    fn fetch_connect_carries_three_fields_and_the_md_contract() {
+        let lines = build_lines(&fetch_setup(fetch::Phase::Connect {
+            address: "http://localhost".to_owned(),
+            port: "11235".to_owned(),
+            focus: fetch::Field::Token,
+            state: fetch::ConnectState::Untested,
+        }));
+        let fields = lines
+            .iter()
+            .filter(|l| matches!(l, SubflowLine::Field { .. }))
+            .count();
+        assert_eq!(fields, 3, "address + port + API key");
+        assert!(lines
+            .iter()
+            .any(|l| matches!(l, SubflowLine::Meta(t) if t.contains("11235"))));
+        assert!(
+            lines
+                .iter()
+                .any(|l| matches!(l, SubflowLine::Status { text, .. } if text.contains("/md"))),
+            "the connect screen names the real /md contract"
+        );
+    }
+
+    #[test]
+    fn fetch_hit_test_finds_its_fields() {
+        let lines = build_lines(&fetch_setup(fetch::Phase::Connect {
+            address: "http://localhost".to_owned(),
+            port: "11235".to_owned(),
+            focus: fetch::Field::Address,
+            state: fetch::ConnectState::Untested,
+        }));
+        let lay = layout_subflow(80, 24, &lines, 0);
+        let token_line = lines
+            .iter()
+            .position(|l| matches!(l, SubflowLine::Field { index: 2, .. }))
+            .expect("token line");
+        let y = lay.line_y[token_line].expect("visible");
+        assert_eq!(lay.hit_test(&lines, 5, y), SubflowHit::Field(2));
+    }
+
+    #[test]
+    fn fetch_every_phase_offers_the_skip() {
+        let phases = vec![
+            fetch::Phase::Choosing { focus: 0 },
+            fetch::Phase::Consent {
+                dir: "/tmp/x".to_owned(),
+            },
+            fetch::Phase::Installing {
+                detail: "deps".to_owned(),
+            },
+            fetch::Phase::Success {
+                detail: "ready".to_owned(),
+            },
+            fetch::Phase::Failed {
+                message: "boom".to_owned(),
+            },
+        ];
+        for phase in phases {
+            let label = format!("{phase:?}");
+            let hints = hint_line(&fetch_setup(phase.clone()));
+            assert!(hints.contains("skip"), "phase {label}: {hints}");
+        }
     }
 }

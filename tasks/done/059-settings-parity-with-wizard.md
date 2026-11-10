@@ -6,7 +6,7 @@
   the things the wizard does. For example, there's no way to set up url
   fetching. Can you look over the settings page and see what's missing and
   propose a fix."
-- **Status**: open — investigated, not implemented.
+- **Status**: done — implemented (task 059). Every wizard-writable config value is now editable from `:settings`, including full page-fetching setup; the sub-flow router is panel-owned (`Subflow::{Searxng, Fetch}`) and the connection/pick logic moved to the shared `setup::llm` (and the fetch probe to `setup::fetch`). Tests and smokes green; DC-050 records the parity invariant.
 
 ## What the panel has today
 

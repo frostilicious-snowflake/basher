@@ -9,6 +9,17 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **A managed page-fetching install now actually enables the tool (task 059).**
+  The install worker finished, the page-fetching screen said "Basher's own
+  fetcher is ready", and the saved config stayed `enabled: false` — the flow
+  never wired the managed fetcher after a successful install (the web-search
+  install does exactly that in `searxng::setup_tick`, which the fetch flow
+  mirrors and forgot). `setup::fetch::tick` now calls `wire_managed` on success,
+  so `Enter` on the success screen closes onto a working `tools.fetch`
+  (`enabled: true`, `managed: true`, no stale `base_url`/`api_key`). Surfaced by
+  the real-install smoke (`scripts/smoke_fetch_real.py`), whose
+  "page fetching is enabled and managed" check had been failing; it passes now.
+
 - **A full-screen app now owns the keyboard (task 057, DC-047).** Basher
   applied its hotkeys and its line mirror to every key event, with no notion
   that nano/vim/less/htop had taken the alternate screen — the owner's report:
@@ -24,9 +35,10 @@ and this project adheres to semantic versioning.
   `F1` is the app's help, Alt/Meta arrives with its `ESC` prefix, paste is raw
   app input, and no ghost text, line mirror, intent routing, `KILL_LINE`, or
   shell/journal bookkeeping runs. The single reserved chord is
-  **`Ctrl+Alt+B`**, which opens the Basher menu (the palette for now; task 058
-  turns the same chord into the side panel); the topbar shows
-  `APP · Ctrl+Alt+B` while an app owns the screen and stays clickable. On the
+  **`Ctrl+Alt+B`** — shipped here as an interim menu action (the palette), and
+  turned by task 058 (DC-048) into the side-panel toggle, with the palette now
+  reachable from the panel via `F1`/`:help`; while an app owns the screen the
+  topbar carries the persistent clickable `Panel(Ctrl+Alt+B)` segment. On the
   app's exit the line mirror re-arms at the empty prompt and every Basher key
   returns immediately. `Ctrl+X` is unreachable in app mode, so an
   `OutputCapture` is never attached to a turn started over an app. Verified by
@@ -342,6 +354,32 @@ and this project adheres to semantic versioning.
   amends DC-020 and reverts DC-019's filter suspension.
 
 ### Added
+
+- **The settings panel can change everything the wizard can (task 059, DC-050).**
+  The owner's report: "the settings page doesn't let me change all the things
+  the wizard does … no way to set up url fetching". `:settings` now covers the
+  whole config the wizard writes, plus the newer options that had no UI at all:
+  an **Endpoint** row (`llm.base_url`) with the wizard's **`Ctrl+T`** connection
+  test (a spinner, then `✓`/`✗` — a failed endpoint is shown, never silently
+  saved) and a **model picker** (`d`, the endpoint's `/models` list, degrading
+  to free text when the list is empty); **Page fetching** as a real Tools row
+  (`tools.fetch`) with a toggle, a **`[Test]`** that exercises the real
+  `POST /md` contract against a configured crawl4ai server, and a **Set up page
+  fetching…** action opening the wizard's own setup (Basher's trafilatura
+  install, or a connected crawl4ai — one shared state machine); **Notes**
+  (`tools.notes.enabled`), **Memory cwd scoping**
+  (`tools.memory.same_cwd_only`), **Splash intro** (first launch → always →
+  never) and **Text width** (`ui.text_width`, `0` = full width). The sub-flow
+  router is now panel-owned (`Subflow::{Searxng, Fetch}`), and the connection
+  test, the model list and the auto-context rule live in one shared helper
+  (`setup::llm`) so the wizard and the panel cannot drift; the page-fetching
+  probe was likewise moved into `setup::fetch`. The journal caps and
+  `open_terminal.base_url` stay file-only, documented as such. Covered by
+  layout/model/edit/commit/sub-flow unit tests (including a parity check that
+  every wizard-writable field has a panel action) and
+  `scripts/smoke_settings_parity.py`, which drives `:settings` against a stub
+  crawl4ai server: the page-fetching row opens the sub-flow, the connect test
+  runs the real `POST /md`, and Save writes `tools.fetch`.
 
 - **AI notes: durable facts the agent saves and reuses (task 054, DC-049).** The
   agent re-discovered the same machine and project facts every session — the
@@ -1682,6 +1720,48 @@ row edge, AI-off plain errors — all PASS; one live ghost call at 44 columns
 (z-ai/glm-5.3-flash) rendered the suggestion in 4.2 s. No real LLM turns were
 used for the defect-1/2/3/4/6 paths (stub server).
 
+### Session — 2026-11-10 (task 054: AI notes)
+
+The agent re-learned the same machine and project facts every session because
+nothing stored declarative facts it could write and read back (ghost memory is
+phrase → command, skills are procedures, the journal is what ran, and the
+compaction summary is conversation-scoped). DC-049 records the decision: a
+separate, journal-adjacent `~/.config/basher/notes.jsonl` (one JSON object per
+line, append-only, last-record-wins, compacted past 1 000 records with the
+atomic temp + `fsync` + rename contract), three tools —
+`remember {text, tags?, scope?}` / `recall {query?, tags?, limit?}` /
+`forget {id}` — `machine` and `dir:<normalised cwd>` scopes with visibility
+(`recall` and the prompt index alike) fixed to machine + the exact cwd, and a
+bounded prompt index (≤ 8 ranked lines, each text cut at 100 chars) injected
+**only** when notes exist and something is visible from the turn's cwd, so an
+empty store yields a byte-identical system prompt. Saves are allowed under
+read-only mode with no approval gate (a note is Basher state, not a user file)
+and stamp a one-line transcript step; the user side is `:notes`, `:note <text>`
+and `:notes rm <id|text>`. Covered by the notes unit tests (normalisation,
+dedup, scope filtering, token-overlap ranking, the 7-day prune grace,
+compaction, tombstones, the prompt block's absence/presence and byte-identical
+empty case, read-only behavior) and `scripts/smoke_notes.py` (15 checks: turn 1
+`remember`; turn 2's system message carries the note and `recall` returns it;
+`:notes` / `:note` hand-seed; restart survives; `:notes rm` and the next turn
+cannot recall it).
+
+### Session — 2026-11-10 (task 056: the command palette is a topbar item)
+
+Task 046 built the palette overlay but left only a passive `F1 commands` string
+at the far right of the bar (`action: None`, not clickable, easy to miss). The
+bar's left group now starts with a real `Commands(F1)` segment:
+`TopbarAction::Commands` is wired through the same `open_palette()` the `F1`
+key and `:help` use (never a synthesized key press), the label carries the
+shortcut so the click and the key teach each other, and hovering it inverts
+like `Settings(S)`/`AI(A)`/`RO(R)`. It is the last left-group survivor when the
+row narrows (the drop order is `RO`, then `AI`, then `Settings`), so the
+discovery entry point outlives the others; the duplicate right-side
+`F1 commands` hint is gone (one fact, printed once). New `hud`
+layout/hit tests pin the label, action, ordering, and narrow-width survival,
+and `scripts/smoke_palette.py` gained a step that clicks the segment and
+confirms the palette opens. No new DC — this finishes DC-040's "one command
+surface" without changing it.
+
 ### Session — 2026-11-10 (task 057: full-screen apps own the keyboard)
 
 The nano bug is closed. `TerminalState::app_owns_screen()` reads
@@ -1805,3 +1885,64 @@ Not verified here: a manual smoke against real nano/vim/less/htop (no
 interactive terminal in this session); the mock pins the PTY resize/SIGWINCH
 mechanics instead. DC-048 records the decision (amends DC-019 for app mode
 only); README gained the panel section and keyboard rows.
+
+### Session — 2026-11-10 (task 059: settings parity with the wizard)
+
+The owner's report — "the settings page doesn't let me change all the things
+the wizard does … no way to set up url fetching" — is the parity rule in
+practice, and DC-050 records it: **every configurable value the onboarding
+wizard can set must be editable from `:settings` after setup** (the wizard is
+the guided first-run path, the panel the permanent one), and a new option is
+not done until it has a panel surface or is deliberately file-only and
+documented as such.
+
+Implementation: one `Subflow::{Searxng, Fetch}` enum now routes the panel's
+sub-flow keys, rendering, and hit-testing (`settings/subflow.rs` owns the panel
+skin; the state machines stay in `setup::searxng`/`setup::fetch`), and SearXNG
+behaviour is unchanged. The wizard's fetch probe and managed install moved into
+`setup::fetch` (`probe`/`spawn_test`/`take_test`/`spawn_install`), so the
+panel's page-fetching `[Test]` and the wizard's fetch sub-flow share one
+implementation of the real `POST /md` contract. A new `setup::llm` holds the
+connection test, the model list, and the auto-context rule
+(`context_source`/`context_size_for`); the wizard's `llm.rs` now calls it, and
+the panel's Endpoint row reuses it for `Ctrl+T` and the `d` picker.
+
+Panel rows added/changed — AI: Mode, **Endpoint** (`llm.base_url`, `[Test]`,
+`Ctrl+T`), API key, Model (`d` picker), Context limit. Tools: Open Terminal,
+Web search (`[Test]`), Set up web search…, **Page fetching** (toggle + `[Test]`
++ state), **Set up page fetching…**, Journal, **Notes**, **Memory cwd
+scoping**. Behavior: Theme, **Splash intro** (cycle first launch → always →
+never), **Text width** (`ui.text_width`, `0` = full width), Read-only.
+`PanelLayout`'s single hard-coded `[Test]` slot became a list of `(row, rect)`
+test buttons (a row declares it carries one) and `HitTarget::Test(row)` routes
+a click to that row's action (`run_row_test`). `EditTarget::SearchUrl` — dead
+since task 027, with no row ever activating it — was deleted: the SearXNG
+sub-flow stays the only, *tested* path to that URL. The label column widened
+(`value_x` 20 → 26) and labels are clipped to it, so the new longer labels
+("Set up page fetching…", "Memory cwd scoping") never collide with the value
+column. The `Combobox` widget gained `Debug` (the panel keeps one as the model
+picker's field).
+
+Tests: `cargo test` 1144 passed, 0 failed, 1 ignored; `cargo fmt` clean;
+`cargo clippy --all-targets` reports only the two pre-existing
+`large_enum_variant` warnings in `src/settings/mod.rs`. New unit tests cover the
+layout test buttons, every new row (labels/actions/values/toggles), the splash
+cycle, Endpoint/Text-width edit + commit, the fetch sub-flow open/close/skip/
+choose-off/installed-own, Save writing `tools.fetch`, and a parity check that
+every wizard-writable field has a panel action; the SearXNG sub-flow regression
+tests are unchanged and pass.
+
+E2E: new `scripts/smoke_settings_parity.py` (9/9 PASS) drives a real
+interactive session: `:settings` opens the panel and every parity row is on it;
+the "Set up page fetching…" row opens the shared sub-flow; the connect test runs
+the real `POST /md` against a stub crawl4ai server and reports `✓`; and Save
+writes `tools.fetch { enabled: true, base_url }` to the config file. Re-ran
+`smoke_wizard_fetch.py` (11/11) and `smoke_wizard_searxng.py` (14/14), both
+green on the moved shared probe, and `smoke_fetch_real.py` (9/9) — the last one
+caught a pre-existing bug this task exposed: `setup::fetch::tick` never wired
+the managed fetcher on a successful install (the web-search install wires in
+`searxng::setup_tick`; the fetch flow forgot), so the install worked and the
+tool stayed off. Fixed in `tick`, with a unit test. Not verified here: a real
+crawl4ai server and a real model endpoint (stubs only). DC-050 records the
+parity decision; README's settings bullet and the Configuration section note the
+panel now covers the wizard's config.

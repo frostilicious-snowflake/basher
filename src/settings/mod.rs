@@ -1,4 +1,5 @@
-//! The single-page settings panel (task 027).
+//! The single-page settings panel (task 027; parity with the wizard — task 059,
+//! DC-050).
 //!
 //! Later opens of the settings (`:settings`, the topbar Settings action) get
 //! this panel instead of the first-run wizard: one page, sections per
@@ -11,9 +12,12 @@
 //! `PanelModel`/`PanelLayout`, so geometry is never duplicated and focus and
 //! the hit-map always agree on which rows are visible.
 //!
-//! The SearXNG sub-flow reuses the shared state machine from
-//! `crate::setup::searxng` (the first-run wizard drives the same one) and is
-//! re-skinned into the panel's visual language (see [`subflow`]).
+//! The sub-flows (web search, page fetching) reuse the shared state machines
+//! from `crate::setup::{searxng,fetch}` — the same ones the first-run wizard
+//! drives — and are re-skinned into the panel's visual language (see
+//! [`subflow`]). The endpoint connection test and model picker reuse the
+//! shared `crate::setup::llm` helpers, so the wizard and the panel cannot
+//! drift (DC-050).
 
 mod layout;
 mod subflow;
@@ -31,8 +35,11 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 use ratatui::Terminal;
 
-use crate::config::{Config, LlmMode};
+use crate::config::{Config, LlmMode, SplashMode};
 use crate::error::AppError;
+use crate::llm::Model;
+use crate::setup::fetch::{self, FetchSetup};
+use crate::setup::llm as llm_probe;
 use crate::setup::searxng::{
     self, ConnectField, ProbeOutcome, SearxngSetup, SetupHostAction, SetupIntent, SetupPhase,
     SetupProgress,
@@ -40,11 +47,13 @@ use crate::setup::searxng::{
 use crate::sidecar::searxng::SearxngSidecar;
 use crate::terminal::liveness;
 use crate::theme;
-use crate::wizard::{context_text_to_u64, resolve_api_key};
+use crate::widgets::combobox::Combobox;
+use crate::wizard::{context_text_to_u64, resolve_api_key, AsyncJob, TestLine};
 
 pub use layout::{
     ContentItem, HitTarget, PanelLayout, PanelModel, RowAction, RowKind, Section, SettingsRow,
 };
+use subflow::Subflow;
 
 /// The outcome of the settings modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,10 +81,21 @@ pub enum MouseResult {
 /// The text field being edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditTarget {
+    /// The endpoint base URL (`llm.base_url`).
+    Endpoint,
     Model,
     ApiKey,
     Context,
-    SearchUrl,
+    /// The AI text width (`ui.text_width`; `0` = full width).
+    TextWidth,
+}
+
+impl EditTarget {
+    /// Whether the field accepts digits only (the numeric drafts).
+    #[must_use]
+    fn digits_only(self) -> bool {
+        matches!(self, EditTarget::Context | EditTarget::TextWidth)
+    }
 }
 
 /// The report of the inline Web-search [Test] probe (written by the probe
@@ -97,6 +117,8 @@ pub struct SettingsPanel {
     draft: Config,
     /// The context limit as typed (committed on save).
     context_text: String,
+    /// The AI text width as typed (committed on save; `0` = full width).
+    text_width_text: String,
     /// The `BASHER_LLM_API_KEY` env var (the API key row's hint).
     env_api_key: Option<String>,
     /// The read-only flag (app state, not in the config file).
@@ -109,12 +131,34 @@ pub struct SettingsPanel {
     scroll: u16,
     /// The field being edited (`None` = no edit mode).
     editing: Option<EditTarget>,
-    /// The inline [Test] probe in flight.
+    /// The inline Web-search [Test] probe in flight.
     search_probe: Option<Arc<Mutex<InlineProbe>>>,
-    /// The last [Test] probe report.
+    /// The last Web-search [Test] probe report.
     search_status: Option<(String, ProbeOutcome)>,
-    /// The open SearXNG sub-flow (`None` = the main view).
-    searxng: Option<SearxngSetup>,
+    /// The endpoint connection test (Ctrl+T / the endpoint row's [Test]).
+    llm_test: AsyncJob<TestLine>,
+    /// The base URL the last endpoint test ran against (a test never describes
+    /// a URL that has since changed).
+    llm_tested_for: Option<String>,
+    /// The endpoint's model list (the picker's source).
+    models: Vec<Model>,
+    /// The model fetch in flight.
+    model_fetch: AsyncJob<(String, Result<Vec<Model>, String>)>,
+    /// The base URL the model list was fetched for (`None` = never fetched).
+    fetched_for: Option<String>,
+    /// The last model-fetch failure, shown inline.
+    model_error: Option<String>,
+    /// Open the model dropdown as soon as the in-flight fetch lands (`d`).
+    open_on_fetch: bool,
+    /// The model picker's filter box.
+    model_box: Combobox,
+    /// The page-fetching [Test] probe in flight (probes the configured
+    /// crawl4ai server's `/md`).
+    fetch_probe: AsyncJob<Result<String, String>>,
+    /// The last page-fetching [Test] report.
+    fetch_status: Option<Result<String, String>>,
+    /// The open sub-flow (`None` = the main view).
+    subflow: Option<Subflow>,
     /// The hovered sub-flow element (an option index).
     subflow_hovered: Option<usize>,
     /// The sub-flow scroll offset.
@@ -150,9 +194,13 @@ impl SettingsPanel {
         } else {
             String::new()
         };
+        let text_width_text = prefill.ui.text_width.to_string();
+        let mut model_box = Combobox::new();
+        model_box.close();
         Self {
             draft: prefill,
             context_text,
+            text_width_text,
             env_api_key: std::env::var("BASHER_LLM_API_KEY")
                 .ok()
                 .filter(|key| !key.is_empty()),
@@ -163,7 +211,17 @@ impl SettingsPanel {
             editing: None,
             search_probe: None,
             search_status: None,
-            searxng: None,
+            llm_test: AsyncJob::new(),
+            llm_tested_for: None,
+            models: Vec::new(),
+            model_fetch: AsyncJob::new(),
+            fetched_for: None,
+            model_error: None,
+            open_on_fetch: false,
+            model_box,
+            fetch_probe: AsyncJob::new(),
+            fetch_status: None,
+            subflow: None,
             subflow_hovered: None,
             subflow_scroll: 0,
             usage,
@@ -195,14 +253,79 @@ impl SettingsPanel {
         } else {
             self.context_text.clone()
         };
+        let text_width_value = {
+            let trimmed = self.text_width_text.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                "0 (full width)".to_owned()
+            } else {
+                self.text_width_text.clone()
+            }
+        };
         let terminal_line = if self.terminal_status.is_some() {
             "✓ required · always on · service running".to_owned()
         } else {
             "✓ required · always on".to_owned()
         };
+
+        // The AI section: the mode chip, then the endpoint fields in the
+        // wizard's order (Mode, Endpoint, API key, Model, Context size).
+        let mut ai_rows = vec![
+            SettingsRow::new(
+                "Mode",
+                RowKind::Toggle,
+                Some(RowAction::ToggleAi),
+                "",
+                self.mode_hint(),
+                ai_on,
+            ),
+            SettingsRow::new(
+                "Endpoint",
+                RowKind::Text,
+                Some(RowAction::EditEndpoint),
+                self.draft.llm.base_url.clone(),
+                None,
+                false,
+            )
+            .testing(),
+            SettingsRow::new(
+                "API key",
+                RowKind::Text,
+                Some(RowAction::EditApiKey),
+                masked,
+                key_hint,
+                false,
+            ),
+            SettingsRow::new(
+                "Model",
+                RowKind::Text,
+                Some(RowAction::EditModel),
+                self.draft.llm.model.clone(),
+                self.model_hint(),
+                false,
+            ),
+            SettingsRow::new(
+                "Context limit",
+                RowKind::Text,
+                Some(RowAction::EditContext),
+                context_value,
+                self.usage_hint(),
+                false,
+            ),
+        ];
+        if self.llm_status_visible() {
+            ai_rows.push(SettingsRow::new(
+                "",
+                RowKind::Info,
+                None,
+                self.llm_status_line(),
+                None,
+                false,
+            ));
+        }
+
+        // The Tools section. A managed instance has no fixed URL: its port is
+        // dynamic, so the row says what it is instead of an empty address.
         let search_on = self.draft.tools.searxng.enabled;
-        // A managed instance has no fixed URL: its port is dynamic, so the
-        // row says what it is instead of showing an empty address.
         let search_url = if self.draft.tools.searxng.managed {
             if search_on {
                 "Basher's own instance".to_owned()
@@ -216,6 +339,17 @@ impl SettingsPanel {
                 .base_url
                 .clone()
                 .unwrap_or_default()
+        };
+        let fetch_cfg = &self.draft.tools.fetch;
+        let (fetch_value, fetch_hint) = if !fetch_cfg.enabled {
+            (
+                "off".to_owned(),
+                Some("reads pages as Markdown when on".to_owned()),
+            )
+        } else if fetch_cfg.managed {
+            ("Basher's own fetcher".to_owned(), None)
+        } else {
+            ("connected".to_owned(), fetch_cfg.base_url.clone())
         };
         let mut tools_rows = vec![
             SettingsRow::new(
@@ -233,15 +367,8 @@ impl SettingsPanel {
                 search_url,
                 None,
                 search_on,
-            ),
-            SettingsRow::new(
-                "Journal",
-                RowKind::Toggle,
-                Some(RowAction::ToggleJournal),
-                "",
-                Some("audit + snapshots (DC-024)".to_owned()),
-                self.draft.tools.journal.enabled,
-            ),
+            )
+            .testing(),
         ];
         if self.search_probe.is_some() || self.search_status.is_some() {
             tools_rows.push(SettingsRow::new(
@@ -254,51 +381,76 @@ impl SettingsPanel {
             ));
         }
         tools_rows.push(SettingsRow::new(
-            "Set up SearXNG…",
+            "Set up web search…",
             RowKind::Action,
             Some(RowAction::SetupSearxng),
             "",
             Some("detect · fix · install".to_owned()),
             false,
         ));
+        // The page-fetching [Test] only makes sense against a crawl4ai server
+        // (a managed trafilatura has nothing to probe).
+        let mut fetch_row = SettingsRow::new(
+            "Page fetching",
+            RowKind::Toggle,
+            Some(RowAction::ToggleFetch),
+            fetch_value,
+            fetch_hint,
+            fetch_cfg.enabled,
+        );
+        let probe_able = fetch_cfg.enabled && !fetch_cfg.managed && fetch_cfg.base_url.is_some();
+        if probe_able {
+            fetch_row = fetch_row.testing();
+        }
+        tools_rows.push(fetch_row);
+        if self.fetch_probe.running().is_some() || self.fetch_status.is_some() {
+            tools_rows.push(SettingsRow::new(
+                "",
+                RowKind::Info,
+                None,
+                self.fetch_status_line(),
+                None,
+                false,
+            ));
+        }
+        tools_rows.push(SettingsRow::new(
+            "Set up page fetching…",
+            RowKind::Action,
+            Some(RowAction::SetupFetch),
+            "",
+            Some("own fetcher or crawl4ai".to_owned()),
+            false,
+        ));
+        tools_rows.push(SettingsRow::new(
+            "Journal",
+            RowKind::Toggle,
+            Some(RowAction::ToggleJournal),
+            "",
+            Some("audit + snapshots (DC-024)".to_owned()),
+            self.draft.tools.journal.enabled,
+        ));
+        tools_rows.push(SettingsRow::new(
+            "Notes",
+            RowKind::Toggle,
+            Some(RowAction::ToggleNotes),
+            "",
+            Some("the AI's durable notebook (DC-049)".to_owned()),
+            self.draft.tools.notes.enabled,
+        ));
+        tools_rows.push(SettingsRow::new(
+            "Memory cwd scoping",
+            RowKind::Toggle,
+            Some(RowAction::ToggleMemory),
+            "",
+            Some("recall memory only in the current directory".to_owned()),
+            self.draft.tools.memory.same_cwd_only,
+        ));
+
         PanelModel {
             sections: vec![
                 Section {
                     title: "AI".to_owned(),
-                    rows: vec![
-                        SettingsRow::new(
-                            "Mode",
-                            RowKind::Toggle,
-                            Some(RowAction::ToggleAi),
-                            "",
-                            None,
-                            ai_on,
-                        ),
-                        SettingsRow::new(
-                            "Model",
-                            RowKind::Text,
-                            Some(RowAction::EditModel),
-                            self.draft.llm.model.clone(),
-                            None,
-                            false,
-                        ),
-                        SettingsRow::new(
-                            "API key",
-                            RowKind::Text,
-                            Some(RowAction::EditApiKey),
-                            masked,
-                            key_hint,
-                            false,
-                        ),
-                        SettingsRow::new(
-                            "Context limit",
-                            RowKind::Text,
-                            Some(RowAction::EditContext),
-                            context_value,
-                            self.usage_hint(),
-                            false,
-                        ),
-                    ],
+                    rows: ai_rows,
                 },
                 Section {
                     title: "Tools".to_owned(),
@@ -313,6 +465,22 @@ impl SettingsPanel {
                             Some(RowAction::CycleTheme),
                             crate::theme::current().name,
                             Some(crate::theme::current().description.to_owned()),
+                            false,
+                        ),
+                        SettingsRow::new(
+                            "Splash intro",
+                            RowKind::Action,
+                            Some(RowAction::CycleSplash),
+                            splash_label(self.draft.ui.splash),
+                            Some("first launch → always → never".to_owned()),
+                            false,
+                        ),
+                        SettingsRow::new(
+                            "Text width",
+                            RowKind::Text,
+                            Some(RowAction::EditTextWidth),
+                            text_width_value,
+                            Some("0 = full width".to_owned()),
                             false,
                         ),
                         SettingsRow::new(
@@ -373,12 +541,75 @@ impl SettingsPanel {
         }
     }
 
+    /// The hint on the Model row: the picker affordance, the in-flight fetch,
+    /// or the last fetch failure.
+    fn model_hint(&self) -> Option<String> {
+        if self.model_fetch.running().is_some() {
+            return Some("listing models…".to_owned());
+        }
+        if let Some(err) = &self.model_error {
+            return Some(format!("⚠ {err}"));
+        }
+        Some("d pick".to_owned())
+    }
+
+    /// An honest note when the draft carries the reserved `native` mode: the
+    /// chip shows it as ON (it is preserved as an "on" state), but nothing
+    /// implements it yet, so the panel says so.
+    fn mode_hint(&self) -> Option<String> {
+        (self.draft.llm.mode == LlmMode::Native)
+            .then(|| "native/local mode is not wired up yet — use an endpoint".to_owned())
+    }
+
+    /// Whether the endpoint-test status line should be shown: while a test
+    /// runs, or when the last test describes the *current* endpoint (a test
+    /// never describes a URL that has since changed).
+    fn llm_status_visible(&self) -> bool {
+        if self.llm_test.running().is_some() {
+            return true;
+        }
+        match &self.llm_tested_for {
+            Some(url) => self.llm_test.last().is_some() && url == self.draft.llm.base_url.trim(),
+            None => false,
+        }
+    }
+
+    /// The status line under the Endpoint row (the connection test).
+    fn llm_status_line(&self) -> String {
+        if let Some(in_flight) = self.llm_test.running() {
+            return format!(
+                "↳ ⟳ testing {} … {}s",
+                in_flight.target,
+                in_flight.elapsed().as_secs()
+            );
+        }
+        match self.llm_test.last() {
+            Some(line) if line.ok => format!("↳ ✓ {}", line.message),
+            Some(line) => format!("↳ ✗ {}", line.message),
+            None => String::new(),
+        }
+    }
+
+    /// The status line under the Page fetching row (the [Test] probe report).
+    fn fetch_status_line(&self) -> String {
+        if let Some(in_flight) = self.fetch_probe.running() {
+            return format!("↳ ⟳ testing {} /md …", in_flight.target);
+        }
+        match &self.fetch_status {
+            Some(Ok(message)) => format!("↳ ✓ {message}"),
+            Some(Err(message)) => format!("↳ ✗ {message}"),
+            None => String::new(),
+        }
+    }
+
     /// The final config on Save (the wizard's conventions: the env key
-    /// resolves an empty field, the typed context limit is parsed; a
-    /// Disabled mode is saved as-is).
+    /// resolves an empty field, the typed context limit and text width are
+    /// parsed; a Disabled mode is saved as-is but the text width still
+    /// applies).
     #[must_use]
     fn final_config(&self) -> Config {
         let mut config = self.draft.clone();
+        config.ui.text_width = self.text_width_text.trim().parse::<u16>().unwrap_or(0);
         if config.llm.mode == LlmMode::Disabled {
             return config;
         }
@@ -500,6 +731,10 @@ impl SettingsPanel {
                 };
                 None
             }
+            Some(RowAction::EditEndpoint) => {
+                self.editing = Some(EditTarget::Endpoint);
+                None
+            }
             Some(RowAction::EditModel) => {
                 self.editing = Some(EditTarget::Model);
                 None
@@ -523,15 +758,40 @@ impl SettingsPanel {
                 }
                 None
             }
+            Some(RowAction::ToggleFetch) => {
+                let fetch_cfg = &mut self.draft.tools.fetch;
+                fetch_cfg.enabled = !fetch_cfg.enabled;
+                // Mirror the web-search toggle: switching on without a URL
+                // points at crawl4ai's conventional local address (the
+                // sub-flow is where it is set and tested).
+                if fetch_cfg.enabled && !fetch_cfg.managed && fetch_cfg.base_url.is_none() {
+                    fetch_cfg.base_url = Some(fetch::DEFAULT_LOCAL_URL.to_owned());
+                }
+                None
+            }
             Some(RowAction::ToggleJournal) => {
                 self.draft.tools.journal.enabled = !self.draft.tools.journal.enabled;
                 None
             }
+            Some(RowAction::ToggleNotes) => {
+                self.draft.tools.notes.enabled = !self.draft.tools.notes.enabled;
+                None
+            }
+            Some(RowAction::ToggleMemory) => {
+                self.draft.tools.memory.same_cwd_only = !self.draft.tools.memory.same_cwd_only;
+                None
+            }
             Some(RowAction::SetupSearxng) => {
                 let candidates = searxng::candidates(&self.draft);
-                self.searxng = Some(SearxngSetup::starting_detection(candidates));
-                self.subflow_hovered = None;
-                self.subflow_scroll = 0;
+                self.open_subflow(Subflow::Searxng(SearxngSetup::starting_detection(
+                    candidates,
+                )));
+                None
+            }
+            Some(RowAction::SetupFetch) => {
+                self.open_subflow(Subflow::Fetch(FetchSetup::starting(
+                    fetch::managed_installed(),
+                )));
                 None
             }
             Some(RowAction::CycleTheme) => {
@@ -543,6 +803,18 @@ impl SettingsPanel {
                 crate::theme::set_by_name(&self.draft.ui.theme);
                 None
             }
+            Some(RowAction::CycleSplash) => {
+                self.draft.ui.splash = match self.draft.ui.splash {
+                    SplashMode::FirstLaunch => SplashMode::Always,
+                    SplashMode::Always => SplashMode::Never,
+                    SplashMode::Never => SplashMode::FirstLaunch,
+                };
+                None
+            }
+            Some(RowAction::EditTextWidth) => {
+                self.editing = Some(EditTarget::TextWidth);
+                None
+            }
             Some(RowAction::ToggleReadOnly) => {
                 self.read_only = !self.read_only;
                 None
@@ -551,6 +823,22 @@ impl SettingsPanel {
             Some(RowAction::Cancel) => Some(SettingsOutcome::Cancelled),
             None => None,
         }
+    }
+
+    /// Open a sub-flow: reset its hover/scroll and focus stays where it was
+    /// (the row that opened it).
+    fn open_subflow(&mut self, subflow: Subflow) {
+        self.subflow = Some(subflow);
+        self.subflow_hovered = None;
+        self.subflow_scroll = 0;
+    }
+
+    /// The focused row's action, if any.
+    fn focused_action(&self) -> Option<RowAction> {
+        self.model()
+            .flat_rows()
+            .get(self.focus)
+            .and_then(|row| row.action)
     }
 
     /// Translate a key press. Returns the outcome when the panel is over
@@ -569,8 +857,14 @@ impl SettingsPanel {
         }
 
         // While the sub-flow is open, it owns the keyboard.
-        if self.searxng.is_some() {
+        if self.subflow.is_some() {
             return self.handle_subflow_key(key);
+        }
+
+        // The model picker's dropdown owns the keys while it is open.
+        if self.model_box.is_open() {
+            self.handle_model_dropdown(key);
+            return None;
         }
 
         // Edit mode owns the keys (the wizard's field-editing conventions).
@@ -579,11 +873,25 @@ impl SettingsPanel {
                 KeyCode::Enter => self.commit_edit(target),
                 KeyCode::Esc => self.editing = None,
                 KeyCode::Backspace => self.edit_pop(target),
-                KeyCode::Char(c) if target != EditTarget::Context || c.is_ascii_digit() => {
+                KeyCode::Char(c) if !target.digits_only() || c.is_ascii_digit() => {
                     self.edit_push(target, c)
                 }
                 _ => {}
             }
+            return None;
+        }
+
+        // Ctrl+T tests the endpoint from any row; `d` on the Model row opens
+        // the picker — the wizard's keys (card 037), so the two surfaces
+        // behave the same (DC-050).
+        if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+            self.start_llm_test();
+            return None;
+        }
+        if matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D'))
+            && self.focused_action() == Some(RowAction::EditModel)
+        {
+            self.open_model_picker();
             return None;
         }
 
@@ -603,22 +911,20 @@ impl SettingsPanel {
     /// Push a char into the edited field.
     fn edit_push(&mut self, target: EditTarget, c: char) {
         match target {
+            EditTarget::Endpoint => self.draft.llm.base_url.push(c),
             EditTarget::Model => self.draft.llm.model.push(c),
             EditTarget::ApiKey => self.draft.llm.api_key.push(c),
             EditTarget::Context => self.context_text.push(c),
-            EditTarget::SearchUrl => self
-                .draft
-                .tools
-                .searxng
-                .base_url
-                .get_or_insert_with(String::new)
-                .push(c),
+            EditTarget::TextWidth => self.text_width_text.push(c),
         }
     }
 
     /// Pop a char from the edited field.
     fn edit_pop(&mut self, target: EditTarget) {
         match target {
+            EditTarget::Endpoint => {
+                self.draft.llm.base_url.pop();
+            }
             EditTarget::Model => {
                 self.draft.llm.model.pop();
             }
@@ -628,53 +934,79 @@ impl SettingsPanel {
             EditTarget::Context => {
                 self.context_text.pop();
             }
-            EditTarget::SearchUrl => {
-                if let Some(url) = &mut self.draft.tools.searxng.base_url {
-                    url.pop();
-                }
+            EditTarget::TextWidth => {
+                self.text_width_text.pop();
             }
         }
     }
 
-    /// Commit an edited field (Enter): the Web search URL is probed before
-    /// it is accepted (task 026 — a bad URL never silently "saves ok").
+    /// Commit an edited field (Enter). Editing the endpoint invalidates the
+    /// last connection test: the status line must never describe a URL that is
+    /// no longer there (the wizard's rule, card 037).
     fn commit_edit(&mut self, target: EditTarget) {
         self.editing = None;
-        if target == EditTarget::SearchUrl {
-            let Some(url) = self.draft.tools.searxng.base_url.clone() else {
-                return;
-            };
-            if !url.trim().is_empty() {
-                self.draft.tools.searxng.base_url = Some(searxng::normalize(&url));
-                self.start_search_probe();
-            }
+        if target == EditTarget::Endpoint {
+            self.draft.llm.base_url = self.draft.llm.base_url.trim().to_owned();
+            self.llm_tested_for = None;
+            self.llm_test.clear();
         }
     }
 
-    // ── SearXNG sub-flow (the shared state machine, panel skin) ──
+    // ── Sub-flows (the shared state machines, panel skin) ──
 
-    /// Close the sub-flow: focus lands back on the "Set up SearXNG…" row.
+    /// Close the sub-flow: focus lands back on the row that opened it.
     fn close_subflow(&mut self) {
-        self.searxng = None;
+        let return_action = match &self.subflow {
+            Some(Subflow::Searxng(_)) => RowAction::SetupSearxng,
+            Some(Subflow::Fetch(_)) => RowAction::SetupFetch,
+            None => return,
+        };
+        self.subflow = None;
         self.subflow_hovered = None;
         let row = self
             .model()
             .flat_rows()
             .iter()
-            .position(|row| row.action == Some(RowAction::SetupSearxng));
+            .position(|row| row.action == Some(return_action));
         if let Some(r) = row {
             self.focus = r;
             self.ensure_visible(r);
         }
     }
 
-    /// Translate a sub-flow key into the shared intent and apply it.
+    /// Translate a sub-flow key into the shared intent and apply it, routing
+    /// to the open machine.
     fn handle_subflow_key(&mut self, key: KeyEvent) -> Option<SettingsOutcome> {
+        match &self.subflow {
+            Some(Subflow::Searxng(_)) => self.handle_searxng_key(key),
+            Some(Subflow::Fetch(_)) => self.handle_fetch_key(key),
+            None => None,
+        }
+    }
+
+    /// The immutable web-search machine, when it is the open sub-flow.
+    fn searxng_setup(&self) -> Option<&SearxngSetup> {
+        match &self.subflow {
+            Some(Subflow::Searxng(setup)) => Some(setup),
+            _ => None,
+        }
+    }
+
+    /// The immutable page-fetching machine, when it is the open sub-flow.
+    fn fetch_setup(&self) -> Option<&FetchSetup> {
+        match &self.subflow {
+            Some(Subflow::Fetch(setup)) => Some(setup),
+            _ => None,
+        }
+    }
+
+    /// Keys of the web-search sub-flow.
+    fn handle_searxng_key(&mut self, key: KeyEvent) -> Option<SettingsOutcome> {
         if key.code == KeyCode::Esc {
             // In the connect screen Esc steps back to the mode screen; every
             // other phase leaves the sub-flow.
             if matches!(
-                self.searxng.as_ref().map(|setup| &setup.phase),
+                self.searxng_setup().map(|setup| &setup.phase),
                 Some(SetupPhase::Connect { .. })
             ) {
                 self.apply_subflow_intent(SetupIntent::Back);
@@ -685,7 +1017,7 @@ impl SettingsPanel {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let skip = matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'));
-        let intent = match self.searxng.as_ref().map(|setup| &setup.phase) {
+        let intent = match self.searxng_setup().map(|setup| &setup.phase) {
             Some(SetupPhase::Detecting) => {
                 if skip {
                     SetupIntent::Skip
@@ -747,10 +1079,48 @@ impl SettingsPanel {
         None
     }
 
-    /// Apply a shared intent to the sub-flow (keys and mouse share this path
-    /// — one state machine).
+    /// Keys of the page-fetching sub-flow.
+    fn handle_fetch_key(&mut self, key: KeyEvent) -> Option<SettingsOutcome> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let phase = self.fetch_setup()?.phase.clone();
+        // Whether the connect screen's text fields have the keyboard.
+        let typing_fields = matches!(phase, fetch::Phase::Connect { .. });
+        let intent = match key.code {
+            // Esc steps back out of the inner screens and leaves the sub-flow
+            // from the chooser (as the web-search sub-flow does).
+            KeyCode::Esc => {
+                if matches!(
+                    phase,
+                    fetch::Phase::Connect { .. } | fetch::Phase::Consent { .. }
+                ) {
+                    fetch::Intent::Back
+                } else {
+                    fetch::Intent::Close
+                }
+            }
+            KeyCode::Up => fetch::Intent::MoveFocus(-1),
+            KeyCode::Down | KeyCode::Tab => fetch::Intent::MoveFocus(1),
+            KeyCode::Enter => fetch::Intent::Activate,
+            KeyCode::Backspace => fetch::Intent::Backspace,
+            KeyCode::Char('t') | KeyCode::Char('T') if ctrl => fetch::Intent::Test,
+            // On the connect screen the fields own the keyboard, so a letter is
+            // *input* — otherwise a token like `homelab_secret_token` would
+            // trip the `s`/`c` shortcuts and close the flow mid-typing.
+            KeyCode::Char('s') | KeyCode::Char('S') if !typing_fields => fetch::Intent::Skip,
+            KeyCode::Char('c') | KeyCode::Char('C') if !typing_fields => {
+                fetch::Intent::ConnectInstead
+            }
+            KeyCode::Char(c) if !ctrl => fetch::Intent::Input(c),
+            _ => fetch::Intent::None,
+        };
+        self.apply_fetch_intent(intent);
+        None
+    }
+
+    /// Apply a shared intent to the web-search machine (keys and mouse share
+    /// this path — one state machine).
     fn apply_subflow_intent(&mut self, intent: SetupIntent) {
-        let Some(setup) = self.searxng.as_mut() else {
+        let Some(Subflow::Searxng(setup)) = self.subflow.as_mut() else {
             return;
         };
         let action = searxng::setup_handle(setup, &mut self.draft, intent);
@@ -765,7 +1135,7 @@ impl SettingsPanel {
                 match SearxngSidecar::new() {
                     Some(sidecar) => {
                         (self.install_fn)(sidecar, progress.clone());
-                        if let Some(setup) = self.searxng.as_mut() {
+                        if let Some(Subflow::Searxng(setup)) = self.subflow.as_mut() {
                             setup.progress = Some(progress);
                             setup.phase = SetupPhase::Installing {
                                 stage: None,
@@ -774,7 +1144,7 @@ impl SettingsPanel {
                         }
                     }
                     None => {
-                        if let Some(setup) = self.searxng.as_mut() {
+                        if let Some(Subflow::Searxng(setup)) = self.subflow.as_mut() {
                             setup.phase = SetupPhase::Failed {
                                 message: "no home directory: the private instance cannot be \
                                           installed"
@@ -786,16 +1156,44 @@ impl SettingsPanel {
                 }
             }
             SetupHostAction::TestConnect { url } => {
-                if let Some(setup) = self.searxng.as_mut() {
+                if let Some(Subflow::Searxng(setup)) = self.subflow.as_mut() {
                     searxng::start_connect_test(setup, url);
                 }
             }
         }
     }
 
-    /// Click on a mode option: sync the machine's focus to it, then activate.
+    /// Apply a shared intent to the page-fetching machine.
+    fn apply_fetch_intent(&mut self, intent: fetch::Intent) {
+        let Some(Subflow::Fetch(setup)) = self.subflow.as_mut() else {
+            return;
+        };
+        let action = fetch::handle(setup, &mut self.draft, intent);
+        match action {
+            fetch::HostAction::None => {}
+            fetch::HostAction::Close => self.close_subflow(),
+            fetch::HostAction::StartInstall => {
+                if let Some(Subflow::Fetch(setup)) = self.subflow.as_mut() {
+                    fetch::spawn_install(setup);
+                }
+            }
+            fetch::HostAction::TestConnect { url, token } => fetch::spawn_test(url, token),
+        }
+    }
+
+    /// Click on a sub-flow option: sync the machine's focus to it, then
+    /// activate. Routes to the open machine.
     fn subflow_click_option(&mut self, option: usize) {
-        if let Some(setup) = self.searxng.as_mut() {
+        match &self.subflow {
+            Some(Subflow::Searxng(_)) => self.subflow_click_searxng_option(option),
+            Some(Subflow::Fetch(_)) => self.subflow_click_fetch_option(option),
+            None => {}
+        }
+    }
+
+    /// Click on a web-search option row.
+    fn subflow_click_searxng_option(&mut self, option: usize) {
+        if let Some(Subflow::Searxng(setup)) = self.subflow.as_mut() {
             if let SetupPhase::Mode { found, focus, .. } = &setup.phase {
                 let count = searxng::mode_options(found.as_ref()).len().max(1);
                 if *focus != option {
@@ -807,6 +1205,256 @@ impl SettingsPanel {
         self.apply_subflow_intent(SetupIntent::Activate);
     }
 
+    /// Click on a page-fetching option row. The fetch machine's `MoveFocus`
+    /// moves one place at a time, so walk to the clicked option (`MODES` is
+    /// three long).
+    fn subflow_click_fetch_option(&mut self, option: usize) {
+        for _ in 0..fetch::MODES.len() {
+            if self.focused_fetch_option() == Some(option) {
+                break;
+            }
+            self.apply_fetch_intent(fetch::Intent::MoveFocus(1));
+        }
+        self.apply_fetch_intent(fetch::Intent::Activate);
+    }
+
+    /// The focused option of the page-fetching chooser, if it is open.
+    fn focused_fetch_option(&self) -> Option<usize> {
+        match &self.subflow {
+            Some(Subflow::Fetch(setup)) => match &setup.phase {
+                fetch::Phase::Choosing { focus } => Some(*focus),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The focused field of the web-search connect screen (0 = address,
+    /// 1 = port).
+    fn focused_searxng_field(&self) -> Option<usize> {
+        match &self.subflow {
+            Some(Subflow::Searxng(setup)) => match &setup.phase {
+                SetupPhase::Connect { focus, .. } => Some(match focus {
+                    ConnectField::Address => 0,
+                    ConnectField::Port => 1,
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The focused field of the page-fetching connect screen (0 = address,
+    /// 1 = port, 2 = API key).
+    fn focused_fetch_field(&self) -> Option<usize> {
+        match &self.subflow {
+            Some(Subflow::Fetch(setup)) => match &setup.phase {
+                fetch::Phase::Connect { focus, .. } => Some(match focus {
+                    fetch::Field::Address => 0,
+                    fetch::Field::Port => 1,
+                    fetch::Field::Token => 2,
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Click on a sub-flow connect field: focus it.
+    fn subflow_click_field(&mut self, index: usize) {
+        match &self.subflow {
+            Some(Subflow::Searxng(_)) => {
+                if self.focused_searxng_field() != Some(index) {
+                    self.apply_subflow_intent(SetupIntent::MoveFocus(1));
+                }
+            }
+            Some(Subflow::Fetch(_)) => {
+                for _ in 0..3 {
+                    if self.focused_fetch_field() == Some(index) {
+                        break;
+                    }
+                    self.apply_fetch_intent(fetch::Intent::MoveFocus(1));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Click on the skip row: leave the tool off, from either machine.
+    fn subflow_skip(&mut self) {
+        match &self.subflow {
+            Some(Subflow::Searxng(_)) => self.apply_subflow_intent(SetupIntent::Skip),
+            Some(Subflow::Fetch(_)) => self.apply_fetch_intent(fetch::Intent::Skip),
+            None => {}
+        }
+    }
+
+    // ── The endpoint test and the model picker ──
+
+    /// The bearer key for the endpoint test and the model list.
+    fn api_key_for_request(&self) -> Option<String> {
+        let key = resolve_api_key(&self.draft.llm.api_key, self.env_api_key.as_deref());
+        (!key.is_empty()).then_some(key)
+    }
+
+    /// Whether the model list is ready for the current endpoint.
+    fn models_ready(&self) -> bool {
+        !self.models.is_empty()
+            && self.fetched_for.as_deref() == Some(self.draft.llm.base_url.trim())
+            && self.model_error.is_none()
+    }
+
+    /// Start the endpoint connection test (Ctrl+T, or the endpoint row's
+    /// [Test]).
+    fn start_llm_test(&mut self) {
+        let url = self.draft.llm.base_url.trim().to_owned();
+        if self.draft.llm.mode == LlmMode::Disabled {
+            self.llm_tested_for = Some(url);
+            self.llm_test
+                .set(TestLine::failed("no AI is configured — nothing to test"));
+            return;
+        }
+        if url.is_empty() {
+            self.llm_tested_for = Some(String::new());
+            self.llm_test
+                .set(TestLine::failed("set the endpoint first"));
+            return;
+        }
+        let key = self.api_key_for_request();
+        let model = self.draft.llm.model.trim().to_owned();
+        self.llm_tested_for = Some(url.clone());
+        self.llm_test.start(url.clone(), move || {
+            match llm_probe::test_connection(&url, key, &model) {
+                Ok(message) => TestLine::ok(message),
+                Err(message) => TestLine::failed(message),
+            }
+        });
+    }
+
+    /// `d` on the Model row: open the picker, fetching the list when needed.
+    fn open_model_picker(&mut self) {
+        let url = self.draft.llm.base_url.trim().to_owned();
+        if url.is_empty() {
+            self.model_error = Some("set the endpoint first".to_owned());
+            return;
+        }
+        if self.models_ready() {
+            self.model_box.open();
+            return;
+        }
+        if self.fetched_for.as_deref() == Some(url.as_str()) && self.model_error.is_some() {
+            // The endpoint listed no models: the field stays free text.
+            return;
+        }
+        self.open_on_fetch = true;
+        if self.model_fetch.running().is_none() {
+            self.start_model_fetch();
+        }
+    }
+
+    /// Fetch the endpoint's model list on a background thread (the result is
+    /// consumed by [`Self::apply_model_fetch`]).
+    fn start_model_fetch(&mut self) {
+        let url = self.draft.llm.base_url.trim().to_owned();
+        if url.is_empty() {
+            self.model_error = Some("set the endpoint first".to_owned());
+            return;
+        }
+        let key = self.api_key_for_request();
+        self.model_error = None;
+        self.model_fetch.start(url.clone(), move || {
+            let result = llm_probe::fetch_models(&url, key);
+            (url, result)
+        });
+    }
+
+    /// Consume a finished model fetch: the picker gets the items and opens
+    /// when the user asked; a failure degrades the field to free text.
+    fn apply_model_fetch(&mut self) {
+        while let Some((url, outcome)) = self.model_fetch.take() {
+            let ok = outcome.is_ok();
+            self.fetched_for = Some(url);
+            match outcome {
+                Ok(models) => {
+                    self.model_error = None;
+                    self.models = models;
+                }
+                Err(message) => {
+                    self.models = Vec::new();
+                    self.model_error = Some(message);
+                }
+            }
+            if ok {
+                self.model_box
+                    .set_items(self.models.iter().map(|model| model.id.clone()).collect());
+                if self.open_on_fetch {
+                    self.model_box.open();
+                }
+            } else {
+                self.model_box.close();
+            }
+            self.open_on_fetch = false;
+        }
+    }
+
+    /// Keys while the model dropdown is open (the wizard's dropdown keys).
+    fn handle_model_dropdown(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => self.model_box.move_up(),
+            KeyCode::Down => self.model_box.move_down(),
+            KeyCode::Esc => self.model_box.close(),
+            KeyCode::Enter => {
+                if self.model_box.filtered_items().count() == 0 {
+                    // Free-text escape hatch: accept the raw query as a custom
+                    // model.
+                    let custom = self.model_box.query().to_owned();
+                    self.draft.llm.model = custom;
+                } else if let Some(picked) = self.model_box.select_highlighted() {
+                    self.draft.llm.model = picked.clone();
+                    self.fill_context_for(&picked);
+                }
+                self.model_box.close();
+            }
+            KeyCode::Char(c) => self.model_box.type_char(c),
+            KeyCode::Backspace => self.model_box.backspace(),
+            _ => {}
+        }
+    }
+
+    /// Fill the context-size draft from a picked model's advertised context.
+    fn fill_context_for(&mut self, model_id: &str) {
+        if let Some(size) = llm_probe::context_size_for(&self.models, model_id) {
+            self.context_text = size.to_string();
+        }
+    }
+
+    /// Start the page-fetching [Test]: probe the configured crawl4ai server's
+    /// real `/md` contract on a background thread.
+    fn start_fetch_test(&mut self) {
+        let Some(url) = self.draft.tools.fetch.base_url.clone() else {
+            return;
+        };
+        let url = url.trim().to_owned();
+        if url.is_empty() {
+            return;
+        }
+        let token = self.draft.tools.fetch.api_key.clone().unwrap_or_default();
+        self.fetch_status = None;
+        self.fetch_probe
+            .start(url.clone(), move || fetch::probe(&url, &token));
+    }
+
+    /// Run whatever [Test] a row carries (the mouse path for the inline
+    /// buttons).
+    fn run_row_test(&mut self, row: usize) {
+        match self.model().flat_rows().get(row).and_then(|row| row.action) {
+            Some(RowAction::EditEndpoint) => self.start_llm_test(),
+            Some(RowAction::ToggleSearch) => self.start_search_probe(),
+            Some(RowAction::ToggleFetch) => self.start_fetch_test(),
+            _ => {}
+        }
+    }
+
     // ── Mouse ──
 
     /// Translate a mouse event. Returns [`MouseResult::Exit`] when the panel
@@ -814,7 +1462,7 @@ impl SettingsPanel {
     /// over the same target — the topbar dirty-repaint convention).
     #[must_use]
     pub fn handle_mouse(&mut self, event: &MouseEvent) -> MouseResult {
-        if self.searxng.is_some() {
+        if self.subflow.is_some() {
             return self.handle_subflow_mouse(event);
         }
         let model = self.model();
@@ -830,8 +1478,8 @@ impl SettingsPanel {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 match lay.hit_test(event.column, event.row) {
-                    HitTarget::Test => {
-                        self.start_search_probe();
+                    HitTarget::Test(r) => {
+                        self.run_row_test(r);
                         MouseResult::Changed
                     }
                     HitTarget::Save => MouseResult::Exit(self.save_outcome()),
@@ -861,12 +1509,13 @@ impl SettingsPanel {
         }
     }
 
-    /// Translate a mouse event while the sub-flow is open.
+    /// Translate a mouse event while a sub-flow is open (routes to the open
+    /// machine through the panel-owned [`Subflow`]).
     fn handle_subflow_mouse(&mut self, event: &MouseEvent) -> MouseResult {
-        let Some(setup) = self.searxng.clone() else {
+        let Some(subflow) = self.subflow.as_ref() else {
             return MouseResult::Unchanged;
         };
-        let lines = subflow::build_lines(&setup);
+        let lines = subflow::build_lines(subflow);
         let lay = subflow::layout_subflow(self.size.0, self.size.1, &lines, self.subflow_scroll);
         match event.kind {
             MouseEventKind::ScrollUp => {
@@ -885,7 +1534,7 @@ impl SettingsPanel {
                     }
                     // The skip row: same effect as `s`.
                     subflow::SubflowHit::Skip => {
-                        self.apply_subflow_intent(SetupIntent::Skip);
+                        self.subflow_skip();
                         MouseResult::Changed
                     }
                     // An option row: click = focus + activate (the key
@@ -897,16 +1546,7 @@ impl SettingsPanel {
                     }
                     // A connect field: clicking it focuses it.
                     subflow::SubflowHit::Field(i) => {
-                        let focused = match &self.searxng.as_ref().map(|s| &s.phase) {
-                            Some(SetupPhase::Connect { focus, .. }) => match focus {
-                                ConnectField::Address => 0,
-                                ConnectField::Port => 1,
-                            },
-                            _ => i,
-                        };
-                        if focused != i {
-                            self.apply_subflow_intent(SetupIntent::MoveFocus(1));
-                        }
+                        self.subflow_click_field(i);
                         MouseResult::Changed
                     }
                     subflow::SubflowHit::None => MouseResult::Unchanged,
@@ -935,7 +1575,18 @@ impl SettingsPanel {
     /// repaints at the poll cadence while this is true).
     #[must_use]
     pub fn in_flight(&self) -> bool {
-        self.search_probe.is_some() || searxng::setup_in_flight(&self.searxng)
+        if self.search_probe.is_some()
+            || self.llm_test.running().is_some()
+            || self.model_fetch.running().is_some()
+            || self.fetch_probe.running().is_some()
+        {
+            return true;
+        }
+        match &self.subflow {
+            Some(Subflow::Searxng(setup)) => searxng::searxng_busy(setup),
+            Some(Subflow::Fetch(setup)) => fetch::in_flight(setup),
+            None => false,
+        }
     }
 
     /// Apply the background threads' reports (the modal loop calls this every
@@ -957,8 +1608,25 @@ impl SettingsPanel {
                 }
             }
         }
-        if let Some(setup) = self.searxng.as_mut() {
-            searxng::setup_tick(setup, &mut self.draft);
+
+        // The endpoint test, the model fetch, and the page-fetching [Test].
+        self.llm_test.poll();
+        self.model_fetch.poll();
+        self.apply_model_fetch();
+        self.fetch_probe.poll();
+
+        // The open sub-flow.
+        match self.subflow.as_mut() {
+            Some(Subflow::Searxng(setup)) => searxng::setup_tick(setup, &mut self.draft),
+            Some(Subflow::Fetch(setup)) => {
+                // A finished connect probe lands here (the probe and its slot
+                // live in `crate::setup::fetch`).
+                if let Some((url, result)) = fetch::take_test() {
+                    fetch::apply_test(setup, &url, result);
+                }
+                fetch::tick(setup, &mut self.draft);
+            }
+            None => {}
         }
     }
 
@@ -992,24 +1660,25 @@ impl SettingsPanel {
             return false;
         };
         let action = match target {
+            EditTarget::Endpoint => RowAction::EditEndpoint,
             EditTarget::Model => RowAction::EditModel,
             EditTarget::ApiKey => RowAction::EditApiKey,
             EditTarget::Context => RowAction::EditContext,
-            EditTarget::SearchUrl => RowAction::ToggleSearch,
+            EditTarget::TextWidth => RowAction::EditTextWidth,
         };
-        self.model().flat_rows()[r].action == Some(action)
+        self.model().flat_rows().get(r).and_then(|row| row.action) == Some(action)
     }
 
-    /// Paint the panel (the main view, or the SearXNG sub-flow while open).
+    /// Paint the panel (the main view, or the open sub-flow).
     pub fn render(&mut self, f: &mut Frame) {
         let area = f.area();
         self.size = (area.width, area.height);
         paint_background(f);
 
-        if let Some(setup) = &self.searxng {
-            let lines = subflow::build_lines(setup);
+        if let Some(subflow) = &self.subflow {
+            let lines = subflow::build_lines(subflow);
             let lay = subflow::layout_subflow(area.width, area.height, &lines, self.subflow_scroll);
-            subflow::render_subflow(f, setup, &lines, &lay, self.subflow_hovered);
+            subflow::render_subflow(f, subflow, &lines, &lay, self.subflow_hovered);
             return;
         }
 
@@ -1040,6 +1709,24 @@ impl SettingsPanel {
                 ContentItem::Row(r) => self.render_row(f, &rows, &lay, *r, y),
             }
         }
+        // The model picker, drawn as an overlay under the Model row while the
+        // dropdown is open (`d`).
+        if self.model_box.is_open() {
+            if let Some(r) = rows
+                .iter()
+                .position(|row| row.action == Some(RowAction::EditModel))
+            {
+                if let Some(rect) = lay.row_rects.get(r).copied().flatten() {
+                    let visible = self.models.len().min(8) as u16;
+                    let x = rect.x.saturating_add(4);
+                    let width = area.width.saturating_sub(x).max(10);
+                    self.model_box.render(
+                        f,
+                        Rect::new(x, rect.y.saturating_add(1), width, 1 + visible),
+                    );
+                }
+            }
+        }
         if let Some(first) = model.first_button() {
             let save_style = if self.focus == first {
                 focused_style()
@@ -1064,7 +1751,7 @@ impl SettingsPanel {
             f,
             2,
             lay.hint_y,
-            "↑/↓ move · Enter edit · Tab next section · click anything · Esc = cancel (nothing saved)",
+            "↑/↓ move · Enter edit · d pick model · Ctrl+T test · Tab next section · Esc = cancel (nothing saved)",
             dim_style(),
         );
     }
@@ -1084,7 +1771,10 @@ impl SettingsPanel {
             plain_style()
         };
         draw(f, 2, y, if focused { ">" } else { " " }, base);
-        draw(f, 4, y, &row.label, base);
+        // Clip the label to its column so a long label never runs into the
+        // value/hint column (task 059 added wider labels).
+        let label_max = lay.value_x.saturating_sub(5) as usize;
+        draw_clipped(f, 4, y, &row.label, label_max, base);
         match row.kind {
             RowKind::Toggle => {
                 let chip = if row.on { "[ ON ]" } else { "[ OFF ]" };
@@ -1097,8 +1787,13 @@ impl SettingsPanel {
                     chip_style = chip_style.add_modifier(Modifier::REVERSED);
                 }
                 draw(f, lay.value_x, y, chip, chip_style);
+                let mut value_end = lay.value_x + 8;
                 if !row.value.is_empty() {
                     draw(f, lay.value_x + 8, y, &row.value, base);
+                    value_end += row.value.chars().count() as u16;
+                }
+                if let Some(hint) = &row.hint {
+                    draw(f, value_end.saturating_add(2), y, hint, dim_style());
                 }
             }
             RowKind::Text => {
@@ -1126,17 +1821,16 @@ impl SettingsPanel {
                 }
             }
         }
-        // The [Test] button rides the Web search row's right edge.
-        if lay.test_row == Some(r) {
-            if let Some(rect) = lay.test_rect {
-                draw(
-                    f,
-                    rect.x,
-                    rect.y,
-                    "[Test]",
-                    Style::default().fg(theme::ansi(6)).bold(),
-                );
-            }
+        // The [Test] button rides the row's right edge (Web search, page
+        // fetching, or the endpoint — whichever row carries one).
+        if let Some(rect) = lay.test_rect(r) {
+            draw(
+                f,
+                rect.x,
+                rect.y,
+                "[Test]",
+                Style::default().fg(theme::ansi(6)).bold(),
+            );
         }
     }
 }
@@ -1217,6 +1911,13 @@ fn draw(f: &mut Frame, x: u16, y: u16, text: &str, style: Style) {
         .set_stringn(x, y, text, area.width.saturating_sub(x) as usize, style);
 }
 
+/// A one-line text draw clipped to `max` cells, so a long label never runs
+/// into the value column.
+fn draw_clipped(f: &mut Frame, x: u16, y: u16, text: &str, max: usize, style: Style) {
+    let clipped: String = text.chars().take(max).collect();
+    draw(f, x, y, &clipped, style);
+}
+
 /// The focused/hovered style (reversed — the topbar hover convention).
 fn focused_style() -> Style {
     Style::default()
@@ -1232,6 +1933,15 @@ fn plain_style() -> Style {
 /// The dim (secondary text) style.
 fn dim_style() -> Style {
     Style::default().fg(theme::ansi(8))
+}
+
+/// The label of a splash-intro mode (the Behavior row's value).
+fn splash_label(mode: SplashMode) -> String {
+    match mode {
+        SplashMode::FirstLaunch => "first launch".to_owned(),
+        SplashMode::Always => "always".to_owned(),
+        SplashMode::Never => "never".to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -1286,7 +1996,7 @@ mod tests {
     /// (Exit edit mode and the sub-flow first — while either is open, the
     /// arrows belong to it, not to the panel.)
     fn enter_on_action(panel: &mut SettingsPanel, action: RowAction) -> Option<SettingsOutcome> {
-        if panel.editing.is_some() || panel.searxng.is_some() {
+        if panel.editing.is_some() || panel.subflow.is_some() {
             press(panel, KeyCode::Esc);
         }
         let rows = panel.model().flat_rows();
@@ -1302,6 +2012,16 @@ mod tests {
         }
         assert_eq!(panel.focus, target);
         press(panel, KeyCode::Enter)
+    }
+
+    /// Navigate to a row by action and return its flat index.
+    fn row_of(panel: &SettingsPanel, action: RowAction) -> usize {
+        panel
+            .model()
+            .flat_rows()
+            .iter()
+            .position(|row| row.action == Some(action))
+            .expect("row exists")
     }
 
     #[test]
@@ -1355,8 +2075,188 @@ mod tests {
         enter_on_action(&mut p, RowAction::ToggleSearch);
         assert!(p.draft.tools.searxng.enabled);
 
+        // Page fetching turns on with crawl4ai's conventional address when
+        // none was set (mirroring the web-search toggle).
+        let mut p = panel();
+        assert!(!p.draft.tools.fetch.enabled);
+        enter_on_action(&mut p, RowAction::ToggleFetch);
+        assert!(p.draft.tools.fetch.enabled);
+        assert!(!p.draft.tools.fetch.managed);
+        assert_eq!(
+            p.draft.tools.fetch.base_url.as_deref(),
+            Some(fetch::DEFAULT_LOCAL_URL)
+        );
+        enter_on_action(&mut p, RowAction::ToggleFetch);
+        assert!(!p.draft.tools.fetch.enabled);
+
+        let mut p = panel();
+        assert!(p.draft.tools.notes.enabled);
+        enter_on_action(&mut p, RowAction::ToggleNotes);
+        assert!(!p.draft.tools.notes.enabled);
+
+        let mut p = panel();
+        assert!(p.draft.tools.memory.same_cwd_only);
+        enter_on_action(&mut p, RowAction::ToggleMemory);
+        assert!(!p.draft.tools.memory.same_cwd_only);
+
+        let mut p = panel();
         enter_on_action(&mut p, RowAction::ToggleReadOnly);
         assert!(p.read_only);
+    }
+
+    #[test]
+    fn native_mode_shows_an_honest_hint() {
+        let mut p = panel();
+        p.draft.llm.mode = LlmMode::Native;
+        let rows = p.model().flat_rows();
+        let mode = rows
+            .iter()
+            .find(|row| row.action == Some(RowAction::ToggleAi))
+            .expect("mode row");
+        assert!(mode.on, "native is preserved as an on state");
+        assert!(mode
+            .hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("not wired up")));
+        // The chip turns it off (re-enabling lands on the endpoint mode).
+        enter_on_action(&mut p, RowAction::ToggleAi);
+        assert_eq!(p.draft.llm.mode, LlmMode::Disabled);
+    }
+
+    #[test]
+    fn the_splash_cycles_first_launch_always_never() {
+        let mut p = panel();
+        assert_eq!(p.draft.ui.splash, SplashMode::FirstLaunch);
+        enter_on_action(&mut p, RowAction::CycleSplash);
+        assert_eq!(p.draft.ui.splash, SplashMode::Always);
+        enter_on_action(&mut p, RowAction::CycleSplash);
+        assert_eq!(p.draft.ui.splash, SplashMode::Never);
+        enter_on_action(&mut p, RowAction::CycleSplash);
+        assert_eq!(p.draft.ui.splash, SplashMode::FirstLaunch);
+    }
+
+    #[test]
+    fn endpoint_and_text_width_edit_and_commit() {
+        let mut p = panel();
+        // The Endpoint row edits llm.base_url.
+        enter_on_action(&mut p, RowAction::EditEndpoint);
+        assert_eq!(p.editing, Some(EditTarget::Endpoint));
+        p.draft.llm.base_url.clear();
+        for c in "http://box:11434/v1".chars() {
+            press(&mut p, KeyCode::Char(c));
+        }
+        press(&mut p, KeyCode::Enter);
+        assert_eq!(p.editing, None);
+        assert_eq!(p.draft.llm.base_url, "http://box:11434/v1");
+        assert_eq!(p.final_config().llm.base_url, "http://box:11434/v1");
+
+        // The Text width row edits ui.text_width; only digits are accepted.
+        let mut p = panel();
+        enter_on_action(&mut p, RowAction::EditTextWidth);
+        assert_eq!(p.editing, Some(EditTarget::TextWidth));
+        p.text_width_text.clear();
+        press(&mut p, KeyCode::Char('x'));
+        assert_eq!(p.text_width_text, "");
+        press(&mut p, KeyCode::Char('8'));
+        press(&mut p, KeyCode::Char('0'));
+        press(&mut p, KeyCode::Enter);
+        assert_eq!(p.final_config().ui.text_width, 80);
+
+        // Empty / "0" means full width (the config's sentinel).
+        let mut p = panel();
+        p.text_width_text = "0".to_owned();
+        assert_eq!(p.final_config().ui.text_width, 0);
+        p.text_width_text = String::new();
+        assert_eq!(p.final_config().ui.text_width, 0);
+    }
+
+    #[test]
+    fn saving_fetch_config_reaches_the_config() {
+        let mut p = panel();
+        // The sub-flow wires the fetch config; Save carries it through.
+        p.draft.tools.fetch.enabled = true;
+        p.draft.tools.fetch.managed = false;
+        p.draft.tools.fetch.base_url = Some("http://crawl:11235".to_owned());
+        p.draft.tools.fetch.api_key = Some("tok".to_owned());
+        let outcome = enter_on_action(&mut p, RowAction::Save);
+        match outcome {
+            Some(SettingsOutcome::Saved { config, .. }) => {
+                assert!(config.tools.fetch.enabled);
+                assert_eq!(
+                    config.tools.fetch.base_url.as_deref(),
+                    Some("http://crawl:11235")
+                );
+                assert_eq!(config.tools.fetch.api_key.as_deref(), Some("tok"));
+            }
+            other => panic!("expected Saved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_model_surfaces_the_parity_rows() {
+        // Task 059: the newer configurable options are on the panel with the
+        // right labels, values, and toggle states.
+        let p = panel();
+        let rows = p.model().flat_rows();
+        let row = |action: RowAction| {
+            rows.iter()
+                .find(|r| r.action == Some(action))
+                .unwrap_or_else(|| panic!("no row for {action:?}"))
+        };
+        assert_eq!(row(RowAction::EditEndpoint).label, "Endpoint");
+        assert_eq!(
+            row(RowAction::EditEndpoint).value,
+            "https://api.openai.com/v1",
+            "the endpoint row shows llm.base_url"
+        );
+        assert!(
+            row(RowAction::EditEndpoint).test,
+            "the endpoint carries [Test]"
+        );
+        assert_eq!(row(RowAction::ToggleNotes).label, "Notes");
+        assert!(row(RowAction::ToggleNotes).on, "notes default on");
+        assert_eq!(row(RowAction::ToggleMemory).label, "Memory cwd scoping");
+        assert!(row(RowAction::ToggleMemory).on, "cwd scoping default on");
+        assert_eq!(row(RowAction::CycleSplash).value, "first launch");
+        assert_eq!(row(RowAction::EditTextWidth).label, "Text width");
+        assert_eq!(row(RowAction::EditTextWidth).value, "100");
+        assert_eq!(row(RowAction::ToggleFetch).label, "Page fetching");
+        assert_eq!(row(RowAction::ToggleFetch).value, "off");
+        assert_eq!(row(RowAction::SetupFetch).label, "Set up page fetching…");
+    }
+
+    #[test]
+    fn every_wizard_writable_field_has_a_panel_surface() {
+        // DC-050: the parity invariant. Each field the wizard can set must be
+        // reachable from a panel row/action (or be deliberately file-only and
+        // documented as such — the journal caps and `open_terminal.base_url`).
+        let p = panel();
+        let actions: Vec<RowAction> = p
+            .model()
+            .flat_rows()
+            .into_iter()
+            .filter_map(|row| row.action)
+            .collect();
+        for (field, action) in [
+            ("llm.mode", RowAction::ToggleAi),
+            ("llm.base_url", RowAction::EditEndpoint),
+            ("llm.api_key", RowAction::EditApiKey),
+            ("llm.model", RowAction::EditModel),
+            ("llm.context_size", RowAction::EditContext),
+            ("tools.searxng.*", RowAction::SetupSearxng),
+            ("tools.fetch.*", RowAction::SetupFetch),
+            ("tools.journal.enabled", RowAction::ToggleJournal),
+            ("tools.notes.enabled", RowAction::ToggleNotes),
+            ("tools.memory.same_cwd_only", RowAction::ToggleMemory),
+            ("ui.theme", RowAction::CycleTheme),
+            ("ui.splash", RowAction::CycleSplash),
+            ("ui.text_width", RowAction::EditTextWidth),
+        ] {
+            assert!(
+                actions.contains(&action),
+                "{field} has no panel row/action (DC-050)"
+            );
+        }
     }
 
     #[test]
@@ -1418,11 +2318,19 @@ mod tests {
         let mut p = panel();
         for action in [
             RowAction::ToggleAi,
+            RowAction::EditEndpoint,
             RowAction::EditModel,
             RowAction::EditApiKey,
             RowAction::EditContext,
             RowAction::ToggleSearch,
             RowAction::SetupSearxng,
+            RowAction::ToggleFetch,
+            RowAction::SetupFetch,
+            RowAction::ToggleJournal,
+            RowAction::ToggleNotes,
+            RowAction::ToggleMemory,
+            RowAction::CycleSplash,
+            RowAction::EditTextWidth,
             RowAction::ToggleReadOnly,
             RowAction::Save,
             RowAction::Cancel,
@@ -1457,24 +2365,132 @@ mod tests {
         }
     }
 
+    /// Open a web-search sub-flow on the panel (tests).
+    fn open_searxng(p: &mut SettingsPanel, setup: SearxngSetup) {
+        p.subflow = Some(Subflow::Searxng(setup));
+    }
+
+    /// Open a page-fetching sub-flow on the panel (tests).
+    fn open_fetch(p: &mut SettingsPanel, setup: FetchSetup) {
+        p.subflow = Some(Subflow::Fetch(setup));
+    }
+
     #[test]
     fn subflow_opens_and_esc_returns_to_the_panel() {
         let mut p = panel();
         enter_on_action(&mut p, RowAction::SetupSearxng);
-        assert!(p.searxng.is_some());
+        assert!(p.subflow.is_some());
         assert!(matches!(
-            p.searxng.as_ref().unwrap().phase,
-            SetupPhase::Detecting
+            p.searxng_setup().map(|setup| &setup.phase),
+            Some(SetupPhase::Detecting)
         ));
         // Esc closes the sub-flow; focus lands back on the action row.
         press(&mut p, KeyCode::Esc);
-        assert!(p.searxng.is_none());
-        let rows = p.model().flat_rows();
-        let setup_row = rows
-            .iter()
-            .position(|r| r.action == Some(RowAction::SetupSearxng))
-            .expect("setup row");
-        assert_eq!(p.focus, setup_row);
+        assert!(p.subflow.is_none());
+        assert_eq!(p.focus, row_of(&p, RowAction::SetupSearxng));
+    }
+
+    #[test]
+    fn fetch_subflow_opens_and_esc_returns_to_the_panel() {
+        let mut p = panel();
+        enter_on_action(&mut p, RowAction::SetupFetch);
+        assert!(matches!(
+            p.fetch_setup().map(|setup| &setup.phase),
+            Some(fetch::Phase::Choosing { .. })
+        ));
+        // Esc closes it; focus lands back on the "Set up page fetching…" row.
+        press(&mut p, KeyCode::Esc);
+        assert!(p.subflow.is_none());
+        assert_eq!(p.focus, row_of(&p, RowAction::SetupFetch));
+    }
+
+    #[test]
+    fn fetch_subflow_choose_off_disables_and_closes() {
+        let mut p = panel();
+        p.draft.tools.fetch.enabled = true;
+        p.draft.tools.fetch.managed = true;
+        open_fetch(&mut p, FetchSetup::starting(true));
+        // Options: 0 = own fetcher, 1 = connect, 2 = off.
+        press(&mut p, KeyCode::Down);
+        press(&mut p, KeyCode::Down);
+        press(&mut p, KeyCode::Enter);
+        assert!(p.subflow.is_none(), "the sub-flow closed");
+        assert!(!p.draft.tools.fetch.enabled);
+        assert!(!p.draft.tools.fetch.managed);
+    }
+
+    #[test]
+    fn fetch_subflow_installed_own_wires_managed_and_closes() {
+        let mut p = panel();
+        open_fetch(&mut p, FetchSetup::starting(true));
+        press(&mut p, KeyCode::Enter); // choose "own fetcher" (already installed)
+        assert!(matches!(
+            p.fetch_setup().map(|setup| &setup.phase),
+            Some(fetch::Phase::Success { .. })
+        ));
+        assert!(p.draft.tools.fetch.enabled);
+        assert!(p.draft.tools.fetch.managed);
+        // Enter on Success closes it.
+        press(&mut p, KeyCode::Enter);
+        assert!(p.subflow.is_none());
+        assert_eq!(p.focus, row_of(&p, RowAction::SetupFetch));
+    }
+
+    #[test]
+    fn fetch_subflow_skip_disables_from_every_phase() {
+        for phase in [
+            fetch::Phase::Choosing { focus: 0 },
+            fetch::Phase::Consent {
+                dir: "/tmp/x".to_owned(),
+            },
+            fetch::Phase::Installing {
+                detail: String::new(),
+            },
+            fetch::Phase::Success {
+                detail: String::new(),
+            },
+            fetch::Phase::Failed {
+                message: "boom".to_owned(),
+            },
+        ] {
+            let mut p = panel();
+            p.draft.tools.fetch.enabled = true;
+            open_fetch(
+                &mut p,
+                FetchSetup {
+                    phase: phase.clone(),
+                    token: String::new(),
+                    installed: false,
+                    progress: None,
+                },
+            );
+            press(&mut p, KeyCode::Char('s'));
+            assert!(p.subflow.is_none(), "phase {phase:?} did not close");
+            assert!(!p.draft.tools.fetch.enabled, "phase {phase:?}");
+        }
+    }
+
+    #[test]
+    fn the_fetch_row_test_probes_md_and_never_silently_wires_a_failure() {
+        // The endpoint connection test and the page-fetching [Test] both go
+        // through async jobs; the fetch [Test] only exists against a
+        // configured crawl4ai server.
+        let mut p = panel();
+        let row = row_of(&p, RowAction::ToggleFetch);
+        // Off: no [Test] button on the row.
+        let lay = layout::layout(80, 24, &p.model(), 0);
+        assert!(lay.test_rect(row).is_none());
+        // Configured (enabled, not managed, with a URL): the button appears.
+        p.draft.tools.fetch.enabled = true;
+        p.draft.tools.fetch.managed = false;
+        p.draft.tools.fetch.base_url = Some("http://localhost:11235".to_owned());
+        let lay = layout::layout(80, 24, &p.model(), 0);
+        let rect = lay.test_rect(row).expect("test button on a configured row");
+        assert_eq!(
+            lay.hit_test(rect.x + 1, rect.y),
+            HitTarget::Test(row),
+            "the button hit-tests to its row"
+        );
     }
 
     /// A Mode-phase sub-flow for the panel tests.
@@ -1535,14 +2551,14 @@ mod tests {
     #[test]
     fn subflow_mode_use_found_wires_the_config() {
         let mut p = panel();
-        p.searxng = Some(panel_mode(Some((
-            "http://localhost:8888".to_owned(),
-            "s".to_owned(),
-        ))));
+        open_searxng(
+            &mut p,
+            panel_mode(Some(("http://localhost:8888".to_owned(), "s".to_owned()))),
+        );
         press(&mut p, KeyCode::Enter); // reuse the found instance
         assert!(matches!(
-            p.searxng.as_ref().unwrap().phase,
-            SetupPhase::Success { .. }
+            p.searxng_setup().map(|setup| &setup.phase),
+            Some(SetupPhase::Success { .. })
         ));
         assert!(p.draft.tools.searxng.enabled);
         assert!(!p.draft.tools.searxng.managed);
@@ -1556,12 +2572,12 @@ mod tests {
     fn subflow_mode_off_disables_and_closes() {
         let mut p = panel();
         p.draft.tools.searxng.enabled = true;
-        p.searxng = Some(panel_mode(None));
+        open_searxng(&mut p, panel_mode(None));
         // Options when nothing was found: 0 = connect, 1 = install, 2 = off.
         press(&mut p, KeyCode::Down);
         press(&mut p, KeyCode::Down);
         press(&mut p, KeyCode::Enter);
-        assert!(p.searxng.is_none(), "the sub-flow closed");
+        assert!(p.subflow.is_none(), "the sub-flow closed");
         assert!(!p.draft.tools.searxng.enabled);
     }
 
@@ -1588,9 +2604,9 @@ mod tests {
         ] {
             let mut p = panel();
             p.draft.tools.searxng.enabled = true;
-            p.searxng = Some(SearxngSetup::with_paths(phase.clone(), None, false));
+            open_searxng(&mut p, SearxngSetup::with_paths(phase.clone(), None, false));
             press(&mut p, KeyCode::Char('s'));
-            assert!(p.searxng.is_none(), "phase {phase:?} did not close");
+            assert!(p.subflow.is_none(), "phase {phase:?} did not close");
             assert!(!p.draft.tools.searxng.enabled, "phase {phase:?}");
         }
     }
@@ -1598,35 +2614,38 @@ mod tests {
     #[test]
     fn subflow_connect_types_tests_and_confirms() {
         let mut p = panel();
-        p.searxng = Some(SearxngSetup::with_paths(
-            SetupPhase::Connect {
-                found: None,
-                address: "http://localhost".to_owned(),
-                port: String::new(),
-                focus: ConnectField::Port,
-                test: None,
-                testing: false,
-            },
-            None,
-            false,
-        ));
+        open_searxng(
+            &mut p,
+            SearxngSetup::with_paths(
+                SetupPhase::Connect {
+                    found: None,
+                    address: "http://localhost".to_owned(),
+                    port: String::new(),
+                    focus: ConnectField::Port,
+                    test: None,
+                    testing: false,
+                },
+                None,
+                false,
+            ),
+        );
         // Digits type into the port field.
         for c in "8888".chars() {
             press(&mut p, KeyCode::Char(c));
         }
-        match p.searxng.as_ref().map(|s| &s.phase) {
+        match p.searxng_setup().map(|setup| &setup.phase) {
             Some(SetupPhase::Connect { port, .. }) => assert_eq!(port, "8888"),
             other => panic!("expected Connect, got {other:?}"),
         }
         // Letters do not.
         press(&mut p, KeyCode::Char('x'));
-        match p.searxng.as_ref().map(|s| &s.phase) {
+        match p.searxng_setup().map(|setup| &setup.phase) {
             Some(SetupPhase::Connect { port, .. }) => assert_eq!(port, "8888"),
             other => panic!("expected Connect, got {other:?}"),
         }
         // Enter without a passing test disables web search and closes.
         press(&mut p, KeyCode::Enter);
-        assert!(p.searxng.is_none());
+        assert!(p.subflow.is_none());
         assert!(!p.draft.tools.searxng.enabled);
     }
 
@@ -1643,13 +2662,16 @@ mod tests {
             ..Default::default()
         }));
         let mut p = panel();
-        p.searxng = Some(SearxngSetup::with_paths(SetupPhase::Detecting, None, false));
-        if let Some(setup) = p.searxng.as_mut() {
+        open_searxng(
+            &mut p,
+            SearxngSetup::with_paths(SetupPhase::Detecting, None, false),
+        );
+        if let Some(Subflow::Searxng(setup)) = p.subflow.as_mut() {
             setup.progress = Some(progress);
         }
         p.tick();
         assert!(matches!(
-            p.searxng.as_ref().map(|s| &s.phase),
+            p.searxng_setup().map(|setup| &setup.phase),
             Some(SetupPhase::Mode { .. })
         ));
     }

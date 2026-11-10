@@ -942,9 +942,17 @@ pub fn setup_tick(setup: &mut SearxngSetup, config: &mut Config) {
 /// phase, so this still ends exactly one tick after the thread finishes.
 #[must_use]
 pub fn setup_in_flight(setup: &Option<SearxngSetup>) -> bool {
-    let Some(setup) = setup else {
-        return false;
-    };
+    setup.as_ref().is_some_and(searxng_busy)
+}
+
+/// Whether this setup is waiting on a background thread. The settings panel
+/// owns its `SearxngSetup` behind a [`Subflow`](crate::settings) enum rather
+/// than an `Option<SearxngSetup>`, so it asks this directly.
+///
+/// See [`setup_in_flight`] for why a `Detecting`/`Installing` phase counts as
+/// busy for as long as its progress handle exists.
+#[must_use]
+pub fn searxng_busy(setup: &SearxngSetup) -> bool {
     match &setup.phase {
         SetupPhase::Detecting | SetupPhase::Installing { .. } => setup.progress.is_some(),
         SetupPhase::Connect { testing, .. } => *testing,

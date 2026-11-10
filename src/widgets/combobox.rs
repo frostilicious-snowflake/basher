@@ -14,6 +14,7 @@ use crate::theme;
 const MAX_VISIBLE: usize = 8;
 
 /// A combobox with a live, case-insensitive substring filter.
+#[derive(Debug)]
 pub struct Combobox {
     items: Vec<String>,
     query: String,

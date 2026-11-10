@@ -16,7 +16,7 @@ use ratatui::style::Style;
 use ratatui::Frame;
 
 use crate::config::{Config, LlmMode};
-use crate::llm::{LlmClient, Model};
+use crate::llm::Model;
 use crate::theme;
 use crate::widgets::combobox::Combobox;
 
@@ -339,13 +339,13 @@ impl LlmScreen {
         }
         let key = api_key_for_request(shared);
         let model = shared.config.llm.model.trim().to_owned();
-        shared.llm_test.start(url.clone(), move || {
-            let client = LlmClient::new(&url, key);
-            match client.test(Some(&model)) {
-                Ok(report) => TestLine::ok(report.message),
-                Err(err) => TestLine::failed(err.to_string()),
-            }
-        });
+        shared.llm_test.start(
+            url.clone(),
+            move || match crate::setup::llm::test_connection(&url, key, &model) {
+                Ok(message) => TestLine::ok(message),
+                Err(message) => TestLine::failed(message),
+            },
+        );
     }
 
     /// `d`: open the model picker, fetching the list first when needed.
@@ -380,11 +380,8 @@ impl LlmScreen {
         }
         let key = api_key_for_request(shared);
         shared.model_fetch.start(url.clone(), move || {
-            let client = LlmClient::new(&url, key);
-            match client.list_models() {
-                Ok(models) => (url, Ok(models)),
-                Err(err) => (url, Err(err.to_string())),
-            }
+            let result = crate::setup::llm::fetch_models(&url, key);
+            (url, result)
         });
     }
 
@@ -706,14 +703,8 @@ pub fn apply_fetch_result(
     shared.fetched_for = Some(base_url.to_owned());
     match result {
         Ok(models) => {
-            let current = shared.config.llm.model.trim().to_owned();
-            let source = if models.iter().any(|m| m.id == current) {
-                Some(current)
-            } else if models.len() == 1 {
-                Some(models[0].id.clone())
-            } else {
-                None
-            };
+            let current = shared.config.llm.model.clone();
+            let source = crate::setup::llm::context_source(&models, &current);
             shared.models = models;
             if let Some(id) = source {
                 apply_context_for_model(shared, &id);
