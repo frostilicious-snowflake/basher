@@ -272,6 +272,13 @@ pub fn settings_path(install_root: &Path) -> PathBuf {
     settings_dir(install_root).join("settings.yml")
 }
 
+/// The instance's private temp directory (its `TMPDIR`): SearXNG's sqlite
+/// caches land here instead of the system temp dir.
+#[must_use]
+pub fn tmp_dir(install_root: &Path) -> PathBuf {
+    install_root.join("tmp")
+}
+
 /// The downloaded source tarball.
 #[must_use]
 pub fn tarball_path(install_root: &Path) -> PathBuf {
@@ -510,6 +517,14 @@ pub fn server_env(install_root: &Path) -> Vec<(String, String)> {
         ("GRANIAN_PROCESS_NAME".to_owned(), "searxng".to_owned()),
         ("GRANIAN_HOST".to_owned(), "127.0.0.1".to_owned()),
         ("GRANIAN_WEBSOCKETS".to_owned(), "false".to_owned()),
+        // SearXNG's sqlite caches (engine data, engines list) are hard-coded
+        // to `tempfile.gettempdir()` — i.e. `TMPDIR` or `/tmp`. Point that at
+        // our own directory so a managed instance never litters the system
+        // temp dir, and its caches die with the install root.
+        (
+            "TMPDIR".to_owned(),
+            tmp_dir(install_root).display().to_string(),
+        ),
     ]
 }
 
@@ -913,6 +928,9 @@ impl SearxngSidecar {
             AppError::Sidecar(format!("could not write {}: {err}", settings.display()))
         })?;
 
+        // The server's `TMPDIR` (see `server_env`): SearXNG's caches go here.
+        std::fs::create_dir_all(tmp_dir(root))?;
+
         std::fs::write(pin_marker(root), format!("{SEARXNG_PIN}\n")).map_err(|err| {
             AppError::Sidecar(format!(
                 "could not write {}: {err}",
@@ -1146,6 +1164,8 @@ mod tests {
         assert_eq!(find("PYTHONPATH"), "/tmp/root/src");
         assert_eq!(find("GRANIAN_PROCESS_NAME"), "searxng");
         assert_eq!(find("GRANIAN_WEBSOCKETS"), "false");
+        // SearXNG's caches are hard-coded to the temp dir: keep them ours.
+        assert_eq!(find("TMPDIR"), "/tmp/root/tmp");
     }
 
     #[test]

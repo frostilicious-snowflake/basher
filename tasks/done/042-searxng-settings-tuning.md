@@ -26,6 +26,10 @@ written on first install (a stale file survived for the life of the install):
    documented non-change.
 5. The file was written only when missing, so a fixed engine set/timeout
    would never reach an existing install.
+6. SearXNG hard-codes its sqlite caches to `tempfile.gettempdir()` (i.e.
+   `TMPDIR` or `/tmp`) — so every managed instance littered the system temp
+   dir with `sxng_cache_*.db` files that outlived it (and were found there
+   during cleanup).
 
 ## Change (DC-037 amended)
 
@@ -39,6 +43,8 @@ written on first install (a stale file survived for the life of the install):
   written into the file).
 - The file is refreshed on **every** start with the `secret_key` carried over
   (`existing_secret`), so the running instance always matches this build.
+- `server_env` sets the instance's own `TMPDIR` (`<install_root>/tmp`, created
+  on start), so its caches stay inside Basher's directory and die with it.
 
 ## Verification
 
@@ -53,6 +59,9 @@ written on first install (a stale file survived for the life of the install):
   `/config` reports only curated general engines, and a real search
   (`rust ownership model`) answered in **3.0 s** — `brave` answered,
   `duckduckgo` was unresponsive (the known hang), bounded by the new timeout.
+- The cache relocation is verified on a real instance: with the fix, a full
+  install → health → search → teardown run leaves **no** `/tmp/sxng_cache_*.db`
+  behind (before it, every run did).
 - Measured footprint (fresh root, after a full import): install root
   **151 MB apparent / 164 MB on disk** (venv 123/133, src 22/25, tarball 6),
   uv 37 MB, uv's managed CPython 108 MB, uv wheel cache ≈130 MB for a fresh

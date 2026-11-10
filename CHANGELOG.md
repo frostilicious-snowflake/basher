@@ -190,7 +190,10 @@ and this project adheres to semantic versioning.
   plugins preserved) and by `scripts/smoke_searxng_real.py`, extended into a
   live audit: **17/17**, including the written template, the absent plugin
   block, `/config` reporting only curated general engines, and the measured
-  search.
+  search. The instance also gets its own `TMPDIR` (`<install root>/tmp`), so
+  SearXNG's sqlite caches — hard-coded to `tempfile.gettempdir()` — no longer
+  litter the system temp dir with `sxng_cache_*.db` files (verified: a full
+  real run now leaves none behind).
 
 - **The web-search setup is a guided choice, and testing is visible (task 039).**
   "Set up web search…" now detects what is running and offers a decision screen:
