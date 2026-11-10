@@ -732,6 +732,8 @@ impl SettingsPanel {
                 KeyCode::Enter => SetupIntent::Activate,
                 KeyCode::Char('r') | KeyCode::Char('R') => SetupIntent::Retest,
                 KeyCode::Char('n') | KeyCode::Char('N') => SetupIntent::DeclineReuse,
+                // Skip web search from any phase (task 036).
+                KeyCode::Char('s') | KeyCode::Char('S') => SetupIntent::Skip,
                 KeyCode::Left | KeyCode::Right => SetupIntent::TogglePath,
                 _ => SetupIntent::Noop,
             }
@@ -885,6 +887,11 @@ impl SettingsPanel {
                     }
                     subflow::SubflowHit::Cancel => {
                         self.close_subflow();
+                        MouseResult::Changed
+                    }
+                    // The skip row (Choosing, task 036): same effect as `s`.
+                    subflow::SubflowHit::Skip => {
+                        self.apply_subflow_intent(SetupIntent::Skip);
                         MouseResult::Changed
                     }
                     subflow::SubflowHit::Candidate(i) => {
@@ -1487,6 +1494,7 @@ mod tests {
                 retesting: None,
                 docker_ok: true,
                 uv_ok: true,
+                git_ok: true,
             },
             progress: None,
         });
@@ -1617,6 +1625,7 @@ mod tests {
                 retesting: None,
                 docker_ok: true,
                 uv_ok: true,
+                git_ok: true,
             },
             progress: None,
         });
