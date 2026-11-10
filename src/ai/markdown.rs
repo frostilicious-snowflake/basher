@@ -161,6 +161,7 @@ impl MdLine {
 /// Tables are laid out to their natural width; use [`parse_with_width`] when
 /// the rendering width is known (a table wider than the terminal would
 /// otherwise be wrapped by the renderer and lose its alignment).
+#[cfg(test)]
 #[must_use]
 pub fn parse(markdown: &str) -> Vec<MdLine> {
     parse_with_width(markdown, 0)

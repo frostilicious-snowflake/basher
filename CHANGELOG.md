@@ -9,6 +9,21 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Page fetching can actually be set up now (task 055).** Four defects sat on
+  one row of the wizard's Tools screen: the page-fetching row was drawn with
+  its focus marker hard-coded off (the cursor could never reach it), it wore a
+  `‹ off ›` arrow affordance while nothing changed it, `Enter` on it silently
+  skipped the step instead of opening the setup — and on the connect screen the
+  letters `s`/`c` were bound to *skip*/*connect* while the fields also accept
+  letters, so typing a token like `homelab_secret_token` closed the flow
+  mid-keystroke. The fields now own the keyboard while focused, both rows open
+  the sub-flow, and there is an **API key** field (there was none, so a
+  token-protected crawl4ai could never be configured). The connection test now
+  exercises the real contract — `POST /md` with the token — so a server that
+  answers `/health` but has no `/md` is reported instead of reading green, and
+  a rejected token says so. The connect screen also prefills the crawl4ai
+  default (`http://localhost` · `11235`).
+
 - **The rendered answer keeps its structure (task 052, DC-045).** The Markdown
   walker flattened nearly everything a model writes: no blank line between
   paragraphs/headings/lists/code, heading levels lost (every `#` rendered as the
@@ -301,6 +316,12 @@ and this project adheres to semantic versioning.
   amends DC-020 and reverts DC-019's filter suspension.
 
 ### Added
+
+- **The top and bottom bars are Basher's chrome (task 053, DC-046).** Each bar
+  takes a subtle step from the terminal's background (lighter on the dark
+  themes, darker on the light one) and one row of *terminal* background
+  separates each bar from the grid, so the bars read as Basher's chrome and the
+  spacing reads as the terminal. The grid gives up two rows (20 at 80×24).
 
 - **Page fetching: `fetch_url(url)` → Markdown (task 050).** The agent could
   search the web but not read a page. It now can: a `fetch_url` tool that turns
