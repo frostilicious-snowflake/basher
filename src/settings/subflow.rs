@@ -32,12 +32,17 @@ pub enum SubflowLine {
     Detail { index: usize, text: String },
     /// The "Remote / custom instance" row (probed with [Test]).
     Custom { url: String },
-    /// An install path row (Choosing phase).
+    /// An install path row (Choosing phase); `note` explains a missing
+    /// prerequisite ("needs git", task 036).
     Path {
         index: usize,
         label: String,
         available: bool,
+        note: String,
     },
+    /// The "Skip — no web search (s)" row (Choosing; task 036: web search
+    /// is optional, a bare machine must never be stuck).
+    Skip,
     /// Meta text (install dir, the "scanning" line).
     Meta(String),
     /// An exact install command (`$ …`).
@@ -66,6 +71,8 @@ pub enum SubflowHit {
     Custom,
     /// The install-consent area (Choosing phase).
     Consent,
+    /// The skip row (Choosing phase; task 036).
+    Skip,
     /// The [Use this instance] button.
     Use,
     /// The [Re-test] button.
@@ -142,24 +149,44 @@ pub fn build_lines(setup: &SearxngSetup, custom_url: &str) -> Vec<SubflowLine> {
             choice,
             docker_ok,
             uv_ok,
+            git_ok,
             dir,
         } => {
             lines.push(SubflowLine::Header(
-                "no instance found — install one".to_owned(),
+                "no instance found — install one, or skip".to_owned(),
             ));
             lines.push(SubflowLine::Path {
                 index: 0,
                 label: "docker compose".to_owned(),
                 available: *docker_ok,
+                note: if *docker_ok {
+                    String::new()
+                } else {
+                    "needs docker".to_owned()
+                },
             });
+            let venv_available = *uv_ok && *git_ok;
+            let venv_note = if venv_available {
+                String::new()
+            } else if *uv_ok {
+                "needs git (the clone step)".to_owned()
+            } else if *git_ok {
+                "needs uv".to_owned()
+            } else {
+                "needs uv and git".to_owned()
+            };
             lines.push(SubflowLine::Path {
                 index: 1,
                 label: "uv venv".to_owned(),
-                available: *uv_ok,
+                available: venv_available,
+                note: venv_note,
             });
+            // The always-available skip (task 036).
+            lines.push(SubflowLine::Skip);
             lines.push(SubflowLine::Meta(format!("install dir: {dir}")));
+            let uv = searxng::resolve_uv();
             let commands =
-                searxng::install_commands(*choice, &std::path::PathBuf::from(dir.as_str()));
+                searxng::install_commands(*choice, &std::path::PathBuf::from(dir.as_str()), &uv);
             for command in commands.iter().take(4) {
                 lines.push(SubflowLine::Command(command.clone()));
             }
@@ -331,6 +358,7 @@ impl SubflowLayout {
             return match line {
                 SubflowLine::Candidate { index, .. } => SubflowHit::Candidate(*index),
                 SubflowLine::Custom { .. } => SubflowHit::Custom,
+                SubflowLine::Skip => SubflowHit::Skip,
                 SubflowLine::Path { .. }
                 | SubflowLine::Meta { .. }
                 | SubflowLine::Command { .. } => SubflowHit::Consent,
@@ -345,15 +373,19 @@ impl SubflowLayout {
 #[must_use]
 pub fn hint_line(setup: &SearxngSetup) -> String {
     match &setup.phase {
-        SetupPhase::Detecting | SetupPhase::Running { .. } => "Esc — back to settings".to_owned(),
+        SetupPhase::Detecting => "Esc — back to settings".to_owned(),
+        // `s` skips SearXNG from every phase (task 036: web search is
+        // optional, a bare machine must never be stuck).
+        SetupPhase::Running { .. } => "s — skip · Esc — back (thread keeps running)".to_owned(),
         SetupPhase::Found { .. } => {
-            "↑/↓ — select · Enter — reuse · r — re-test · Tab — custom URL · Esc — back".to_owned()
+            "↑/↓ — select · Enter — reuse · r — re-test · Tab — custom · s — skip · Esc — back"
+                .to_owned()
         }
         SetupPhase::Choosing { .. } => {
-            "←/→ — choose path · Enter — run these commands · Esc — back".to_owned()
+            "←/→ — path · Enter — run · s — skip · Esc — back".to_owned()
         }
         SetupPhase::Success { .. } | SetupPhase::Failed { .. } => {
-            "Enter — back to settings · Esc — back".to_owned()
+            "s — skip · Enter — back to settings · Esc — back".to_owned()
         }
     }
 }
@@ -473,6 +505,7 @@ pub fn render_subflow(
                 index,
                 label,
                 available,
+                note,
             } => {
                 let selected = match &setup.phase {
                     SetupPhase::Choosing { choice, .. } => {
@@ -488,12 +521,20 @@ pub fn render_subflow(
                 } else {
                     Style::default().fg(theme::FG)
                 };
+                let text = if note.is_empty() {
+                    format!("{marker} ({index}) {label}{availability}")
+                } else {
+                    format!("{marker} ({index}) {label}{availability} ({note})")
+                };
+                draw(f, 2, y, &text, base);
+            }
+            SubflowLine::Skip => {
                 draw(
                     f,
                     2,
                     y,
-                    &format!("{marker} ({index}) {label}{availability}"),
-                    base,
+                    "  Skip — no web search (s)",
+                    Style::default().fg(theme::FG),
                 );
             }
             SubflowLine::Meta(text) => {
@@ -572,6 +613,7 @@ mod tests {
                 retesting: None,
                 docker_ok: true,
                 uv_ok: true,
+                git_ok: true,
             },
             progress: None,
         }
@@ -637,12 +679,13 @@ mod tests {
     }
 
     #[test]
-    fn choosing_lines_show_paths_and_commands() {
+    fn choosing_lines_show_paths_the_skip_and_commands() {
         let setup = SearxngSetup {
             phase: SetupPhase::Choosing {
                 choice: InstallChoice::Docker,
                 docker_ok: true,
                 uv_ok: true,
+                git_ok: true,
                 dir: "/tmp/x".to_owned(),
             },
             progress: None,
@@ -654,6 +697,37 @@ mod tests {
         assert!(lines
             .iter()
             .any(|l| matches!(l, SubflowLine::Path { index: 1, .. })));
+        // The skip row is always present (task 036).
+        assert!(lines.iter().any(|l| matches!(l, SubflowLine::Skip)));
         assert!(lines.iter().any(|l| matches!(l, SubflowLine::Command(_))));
+    }
+
+    #[test]
+    fn choosing_path_notes_name_the_missing_prerequisite() {
+        // uv present, git missing → the venv path says "needs git".
+        let setup = SearxngSetup {
+            phase: SetupPhase::Choosing {
+                choice: InstallChoice::Venv,
+                docker_ok: false,
+                uv_ok: true,
+                git_ok: false,
+                dir: "/tmp/x".to_owned(),
+            },
+            progress: None,
+        };
+        let lines = build_lines(&setup, "");
+        let venv = lines
+            .iter()
+            .find(|l| matches!(l, SubflowLine::Path { index: 1, .. }))
+            .expect("venv row");
+        match venv {
+            SubflowLine::Path {
+                available, note, ..
+            } => {
+                assert!(!available, "no git → the venv path is unusable");
+                assert!(note.contains("git"), "note: {note}");
+            }
+            other => panic!("expected a Path row, got {other:?}"),
+        }
     }
 }
