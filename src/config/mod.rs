@@ -178,14 +178,37 @@ impl Default for ToolsConfig {
 pub struct UiConfig {
     pub theme: String,
     pub splash: SplashMode,
+    /// The maximum visible width of the AI's text (task 043): long answers
+    /// wrap here instead of running the full width of a wide terminal. `0`
+    /// means "use the whole terminal width" (the pre-043 behaviour).
+    pub text_width: u16,
 }
+
+/// The default maximum AI-text width (columns); see [`UiConfig::text_width`].
+pub const DEFAULT_TEXT_WIDTH: u16 = 100;
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: "dark".to_owned(),
             splash: SplashMode::default(),
+            text_width: DEFAULT_TEXT_WIDTH,
         }
+    }
+}
+
+impl UiConfig {
+    /// The content width for a terminal of `term_width` columns: the
+    /// configured cap, or the terminal width when the cap is unset (0) or
+    /// wider than the terminal. Never 0.
+    #[must_use]
+    pub fn content_width(&self, term_width: u16) -> u16 {
+        let cap = if self.text_width == 0 {
+            term_width
+        } else {
+            self.text_width.min(term_width)
+        };
+        cap.max(1)
     }
 }
 
@@ -349,5 +372,22 @@ mod tests {
             serde_json::from_str::<LlmMode>(r#""openai_compatible""#).unwrap(),
             LlmMode::OpenAiCompatible
         );
+    }
+
+    #[test]
+    fn content_width_honours_the_cap_and_the_terminal() {
+        let mut ui = UiConfig::default();
+        assert_eq!(ui.text_width, DEFAULT_TEXT_WIDTH);
+        // The default cap applies on a wide terminal and yields to a
+        // narrower one.
+        assert_eq!(ui.content_width(200), DEFAULT_TEXT_WIDTH);
+        assert_eq!(ui.content_width(80), 80);
+        // 0 = the whole terminal width (the pre-043 behaviour).
+        ui.text_width = 0;
+        assert_eq!(ui.content_width(200), 200);
+        // A cap wider than the terminal never widens it, and never 0.
+        ui.text_width = 300;
+        assert_eq!(ui.content_width(200), 200);
+        assert_eq!(ui.content_width(0), 1);
     }
 }
