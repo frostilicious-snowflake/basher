@@ -138,7 +138,10 @@ plain shell errors. And when you want full AI control, **AI-mode**
   path, no docker, no root: a pinned upstream source tree, a private `uv` Python,
   and the upstream `granian` server on a dynamically allocated port (≈450 MB on
   disk including uv, its managed Python and its shared package cache — ≈165 MB of
-  that is the instance itself; starts and stops with Basher). Web search is
+  that is the instance itself; starts and stops with Basher). Its settings are
+  tuned for the agent rather than for a human browser: JSON output, a curated
+  engine set, a 2.5 s per-engine timeout, and no metrics, autocomplete or
+  favicon lookups. Web search is
   **optional** and skippable from
   every phase (`s`, wizard and `:settings`); a connection that fails its test is
   never saved — `Enter` then means "continue without web search".

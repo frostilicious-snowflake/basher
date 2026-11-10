@@ -166,6 +166,32 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher's private SearXNG now runs settings tuned for the agent (task 042, DC-037).**
+  The managed instance is JSON-correct by construction, but the rest of its
+  configuration was whatever upstream defaults to. Audited against upstream's
+  own `searx/settings.yml` at the pinned revision and fixed: a curated engine
+  allow-list (`keep_only` — general: brave, duckduckgo, wikipedia, wikidata,
+  startpage; developer: github, stackoverflow, askubuntu, superuser, mdn,
+  mankier, pypi; research: arxiv; news: brave.news, duckduckgo news) instead of
+  upstream's 353-entry default list; `request_timeout: 2.5` /
+  `max_request_timeout: 5.0`, so a search answers in ~2.5 s even when an engine
+  hangs (`duckduckgo` hangs on some networks — a real search measured **3.0 s**,
+  `brave` answering, `duckduckgo` unresponsive); `ban_time_on_fail: 3` /
+  `max_ban_time_on_fail: 60` so a short-lived instance recovers quickly;
+  `enable_metrics: false` (upstream defaults to **true** — no more `/metrics`
+  and stats on a private loopback server); `autocomplete: ""` and
+  `favicon_resolver: ""` so nothing talks to a third party on a keystroke; and
+  deliberately **no `plugins:` block**, because SearXNG *replaces* that block
+  instead of merging it — a partial block would silently unload every plugin it
+  does not list (the reason is written into the generated file). The settings
+  file is now **rewritten on every start** with its `secret_key` carried over,
+  so an existing install picks these up and never runs a stale engine set.
+  Verified through SearXNG's own settings loader (15 engines kept, 11 upstream
+  plugins preserved) and by `scripts/smoke_searxng_real.py`, extended into a
+  live audit: **17/17**, including the written template, the absent plugin
+  block, `/config` reporting only curated general engines, and the measured
+  search.
+
 - **The web-search setup is a guided choice, and testing is visible (task 039).**
   "Set up web search…" now detects what is running and offers a decision screen:
   **use** the instance it found, **connect** to one by address + port with an
