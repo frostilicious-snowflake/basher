@@ -73,14 +73,10 @@ use crate::tools::build_default_registry;
 use crate::tools::open_terminal::OpenTerminalClient;
 use crate::tools::subagent::SpawnSubagentTool;
 
-/// Crossterm poll timeout — approx. a 60fps cadence, but we never spin when idle.
-/// Idle poll cadence of the main loop.
+/// Idle poll cadence of the main loop: the fallback timeout when neither a key
+/// nor PTY output arrives. Shell output is event-driven now (the wake pipe,
+/// task 063), so this only paces the periodic ticks (HUD, spinner, notice).
 const POLL_TIMEOUT: Duration = Duration::from_millis(16);
-/// Poll cadence right after bytes were forwarded to the shell: readline
-/// echoes typed characters within a couple of milliseconds, so a short poll
-/// lets the next drain pick the echo up immediately instead of once per full
-/// [`POLL_TIMEOUT`] (which measured a ~33 ms keystroke latency).
-const ECHO_POLL_TIMEOUT: Duration = Duration::from_millis(2);
 
 /// How many exchanges `:compress` keeps verbatim (task 046): exactly the last
 /// one, so the summary replaces everything the user has moved past.
@@ -1837,9 +1833,6 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     // The status strip's cwd (task 016), read once at spawn and refreshed
     // on the HUD tick.
     let strip_cwd = pty.cwd();
-    // Set when raw bytes were just forwarded to the shell: the next poll waits
-    // [`ECHO_POLL_TIMEOUT`] so the readline echo is drained right away.
-    let mut echo_pending = false;
     let state = TerminalState::new(rows as usize, cols as usize);
     let seam = CommandNotFoundDetector::new();
     // The 127-line filter is enabled iff AI is enabled (DC-019); a disabled
@@ -1995,9 +1988,14 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // decides what the state machine (the grid) sees. A 404 with AI
         // enabled starts the turn right here (DC-032) and the filter simply
         // drops the chunk's 127 line — no suspension.
-        let mut echo_arrived = false;
         while let Ok(chunk) = app.pty.receiver.try_recv() {
-            echo_arrived = true;
+            // Task 063: the first output after a PTY write is the echo. Log
+            // the write→echo latency so a slow echo is visible in the trace
+            // (the doc in `trace.rs` promised this measurement; it did not
+            // exist).
+            if let Some(at) = app.pty.take_write_at() {
+                crate::trace::slow("write→echo", at.elapsed(), Duration::from_millis(10));
+            }
             let seam_hit = app.seam.feed(&chunk);
             if let Some(command) = &seam_hit {
                 app.on_command_not_found(command);
@@ -2118,24 +2116,20 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             }
         }
 
-        // Block briefly for an input/resize event. When bytes were just
-        // forwarded to the shell, the readline echo usually lands within a
-        // couple of milliseconds — poll shorter so the next iteration's
-        // drain sees it right away instead of at the full timeout.
-        let poll_timeout = if echo_pending && !echo_arrived {
-            ECHO_POLL_TIMEOUT
-        } else {
-            POLL_TIMEOUT
-        };
+        // Block until a key, a resize, or PTY output arrives. Task 063: the
+        // wake pipe makes shell output event-driven, so a slow echo or an
+        // app's redraw is drained the moment it lands instead of at the next
+        // timeout. The timeout only paces the periodic ticks (HUD, spinner,
+        // notice).
         crate::trace::slow(
             "iteration",
             iteration_at.elapsed(),
             std::time::Duration::from_millis(50),
         );
-        echo_pending = false;
-        let event = match liveness::wait(poll_timeout)? {
+        let event = match liveness::wait(POLL_TIMEOUT, Some(app.pty.wake()))? {
             InputWait::Event(evt) => Some(evt),
-            InputWait::Timeout => None,
+            // A wake means the PTY has output: the next pass drains it.
+            InputWait::Timeout | InputWait::Wake => None,
             InputWait::Lost => {
                 // The driving terminal disappeared while we were waiting:
                 // nobody can see or drive the UI anymore.
@@ -2183,9 +2177,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // was when the picker opened (the picker is opened
                         // *before* the watcher, so the mirror is not
                         // disarmed by it).
-                        if app.handle_history_key(key) {
-                            echo_pending = true;
-                        }
+                        // The picker forwards the chosen line; the echo is
+                        // event-driven now (task 063).
+                        app.handle_history_key(key);
                     } else if app.resume_view.is_some() {
                         // The session picker owns the keyboard (task 020):
                         // typing narrows the list, ↑/↓/k/j move, Enter
@@ -2240,7 +2234,6 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             input::AppKeyAction::PanelToggle => app.toggle_panel()?,
                             input::AppKeyAction::Forward(bytes) => {
                                 writer.write(&bytes)?;
-                                echo_pending = true;
                             }
                             input::AppKeyAction::None => {}
                         }
@@ -2285,7 +2278,6 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // prompt — a running turn or an open choice owns
                         // the keyboard (handled above).
                         match app.activate_topbar_action(action)? {
-                            TopbarOutcome::Echo => echo_pending = true,
                             TopbarOutcome::Quit => {
                                 app.cleanup();
                                 return Ok(());
@@ -2311,9 +2303,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // prompt: a running turn or an open choice owns the
                         // keyboard (handled above), and the key is a
                         // legitimate shell key otherwise.
-                        if app.toggle_ai_mode()? {
-                            echo_pending = true;
-                        }
+                        app.toggle_ai_mode()?;
                     } else if input::is_palette_key(&key) {
                         // F1: the command list, in shell mode and AI mode
                         // alike (and, in app mode, F1 belongs to the app —
@@ -2337,7 +2327,6 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         match action {
                             GhostKeyAction::Accept(bytes) => {
                                 writer.write(&bytes)?;
-                                echo_pending = true;
                             }
                             GhostKeyAction::Dismiss => {}
                         }
@@ -2346,7 +2335,6 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // (it must not reach the shell) and erase the
                         // half-typed command with readline's kill-line.
                         writer.write(KILL_LINE)?;
-                        echo_pending = true;
                         // A new prompt line is starting (task 018): cancel
                         // any in-flight suggestion of the half-typed line.
                         app.ghost.abort();
@@ -2458,7 +2446,6 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 }
                                 InputAction::Raw(bytes) => {
                                     writer.write(&bytes)?;
-                                    echo_pending = true;
                                 }
                                 InputAction::ScrollUp(n) => app.scroll_up(n),
                                 InputAction::ScrollDown(n) => app.scroll_down(n),
@@ -2481,7 +2468,6 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             // the app started. No ghost bookkeeping either.
                             if let InputAction::Raw(bytes) = input::from_paste(&text) {
                                 writer.write(&bytes)?;
-                                echo_pending = true;
                             }
                         } else if app.ai_mode {
                             // AI mode: the paste goes into the editor, not
@@ -2490,7 +2476,6 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             app.dirty = true;
                         } else if let InputAction::Raw(bytes) = input::from_paste(&text) {
                             writer.write(&bytes)?;
-                            echo_pending = true;
                             // A paste reaches the shell (task 018): dismiss
                             // any suggestion and cancel an in-flight one.
                             app.ghost_input_changed();
@@ -2768,20 +2753,8 @@ enum MouseRoute {
 enum TopbarOutcome {
     /// Nothing the caller must react to.
     None,
-    /// A PTY write happened (the caller must flag the echo as pending).
-    Echo,
     /// The user asked to quit (Ctrl+Q in the settings panel).
     Quit,
-}
-
-impl From<bool> for TopbarOutcome {
-    fn from(echo_pending: bool) -> Self {
-        if echo_pending {
-            TopbarOutcome::Echo
-        } else {
-            TopbarOutcome::None
-        }
-    }
 }
 
 /// Route one mouse event given the shell app's mouse-tracking mode
@@ -3162,7 +3135,10 @@ impl App {
                     Ok(TopbarOutcome::None)
                 }
             }
-            TopbarAction::ToggleAi => Ok(self.toggle_ai_mode()?.into()),
+            TopbarAction::ToggleAi => {
+                self.toggle_ai_mode()?;
+                Ok(TopbarOutcome::None)
+            }
             TopbarAction::ToggleReadOnly => {
                 self.toggle_read_only();
                 Ok(TopbarOutcome::None)
@@ -3177,19 +3153,19 @@ impl App {
         }
     }
 
-    /// Toggle AI mode (DC-021, the Ctrl+Space path). Returns `true` when a
-    /// PTY write happened (the caller must flag the echo as pending).
-    fn toggle_ai_mode(&mut self) -> Result<bool, AppError> {
+    /// Toggle AI mode (DC-021, the Ctrl+Space path). The echo is event-driven
+    /// (task 063), so the caller need not track PTY writes.
+    fn toggle_ai_mode(&mut self) -> Result<(), AppError> {
         if self.ai_mode {
             self.ai_mode = false;
             self.editor.clear();
             self.dirty = true;
-            return Ok(false);
+            return Ok(());
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some(("AI is not configured".to_owned(), Instant::now()));
             self.dirty = true;
-            return Ok(false);
+            return Ok(());
         }
         // Clear any half-typed shell line so display and shell agree (the
         // only PTY write AI mode makes).
@@ -3212,7 +3188,7 @@ impl App {
         self.ghost_remembered = false;
         self.ghost_stale = false;
         self.dirty = true;
-        Ok(true)
+        Ok(())
     }
 
     /// Resize the grid and the PTY to the current layout (task 058): the app
@@ -4309,7 +4285,7 @@ impl App {
     /// (wrapping), Backspace/chars edit the query, Enter inserts the
     /// selection **editable** (kill-line + the line's bytes), Alt+Enter
     /// inserts **and runs** (a trailing CR). Returns `true` when bytes were
-    /// written to the PTY (the echo poll shortens).
+    /// written to the PTY (informational; the echo is event-driven, task 063).
     fn handle_history_key(&mut self, key: KeyEvent) -> bool {
         if key.kind != KeyEventKind::Press {
             return false;
@@ -7442,9 +7418,9 @@ impl App {
         // one. A driverless Basher must not wait here (and crossterm's poll
         // never returns once the tty is gone: see [`liveness`]).
         while !liveness::lost() {
-            match liveness::wait(SHELL_EXITED_POLL) {
+            match liveness::wait(SHELL_EXITED_POLL, None) {
                 Ok(InputWait::Event(_)) | Ok(InputWait::Lost) | Err(_) => break,
-                Ok(InputWait::Timeout) => {}
+                Ok(InputWait::Timeout) | Ok(InputWait::Wake) => {}
             }
         }
         // Discard anything queued behind that key so it cannot leak into the

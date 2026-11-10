@@ -6,3 +6,4 @@ pub mod liveness;
 pub mod pty;
 pub mod render;
 pub mod state;
+pub mod wake;
