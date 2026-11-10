@@ -2429,7 +2429,9 @@ pub enum ChoiceDecision {
 #[must_use]
 fn terminal_area(width: u16, height: u16) -> (u16, u16) {
     let cols = width.max(MIN_GRID_DIM);
-    let rows = height.saturating_sub(2).max(MIN_GRID_DIM);
+    // The chrome takes four rows: the topbar, a gap, the grid, a gap and the
+    // status strip (task 053 added the two gaps).
+    let rows = height.saturating_sub(4).max(MIN_GRID_DIM);
     (cols, rows)
 }
 
@@ -5781,15 +5783,23 @@ impl App {
         // Top HUD row, the shell grid, and the bottom status strip (task
         // 016). Both reserved rows are painted every frame from the first
         // one, so the grid never shifts mid-session.
+        // Task 053: one row of *terminal* background separates each bar from
+        // the grid. The bars themselves take the theme's bar surface (a subtle
+        // step from the terminal background), so they read as Basher's chrome
+        // while the spacing reads as the terminal.
         let chunks = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(0),
-            Constraint::Length(1),
+            Constraint::Length(1), // topbar
+            Constraint::Length(1), // gap: terminal background
+            Constraint::Min(0),    // the terminal grid
+            Constraint::Length(1), // gap: terminal background
+            Constraint::Length(1), // status strip
         ]);
         let areas = chunks.split(full_rect);
         let hud_area: Rect = areas[0];
-        let term_area: Rect = areas[1];
-        let strip_area: Rect = areas[2];
+        let top_gap: Rect = areas[1];
+        let term_area: Rect = areas[2];
+        let bottom_gap: Rect = areas[3];
+        let strip_area: Rect = areas[4];
 
         // The AI-mode editor (DC-021, task 011): Basher paints the prompt
         // row itself while AI mode is on (and no turn / choice owns the
@@ -5833,6 +5843,13 @@ impl App {
                 // Reset the buffer so stale cells from the previous frame do
                 // not persist (we redraw the full grid every frame).
                 f.buffer_mut().reset();
+
+                // The gaps keep the terminal's own background (task 053): the
+                // space between a bar and the grid must not look like a
+                // stretched bar.
+                let terminal_bg = Style::default().bg(theme::bg());
+                f.buffer_mut().set_style(top_gap, terminal_bg);
+                f.buffer_mut().set_style(bottom_gap, terminal_bg);
 
                 // The terminal grid (always rendered).
                 let term = self.state.term();
@@ -6809,19 +6826,19 @@ mod tests {
 
     #[test]
     fn terminal_area_clamps_degenerate_sizes() {
-        // The function's rule: the HUD owns the top row and the status
-        // strip (task 016) the bottom row, so `rows =
-        // height.saturating_sub(2)`; `cols` is the full width. Both axes are
-        // then floored at `MIN_GRID_DIM` (2), and nothing is clamped at the
-        // top end. Cases are (width, height) -> (expected cols, expected
-        // rows).
+        // The function's rule: the chrome owns four rows — the HUD, a gap,
+        // the status strip and a gap (task 053 added the two separating rows)
+        // — so `rows = height.saturating_sub(4)`; `cols` is the full width.
+        // Both axes are then floored at `MIN_GRID_DIM` (2), and nothing is
+        // clamped at the top end. Cases are (width, height) -> (expected
+        // cols, expected rows).
         let cases = [
             ((0, 0), (2, 2)),         // degenerate pty winsize: fully floored
             ((1, 1), (2, 2)),         // both subtractions underflow, then floored
-            ((1, 80), (2, 78)),       // width floored; rows = 80 - 2
-            ((3, 24), (3, 22)),       // sane small; rows = 24 - 2
-            ((80, 24), (80, 22)),     // typical terminal; rows = 24 - 2
-            ((500, 200), (500, 198)), // large: no upper clamp
+            ((1, 80), (2, 76)),       // width floored; rows = 80 - 4
+            ((3, 24), (3, 20)),       // sane small; rows = 24 - 4
+            ((80, 24), (80, 20)),     // typical terminal; rows = 24 - 4
+            ((500, 200), (500, 196)), // large: no upper clamp
         ];
         for ((width, height), expected) in cases {
             let (cols, rows) = terminal_area(width, height);

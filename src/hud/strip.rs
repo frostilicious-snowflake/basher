@@ -108,7 +108,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     let dim = |fg: Color| {
         Style::default()
             .fg(fg)
-            .bg(theme::bg())
+            .bg(theme::bar_bg())
             .add_modifier(Modifier::DIM)
     };
 
@@ -132,7 +132,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     let mut out = vec![
         StripItem {
             label: "basher".to_owned(),
-            style: Style::default().fg(theme::fg()).bg(theme::bg()).bold(),
+            style: Style::default().fg(theme::fg()).bg(theme::bar_bg()).bold(),
             start: 0,
             end: 0,
         },
@@ -155,7 +155,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
             label: format!("ctx {}", ring::gauge(used, total)),
             style: Style::default()
                 .fg(ctx_color(ring::percent(used, total)))
-                .bg(theme::bg()),
+                .bg(theme::bar_bg()),
             start: 0,
             end: 0,
         });
@@ -167,7 +167,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     out.push(match state.used_tokens {
         Some(n) => StripItem {
             label: format!("{} tok", format_tokens(n)),
-            style: Style::default().fg(theme::fg()).bg(theme::bg()),
+            style: Style::default().fg(theme::fg()).bg(theme::bar_bg()),
             start: 0,
             end: 0,
         },
@@ -182,7 +182,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     if let Some(cwd) = &state.cwd {
         out.push(StripItem {
             label: cwd.clone(),
-            style: Style::default().fg(theme::fg()).bg(theme::bg()),
+            style: Style::default().fg(theme::fg()).bg(theme::bar_bg()),
             start: 0,
             end: 0,
         });
@@ -262,7 +262,7 @@ pub fn draw(f: &mut ratatui::Frame, area: Rect, state: &StripState) {
         return;
     }
     f.buffer_mut()
-        .set_style(area, Style::default().bg(theme::bg()));
+        .set_style(area, Style::default().bg(theme::bar_bg()));
     for item in segments(area.width as usize, state) {
         f.buffer_mut().set_stringn(
             area.x.saturating_add(item.start),
@@ -570,7 +570,7 @@ mod tests {
         // The whole row carries the strip background.
         for x in 0..80u16 {
             let cell = buffer.cell((x, 23)).expect("cell in bounds");
-            assert_eq!(cell.bg, theme::bg(), "cell {x}");
+            assert_eq!(cell.bg, theme::bar_bg(), "cell {x}");
         }
         // The first column shows the `basher` label.
         assert_eq!(buffer.cell((0, 23)).expect("cell").symbol(), "b");

@@ -28,8 +28,12 @@ pub struct Theme {
     pub name: &'static str,
     /// A one-line description for the picker.
     pub description: &'static str,
-    /// Base background for every Basher surface.
+    /// Base background for every Basher surface — the terminal grid included.
     pub bg: UiColor,
+    /// The top and bottom bars' background: a *subtle* step away from [`Self::bg`]
+    /// (lighter on a dark theme, darker on a light one), so the bars read as
+    /// Basher's chrome rather than as terminal content (task 053).
+    pub bar_bg: UiColor,
     /// Default text color.
     pub fg: UiColor,
     /// The 16-color ANSI ramp (0..7 normal, 8..15 bright).
@@ -41,6 +45,7 @@ const TOKYO_NIGHT: Theme = Theme {
     name: "tokyo-night",
     description: "cool blue-grey dark",
     bg: UiColor::Rgb(26, 27, 38),
+    bar_bg: UiColor::Rgb(36, 38, 54),
     fg: UiColor::Rgb(192, 202, 245),
     ansi: [
         UiColor::Rgb(50, 52, 74),
@@ -67,6 +72,7 @@ const GRUVBOX_DARK: Theme = Theme {
     name: "gruvbox-dark",
     description: "warm amber dark",
     bg: UiColor::Rgb(40, 40, 40),
+    bar_bg: UiColor::Rgb(52, 50, 45),
     fg: UiColor::Rgb(235, 219, 178),
     ansi: [
         UiColor::Rgb(60, 56, 54),
@@ -93,6 +99,7 @@ const NORD: Theme = Theme {
     name: "nord",
     description: "cool desaturated dark",
     bg: UiColor::Rgb(46, 52, 64),
+    bar_bg: UiColor::Rgb(59, 66, 82),
     fg: UiColor::Rgb(216, 222, 233),
     ansi: [
         UiColor::Rgb(59, 66, 82),
@@ -120,6 +127,7 @@ const SOLARIZED_LIGHT: Theme = Theme {
     name: "solarized-light",
     description: "light background",
     bg: UiColor::Rgb(253, 246, 227),
+    bar_bg: UiColor::Rgb(238, 232, 213),
     fg: UiColor::Rgb(88, 110, 117),
     ansi: [
         UiColor::Rgb(238, 232, 213),
@@ -188,6 +196,12 @@ pub fn active_index() -> usize {
 #[must_use]
 pub fn bg() -> UiColor {
     current().bg
+}
+
+/// The top/bottom bars' background (a subtle step from [`bg`]).
+#[must_use]
+pub fn bar_bg() -> UiColor {
+    current().bar_bg
 }
 
 /// Default text color.
@@ -269,5 +283,46 @@ mod tests {
         set_by_name("tokyo-night");
         assert_eq!(ansi(16), ansi(0));
         assert_eq!(ansi(99), ansi(99 % 16));
+    }
+
+    #[test]
+    fn every_theme_separates_its_bars_from_its_page() {
+        for theme in THEMES.iter() {
+            assert_ne!(
+                theme.bar_bg, theme.bg,
+                "{}: the bars must be a visible surface",
+                theme.name
+            );
+            let page: u32 = match theme.bg {
+                UiColor::Rgb(r, g, b) => u32::from(r) + u32::from(g) + u32::from(b),
+                _ => unreachable!("palettes are RGB"),
+            };
+            let bar: u32 = match theme.bar_bg {
+                UiColor::Rgb(r, g, b) => u32::from(r) + u32::from(g) + u32::from(b),
+                _ => unreachable!("palettes are RGB"),
+            };
+            // Dark themes step lighter, the light theme darker — and always
+            // subtly: a bar is chrome, not a block of colour.
+            let difference = page.abs_diff(bar);
+            assert!(
+                (6..=90).contains(&difference),
+                "{}: the step must be subtle (got {difference})",
+                theme.name
+            );
+            let light = theme.name.contains("light");
+            if light {
+                assert!(
+                    bar < page,
+                    "{}: a light theme's bar steps darker",
+                    theme.name
+                );
+            } else {
+                assert!(
+                    bar > page,
+                    "{}: a dark theme's bar steps lighter",
+                    theme.name
+                );
+            }
+        }
     }
 }
