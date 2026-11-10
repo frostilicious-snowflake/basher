@@ -347,7 +347,7 @@ pub fn render_subflow(
     layout: &SubflowLayout,
     hovered: Option<usize>,
 ) {
-    let title = Style::default().fg(theme::ANSI[15]).bold();
+    let title = Style::default().fg(theme::ansi(15)).bold();
     draw(f, 2, 0, "basher — web search", title);
 
     let is_success = matches!(setup.phase, SetupPhase::Success { .. });
@@ -362,7 +362,7 @@ pub fn render_subflow(
         };
         match line {
             SubflowLine::Header(text) => {
-                draw(f, 2, y, text, Style::default().fg(theme::ANSI[15]).bold());
+                draw(f, 2, y, text, Style::default().fg(theme::ansi(15)).bold());
             }
             SubflowLine::Option { index, label, note } => {
                 let selected = focused_option == Some(*index);
@@ -370,11 +370,11 @@ pub fn render_subflow(
                 let base = if selected || hovered == Some(*index) {
                     focused_style()
                 } else {
-                    Style::default().fg(theme::FG)
+                    Style::default().fg(theme::fg())
                 };
                 draw(f, 2, y, &format!("{marker} {label}"), base);
                 if !note.is_empty() {
-                    draw(f, 6, y + 1, note, Style::default().fg(theme::ANSI[8]));
+                    draw(f, 6, y + 1, note, Style::default().fg(theme::ansi(8)));
                 }
             }
             SubflowLine::Field {
@@ -387,13 +387,13 @@ pub fn render_subflow(
                 let base = if *focused {
                     focused_style()
                 } else {
-                    Style::default().fg(theme::FG)
+                    Style::default().fg(theme::fg())
                 };
                 let cursor = if *focused { "▏" } else { "" };
                 draw(f, 2, y, &format!("{marker} {label}: {value}{cursor}"), base);
             }
             SubflowLine::Meta(text) => {
-                draw(f, 4, y, text, Style::default().fg(theme::ANSI[8]));
+                draw(f, 4, y, text, Style::default().fg(theme::ansi(8)));
             }
             SubflowLine::Command(text) => {
                 draw(
@@ -401,7 +401,7 @@ pub fn render_subflow(
                     4,
                     y,
                     &format!("$ {text}"),
-                    Style::default().fg(theme::ANSI[8]),
+                    Style::default().fg(theme::ansi(8)),
                 );
             }
             SubflowLine::Skip => {
@@ -410,14 +410,14 @@ pub fn render_subflow(
                     2,
                     y,
                     "  Skip — no web search (s)",
-                    Style::default().fg(theme::FG),
+                    Style::default().fg(theme::fg()),
                 );
             }
             SubflowLine::Status { text, kind } => {
                 let style = match kind {
-                    StatusKind::Busy => Style::default().fg(theme::ANSI[8]),
-                    StatusKind::Ok => Style::default().fg(theme::ANSI[2]).bold(),
-                    StatusKind::Err => Style::default().fg(theme::ANSI[1]),
+                    StatusKind::Busy => Style::default().fg(theme::ansi(8)),
+                    StatusKind::Ok => Style::default().fg(theme::ansi(2)).bold(),
+                    StatusKind::Err => Style::default().fg(theme::ansi(1)),
                 };
                 draw(f, 2, y, text, style);
             }
@@ -431,14 +431,14 @@ pub fn render_subflow(
         layout.cancel_rect.x,
         layout.cancel_rect.y,
         label,
-        Style::default().fg(theme::ANSI[15]).bold(),
+        Style::default().fg(theme::ansi(15)).bold(),
     );
     draw(
         f,
         2,
         layout.hint_y,
         &hint_line(setup),
-        Style::default().fg(theme::ANSI[8]),
+        Style::default().fg(theme::ansi(8)),
     );
 }
 
@@ -456,7 +456,7 @@ fn draw(f: &mut Frame, x: u16, y: u16, text: &str, style: Style) {
 /// hover convention.
 fn focused_style() -> Style {
     Style::default()
-        .fg(theme::ANSI[15])
+        .fg(theme::ansi(15))
         .add_modifier(Modifier::REVERSED)
 }
 

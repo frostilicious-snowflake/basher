@@ -270,6 +270,15 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Four themes, and `ui.theme` finally takes effect (task 048).** The setting
+  was written to the config, cycled by the wizard and read by nothing — the
+  palette was three compile-time constants. There are now four real palettes:
+  **Tokyo Night** (the original, and the default), **Gruvbox Dark**, **Nord**
+  and **Solarized Light** (the light one). Choose one in the wizard's
+  appearance step (it previews live, and reverting the wizard reverts the
+  theme) or in `:settings` — the palette is selected by name at startup, after
+  a save, and the whole UI (terminal grid included) follows.
+
 - **`BASHER_TRACE=1` — a timing log when the interface feels slow (task 047).**
   Writes to `~/.local/state/basher/trace-<unix>.log`: the startup phases, every
   frame over 25 ms, every loop pass over 50 ms, each turn's end (size, steps,

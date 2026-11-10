@@ -372,10 +372,10 @@ impl Tools {
             if let Some(status) = sidecar_status_line(state) {
                 let (text, status_style) = match state.stage {
                     Some(SidecarStage::Ready) => {
-                        (format!(" · {status}"), Style::default().fg(theme::ANSI[2]))
+                        (format!(" · {status}"), Style::default().fg(theme::ansi(2)))
                     }
                     Some(SidecarStage::Failed) => {
-                        (format!(" · {status}"), Style::default().fg(theme::ANSI[1]))
+                        (format!(" · {status}"), Style::default().fg(theme::ansi(1)))
                     }
                     Some(_) => (format!(" · {} {status}", spinner_frame()), dim_style()),
                     None => (String::new(), dim_style()),
@@ -514,7 +514,7 @@ impl Tools {
                                 2,
                                 y,
                                 "✓ connected — the JSON search API answered",
-                                Style::default().fg(theme::ANSI[2]),
+                                Style::default().fg(theme::ansi(2)),
                             );
                             y += 1;
                             for line in searxng::wrap_detail(&format!("test search: {sample}")) {
@@ -527,7 +527,7 @@ impl Tools {
                                 2,
                                 y,
                                 "⚠ reachable, but the JSON API is blocked (403)",
-                                Style::default().fg(theme::ANSI[3]),
+                                Style::default().fg(theme::ansi(3)),
                             );
                             y += 1;
                             for line in searxng::wrap_detail(&format!("fix: {fix}")) {
@@ -629,7 +629,7 @@ impl Tools {
                 } else {
                     "✓ web search is connected"
                 };
-                draw(f, 2, 3, what, Style::default().fg(theme::ANSI[2]).bold());
+                draw(f, 2, 3, what, Style::default().fg(theme::ansi(2)).bold());
                 draw_truncated(f, 4, 5, base_url, dim_style());
                 let mut y: u16 = 6;
                 for line in searxng::wrap_detail(&format!("test search: {sample}")) {

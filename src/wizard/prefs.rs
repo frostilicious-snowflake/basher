@@ -24,8 +24,8 @@ const PRIMARY_PREFS: usize = 2;
 /// The focus index of the screen's continue action (task 044).
 const CONTINUE_ROW: usize = 2;
 
-/// The theme options, in cycle order (placeholder: stored but no effect yet).
-const THEMES: [&str; 3] = ["light", "dark", "auto"];
+/// The theme options, in cycle order (task 048: the real palettes).
+const THEMES: [&str; 4] = ["tokyo-night", "gruvbox-dark", "nord", "solarized-light"];
 
 /// The Preferences screen: one focus position over the option rows.
 #[derive(Debug, Clone)]
@@ -82,9 +82,11 @@ impl Prefs {
                 let index = THEMES
                     .iter()
                     .position(|t| *t == shared.config.ui.theme.as_str())
-                    .unwrap_or(1); // unknown values fall back to "dark"
+                    .unwrap_or(0);
                 let next = (index as isize + dir).rem_euclid(THEMES.len() as isize) as usize;
                 shared.config.ui.theme = THEMES[next].to_owned();
+                // Live preview: the whole wizard repaints in the new palette.
+                crate::theme::set_by_name(&shared.config.ui.theme);
             }
             1 => {
                 shared.config.ui.splash = match shared.config.ui.splash {
@@ -120,13 +122,15 @@ impl Prefs {
     pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
         draw_header(f, Screen::Prefs);
 
-        // The theme's real palettes arrive with task 045; until then the row
-        // says what it is.
         choice_row(
             f,
             2,
             "Theme",
-            &format!("{} (no effect yet)", shared.config.ui.theme),
+            &format!(
+                "{} — {}",
+                crate::theme::current().name,
+                crate::theme::current().description
+            ),
             self.focus == 0,
         );
         choice_row(
@@ -168,12 +172,25 @@ mod tests {
         let mut screen = Prefs::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         assert_eq!(shared.config.ui.theme, "dark");
+        // The pre-048 default name resolves to the first real theme, and the
+        // row cycles the real list (task 048).
         screen.handle_key(press(KeyCode::Right), &mut shared);
-        assert_eq!(shared.config.ui.theme, "auto");
+        assert_eq!(shared.config.ui.theme, "gruvbox-dark");
+        assert_eq!(crate::theme::current().name, "gruvbox-dark");
         screen.handle_key(press(KeyCode::Right), &mut shared);
-        assert_eq!(shared.config.ui.theme, "light");
+        assert_eq!(shared.config.ui.theme, "nord");
         screen.handle_key(press(KeyCode::Left), &mut shared);
-        assert_eq!(shared.config.ui.theme, "auto");
+        assert_eq!(shared.config.ui.theme, "gruvbox-dark");
+        // A full cycle comes back around (from index 1, four steps).
+        for _ in 0..4 {
+            screen.handle_key(press(KeyCode::Right), &mut shared);
+        }
+        assert_eq!(shared.config.ui.theme, "gruvbox-dark");
+        // Left walks back one theme (and the first theme wraps to the last).
+        screen.handle_key(press(KeyCode::Left), &mut shared);
+        assert_eq!(shared.config.ui.theme, "tokyo-night");
+        screen.handle_key(press(KeyCode::Left), &mut shared);
+        assert_eq!(shared.config.ui.theme, "solarized-light");
     }
 
     #[test]

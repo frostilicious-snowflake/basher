@@ -144,7 +144,7 @@ impl Combobox {
     /// Paint the combobox into `area`: the query line, then (when open) up to
     /// [`MAX_VISIBLE`] filtered items with the highlighted one reversed.
     pub fn render(&self, f: &mut Frame, area: Rect) {
-        let query_style = Style::default().fg(theme::FG);
+        let query_style = Style::default().fg(theme::fg());
         let query_line: String = format!("> {}", self.query)
             .chars()
             .take(area.width as usize)
@@ -168,10 +168,10 @@ impl Combobox {
                 .collect();
             let style = if row == self.highlighted {
                 Style::default()
-                    .fg(theme::ANSI[15])
+                    .fg(theme::ansi(15))
                     .add_modifier(Modifier::REVERSED)
             } else {
-                Style::default().fg(theme::FG)
+                Style::default().fg(theme::fg())
             };
             f.buffer_mut().set_string(area.x, y, line, style);
         }

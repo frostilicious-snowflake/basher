@@ -259,13 +259,13 @@ pub fn indent_ansi_lines(lines: Vec<String>) -> Vec<String> {
 /// The ratatui `Style` for a span (theme colours + emphasis modifiers).
 fn style_for_span(span: &MdSpan) -> Style {
     let mut style = match span.color {
-        MdColor::Default => Style::default().fg(theme::ANSI[7]),
+        MdColor::Default => Style::default().fg(theme::ansi(7)),
         // The heading's bold comes from the span's `bold` flag (set in the
         // builder), so both renderers style it identically.
-        MdColor::Heading => Style::default().fg(theme::ANSI[13]),
-        MdColor::Code => Style::default().fg(theme::ANSI[6]),
+        MdColor::Heading => Style::default().fg(theme::ansi(13)),
+        MdColor::Code => Style::default().fg(theme::ansi(6)),
         MdColor::Link => Style::default()
-            .fg(theme::ANSI[4])
+            .fg(theme::ansi(4))
             .add_modifier(Modifier::UNDERLINED),
     };
     if span.bold {

@@ -467,7 +467,7 @@ impl LlmScreen {
         };
         let marker = if focused { ">" } else { " " };
         draw(f, 2, y, &format!("{marker} Mode:"), label_style);
-        let active = Style::default().fg(theme::ANSI[15]).bold();
+        let active = Style::default().fg(theme::ansi(15)).bold();
         let option_style = |selected: bool| {
             if selected {
                 if focused {
@@ -602,7 +602,7 @@ impl LlmScreen {
             None => match shared.llm_test.last() {
                 Some(line) if line.ok => {
                     let text = format!("Connection: ✓ {}", line.message);
-                    draw_truncated(f, 2, y, &text, Style::default().fg(theme::ANSI[2]));
+                    draw_truncated(f, 2, y, &text, Style::default().fg(theme::ansi(2)));
                 }
                 Some(line) => {
                     draw_truncated(f, 2, y, "Connection: ✗ failed", error_style());

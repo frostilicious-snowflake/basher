@@ -44,13 +44,13 @@ impl Welcome {
     pub fn render(&self, f: &mut Frame) {
         draw_header(f, Screen::Welcome);
         let mid = f.area().height / 2;
-        let wordmark = Style::default().fg(theme::ANSI[15]).bold();
+        let wordmark = Style::default().fg(theme::ansi(15)).bold();
         // One wordmark only: the old "double height" trick drew the same word
         // on two consecutive rows and read as a duplication (card 037). Card
         // 040 replaces it with the large ASCII art.
         draw_centered(f, mid.saturating_sub(7), "Basher", wordmark);
 
-        let pitch = Style::default().fg(theme::ANSI[14]);
+        let pitch = Style::default().fg(theme::ansi(14));
         draw_centered(
             f,
             mid.saturating_sub(4),
