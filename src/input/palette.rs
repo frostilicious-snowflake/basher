@@ -126,6 +126,11 @@ pub const ENTRIES: &[Entry] = &[
         command: None,
     },
     Entry {
+        keys: "Ctrl+Alt+B",
+        help: "side panel: ask about a full-screen app's screen",
+        command: None,
+    },
+    Entry {
         keys: "Alt+S / Alt+A / Alt+R",
         help: "settings / AI / read-only",
         command: None,

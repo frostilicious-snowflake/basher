@@ -13,13 +13,14 @@ it reads as `EV:<hex>` (cursor-addressed, so the byte capture's newline
 splitting cannot fake it), and exits on `Ctrl+X` (like nano).
 
 Checks:
-  1. Entering the app flips Basher into app mode: the topbar shows
-     `APP · Ctrl+Alt+B` and keeps `Commands(F1)`.
+  1. Entering the app flips Basher into app mode: the topbar shows the
+     clickable `Panel(Ctrl+Alt+B)` item and keeps `Commands(F1)`.
   2. `Ctrl+Q` reaches the app (0x11) and does not quit Basher.
   3. Typed text + Enter reaches the app (0x68..0x0d) and starts no AI turn
      (zero stub LLM calls, no answer on screen, no `command not found`).
-  4. `Ctrl+Alt+B` opens the Basher menu (the palette) over the app; Esc
-     closes it and the app still owns the screen.
+  4. `Ctrl+Alt+B` opens the side panel over the app (task 058); `Esc`
+     returns the keyboard to the app and keeps the panel visible, and a
+     second `Ctrl+Alt+B` closes it.
   5. `Ctrl+X` reaches the app (0x18) and exits it (no explain turn).
   6. After the app exits, Basher keys return: the `APP` hint is gone, `F1`
      and `:help` open the palette again, and `Ctrl+Q` quits Basher.
@@ -48,7 +49,7 @@ CTRL_ALT_B = "\x1b\x02"
 F1 = "\x1bOP"
 
 APP_MARKER = "MOCK-APP-READY"
-APP_HINT = "APP · Ctrl+Alt+B"
+PANEL_ITEM = "Panel(Ctrl+Alt+B)"
 
 # The mock program: enter the alt screen, paint the marker + a rolling event
 # log with cursor addressing, and exit on Ctrl+X. No dependencies beyond the
@@ -157,8 +158,8 @@ def main():
         )
         checks.append(
             (
-                "the topbar advertises `APP · Ctrl+Alt+B` and keeps `Commands(F1)`",
-                APP_HINT in text and "Commands(F1)" in text,
+                "the topbar shows the clickable `Panel(Ctrl+Alt+B)` item and keeps `Commands(F1)`",
+                PANEL_ITEM in text and "Commands(F1)" in text and "APP · Ctrl+Alt+B" not in text,
                 text[:300],
             )
         )
@@ -204,27 +205,56 @@ def main():
             )
         )
 
-        # ---- 4. Ctrl+Alt+B is the one Basher key; the app still owns the grid. ----
+        # ---- 4. Ctrl+Alt+B is the one Basher key: it toggles the side panel. ----
+        # Task 058 replaced the interim palette menu with the panel; the
+        # keyboard policy (this one chord, nothing else) is unchanged.
         session.send(CTRL_ALT_B)
-        menu = session.wait_for(
-            lambda s: "commands — type to filter" in s.text(), timeout=8
+        opened = session.wait_for(
+            lambda s: "AI · app mode" in s.text(), timeout=8
         )
         checks.append(
             (
-                "Ctrl+Alt+B opens the Basher menu (palette) over the app",
-                menu and session.proc.poll() is None,
+                "Ctrl+Alt+B opens the side panel over the app",
+                opened and session.proc.poll() is None,
                 session.text()[-400:],
             )
         )
+        checks.append(
+            (
+                "the topbar still shows `Panel(Ctrl+Alt+B)` while the panel is open",
+                opened and PANEL_ITEM in session.text(),
+                session.text()[:300],
+            )
+        )
         session.send("\x1b")
+        session.pump(0.5)
+        checks.append(
+            (
+                "Esc returns the keyboard to the app and keeps the panel visible",
+                APP_MARKER in session.text() and "AI · app mode" in session.text(),
+                session.text()[-300:],
+            )
+        )
+        # The app gets its keys back: this typed line reaches it (not the panel).
+        session.send("back\r")
+        session.pump(0.8)
+        checks.append(
+            (
+                "after Esc the app receives typed keys again",
+                "EV:6261636b0d" in session.text()
+                or all(x in session.text() for x in ["EV:62", "EV:61", "EV:0d"]),
+                session.text()[-300:],
+            )
+        )
+        session.send(CTRL_ALT_B)
         closed = session.wait_for(
-            lambda s: "commands — type to filter" not in s.text(), timeout=5
+            lambda s: "AI · app mode" not in s.text(), timeout=5
         )
         session.pump(0.5)
         checks.append(
             (
-                "Esc closes the menu and the app still owns the screen",
-                closed and APP_MARKER in session.text() and APP_HINT in session.text(),
+                "a second Ctrl+Alt+B closes the panel; the app still owns the screen",
+                closed and APP_MARKER in session.text(),
                 session.text()[-300:],
             )
         )
@@ -249,10 +279,10 @@ def main():
             timeout=10,
         )
         session.pump(0.5)
-        hint_gone = APP_HINT not in session.text()
+        hint_gone = PANEL_ITEM not in session.text()
         checks.append(
             (
-                "after exit the shell prompt is back and the APP hint is gone",
+                "after exit the shell prompt is back and the panel item is gone",
                 back and hint_gone,
                 session.text()[-300:],
             )

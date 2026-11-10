@@ -43,7 +43,8 @@ plain shell errors. And when you want full AI control, **AI-mode**
   machine, and renders the live cell grid with `ratatui`. Full-screen apps
   (`less`, `htop`, `vim`) work, including mouse-forwarding to apps that request it
   — and while an app owns the alternate screen it also owns the keyboard
-  (DC-047; one reserved `Ctrl+Alt+B` escape).
+  (DC-047; one reserved `Ctrl+Alt+B` escape, which opens an AI side panel beside
+  the app — DC-048).
 - **AI agent loop**: native tool-calling with streamed reasoning, tool steps,
   and markdown answers; approval gates; sticky conversations.
 - **Open Terminal sidecar**: a Basher-managed service (pinned version, private
@@ -68,8 +69,8 @@ plain shell errors. And when you want full AI control, **AI-mode**
 - **🎨 Bash-like TUI** — your real shell (`$SHELL -i -l`) in a real terminal: native
   rendering, scrollback (10k lines, mouse wheel + `Ctrl+Alt+↑/↓`), full-screen apps.
   When a full-screen app is up, every key is the app's — `Ctrl+X` exits nano,
-  `Ctrl+Q` is the app's own, and only `Ctrl+Alt+B` comes back to Basher
-  (see [Full-screen apps](#full-screen-apps)).
+  `Ctrl+Q` is the app's own, and only `Ctrl+Alt+B` comes back to Basher, opening
+  an AI side panel beside the app (see [Full-screen apps](#full-screen-apps)).
 - **⚡ Ghost-text** — type natural language at the real prompt and Basher suggests a
   shell command as a dim ghost suffix (`Tab`/`→` accepts, any other key dismisses).
   Accepted pairs are **remembered locally**: similar phrases get an instant
@@ -129,6 +130,15 @@ plain shell errors. And when you want full AI control, **AI-mode**
   context, and every turn re-sends the last shell lines as context. `:new`
   starts a fresh conversation (the old one is saved to
   `~/.config/basher/sessions/`, so `:resume` finds it).
+- **🧩 AI side panel in full-screen apps** — while `nano`/`vim`/`less`/`htop`
+  own the screen, `Ctrl+Alt+B` (or the topbar's `Panel(Ctrl+Alt+B)`) splits the
+  terminal: the app keeps a real, resized PTY on the left, and Basher's
+  conversation sits on the right. Each message attaches a **snapshot of the
+  visible app screen** (not the byte stream), so you can ask "what is this
+  error?" about the TUI in front of you. `Esc` hands the keyboard back to the
+  app without closing the panel (the app receives every key again);
+  `Ctrl+Alt+B` closes it and restores the app's full width. Off by default,
+  app-mode only — the normal shell keeps its inline transcript (DC-019/DC-048).
 
 ### Configuration and services
 
@@ -178,9 +188,43 @@ while it is true **the app owns the keyboard**:
   `:`-command, suggest ghost text, or record the app's keystrokes as shell
   history;
 - paste goes straight to the app;
-- the one exception is **`Ctrl+Alt+B`**, which opens the Basher menu (the
-  command palette). The topbar shows `APP · Ctrl+Alt+B` while an app owns the
-  screen, and the topbar itself stays clickable (DC-022/DC-047).
+- the one exception is **`Ctrl+Alt+B`**, which opens (and focuses) Basher's
+  **AI side panel** beside the app. The topbar shows a clickable
+  `Panel(Ctrl+Alt+B)` item for the whole time the app owns the screen, so the
+  mouse alone is enough; the topbar itself stays clickable (DC-022/DC-047).
+
+### The AI side panel
+
+The panel is **off by default** and app-mode only: it never opens by itself, and
+the shell path keeps the inline transcript (DC-019). When opened:
+
+```
+┌──────────────────────────────┬──────────────────────┐
+│ nano / vim / htop            │  AI · app mode       │
+│ (a real, resized PTY)        │  screen: 12 lines    │
+│                              │  > what is this?     │
+│                              │  It looks like …     │
+│                              ├──────────────────────┤
+│                              │ > _                  │
+└──────────────────────────────┴──────────────────────┘
+```
+
+- The app is told it is narrower (a real `SIGWINCH`); the panel is one column of
+  terminal background away on the right (~38% wide, at least 32 and at most 60
+  columns, with the app keeping at least 40). Below 80 columns the panel refuses
+  to open with a notice — the full-width app keeps working.
+- Each message attaches a **snapshot of the visible screen** (one line per
+  viewport row, wide characters intact, capped at ~40 lines) and clearly labels
+  it untrusted. The screen is read only when you submit, never continuously.
+- `Esc` returns the keyboard to the app and leaves the panel visible; the app
+  receives every key again. `Ctrl+Alt+B` (or the topbar item) closes the panel
+  and gives the app its full width back. `Enter` sends, `F1` opens the command
+  palette, `PageUp`/`PageDown` scroll the conversation.
+- The AI is **advise-only** toward the app: it never types into nano/vim. Its
+  sidecar tools keep the normal approval gates.
+- Closing the app collapses the panel (a turn still running finishes with the
+  panel up, then the shell returns at full width). Nothing is ever written into
+  the app's PTY.
 
 Exit the app and every Basher key returns immediately. `Ctrl+Q` resumes
 meaning "quit Basher" only at the shell prompt or in a Basher surface.
@@ -196,11 +240,12 @@ meaning "quit Basher" only at the shell prompt or in a Basher surface.
 | `Ctrl+K` | Compact the conversation now (steering prompt) |
 | `F1` | Command palette: every command and key binding, filterable (same as clicking `Commands(F1)` in the topbar) |
 | `Tab` (in a turn) | Expand/collapse reasoning |
-| `Esc` | Stop a running turn / dismiss pickers |
+| `Esc` | Stop a running turn / dismiss pickers (in the side panel: return focus to the app) |
 | `Alt+S` / `Alt+A` / `Alt+R` | Settings / AI toggle / read-only |
 | `:ro` `:undo` `:resume` `:export` `:memory` `:skills` `:trust` `:journal` `:afk` `:new` `:compress` `:help` | Built-in commands (they work in AI mode too; `F1` lists them all) |
 | `Ctrl+Q` | Quit Basher (at the shell prompt; inside a full-screen app it is the app's key) |
-| `Ctrl+Alt+B` | While a full-screen app owns the screen: open the Basher menu (the palette) — the one key the app never receives |
+| `Ctrl+Alt+B` | While a full-screen app owns the screen: open/close the AI side panel (also clickable as `Panel(Ctrl+Alt+B)` in the topbar) — the one key the app never receives |
+| `PageUp` / `PageDown` (panel) | Scroll the side panel's conversation |
 
 ## Configuration
 

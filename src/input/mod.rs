@@ -73,17 +73,15 @@ pub fn from_paste(text: &str) -> InputAction {
 /// (task 057, DC-047).
 ///
 /// In app mode the app owns the keyboard: exactly one chord is Basher's
-/// ([`AppKeyAction::BasherMenu`]) and everything else is the app's, byte for
+/// ([`AppKeyAction::PanelToggle`]) and everything else is the app's, byte for
 /// byte. The router turns this into either a PTY write or the one Basher
 /// action; the type exists so that "what is forwarded in app mode" is one
 /// pure, unit-tested function instead of an scattered set of key gates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppKeyAction {
-    /// The one reserved escape gesture — `Ctrl+Alt+B` — opens the Basher
-    /// menu. It never reaches the app. (Task 058 will turn the same chord
-    /// into the side-panel toggle; task 057 opens the existing palette as
-    /// the interim menu.)
-    BasherMenu,
+    /// The one reserved escape gesture — `Ctrl+Alt+B` — toggles the AI side
+    /// panel (task 058, DC-048). It never reaches the app.
+    PanelToggle,
     /// Forward these bytes to the app's PTY verbatim.
     Forward(Vec<u8>),
     /// Nothing to forward (a release event, or a chord that has no byte
@@ -111,7 +109,7 @@ pub fn is_app_menu_key(key: &KeyEvent) -> bool {
 /// reserved Basher chord, or the bytes the app receives.
 ///
 /// This is the whole app-mode keyboard policy in one pure place:
-/// - `Ctrl+Alt+B` → [`AppKeyAction::BasherMenu`] (never forwarded);
+/// - `Ctrl+Alt+B` → [`AppKeyAction::PanelToggle`] (never forwarded);
 /// - every other press → [`AppKeyAction::Forward`] with the app encoder's
 ///   bytes — including `Ctrl+Q` (0x11, never `InputAction::Quit`) and
 ///   `Ctrl+X` (0x18, never "explain");
@@ -122,11 +120,77 @@ pub fn app_mode_key_action(key: &KeyEvent) -> AppKeyAction {
         return AppKeyAction::None;
     }
     if is_app_menu_key(key) {
-        return AppKeyAction::BasherMenu;
+        return AppKeyAction::PanelToggle;
     }
     match app_key_to_bytes(key.code, key.modifiers) {
         Some(bytes) if !bytes.is_empty() => AppKeyAction::Forward(bytes),
         _ => AppKeyAction::None,
+    }
+}
+
+/// What a key press does while the side panel has focus (task 058, DC-048).
+///
+/// The panel is the only surface that receives keys while an app owns the
+/// screen, so its routing is one pure function: the approval prompt wins
+/// every key (the user must be able to answer it), `Ctrl+Alt+B` closes the
+/// panel, `Esc` hands the keyboard back to the app without losing the
+/// conversation, and everything else edits the panel prompt or scrolls the
+/// transcript. No panel key is ever written to the app's PTY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelKeyAction {
+    /// The approval prompt owns this key (`y`/`n`/`d`/`a`/`Esc`); it must
+    /// go to the turn handler, never to the editor.
+    Approval,
+    /// `Ctrl+Alt+B`: close the panel and restore the app's full width.
+    TogglePanel,
+    /// `Esc`: focus the app, leaving the panel visible.
+    BackToApp,
+    /// `F1`: the command palette.
+    Palette,
+    /// `Enter`: submit the panel prompt.
+    Submit,
+    /// `PageUp`: scroll the transcript towards older lines.
+    ScrollUp,
+    /// `PageDown`: scroll towards the live tail.
+    ScrollDown,
+    /// `Ctrl+Q`: quit Basher (the panel is a Basher surface).
+    Quit,
+    /// Everything else: the panel editor (typing, cursor movement).
+    Edit,
+    /// A release event (or a key with no panel meaning): swallowed.
+    Ignore,
+}
+
+/// Classify one key for the panel-focused routing (task 058). Pure, so the
+/// precedence — approval > panel toggle > palette > Esc/Enter/scroll/quit >
+/// editor — is unit-tested rather than scattered through the event loop.
+#[must_use]
+pub fn panel_key_action(key: &KeyEvent, approval_pending: bool) -> PanelKeyAction {
+    if key.kind != KeyEventKind::Press {
+        return PanelKeyAction::Ignore;
+    }
+    // The approval prompt is impossible to miss and impossible to type past.
+    if approval_pending {
+        return PanelKeyAction::Approval;
+    }
+    if is_app_menu_key(key) {
+        return PanelKeyAction::TogglePanel;
+    }
+    if is_palette_key(key) {
+        return PanelKeyAction::Palette;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('Q') => return PanelKeyAction::Quit,
+            _ => {}
+        }
+    }
+    match key.code {
+        KeyCode::Esc => PanelKeyAction::BackToApp,
+        KeyCode::Enter => PanelKeyAction::Submit,
+        KeyCode::PageUp => PanelKeyAction::ScrollUp,
+        KeyCode::PageDown => PanelKeyAction::ScrollDown,
+        _ => PanelKeyAction::Edit,
     }
 }
 
@@ -944,7 +1008,7 @@ mod tests {
                 KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
             ),
         ] {
-            assert_eq!(app_mode_key_action(&key), AppKeyAction::BasherMenu);
+            assert_eq!(app_mode_key_action(&key), AppKeyAction::PanelToggle);
         }
         // Plain Alt+B is the app's Meta-b, not the menu.
         assert_eq!(
@@ -995,5 +1059,106 @@ mod tests {
         let mut plain = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
         plain.kind = KeyEventKind::Release;
         assert_eq!(app_mode_key_action(&plain), AppKeyAction::None);
+    }
+
+    #[test]
+    fn the_panel_toggle_is_the_only_crossing_key() {
+        // The app-focus routing (task 057) and the panel-focus routing
+        // (task 058) agree on the one chord: Ctrl+Alt+B opens and closes the
+        // panel, and every other key stays on its own side.
+        let chord = KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(panel_key_action(&chord, false), PanelKeyAction::TogglePanel);
+        assert_eq!(
+            panel_key_action(
+                &KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+                false
+            ),
+            PanelKeyAction::Quit
+        );
+        // A panel-focused Ctrl+Q never reaches the app's PTY: the routing
+        // returns Quit (and the caller tears down), not Edit/Forward.
+        assert_eq!(
+            panel_key_action(
+                &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+                false
+            ),
+            PanelKeyAction::Edit
+        );
+    }
+
+    #[test]
+    fn the_panel_approval_prompt_wins_every_key() {
+        for code in [
+            KeyCode::Char('y'),
+            KeyCode::Char('n'),
+            KeyCode::Char('d'),
+            KeyCode::Char('a'),
+            KeyCode::Esc,
+            KeyCode::Enter,
+            KeyCode::Char('q'),
+        ] {
+            assert_eq!(
+                panel_key_action(&KeyEvent::new(code, KeyModifiers::NONE), true),
+                PanelKeyAction::Approval,
+                "{code:?} must reach the approval prompt, not the editor"
+            );
+        }
+        // Even the panel chord is subordinate: while an approval is pending
+        // the user answers it first (Esc denies, Ctrl+Alt+B would leave it
+        // hanging and invisible behind a closed panel).
+        assert_eq!(
+            panel_key_action(
+                &KeyEvent::new(
+                    KeyCode::Char('b'),
+                    KeyModifiers::CONTROL | KeyModifiers::ALT
+                ),
+                true
+            ),
+            PanelKeyAction::Approval
+        );
+    }
+
+    #[test]
+    fn the_panel_keys_are_esc_enter_scroll_and_palette() {
+        let cases = [
+            (
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                PanelKeyAction::BackToApp,
+            ),
+            (
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                PanelKeyAction::Submit,
+            ),
+            (
+                KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+                PanelKeyAction::ScrollUp,
+            ),
+            (
+                KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+                PanelKeyAction::ScrollDown,
+            ),
+            (
+                KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
+                PanelKeyAction::Palette,
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                PanelKeyAction::Edit,
+            ),
+            (
+                KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+                PanelKeyAction::Edit,
+            ),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(panel_key_action(&key, false), expected, "{key:?}");
+        }
+        // A release is swallowed, never edited.
+        let mut release = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert_eq!(panel_key_action(&release, false), PanelKeyAction::Ignore);
     }
 }
