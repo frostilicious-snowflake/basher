@@ -34,6 +34,9 @@ pub enum TopbarAction {
     ToggleAi,
     /// Toggle read-only mode (the `:ro` path, DC-017).
     ToggleReadOnly,
+    /// Toggle the AI side panel (task 058, DC-048): the same action as the
+    /// reserved `Ctrl+Alt+B` chord, reachable with the mouse alone.
+    TogglePanel,
 }
 
 /// One painted topbar cell: a label at columns `[start, end)`, its base
@@ -59,12 +62,13 @@ pub struct TopbarState {
     pub ai_active: bool,
     /// The AI is configured: the `AI` segment is clickable only when true.
     pub ai_enabled: bool,
-    /// A full-screen app owns the alternate screen (task 057, DC-047): shows
-    /// the compact `APP · Ctrl+Alt+B` hint in the right info block, so the
-    /// one Basher escape chord is discoverable while every other key belongs
-    /// to the app. Task 058 replaces it with a persistent clickable
-    /// `Panel(Ctrl+Alt+B)` segment.
+    /// A full-screen app owns the alternate screen (task 057, DC-047): shows the
+    /// persistent clickable `Panel(Ctrl+Alt+B)` segment, so the one Basher
+    /// escape gesture is visible for the whole time the app is up (task 058).
     pub app_owns_screen: bool,
+    /// The side panel is open (task 058): the `Panel` segment wears the
+    /// "active" accent.
+    pub panel_open: bool,
 }
 
 /// The clickable segments, in menu order, with their state styles. Column
@@ -94,7 +98,7 @@ fn left_segments(state: &TopbarState) -> Vec<Segment> {
     } else {
         dim
     };
-    vec![
+    let mut segments = vec![
         Segment {
             // The key rides the label so the click affordance and the
             // shortcut teach each other (task 056). It opens the palette
@@ -126,7 +130,31 @@ fn left_segments(state: &TopbarState) -> Vec<Segment> {
             start: 0,
             end: 0,
         },
-    ]
+    ];
+    if state.app_owns_screen {
+        // Task 058: the persistent, clickable panel switch. First in the left
+        // group while an app owns the screen, because that group is dropped
+        // from the right: this is the one segment an app-mode user must
+        // always find (F1 belongs to the app, the panel chord does not).
+        segments.insert(
+            0,
+            Segment {
+                label: "Panel(Ctrl+Alt+B)".to_owned(),
+                style: if state.panel_open {
+                    Style::default()
+                        .fg(theme::ansi(6))
+                        .bg(theme::bar_bg())
+                        .bold()
+                } else {
+                    Style::default().fg(theme::fg()).bg(theme::bar_bg())
+                },
+                action: Some(TopbarAction::TogglePanel),
+                start: 0,
+                end: 0,
+            },
+        );
+    }
+    segments
 }
 
 /// The right-aligned system info, in order: version·RAM·clock (always),
@@ -147,21 +175,6 @@ fn right_items(state: &TopbarState) -> Vec<(String, Style)> {
         ),
         Style::default().fg(accent()).bg(theme::bar_bg()).bold(),
     )];
-    if state.app_owns_screen {
-        // Task 057: the app owns the keyboard, so the escape chord must be
-        // visible. Placed before the state badges so narrow rows drop it
-        // last among the conditional items, and after the version block so
-        // the always-kept block never moves.
-        //
-        // Task 058 hook: replace this hint with the clickable
-        // `Panel(Ctrl+Alt+B)` segment (its click target already exists via
-        // `TopbarAction`), and keep it visible while the app owns the
-        // screen.
-        items.push((
-            "APP · Ctrl+Alt+B".to_owned(),
-            Style::default().fg(accent()).bg(theme::bar_bg()).bold(),
-        ));
-    }
     if state.ai_active {
         items.push((
             "(AI active)".to_owned(),
@@ -202,8 +215,9 @@ fn segs_width(segs: &[Segment]) -> u16 {
 /// palette entry point — is the last left segment to survive; if the row
 /// is still too small, info items are dropped from the right — the
 /// version·RAM·clock block is always kept (it is clipped only if the row
-/// is narrower than it). The app-mode hint (task 057) is a conditional
-/// *right* item, so it is dropped before the version block.
+/// is narrower than it). The `Panel(Ctrl+Alt+B)` segment (task 058) is the
+/// *first* left segment while an app owns the screen, so it is the last one
+/// dropped on a narrow row.
 #[must_use]
 pub fn segments(width: usize, state: &TopbarState) -> Vec<Segment> {
     let width = width as u16;
@@ -313,6 +327,7 @@ mod tests {
             ai_active: false,
             ai_enabled: true,
             app_owns_screen: false,
+            panel_open: false,
         }
     }
 
@@ -380,6 +395,7 @@ mod tests {
             ai_active: true,
             ai_enabled: true,
             app_owns_screen: false,
+            panel_open: false,
         };
         terminal
             .draw(|f| draw(f, Rect::new(0, 0, 100, 1), &state, None))
@@ -613,48 +629,82 @@ mod tests {
     }
 
     #[test]
-    fn the_app_mode_hint_advertises_the_escape_chord() {
-        // Task 057: no hint at the shell prompt.
-        assert!(!right_items(&full_state())
-            .iter()
-            .any(|(label, _)| label.contains("Ctrl+Alt+B")));
+    fn the_panel_segment_advertises_the_escape_chord() {
+        // No panel segment at the shell prompt (the panel is app-mode only).
+        assert!(label_at(&layout(140, &full_state()), "Panel(Ctrl+Alt+B)").is_none());
         let state = TopbarState {
             app_owns_screen: true,
             ..full_state()
         };
-        let labels: Vec<String> = right_items(&state)
+        // The chord is visible while the app owns the screen, and it is the
+        // *clickable* affordance (the mouse-only path into the panel) — not
+        // passive info.
+        let segs = layout(140, &state);
+        let panel = label_at(&segs, "Panel(Ctrl+Alt+B)").expect("panel segment present");
+        assert_eq!(panel.action, Some(TopbarAction::TogglePanel));
+        assert_eq!(panel.start, 0, "the panel segment leads the app-mode bar");
+        assert_eq!(hit(&segs, panel.start), Some(TopbarAction::TogglePanel));
+        // The right block no longer repeats the chord (task 057's hint is
+        // replaced, never duplicated).
+        let right: Vec<String> = right_items(&state)
             .into_iter()
             .map(|(label, _)| label)
             .collect();
         assert!(
-            labels.iter().any(|label| label == "APP · Ctrl+Alt+B"),
-            "the escape chord must be visible while the app owns the screen: {labels:?}"
+            !right.iter().any(|label| label.contains("Ctrl+Alt+B")),
+            "the chord is printed twice: {right:?}"
         );
-        // On a wide row the hint is painted as plain (non-clickable) info
-        // and does not disturb the left group's `Commands(F1)` first slot.
-        let segs = layout(140, &state);
-        let hint = label_at(&segs, "APP · Ctrl+Alt+B").expect("hint present");
-        assert_eq!(hint.action, None);
-        assert_eq!(hit(&segs, 0), Some(TopbarAction::Commands));
+        // `Commands(F1)` still fits on a normal row.
+        assert!(label_at(&segs, "Commands(F1)").is_some());
     }
 
     #[test]
-    fn the_app_mode_hint_is_dropped_before_the_always_kept_block() {
-        // Narrow-safe: the hint is a conditional right item, so it goes
-        // before the version·RAM·clock block rather than pushing it out.
+    fn the_panel_segment_survives_the_narrowest_split_width() {
+        // 80 columns is the smallest terminal that can host the split; the
+        // panel segment must be laid out there (with the version block).
         let state = TopbarState {
             app_owns_screen: true,
             ..full_state()
         };
-        let narrow = layout(40, &state);
-        assert!(label_at(&narrow, "APP · Ctrl+Alt+B").is_none());
+        let at_80 = layout(80, &state);
         assert!(
-            narrow
-                .last()
-                .is_some_and(|seg| seg.label.starts_with("basher v")),
-            "the version block must survive the hint: {:?}",
-            narrow.iter().map(|s| s.label.as_str()).collect::<Vec<_>>()
+            label_at(&at_80, "Panel(Ctrl+Alt+B)").is_some(),
+            "80 columns must still show the panel affordance: {:?}",
+            at_80.iter().map(|s| s.label.as_str()).collect::<Vec<_>>()
         );
+        // It is the last left survivor on a narrow row (the panel is refused
+        // below 80 columns anyway, so this is a defensive ordering pin).
+        let panel_first = first_width_showing("Panel(Ctrl+Alt+B)", &state);
+        let commands_first = first_width_showing("Commands(F1)", &state);
+        assert!(
+            panel_first <= commands_first,
+            "Panel({panel_first}) must outlive Commands({commands_first}) in app mode"
+        );
+    }
+
+    #[test]
+    fn the_panel_segment_shows_the_open_state() {
+        let closed = layout(
+            140,
+            &TopbarState {
+                app_owns_screen: true,
+                panel_open: false,
+                ..full_state()
+            },
+        );
+        let closed = label_at(&closed, "Panel(Ctrl+Alt+B)").expect("panel segment");
+        let open = layout(
+            140,
+            &TopbarState {
+                app_owns_screen: true,
+                panel_open: true,
+                ..full_state()
+            },
+        );
+        let open = label_at(&open, "Panel(Ctrl+Alt+B)").expect("panel segment");
+        assert_eq!(open.style.fg, Some(theme::ansi(6)), "open wears the accent");
+        assert!(open.style.add_modifier.contains(Modifier::BOLD));
+        assert_ne!(closed.style.fg, open.style.fg);
     }
 
     /// Task 056: the palette hint moved into the clickable segment, so the
@@ -668,6 +718,7 @@ mod tests {
                 ai_active: true,
                 ai_enabled: true,
                 app_owns_screen: false,
+                panel_open: false,
             },
         ] {
             let joined = right_items(&state)
@@ -700,6 +751,7 @@ mod tests {
                 ai_active: true,
                 ai_enabled: true,
                 app_owns_screen: false,
+                panel_open: false,
             },
         ] {
             let labels: String = right_items(&state)

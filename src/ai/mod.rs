@@ -6,6 +6,7 @@ pub mod capture;
 pub mod filter;
 pub mod markdown;
 pub mod persistence;
+pub mod screen;
 pub mod seam;
 pub mod session;
 pub mod trust;

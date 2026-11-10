@@ -46,6 +46,7 @@ use crate::agent::{
 };
 use crate::ai::capture::{format_explain_input, OutputCapture};
 use crate::ai::filter::LineFilter;
+use crate::ai::screen;
 use crate::ai::seam::CommandNotFoundDetector;
 use crate::ai::session::{
     inject_shell_context, input_for_seam, AiAvailability, AiSession, PendingLine, TurnOutcome,
@@ -116,6 +117,34 @@ const PROMPT_FREEZE: Duration = Duration::from_millis(500);
 /// The "shell exited" screen's input-poll slice: short enough to notice a
 /// vanished driving terminal quickly (see [`liveness`]) without burning CPU.
 const SHELL_EXITED_POLL: Duration = Duration::from_millis(100);
+
+/// The side panel's target width, as a percentage of the terminal's columns
+/// (task 058, DC-048).
+const PANEL_PERCENT: u16 = 38;
+/// The side panel's width clamp, in columns.
+const PANEL_MIN_COLS: u16 = 32;
+const PANEL_MAX_COLS: u16 = 60;
+/// The app pane never gets narrower than this: the app must still be usable
+/// beside the panel.
+const MAIN_MIN_COLS: u16 = 40;
+/// The narrowest terminal the split is offered on at all. With the panel's
+/// 32-column floor and the 40-column app floor plus the gap, 80 is the
+/// smallest width where both fit without breaking either minimum. Below it
+/// the panel refuses to open (no overlay fallback in v1).
+const PANEL_MIN_TERMINAL_COLS: u16 = 80;
+/// One column of terminal background between the app pane and the panel
+/// (the DC-046 gap, turned vertical).
+const PANEL_GAP_COLS: u16 = 1;
+/// How many finished panel turns the side panel keeps (the oldest is
+/// dropped). The panel is a session surface, not an archive: the sticky
+/// conversation and the session store hold the real history.
+const PANEL_HISTORY_MAX: usize = 6;
+/// How many characters of one finished panel turn's answer are kept for
+/// re-rendering (the panel shows the tail anyway; this bounds the per-frame
+/// markdown parse).
+const PANEL_TURN_MAX_CHARS: usize = 4_000;
+/// PageUp/PageDown step in the panel transcript, in lines.
+const PANEL_SCROLL_STEP: usize = 5;
 
 /// The outcome of a key the ghost-text feature consumes (task 018): the key
 /// never reaches the shell.
@@ -1490,6 +1519,54 @@ struct ActiveTurn {
     /// a finish with a known non-zero exit marks the remembered pair
     /// failed (`memory.record_failure`).
     running_commands: std::collections::HashMap<String, String>,
+    /// The panel prompt this turn was started from (task 058): `Some` only
+    /// for turns started from the side panel, whose transcript belongs to
+    /// the panel (never the app's PTY).
+    panel_prompt: Option<String>,
+}
+
+/// Which pane owns the keyboard while the side panel is open (task 058,
+/// DC-048). The panel closed always means [`PaneFocus::App`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneFocus {
+    /// The full-screen app: every key except `Ctrl+Alt+B` is raw app input
+    /// (task 057's rule).
+    App,
+    /// The Basher side panel: keys edit its prompt or scroll its transcript;
+    /// the app receives nothing.
+    Panel,
+}
+
+/// One finished turn kept by the side panel (task 058): the user's prompt and
+/// the raw turn state, re-rendered with the same markdown/transcript renderer
+/// as the inline path so the conversation looks the same wherever it appears
+/// (DC-045's two-target agreement, extended to the panel).
+#[derive(Debug, Clone)]
+struct PanelTurn {
+    /// The user's panel prompt, as typed.
+    input: String,
+    /// The streamed answer text (bounded to [`PANEL_TURN_MAX_CHARS`]).
+    answer: String,
+    /// Whether the turn produced reasoning.
+    reasoning: bool,
+    /// The tool steps, in event order.
+    activity: Vec<ActivityEntry>,
+    /// The inline loop notices.
+    notes: Vec<String>,
+    /// The turn's final error, when it failed.
+    error: Option<String>,
+}
+
+/// The side panel's composed frame for one draw (task 058).
+struct PanelView {
+    /// `AI · app mode` plus the screen-context indicator.
+    header: Line<'static>,
+    /// The transcript (already windowed to the visible tail).
+    body: Vec<Line<'static>>,
+    /// The prompt editor row (`> …` with the reverse-video caret).
+    input: Line<'static>,
+    /// The caret's `(column, row)` relative to the panel area.
+    cursor: (u16, u16),
 }
 
 /// The running application state.
@@ -1668,6 +1745,28 @@ struct App {
     /// the collapsible `┆ context compacted …` line (Tab expands the full
     /// summary, Esc/Enter dismisses).
     compact_note: Option<CompactionNote>,
+    /// The side panel is open (task 058, DC-048). App mode only, off by
+    /// default: it is never opened by the app's alt-screen transition, only
+    /// by `Ctrl+Alt+B` or the topbar's `Panel(Ctrl+Alt+B)` segment. While it
+    /// is open the PTY and the grid are resized to the app pane.
+    panel_open: bool,
+    /// Which pane owns the keyboard (task 058). Always [`PaneFocus::App`]
+    /// while the panel is closed.
+    panel_focus: PaneFocus,
+    /// The panel's prompt line (a separate editor from AI mode's: the two
+    /// surfaces never share a buffer).
+    panel_editor: AiEditor,
+    /// The finished turns shown in the panel, oldest first, capped at
+    /// [`PANEL_HISTORY_MAX`]. Their transcripts are never injected into the
+    /// app's PTY.
+    panel_history: Vec<PanelTurn>,
+    /// How many transcript lines the panel is scrolled back from the live
+    /// tail (PageUp/PageDown).
+    panel_scroll: usize,
+    /// The visible rows captured by the last panel submit — what the panel's
+    /// `screen: N lines` indicator reports. `0` = nothing captured yet
+    /// (`no screen`).
+    panel_screen_lines: usize,
 }
 
 /// Run the Basher terminal application until the user quits.
@@ -1827,6 +1926,12 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         compact_rx,
         compact_plan: None,
         compact_note: None,
+        panel_open: false,
+        panel_focus: PaneFocus::App,
+        panel_editor: AiEditor::new(),
+        panel_history: Vec::new(),
+        panel_scroll: 0,
+        panel_screen_lines: 0,
     };
 
     // Pre-warm the terminal-service sidecar at startup (so a first turn never
@@ -2049,10 +2154,19 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                     app.terminal
                         .resize(ratatui::layout::Rect::new(0, 0, w, h))
                         .map_err(AppError::Io)?;
-                    let (cols, rows) = terminal_area(w, h);
-                    app.state.resize(rows as usize, cols as usize);
-                    let (pr, pc) = pty_size(rows as usize, cols as usize);
-                    app.pty.resize(pr, pc)?;
+                    // Task 058: a terminal that can no longer fit both panes
+                    // closes the split (neither pane may drop below its
+                    // minimum); the app gets its full width back.
+                    if app.panel_open && panel_width(w).is_none() {
+                        app.notice = Some((
+                            format!(
+                                "the terminal is too narrow for the side panel (needs {PANEL_MIN_TERMINAL_COLS} columns)"
+                            ),
+                            Instant::now(),
+                        ));
+                        app.collapse_panel()?;
+                    }
+                    app.apply_layout()?;
                     app.dirty = true;
                 }
                 Event::Key(key) => {
@@ -2081,29 +2195,25 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         app.handle_resume_key(key);
                     } else if app.quote_choice.is_some() {
                         app.handle_quote_choice_key(key);
-                    } else if app.turn.is_some() {
-                        // During a turn the panel owns the keyboard: no key
-                        // reaches the PTY (the shell would execute it behind
-                        // the panel).
-                        app.handle_turn_key(key);
-                    } else if app.compact_open {
-                        // The compaction steering prompt owns the keyboard
-                        // (task 022): nothing reaches the shell while it is
-                        // open (Enter submits, Esc cancels).
-                        app.handle_compact_key(key);
-                    } else if app.compact_note.is_some() && app.handle_compact_note_key(&key) {
-                        // The compacted-context note's keys (task 022): Tab
-                        // expands the full summary, Esc/Enter dismiss.
-                        // Display-only: every other key falls through to the
-                        // normal routing.
                     } else if app.palette.is_some() {
                         // The command palette owns the keyboard (task 046):
                         // typing filters, arrows move, Enter runs, Esc
                         // closes. It is checked before the app-mode gate
-                        // (task 057): `Ctrl+Alt+B` opens it *over* a
-                        // full-screen app, and once open its keys must stay
-                        // its own rather than leaking into the app.
+                        // (task 057) and before the side panel (task 058): it
+                        // is opened *over* a full-screen app and from the
+                        // panel, and once open its keys must stay its own
+                        // rather than leaking into the app or the editor.
                         app.handle_palette_key(key);
+                    } else if app.panel_open && app.panel_focus == PaneFocus::Panel {
+                        // The side panel owns the keyboard (task 058,
+                        // DC-048): keys edit the panel prompt, scroll its
+                        // transcript, answer an approval, cross back to the
+                        // app (Esc), or close the panel (Ctrl+Alt+B). No
+                        // panel key is ever written to the app's PTY.
+                        if app.handle_panel_key(key)? {
+                            app.cleanup();
+                            return Ok(());
+                        }
                     } else if app.app_owns_screen {
                         // A full-screen app owns the keyboard (task 057,
                         // DC-047). The whole Basher keyboard surface above
@@ -2116,19 +2226,50 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // ever written here. Making Ctrl+X unreachable also
                         // keeps `OutputCapture` out of a turn started over an
                         // app: it splits on newlines and cannot represent a
-                        // cursor-addressed screen (task 058 will attach a
-                        // grid snapshot instead).
+                        // cursor-addressed screen (the side panel attaches a
+                        // grid snapshot instead, task 058).
+                        //
+                        // This branch sits before the running-turn branch on
+                        // purpose (task 058): a panel turn can run in the
+                        // background while `Esc` has given the app focus
+                        // back, and the app must still own every key then.
                         match input::app_mode_key_action(&key) {
-                            // The interim "Basher menu" (task 058 will turn
-                            // the same chord into the side-panel toggle):
-                            // the existing command palette.
-                            input::AppKeyAction::BasherMenu => app.open_palette(),
+                            // The one crossing key (task 058): it toggles the
+                            // side panel — opening and focusing it, or
+                            // closing it and restoring the full-width app.
+                            input::AppKeyAction::PanelToggle => app.toggle_panel()?,
                             input::AppKeyAction::Forward(bytes) => {
                                 writer.write(&bytes)?;
                                 echo_pending = true;
                             }
                             input::AppKeyAction::None => {}
                         }
+                    } else if app.turn.is_some() {
+                        // During a turn the panel owns the keyboard: no key
+                        // reaches the PTY (the shell would execute it behind
+                        // the panel).
+                        app.handle_turn_key(key);
+                    } else if input::is_app_menu_key(&key) {
+                        // Task 058: the panel chord is app-mode only. At the
+                        // shell prompt, swallow it with a pointer instead of
+                        // letting the ALT-dropping key mapper type a bare
+                        // `b` into the line.
+                        app.notice = Some((
+                            "the side panel opens over a full-screen app (nano, vim, less, htop)"
+                                .to_owned(),
+                            Instant::now(),
+                        ));
+                        app.dirty = true;
+                    } else if app.compact_open {
+                        // The compaction steering prompt owns the keyboard
+                        // (task 022): nothing reaches the shell while it is
+                        // open (Enter submits, Esc cancels).
+                        app.handle_compact_key(key);
+                    } else if app.compact_note.is_some() && app.handle_compact_note_key(&key) {
+                        // The compacted-context note's keys (task 022): Tab
+                        // expands the full summary, Esc/Enter dismiss.
+                        // Display-only: every other key falls through to the
+                        // normal routing.
                     } else if !app.ai_mode && input::is_history_key(&key) {
                         // Ctrl+R: the fuzzy history picker (task 019) — the
                         // same gate as the topbar hotkeys (no turn, no
@@ -2328,7 +2469,12 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                 }
                 Event::Paste(text) => {
                     if app.turn.is_none() {
-                        if app.app_owns_screen {
+                        if app.panel_open && app.panel_focus == PaneFocus::Panel {
+                            // The panel has focus (task 058): the paste goes
+                            // into its prompt, never into the app's PTY.
+                            app.panel_editor.insert_paste(&text);
+                            app.dirty = true;
+                        } else if app.app_owns_screen {
                             // A full-screen app owns the screen (task 057):
                             // the paste is raw app input, never AI-editor
                             // text — even when AI mode was left on before
@@ -2360,37 +2506,85 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                     // without tracking, the wheel scrolls basher's own
                     // viewport (today's behavior).
                     let mode = app.state.mouse_mode();
-                    let terminal_height = app.terminal.size().map(|s| s.height).unwrap_or(0);
-                    match route_mouse(mode, &mouse, terminal_height) {
-                        MouseRoute::Topbar => {
-                            if app.handle_topbar_mouse(&mouse) {
-                                app.cleanup();
-                                return Ok(());
+                    let (width, height) = app
+                        .terminal
+                        .size()
+                        .map(|s| (s.width, s.height))
+                        .unwrap_or((0, 0));
+                    let terminal_height = height;
+                    let grid = grid_rect(width, height);
+                    let (main, panel) = if app.panel_open {
+                        split_areas(grid)
+                    } else {
+                        (grid, None)
+                    };
+                    // The side panel is Basher's surface (task 058): clicks
+                    // focus it, the wheel scrolls its transcript, and nothing
+                    // on it is ever forwarded to the app. A click on the app
+                    // pane gives the keyboard back to the app.
+                    let on_panel = panel.is_some_and(|panel| {
+                        mouse.column >= panel.x
+                            && mouse.column < panel.x + panel.width
+                            && mouse.row >= panel.y
+                            && mouse.row < panel.y + panel.height
+                    });
+                    if on_panel {
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                if app.panel_focus != PaneFocus::Panel {
+                                    app.panel_focus = PaneFocus::Panel;
+                                    app.dirty = true;
+                                }
                             }
-                        }
-                        MouseRoute::Viewport => match input::from_mouse(mouse) {
-                            InputAction::ScrollUp(n) => app.scroll_up(n),
-                            InputAction::ScrollDown(n) => app.scroll_down(n),
+                            MouseEventKind::ScrollUp => {
+                                app.panel_scroll_by(PANEL_SCROLL_STEP as isize);
+                            }
+                            MouseEventKind::ScrollDown => {
+                                app.panel_scroll_by(-(PANEL_SCROLL_STEP as isize));
+                            }
                             _ => {}
-                        },
-                        MouseRoute::Forward => {
-                            // Translate the pointer into grid coordinates
-                            // (the HUD owns row 0) and clamp to the grid
-                            // size.
-                            let (width, height) = app
-                                .terminal
-                                .size()
-                                .map(|s| (s.width, s.height))
-                                .unwrap_or((0, 0));
-                            let (cols, rows) = terminal_area(width, height);
-                            let x = mouse.column.min(cols.saturating_sub(1));
-                            let y = mouse.row.saturating_sub(1).min(rows.saturating_sub(1));
-                            let sgr = mode.contains(TermMode::SGR_MOUSE);
-                            if let Some(bytes) = input::encode_mouse_report(mouse, sgr, (x, y)) {
-                                writer.write(&bytes)?;
-                            }
                         }
-                        MouseRoute::Ignore => {}
+                    } else {
+                        if panel.is_some()
+                            && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                            && app.panel_focus != PaneFocus::App
+                        {
+                            app.panel_focus = PaneFocus::App;
+                            app.dirty = true;
+                        }
+                        match route_mouse(mode, &mouse, terminal_height) {
+                            MouseRoute::Topbar => {
+                                if app.handle_topbar_mouse(&mouse) {
+                                    app.cleanup();
+                                    return Ok(());
+                                }
+                            }
+                            MouseRoute::Viewport => match input::from_mouse(mouse) {
+                                InputAction::ScrollUp(n) => app.scroll_up(n),
+                                InputAction::ScrollDown(n) => app.scroll_down(n),
+                                _ => {}
+                            },
+                            MouseRoute::Forward => {
+                                // Translate the pointer into the app pane's
+                                // coordinates (the panel's origin and the
+                                // chrome rows are subtracted) and clamp to
+                                // the pane's size.
+                                let x = mouse
+                                    .column
+                                    .saturating_sub(main.x)
+                                    .min(main.width.saturating_sub(1));
+                                let y = mouse
+                                    .row
+                                    .saturating_sub(main.y)
+                                    .min(main.height.saturating_sub(1));
+                                let sgr = mode.contains(TermMode::SGR_MOUSE);
+                                if let Some(bytes) = input::encode_mouse_report(mouse, sgr, (x, y))
+                                {
+                                    writer.write(&bytes)?;
+                                }
+                            }
+                            MouseRoute::Ignore => {}
+                        }
                     }
                 }
                 _ => {}
@@ -2485,6 +2679,72 @@ fn terminal_area(width: u16, height: u16) -> (u16, u16) {
     // status strip (task 053 added the two gaps).
     let rows = height.saturating_sub(4).max(MIN_GRID_DIM);
     (cols, rows)
+}
+
+/// The terminal grid's screen rect (task 058): the grid area between the two
+/// chrome bars, with their DC-046 gap rows. One place for the mouse
+/// translation and the panel split to agree with [`App::draw`] on the grid's
+/// origin (the old mouse code subtracted a single HUD row and was one row off
+/// after DC-046 added the gap).
+#[must_use]
+fn grid_rect(width: u16, height: u16) -> Rect {
+    let areas = Layout::vertical([
+        Constraint::Length(1), // topbar
+        Constraint::Length(1), // gap
+        Constraint::Min(0),    // the terminal grid
+        Constraint::Length(1), // gap
+        Constraint::Length(1), // status strip
+    ])
+    .split(Rect::new(0, 0, width, height));
+    areas[2]
+}
+
+/// The side panel's width in columns for a terminal `width` wide (task 058),
+/// or `None` when the terminal cannot fit both panes.
+///
+/// The width is ~[`PANEL_PERCENT`]% of the columns, clamped to
+/// [[`PANEL_MIN_COLS`], [`PANEL_MAX_COLS`]], and capped so the app pane keeps
+/// at least [`MAIN_MIN_COLS`] (the gap column included in the budget). Below
+/// [`PANEL_MIN_TERMINAL_COLS`] there is no valid split at all: the panel is
+/// refused rather than overlaying the app (v1 has no overlay fallback).
+#[must_use]
+fn panel_width(width: u16) -> Option<u16> {
+    if width < PANEL_MIN_TERMINAL_COLS {
+        return None;
+    }
+    let desired = (u32::from(width) * u32::from(PANEL_PERCENT) + 50) / 100;
+    #[allow(clippy::cast_possible_truncation)]
+    let desired = desired as u16;
+    let max_for_app = width
+        .saturating_sub(PANEL_GAP_COLS)
+        .saturating_sub(MAIN_MIN_COLS);
+    let panel = desired
+        .clamp(PANEL_MIN_COLS, PANEL_MAX_COLS)
+        .min(max_for_app);
+    (panel >= PANEL_MIN_COLS && width.saturating_sub(panel + PANEL_GAP_COLS) >= MAIN_MIN_COLS)
+        .then_some(panel)
+}
+
+/// Split the terminal *grid area* (below the topbar gap and above the strip
+/// gap) into the app pane and the optional side panel (task 058).
+///
+/// One column of terminal background separates the two; the panel sits on
+/// the right. With no room for both, the whole area is the app's (and the
+/// panel refuses to open).
+#[must_use]
+fn split_areas(area: Rect) -> (Rect, Option<Rect>) {
+    let Some(panel) = panel_width(area.width) else {
+        return (area, None);
+    };
+    let main_width = area.width.saturating_sub(panel + PANEL_GAP_COLS);
+    let main = Rect::new(area.x, area.y, main_width, area.height);
+    let side = Rect::new(
+        area.x + main_width + PANEL_GAP_COLS,
+        area.y,
+        panel,
+        area.height,
+    );
+    (main, Some(side))
 }
 
 /// Where a mouse event goes (task 009).
@@ -2774,11 +3034,12 @@ impl App {
             read_only: self.read_only,
             ai_active: self.turn.is_some() || self.ai_mode,
             ai_enabled: AiAvailability::from_config(&self.config).is_enabled(),
-            // Task 057's discoverability requirement: while an app owns the
-            // screen the topbar says so and advertises the one escape chord.
-            // Task 058 will replace this hint with the persistent clickable
-            // `Panel(Ctrl+Alt+B)` segment.
+            // Task 057/058: while an app owns the screen the topbar shows the
+            // persistent clickable `Panel(Ctrl+Alt+B)` segment, so the one
+            // escape gesture is visible for the whole time the app is up
+            // (including while the panel itself is open and focused).
             app_owns_screen: self.app_owns_screen,
+            panel_open: self.panel_open,
         }
     }
 
@@ -2803,6 +3064,15 @@ impl App {
             self.watcher.disarm();
         } else {
             self.watcher.rearm_at_prompt();
+            // Task 058: the app left. With no turn running, collapse the panel
+            // and give the shell its full width back. With a turn running the
+            // panel stays until `end_turn` — the transcript has nowhere else
+            // to go — and only then does the split close (DC-048).
+            if self.panel_open && self.turn.is_none() {
+                if let Err(err) = self.collapse_panel() {
+                    eprintln!("warning: could not restore the full-width shell: {err}");
+                }
+            }
         }
         self.pending.take();
         self.ghost.abort();
@@ -2897,6 +3167,13 @@ impl App {
                 self.toggle_read_only();
                 Ok(TopbarOutcome::None)
             }
+            // The `Panel(Ctrl+Alt+B)` segment (task 058): the same toggle the
+            // reserved chord uses, and the mouse-only path into the panel
+            // (it needs no keyboard interception at all).
+            TopbarAction::TogglePanel => {
+                self.toggle_panel()?;
+                Ok(TopbarOutcome::None)
+            }
         }
     }
 
@@ -2936,6 +3213,445 @@ impl App {
         self.ghost_stale = false;
         self.dirty = true;
         Ok(true)
+    }
+
+    /// Resize the grid and the PTY to the current layout (task 058): the app
+    /// pane while the panel is open, the full terminal area otherwise. This
+    /// is not cosmetic — an app that believes its screen is the full width
+    /// would draw over the panel — so every open, close and terminal resize
+    /// goes through here.
+    fn apply_layout(&mut self) -> Result<(), AppError> {
+        // A terminal that cannot fit both panes keeps neither: collapse the
+        // split instead of squeezing a pane under its minimum (task 058).
+        // The user-facing toggle goes through `close_panel` and its approval
+        // guard; this is the layout's own safety net.
+        if self.panel_open && panel_width(self.size.0).is_none() {
+            self.panel_open = false;
+            self.panel_focus = PaneFocus::App;
+            self.panel_scroll = 0;
+        }
+        let (width, height) = self.size;
+        let (cols, rows) = terminal_area(width, height);
+        let (grid_cols, grid_rows) = if self.panel_open {
+            let (main, _) = split_areas(Rect::new(0, 0, cols, rows));
+            (main.width, main.height)
+        } else {
+            (cols, rows)
+        };
+        self.state.resize(grid_rows as usize, grid_cols as usize);
+        let (pr, pc) = pty_size(grid_rows as usize, grid_cols as usize);
+        self.pty.resize(pr, pc)
+    }
+
+    /// Open the side panel (task 058) and focus it. App mode only, and only
+    /// when the terminal can fit both panes; every refusal is a notice, never
+    /// a silent no-op. Opening resizes the PTY and the grid to the app pane,
+    /// so the app redraws into the narrower area (SIGWINCH).
+    fn open_panel(&mut self) -> Result<(), AppError> {
+        if self.panel_open {
+            self.panel_focus = PaneFocus::Panel;
+            self.dirty = true;
+            return Ok(());
+        }
+        if !self.app_owns_screen {
+            self.notice = Some((
+                "the side panel opens over a full-screen app — run nano, vim, less or htop first"
+                    .to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return Ok(());
+        }
+        if !AiAvailability::from_config(&self.config).is_enabled() {
+            self.notice = Some(("AI is not configured".to_owned(), Instant::now()));
+            self.dirty = true;
+            return Ok(());
+        }
+        if panel_width(self.size.0).is_none() {
+            self.notice = Some((
+                format!(
+                    "the terminal is too narrow for the side panel (needs {PANEL_MIN_TERMINAL_COLS} columns)"
+                ),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return Ok(());
+        }
+        self.panel_open = true;
+        self.panel_focus = PaneFocus::Panel;
+        self.panel_scroll = 0;
+        // Nothing has been captured yet: the header says `no screen` until
+        // the first explicit submit (the screen is read only then).
+        self.panel_screen_lines = 0;
+        self.apply_layout()?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Close the side panel (task 058): restore the full-width PTY and focus
+    /// the app. The conversation stays in the panel history, so reopening it
+    /// (or a later app session) still shows it.
+    fn close_panel(&mut self) -> Result<(), AppError> {
+        // An approval must be impossible to miss (task 058): closing the
+        // panel would hide the gate behind an app that never sees the
+        // decision. Answer it first.
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.approval_pending.is_some())
+        {
+            self.notice = Some((
+                "answer the approval first (y/N/d/a)".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return Ok(());
+        }
+        self.collapse_panel()
+    }
+
+    /// Close the panel unconditionally (the system paths: the app exited, a
+    /// turn ended, the terminal became too narrow). The user-facing toggle
+    /// goes through [`App::close_panel`], which refuses while an approval is
+    /// up.
+    fn collapse_panel(&mut self) -> Result<(), AppError> {
+        self.panel_focus = PaneFocus::App;
+        self.panel_scroll = 0;
+        if !self.panel_open {
+            self.dirty = true;
+            return Ok(());
+        }
+        self.panel_open = false;
+        self.apply_layout()?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// The one toggle shared by `Ctrl+Alt+B` and the topbar segment.
+    fn toggle_panel(&mut self) -> Result<(), AppError> {
+        if self.panel_open {
+            self.close_panel()
+        } else {
+            self.open_panel()
+        }
+    }
+
+    /// The panel's keys (task 058): the classification is the pure
+    /// [`input::panel_key_action`], the effects live here. Returns `true`
+    /// when Basher should quit. No key ever reaches the app's PTY — with the
+    /// panel focused the app receives nothing at all.
+    fn handle_panel_key(&mut self, key: KeyEvent) -> Result<bool, AppError> {
+        let approval_pending = self
+            .turn
+            .as_ref()
+            .and_then(|turn| turn.approval_pending.as_ref())
+            .is_some();
+        match input::panel_key_action(&key, approval_pending) {
+            input::PanelKeyAction::Approval => self.handle_turn_key(key),
+            input::PanelKeyAction::TogglePanel => self.close_panel()?,
+            input::PanelKeyAction::BackToApp => {
+                self.panel_focus = PaneFocus::App;
+                self.dirty = true;
+            }
+            input::PanelKeyAction::Palette => self.open_palette(),
+            input::PanelKeyAction::Submit => self.submit_panel_line(),
+            input::PanelKeyAction::ScrollUp => self.panel_scroll_by(PANEL_SCROLL_STEP as isize),
+            input::PanelKeyAction::ScrollDown => {
+                self.panel_scroll_by(-(PANEL_SCROLL_STEP as isize));
+            }
+            input::PanelKeyAction::Quit => return Ok(true),
+            input::PanelKeyAction::Edit => self.edit_panel_line(key),
+            input::PanelKeyAction::Ignore => {}
+        }
+        // A built-in run from the panel may ask to leave for the settings
+        // surface and back out of Basher (the `:settings` quit path).
+        Ok(std::mem::take(&mut self.quit_requested))
+    }
+
+    /// The panel prompt's editor keys (the AI-mode editor's set, minus the
+    /// keys the panel routing owns: Enter, Esc, F1, Ctrl+Q).
+    fn edit_panel_line(&mut self, key: KeyEvent) {
+        let changed = match key.code {
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.panel_editor.home();
+                true
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.panel_editor.end();
+                true
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.panel_editor.insert(c);
+                true
+            }
+            KeyCode::Backspace => {
+                self.panel_editor.backspace();
+                true
+            }
+            KeyCode::Delete => {
+                self.panel_editor.delete();
+                true
+            }
+            KeyCode::Left => {
+                self.panel_editor.left();
+                true
+            }
+            KeyCode::Right => {
+                self.panel_editor.right();
+                true
+            }
+            KeyCode::Home => {
+                self.panel_editor.home();
+                true
+            }
+            KeyCode::End => {
+                self.panel_editor.end();
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    /// Enter in the panel: snapshot the visible grid and start a turn whose
+    /// context is the screen the user is looking at (task 058, DC-048).
+    ///
+    /// The snapshot happens only here — an explicit submit — never
+    /// continuously: the screen may contain secrets. Built-in `:`-commands
+    /// run from the panel too (`:help` reaches the palette), but nothing is
+    /// ever echoed into the app's PTY.
+    fn submit_panel_line(&mut self) {
+        if self.turn.is_some() {
+            self.notice = Some((
+                "a turn is already running — wait for it to finish".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        let Some(line) = self.panel_editor.take_line() else {
+            return;
+        };
+        if let Some(builtin) = builtins::parse_line(&line) {
+            // Only Basher-owned surfaces run from the panel (task 058):
+            // `:help` and `:settings` never touch the app's PTY. Everything
+            // else (undo, resume, explain, export) belongs to the shell
+            // prompt — running it here would write into the app or restore a
+            // banner behind it, so the panel refuses with a pointer instead.
+            match builtin {
+                builtins::Builtin::Help => self.open_palette(),
+                builtins::Builtin::Settings => {
+                    if self.open_settings() {
+                        self.quit_requested = true;
+                    }
+                }
+                builtins::Builtin::Unknown(name) => {
+                    self.notice = Some((
+                        format!(
+                            "unknown built-in command '{name}' — press F1 for the command list"
+                        ),
+                        Instant::now(),
+                    ));
+                }
+                _ => {
+                    self.notice = Some((
+                        "that command belongs to the shell prompt — Esc returns to the app"
+                            .to_owned(),
+                        Instant::now(),
+                    ));
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+        let rows = screen::snapshot(self.state.term());
+        self.panel_screen_lines = rows.len();
+        let (cols, grid_rows) = terminal_area(self.size.0, self.size.1);
+        let (main, _) = split_areas(Rect::new(0, 0, cols, grid_rows));
+        let input = screen::panel_input(
+            &line,
+            &rows,
+            self.pty.cwd().as_deref(),
+            (main.width, main.height),
+        );
+        self.panel_scroll = 0;
+        self.start_panel_turn(input, line);
+        self.dirty = true;
+    }
+
+    /// Scroll the panel transcript by `delta` lines (positive = older).
+    /// The upper clamp is applied at compose time, where the rendered line
+    /// count is known.
+    fn panel_scroll_by(&mut self, delta: isize) {
+        let next = if delta >= 0 {
+            self.panel_scroll.saturating_add(delta.unsigned_abs())
+        } else {
+            self.panel_scroll.saturating_sub(delta.unsigned_abs())
+        };
+        if next != self.panel_scroll {
+            self.panel_scroll = next;
+            self.dirty = true;
+        }
+    }
+
+    /// Keep a finished panel turn in the panel's history (task 058) instead
+    /// of injecting it into the app's PTY. The answer is bounded to
+    /// [`PANEL_TURN_MAX_CHARS`] of its tail (the panel shows the tail anyway,
+    /// and the per-frame markdown parse must stay flat).
+    fn record_panel_turn(&mut self, turn: &ActiveTurn, reason: Option<&FinishReason>) {
+        let total = turn.answer.chars().count();
+        let answer = if total > PANEL_TURN_MAX_CHARS {
+            turn.answer
+                .chars()
+                .skip(total - PANEL_TURN_MAX_CHARS)
+                .collect()
+        } else {
+            turn.answer.clone()
+        };
+        self.panel_history.push(PanelTurn {
+            input: turn.panel_prompt.clone().unwrap_or_default(),
+            answer,
+            reasoning: turn.reasoning,
+            activity: turn.activity.clone(),
+            notes: turn.notes.clone(),
+            error: error_of(reason).map(str::to_owned),
+        });
+        while self.panel_history.len() > PANEL_HISTORY_MAX {
+            self.panel_history.remove(0);
+        }
+    }
+
+    /// The panel's context indicator: the visible lines captured by the last
+    /// submit, or `no screen` before the first one.
+    fn panel_context_label(&self) -> String {
+        if self.panel_screen_lines == 0 {
+            "no screen".to_owned()
+        } else {
+            format!("screen: {} lines", self.panel_screen_lines)
+        }
+    }
+
+    /// Compose the panel's frame for one draw (task 058): the header, the
+    /// transcript windowed to its visible tail (honoring the scroll offset),
+    /// and the prompt row with its caret.
+    fn compose_panel_view(&self, area: Rect) -> PanelView {
+        let focused = self.panel_focus == PaneFocus::Panel;
+        let width = usize::from(area.width.saturating_sub(2)).max(1);
+        let title_style = if focused {
+            Style::default()
+                .fg(theme::fg())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            auto_tag_style()
+        };
+        let header = Line::from(vec![
+            Span::styled("AI · app mode", title_style),
+            Span::raw("  "),
+            Span::styled(self.panel_context_label(), auto_tag_style()),
+        ]);
+
+        let mut lines = self.panel_body_lines(width);
+        let body_height = usize::from(area.height.saturating_sub(2));
+        if body_height == 0 {
+            lines.clear();
+        } else if lines.len() > body_height {
+            let scroll = self.panel_scroll.min(lines.len() - body_height);
+            let start = lines.len() - body_height - scroll;
+            lines = lines.split_off(start);
+            lines.truncate(body_height);
+        }
+
+        let (input, cursor_col) = panel_input_line(
+            self.panel_editor.buffer(),
+            self.panel_editor.cursor(),
+            width,
+            focused,
+        );
+        PanelView {
+            header,
+            body: lines,
+            input,
+            cursor: (cursor_col, area.height.saturating_sub(1)),
+        }
+    }
+
+    /// The panel's transcript lines, oldest first: the committed panel turns
+    /// and then the live turn, all rendered with the inline path's renderer
+    /// (DC-045) so the conversation reads the same wherever it appears.
+    fn panel_body_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for turn in &self.panel_history {
+            push_panel_turn(&mut lines, turn, width);
+        }
+        if let Some(turn) = &self.turn {
+            if let Some(prompt) = &turn.panel_prompt {
+                lines.push(Line::styled(format!("> {prompt}"), panel_prompt_style()));
+            }
+            let error = error_of(turn.reason.as_ref());
+            let mut head = head_lines(turn.reasoning, &turn.activity, &turn.notes);
+            if let Some(marker) = head.first_mut() {
+                if turn_spinner_pending(turn) {
+                    *marker = reasoning_head_line(turn.spinner_frame);
+                }
+                if turn.reasoning_expanded && !turn.reasoning_text.is_empty() {
+                    let wrapped =
+                        wrapped_reasoning_lines(last_raw_lines(&turn.reasoning_text, 60), width)
+                            .into_iter()
+                            .map(|text| TLine {
+                                text,
+                                kind: TKind::Reasoning,
+                            });
+                    head.splice(1..1, wrapped);
+                }
+            }
+            lines.extend(head.iter().map(head_line_to_line));
+            if let Some(note) = &turn.compaction {
+                let mut note_lines = vec![Line::styled(note.line(), auto_tag_style())];
+                if note.expanded {
+                    for piece in wrapped_reasoning_lines(&note.summary, width) {
+                        note_lines.push(Line::styled(piece, auto_tag_style()));
+                    }
+                }
+                lines.splice(0..0, note_lines);
+            }
+            // Only the tail of a streaming answer is ever visible; parse a
+            // bounded suffix (the same streaming-cost rule as the overlay).
+            let answer_tail = crate::ai::markdown::overlay_tail(&turn.answer, 80);
+            push_panel_answer(&mut lines, answer_tail, width);
+            if let Some(tail) = tail_line(error) {
+                lines.push(Line::styled(tail.text, style_for(tail.kind)));
+            }
+            // The approval prompt (and the describe line above it) is always
+            // at the bottom of the live turn — impossible to miss.
+            if let Some((_, command)) = &turn.approval_pending {
+                match &turn.describe {
+                    DescribeState::Pending => {
+                        lines.push(Line::styled("┆ describing…".to_owned(), auto_tag_style()));
+                    }
+                    DescribeState::Ready(text) => {
+                        for piece in wrapped_reasoning_lines(&format!("┆ {text}"), width) {
+                            lines.push(Line::styled(piece, auto_tag_style()));
+                        }
+                    }
+                    DescribeState::Idle => {}
+                }
+                lines.push(approval_line(command));
+            }
+            lines.push(Line::default());
+        }
+        if lines.is_empty() {
+            lines.push(Line::styled(
+                "Ask about what is on screen. Esc returns to the app.",
+                auto_tag_style(),
+            ));
+        }
+        lines
     }
 
     /// The ghost-text key action (task 018), if the key is consumed by the
@@ -3894,7 +4610,20 @@ impl App {
                 ));
             }
         }
-        self.commit_banner(&resume_banner(&time, record.messages.len()));
+        // Task 058: resuming from the panel must not write a banner into the
+        // full-screen app's PTY (the commit helper sends a newline). Replace
+        // the panel history with the resumed conversation and leave the app
+        // untouched; the normal shell path keeps the banner.
+        if self.app_owns_screen {
+            self.panel_history.clear();
+            self.panel_screen_lines = 0;
+            self.notice = Some((
+                "resumed a saved conversation — panel history reset".to_owned(),
+                Instant::now(),
+            ));
+        } else {
+            self.commit_banner(&resume_banner(&time, record.messages.len()));
+        }
         self.resume_view = None;
         self.dirty = true;
     }
@@ -4611,6 +5340,145 @@ fn paint_ghost_buf(buf: &mut Buffer, view: &GhostView, term_area: Rect) {
     }
 }
 
+/// The style of the panel's user prompt line (`> …`): the topbar accent in
+/// bold, so the conversation's turns are easy to scan.
+fn panel_prompt_style() -> Style {
+    Style::default()
+        .fg(theme::ansi(6))
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Append one finished panel turn to the transcript (task 058): the user's
+/// prompt, the head (reasoning marker, tool steps, notices), the answer as
+/// Markdown (the inline path's renderer), the error line, and a blank spacer.
+fn push_panel_turn(lines: &mut Vec<Line<'static>>, turn: &PanelTurn, width: usize) {
+    lines.push(Line::styled(
+        format!("> {}", turn.input),
+        panel_prompt_style(),
+    ));
+    let head = head_lines(turn.reasoning, &turn.activity, &turn.notes);
+    lines.extend(head.iter().map(head_line_to_line));
+    push_panel_answer(lines, &turn.answer, width);
+    if let Some(tail) = tail_line(turn.error.as_deref()) {
+        lines.push(Line::styled(tail.text, style_for(tail.kind)));
+    }
+    lines.push(Line::default());
+}
+
+/// Append an answer's Markdown, indented like the inline transcript (task
+/// 011/052): the same walker, the same width agreement, so a table or a list
+/// lays out identically in the panel and in the scrollback.
+fn push_panel_answer(lines: &mut Vec<Line<'static>>, answer: &str, width: usize) {
+    let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
+    let render_width = width.saturating_sub(indent);
+    let md = crate::ai::markdown::parse_with_width(answer, render_width);
+    lines.extend(crate::ai::markdown::indent_ratatui_lines(
+        crate::ai::markdown::to_ratatui_lines(&md, render_width),
+    ));
+}
+
+/// The panel's prompt row (task 058): a `> ` prefix, the editor buffer
+/// word-wrapped and windowed around the caret, and a reverse-video caret
+/// cell. Returns the line and the caret's column within the panel's content
+/// width.
+fn panel_input_line(
+    buffer: &str,
+    cursor: usize,
+    width: usize,
+    focused: bool,
+) -> (Line<'static>, u16) {
+    const PROMPT: &str = "> ";
+    let prefix_len = PROMPT.chars().count();
+    if width <= prefix_len {
+        return (Line::from(vec![Span::styled(" ", ai_cursor_style())]), 0);
+    }
+    let prompt_style = if focused {
+        ai_prefix_style()
+    } else {
+        auto_tag_style()
+    };
+    let buf: Vec<char> = buffer.chars().collect();
+    let cursor = cursor.min(buf.len());
+    let trailing = cursor == buf.len();
+    let wrapped = crate::input::editor::wrap_buffer(
+        buffer,
+        cursor,
+        width - prefix_len,
+        width - prefix_len,
+        1,
+    );
+    let mut spans = vec![Span::styled(PROMPT.to_owned(), prompt_style)];
+    if let Some(&(start, end)) = wrapped.rows.first() {
+        for (j, ch) in buf[start..end].iter().enumerate() {
+            let is_caret = !trailing && j == cursor - start;
+            spans.push(Span::styled(
+                ch.to_string(),
+                if is_caret {
+                    ai_cursor_style()
+                } else {
+                    Style::default()
+                },
+            ));
+        }
+    }
+    if trailing {
+        spans.push(Span::styled(" ", ai_cursor_style()));
+    }
+    let column = (prefix_len + wrapped.cursor_col) as u16;
+    (Line::from(spans), column)
+}
+
+/// Paint the side panel (task 058): a Basher-owned surface in the chrome
+/// background (DC-046), a header row, the transcript, and the prompt row.
+/// One column of padding on each side keeps the text off the edges; while
+/// the panel has focus the hardware cursor sits on its caret.
+fn paint_panel(f: &mut ratatui::Frame, area: Rect, view: PanelView, focused: bool) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let panel_bg = Style::default().bg(theme::bar_bg());
+    f.buffer_mut().set_style(area, panel_bg);
+    if area.width < 3 {
+        return;
+    }
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y,
+        area.width.saturating_sub(2),
+        area.height,
+    );
+    f.render_widget(
+        Paragraph::new(view.header).style(panel_bg),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    if inner.height > 2 {
+        f.render_widget(
+            Paragraph::new(view.body).style(panel_bg),
+            Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 2),
+        );
+    }
+    f.render_widget(
+        Paragraph::new(view.input).style(panel_bg),
+        Rect::new(
+            inner.x,
+            area.y + area.height.saturating_sub(1),
+            inner.width,
+            1,
+        ),
+    );
+    if focused {
+        let x = inner
+            .x
+            .saturating_add(view.cursor.0)
+            .min(area.x + area.width.saturating_sub(1));
+        let y = area
+            .y
+            .saturating_add(view.cursor.1)
+            .min(area.y + area.height.saturating_sub(1));
+        f.set_cursor_position(ratatui::layout::Position { x, y });
+    }
+}
+
 /// The context ring's `(used, total)` for a conversation: the last assembled
 /// view's token count against the conversation's context size. `None` when no
 /// context size is configured (0 = unset) — the strip then renders no gauge
@@ -4674,6 +5542,18 @@ impl App {
     /// the turn ends). The sidecar is ensured on the agent thread so a
     /// first-time download never freezes the UI.
     fn start_turn(&mut self, input: String) {
+        self.start_turn_inner(input, None);
+    }
+
+    /// Start a turn from the side panel (task 058, DC-048): the answer's
+    /// transcript belongs to the panel, so [`App::end_turn`] stores it in the
+    /// panel history instead of injecting it into the app's PTY. `prompt` is
+    /// the user's message as typed (what the panel displays).
+    fn start_panel_turn(&mut self, input: String, prompt: String) {
+        self.start_turn_inner(input, Some(prompt));
+    }
+
+    fn start_turn_inner(&mut self, input: String, panel_prompt: Option<String>) {
         if self.turn.is_some() {
             return;
         }
@@ -4689,8 +5569,14 @@ impl App {
         let pty_cwd = self.pty.cwd();
         // DC-021: inject the shell lines run since the previous turn (plus
         // the current directory) into the input; an empty log leaves the
-        // input byte-identical.
-        let input = inject_shell_context(&input, &self.shell_log, pty_cwd.as_deref());
+        // input byte-identical. A panel turn skips the injection (task 058):
+        // its context is the app's screen, and "the shell commands you ran"
+        // would be noise about the shell hidden behind the app.
+        let input = if panel_prompt.is_some() {
+            input
+        } else {
+            inject_shell_context(&input, &self.shell_log, pty_cwd.as_deref())
+        };
         self.shell_log.clear();
         if self.ai.is_none() {
             let now = chrono::Utc::now();
@@ -5040,6 +5926,7 @@ impl App {
             afk,
             afk_windows,
             running_commands: std::collections::HashMap::new(),
+            panel_prompt,
         });
         self.gate_sender = Some(gate_sender);
         self.dirty = true;
@@ -5469,7 +6356,26 @@ impl App {
         // real grid content, and the overlay is cleared with the turn. The
         // reason is threaded through explicitly because `drain_turn_events`
         // has already taken it out of the turn.
-        self.commit_transcript(&turn, reason.as_ref());
+        //
+        // Task 058: a panel turn's transcript belongs to the panel, never to
+        // the app's PTY — injecting it there would type into nano/vim. While
+        // the app still owns the screen the panel keeps the turn; once the
+        // app has exited the shell is back, so the split closes, the PTY is
+        // full width again, and only then does the transcript commit inline
+        // (DC-019).
+        if self.app_owns_screen {
+            self.record_panel_turn(&turn, reason.as_ref());
+        }
+        if self.app_owns_screen {
+            // Never inject into the app's PTY while it owns the screen.
+        } else {
+            if self.panel_open {
+                if let Err(err) = self.collapse_panel() {
+                    eprintln!("warning: could not restore the full-width shell: {err}");
+                }
+            }
+            self.commit_transcript(&turn, reason.as_ref());
+        }
 
         let (state, sidecar_info) = match turn.state_rx.recv_timeout(TURN_OUTCOME_TIMEOUT) {
             Ok(outcome) => (Some(outcome.state), outcome.sidecar_info),
@@ -5887,10 +6793,9 @@ impl App {
         let (width, height) = (size.width, size.height);
         if (width, height) != self.size {
             self.size = (width, height);
-            let (cols, rows) = terminal_area(width, height);
-            self.state.resize(rows as usize, cols as usize);
-            let (pr, pc) = pty_size(rows as usize, cols as usize);
-            self.pty.resize(pr, pc)?;
+            // Task 058: the grid and the PTY follow the *layout* — the app
+            // pane while the panel is open, the full width otherwise.
+            self.apply_layout()?;
         }
         let full_rect = Rect::new(0, 0, width, height);
         // Top HUD row, the shell grid, and the bottom status strip (task
@@ -5914,23 +6819,36 @@ impl App {
         let bottom_gap: Rect = areas[3];
         let strip_area: Rect = areas[4];
 
+        // Task 058: the split layout. The app pane keeps the grid; the side
+        // panel is Basher's own surface to its right, one column of terminal
+        // background away. With the panel closed both are the full area, so
+        // the unsplit path stays byte-identical to DC-046's layout.
+        let (main_area, panel_area) = if self.panel_open {
+            split_areas(term_area)
+        } else {
+            (term_area, None)
+        };
+        let panel_view = panel_area.map(|area| self.compose_panel_view(area));
+        // The gap column between the panes (and the panel's own background)
+        // is painted inside the frame.
+
         // The AI-mode editor (DC-021, task 011): Basher paints the prompt
         // row itself while AI mode is on (and no turn / choice owns the
         // view). Composed *before* the overlay so the anchor below can shift
         // past a multi-row editor, and before the draw call so the closure
         // never borrows `self` (the grid's `&mut` state borrow would conflict
         // with it).
-        let ai_row = self.compose_ai_row_view(term_area);
+        let ai_row = self.compose_ai_row_view(main_area);
         let editor_extra_rows = ai_row.as_ref().map_or(0, AiRow::extra_rows);
 
         // Ghost text (task 018): the dim suggestion on the shell cursor's
         // row, composed *before* the draw call (as above). Display-only —
         // the PTY never receives ghost bytes.
-        let ghost_view = self.compose_ghost_view(term_area);
+        let ghost_view = self.compose_ghost_view(main_area);
 
         // The inline transcript overlay (a turn is running), composed
         // *before* the draw call (as above).
-        let overlay = self.compose_overlay(term_area, editor_extra_rows);
+        let overlay = self.compose_overlay(main_area, editor_extra_rows);
 
         // The topbar's state and hover highlight, composed *before* the
         // draw call so the closure never borrows `self` (as above). The
@@ -5950,6 +6868,9 @@ impl App {
         // The status strip's state, composed *before* the draw call (as
         // above).
         let strip_state = self.strip_state();
+        // Focus is read before the draw closure (the grid's `&mut` borrow
+        // must be the only mutable access while it runs).
+        let panel_focused = self.panel_focus == PaneFocus::Panel;
 
         self.terminal
             .draw(|f| {
@@ -5963,10 +6884,23 @@ impl App {
                 let terminal_bg = Style::default().bg(theme::bg());
                 f.buffer_mut().set_style(top_gap, terminal_bg);
                 f.buffer_mut().set_style(bottom_gap, terminal_bg);
+                // Task 058: the column between the app pane and the panel is
+                // terminal background — the vertical twin of DC-046's gaps.
+                if let Some(panel) = panel_area {
+                    f.buffer_mut().set_style(
+                        Rect::new(
+                            panel.x.saturating_sub(PANEL_GAP_COLS),
+                            panel.y,
+                            PANEL_GAP_COLS,
+                            panel.height,
+                        ),
+                        terminal_bg,
+                    );
+                }
 
-                // The terminal grid (always rendered).
+                // The terminal grid (always rendered, into the app pane).
                 let term = self.state.term();
-                render::draw(f.buffer_mut(), term, term_area);
+                render::draw(f.buffer_mut(), term, main_area);
 
                 // Position the hardware cursor: at the AI-mode editor cursor
                 // (the row is painted below), else at the shell's cursor.
@@ -5976,27 +6910,27 @@ impl App {
                 let content = term.renderable_content();
                 let offset = term.grid().display_offset();
                 if let Some(row) = &ai_row {
-                    paint_ai_row(f, row, term_area);
+                    paint_ai_row(f, row, main_area);
                     // The caret's screen row: the editor's start row plus its
                     // offset within the wrapped layout.
                     let caret_row = row.row.saturating_add(row.cursor.0);
-                    if caret_row < term_area.height as usize {
-                        let x = term_area.x
-                            + (row.cursor.1 as u16).min(term_area.width.saturating_sub(1));
+                    if caret_row < main_area.height as usize {
+                        let x = main_area.x
+                            + (row.cursor.1 as u16).min(main_area.width.saturating_sub(1));
                         f.set_cursor_position(ratatui::layout::Position {
                             x,
-                            y: term_area.y + caret_row as u16,
+                            y: main_area.y + caret_row as u16,
                         });
                     }
                 } else if content.cursor.shape != CursorShape::Hidden {
                     if let Some(viewport) =
                         alacritty_terminal::term::point_to_viewport(offset, content.cursor.point)
                     {
-                        if viewport.line < term_area.height as usize
-                            && viewport.column.0 < term_area.width as usize
+                        if viewport.line < main_area.height as usize
+                            && viewport.column.0 < main_area.width as usize
                         {
-                            let x = term_area.x + viewport.column.0 as u16;
-                            let y = term_area.y + viewport.line as u16;
+                            let x = main_area.x + viewport.column.0 as u16;
+                            let y = main_area.y + viewport.line as u16;
                             f.set_cursor_position(ratatui::layout::Position { x, y });
                         }
                     }
@@ -6005,12 +6939,20 @@ impl App {
                 // Ghost text (task 018): the dim suggestion after the shell
                 // cursor, clipped at the row's edge (display-only).
                 if let Some(gv) = &ghost_view {
-                    paint_ghost_buf(f.buffer_mut(), gv, term_area);
+                    paint_ghost_buf(f.buffer_mut(), gv, main_area);
                 }
 
                 // The inline transcript overlay (plain lines below the cursor).
                 if let Some(ov) = &overlay {
-                    draw_overlay(f, ov, term_area);
+                    draw_overlay(f, ov, main_area);
+                }
+
+                // The side panel (task 058): Basher-owned surface beside the
+                // app. The hardware cursor moves into its prompt row only
+                // while the panel has focus, so the app's caret and the
+                // panel's caret can never be visible at once.
+                if let (Some(area), Some(view)) = (panel_area, panel_view) {
+                    paint_panel(f, area, view, panel_focused);
                 }
 
                 // Topbar row on top: clickable segments (left) + system
@@ -6028,9 +6970,9 @@ impl App {
                 // built-in `:`-command).
                 if let Some((msg, _)) = &self.notice {
                     let text_width = msg.chars().count() as u16;
-                    let width = (text_width + 2).min(term_area.width);
-                    let y = term_area.y + term_area.height.saturating_sub(1);
-                    let area = Rect::new(term_area.x, y, width, 1);
+                    let width = (text_width + 2).min(main_area.width);
+                    let y = main_area.y + main_area.height.saturating_sub(1);
+                    let area = Rect::new(main_area.x, y, width, 1);
                     let style = Style::default()
                         .fg(theme::ansi(1))
                         .bg(theme::bg())
@@ -6260,6 +7202,14 @@ impl App {
                 }
             }
             return Some(Overlay { anchor_row, lines });
+        }
+
+        // Task 058: while the side panel is open it renders the running turn.
+        // The inline overlay must not paint the same transcript over the
+        // app's grid (the modal surfaces above still may — they are the only
+        // overlay Basher has while the panel is up).
+        if self.panel_open {
+            return None;
         }
 
         // No turn running: the overlay is the quote choice alone — the
@@ -6976,6 +7926,170 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The split geometry (task 058): width 44/79/80/100/200, the panel clamp
+    /// [32, 60], the app pane's 40-column floor, one gap column, and the
+    /// refusal below 80.
+    #[test]
+    fn the_panel_split_geometry_is_clamped_and_gapped() {
+        let area = |w: u16| Rect::new(0, 2, w, 20);
+
+        // Below 80 columns there is no valid split: the whole area is the
+        // app's (mobile case 44 must keep working, with no panel).
+        for width in [0u16, 32, 44, 79] {
+            assert_eq!(
+                panel_width(width),
+                None,
+                "no panel is allowed at {width} columns"
+            );
+            let (main, side) = split_areas(area(width));
+            assert_eq!(main, area(width), "the app keeps the full area at {width}");
+            assert!(side.is_none());
+        }
+
+        // 80 is the first width that fits: the panel floors at 32, the app
+        // keeps 47, and exactly one column separates them.
+        let (main, side) = split_areas(area(80));
+        let side = side.expect("the split exists at 80 columns");
+        assert_eq!(panel_width(80), Some(32));
+        assert_eq!(side.x, main.width + PANEL_GAP_COLS);
+        assert_eq!(side.width, 32);
+        assert_eq!(main.width, 47);
+        assert_eq!(main.width + PANEL_GAP_COLS + side.width, 80);
+        assert!(main.width >= MAIN_MIN_COLS);
+
+        // The width is ~38%, clamped to [32, 60]; the app keeps the rest.
+        let cases = [(100u16, 38u16), (160, 60), (200, 60)];
+        for (width, expected_panel) in cases {
+            let (main, side) = split_areas(area(width));
+            let side = side.expect("split");
+            assert_eq!(side.width, expected_panel, "panel width at {width}");
+            assert!((PANEL_MIN_COLS..=PANEL_MAX_COLS).contains(&side.width));
+            assert_eq!(side.x, main.width + PANEL_GAP_COLS);
+            assert_eq!(main.width + PANEL_GAP_COLS + side.width, width);
+            assert!(main.width >= MAIN_MIN_COLS, "app pane at {width}");
+            assert_eq!(side.height, 20);
+            assert_eq!(side.y, 2);
+            assert_eq!(main.x, 0);
+        }
+    }
+
+    /// A terminal that shrinks from a valid split to a sub-80 width keeps
+    /// both minima or refuses the split — it never yields a degenerate pane
+    /// (task 058: the resize path closes the panel instead).
+    #[test]
+    fn the_split_stays_valid_across_a_resize() {
+        for width in [80u16, 81, 99, 100, 137, 200] {
+            let (main, side) = split_areas(Rect::new(0, 0, width, 20));
+            let side = side.expect("split");
+            assert!(main.width >= MAIN_MIN_COLS, "main at {width}");
+            assert!(
+                (PANEL_MIN_COLS..=PANEL_MAX_COLS).contains(&side.width),
+                "panel at {width}: {}",
+                side.width
+            );
+            assert_eq!(main.width + PANEL_GAP_COLS + side.width, width);
+        }
+        // A shrink from a wide split to a sub-80 width refuses the split
+        // rather than squeezing a pane under its minimum.
+        assert!(panel_width(200).is_some());
+        assert!(panel_width(79).is_none());
+    }
+
+    /// The panel's prompt row keeps its caret visible (task 058) and never
+    /// loses the cursor cell at degenerate widths.
+    #[test]
+    fn the_panel_input_line_keeps_the_caret() {
+        let (line, column) = panel_input_line("hello", 5, 20, true);
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(text, "> hello ");
+        assert_eq!(column, 7);
+        // A caret inside the buffer is a reverse-video cell at its position.
+        let (line, column) = panel_input_line("hello", 2, 20, true);
+        assert_eq!(column, 4);
+        let styles: Vec<Style> = line.spans.iter().map(|span| span.style).collect();
+        assert!(
+            styles
+                .iter()
+                .any(|style| style.add_modifier.contains(Modifier::REVERSED)),
+            "the caret must be visible: {styles:?}"
+        );
+        // Degenerate width: still a caret cell, no panic.
+        let (line, _) = panel_input_line("hello", 5, 2, true);
+        assert_eq!(line.spans.len(), 1);
+    }
+
+    /// The panel's transcript uses the inline path's renderer (task 058): the
+    /// user's prompt leads, and the answer's Markdown (headings kept, indented
+    /// body) renders through the same walker.
+    #[test]
+    fn the_panel_renders_a_turn_like_the_inline_path() {
+        let turn = PanelTurn {
+            input: "what is on screen?".to_owned(),
+            answer: "# Title\n\nbody text".to_owned(),
+            reasoning: false,
+            activity: Vec::new(),
+            notes: Vec::new(),
+            error: None,
+        };
+        let mut lines = Vec::new();
+        push_panel_turn(&mut lines, &turn, 60);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            text[0].starts_with("> what is on screen?"),
+            "the user's prompt leads: {:?}",
+            text.first()
+        );
+        let joined = text.join("\n");
+        assert!(joined.contains("# Title"), "heading marker kept: {joined}");
+        assert!(joined.contains("body text"), "answer body: {joined}");
+        // The answer is indented like the committed transcript (task 011).
+        assert!(
+            text.iter().any(|line| line.starts_with("  body")),
+            "answer indent missing: {text:?}"
+        );
+    }
+
+    /// A failed panel turn keeps its error line last, exactly like the inline
+    /// transcript.
+    #[test]
+    fn the_panel_renders_the_error_line_last() {
+        let turn = PanelTurn {
+            input: "why".to_owned(),
+            answer: String::new(),
+            reasoning: false,
+            activity: Vec::new(),
+            notes: Vec::new(),
+            error: Some("boom".to_owned()),
+        };
+        let mut lines = Vec::new();
+        push_panel_turn(&mut lines, &turn, 40);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            text.iter().any(|line| line == "> error: boom"),
+            "error line missing: {text:?}"
+        );
     }
 
     #[test]
@@ -8786,6 +9900,7 @@ mod tests {
                 afk: false,
                 afk_windows: Vec::new(),
                 running_commands: std::collections::HashMap::new(),
+                panel_prompt: None,
             },
             ready_rx,
         )
