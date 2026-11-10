@@ -49,6 +49,10 @@ pub enum Builtin {
     /// `:afk` (task 025) — toggle AFK mode (DC-030): read-only commands
     /// auto-run, mutating ones still ask. An approval-policy overlay only.
     Afk,
+    /// `:new` (task 034) — start a fresh conversation (DC-033): the current
+    /// one is saved (it stays resumable via `:resume`), the AI state is
+    /// cleared, and the next turn starts from scratch.
+    New,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -188,6 +192,9 @@ impl LineWatcher {
                         } else if rest == "afk" {
                             // AFK mode toggle (task 025, DC-030).
                             Some(Builtin::Afk)
+                        } else if rest == "new" {
+                            // A fresh conversation (task 034, DC-033).
+                            Some(Builtin::New)
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -545,6 +552,29 @@ mod tests {
         assert_eq!(
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Unknown("afk now".to_owned()))
+        );
+    }
+
+    #[test]
+    fn new_command_is_intercepted() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":new");
+        assert_eq!(watcher.observe(&press(KeyCode::Enter)), Some(Builtin::New));
+    }
+
+    #[test]
+    fn new_match_is_case_sensitive_and_exact() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":New");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("New".to_owned()))
+        );
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":new now");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("new now".to_owned()))
         );
     }
 
