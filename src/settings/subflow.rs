@@ -193,7 +193,7 @@ pub fn build_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
             ));
             lines.push(SubflowLine::Meta(format!("install dir: {dir}")));
             lines.push(SubflowLine::Meta(
-                "≈150 MB · no root · starts and stops with Basher".to_owned(),
+                "≈450 MB on disk · no root · starts and stops with Basher".to_owned(),
             ));
             if let Some(paths) = crate::sidecar::searxng::SearxngPaths::default_dirs() {
                 let uv = crate::sidecar::uv::uv_binary(&paths.uv_dir);
