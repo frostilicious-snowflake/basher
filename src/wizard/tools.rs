@@ -1,25 +1,19 @@
-//! The Tools screen: Open Terminal (required, always on), the SearXNG
-//! toggle with its base URL, and the guided SearXNG setup action (task 015).
+//! The Tools screen: Open Terminal (required, always on), the web-search row,
+//! and the guided web-search setup (task 015 → task 039).
 //!
 //! On first entry the screen starts a background sidecar install (for LLM
 //! setups) and renders its live progress on the Open Terminal row. The
-//! install is non-blocking and non-fatal: a failure never prevents
-//! finishing the wizard — a later agent turn retries and surfaces the
-//! error in the transcript.
+//! install is non-blocking and non-fatal: a failure never prevents finishing
+//! the wizard — a later agent turn retries and surfaces the error in the
+//! transcript.
 //!
-//! The SearXNG setup is a sub-flow on this screen: "Set up SearXNG…" probes
-//! for running instances (config value, then `localhost:8080` and
-//! `localhost:8888`, in parallel), reports a status per candidate — up
-//! (with its test search), JSON-blocked (with the exact 403 fix and a
-//! re-test action), or unreachable — and offers to reuse a usable one
-//! (task 026). When none is found it shows the exact install commands for a
-//! docker-compose or `uv`-venv install and runs them only after explicit
-//! consent (Enter). Accepting a typed Base URL (Enter on the URL row)
-//! probes it first, so a bad URL never silently "saves ok". Success wires
-//! `tools.searxng` in the draft config (saved when the wizard finishes);
-//! every failure path shows a message and leaves the config untouched.
+//! The web-search setup is a sub-flow on this screen whose state machine
+//! lives in `crate::setup::searxng` (shared with the settings panel): detect
+//! a running instance, then either use it, connect to an address the user
+//! types (tested, like the LLM endpoint), install Basher's own instance, or
+//! turn web search off. This module only translates keys into intents, applies
+//! the host actions, and renders the wizard skin.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -28,28 +22,25 @@ use ratatui::style::Style;
 use ratatui::Frame;
 
 use crate::setup::searxng::{
-    self, InstallChoice, ProbeOutcome, SearxngSetup, SetupIntent, SetupPhase, SetupProgress,
+    self, ConnectField, ProbeOutcome, SearxngSetup, SetupIntent, SetupPhase, SetupProgress,
 };
+use crate::sidecar::searxng::{SearxngSidecar, SearxngStage};
 use crate::sidecar::SidecarStage;
 use crate::theme;
 
 use super::{
     dim_style, draw, draw_footer, draw_header, draw_truncated, draw_wrapped, error_style,
-    field_row, focused_style, plain_style, Flow, Screen, WizardShared,
+    field_row, focused_style, plain_style, spinner, Flow, Screen, WizardShared,
 };
 
-/// The footer legend on the plain tool rows ([`PRIMARY_TOOLS`] is bright).
-const TOOLS_HINTS: &[(&str, &str)] = &[("↑/↓", "row"), ("⏎", "change …"), ("Esc", "back")];
-
-/// Index of the footer hint that opens the focused service.
-const PRIMARY_TOOLS: usize = 1;
-
-/// Default SearXNG base URL (matches the config schema default).
-const DEFAULT_SEARXNG: &str = "http://localhost:8888";
-
-/// Spinner frames for the in-progress install status (the wizard repaints
-/// ~10 times a second while an install is in flight).
+/// Spinner frames for in-progress install status (the wizard repaints ~10
+/// times a second while something is in flight).
 const SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
+
+/// The footer legend of the plain Tools rows.
+const TOOLS_HINTS: &[(&str, &str)] = &[("↑/↓", "row"), ("⏎", "open / change"), ("Esc", "back")];
+/// The index of the primary hint in [`TOOLS_HINTS`].
+const PRIMARY_TOOLS: usize = 1;
 
 /// Shared state of the background sidecar install: written by the install
 /// thread, read by the Tools screen (progress) and the wizard loop
@@ -89,52 +80,39 @@ fn spinner_frame() -> &'static str {
     SPINNER_FRAMES[(millis / 250 % SPINNER_FRAMES.len() as u128) as usize]
 }
 
-// The SearXNG sub-flow state machine (`SetupPhase`, `SearxngSetup`, and the
-// intent/tick/in-flight functions) lives in `crate::setup::searxng` and is
-// shared with the settings panel (task 027) — this screen only translates
-// keys into intents and renders the wizard skin.
+/// The private-install spawner (a function pointer so tests substitute a
+/// fake that never touches the network or the filesystem).
+type InstallFn = fn(SearxngSidecar, Arc<Mutex<SetupProgress>>);
 
-/// The Tools screen: one focus position over the tool rows
-/// (0 = Open Terminal, 1 = SearXNG toggle, 2 = SearXNG base URL when on,
-/// last = "Set up SearXNG…").
-#[derive(Debug, Clone)]
+/// The Tools screen: one focus position over the rows (0 = Open Terminal,
+/// 1 = web search, last = "Set up web search…").
 pub struct Tools {
     focus: usize,
     /// The open setup sub-flow (`None` = the plain rows).
     setup: Option<SearxngSetup>,
-    /// The focused option in the Choosing phase: the available install paths
-    /// in order, with the last option always "skip" (task 036).
-    choosing_focus: usize,
-    /// The install-thread spawner (a function pointer so tests substitute a
-    /// fake that never shells out).
-    install_fn: fn(InstallChoice, PathBuf, Arc<Mutex<SetupProgress>>),
+    /// The install-thread spawner.
+    install_fn: InstallFn,
 }
 
 impl Tools {
-    /// A new screen focused on the SearXNG toggle.
+    /// A new screen focused on the web-search row.
     #[must_use]
     pub fn new() -> Self {
         Self {
             focus: 1,
             setup: None,
-            choosing_focus: 0,
-            install_fn: searxng::spawn_setup_install,
+            install_fn: searxng::spawn_private_install,
         }
     }
 
-    /// The number of enabled rows (the URL row only when SearXNG is on; the
-    /// setup action row is always present).
-    fn row_count(searxng_on: bool) -> usize {
-        if searxng_on {
-            4
-        } else {
-            3
-        }
+    /// The number of rows (the setup action is always last).
+    fn row_count() -> usize {
+        3
     }
 
-    /// The focus index of the "Set up SearXNG…" action row (always last).
-    fn setup_row(searxng_on: bool) -> usize {
-        Self::row_count(searxng_on) - 1
+    /// The focus index of the "Set up web search…" row (always last).
+    fn setup_row() -> usize {
+        Self::row_count() - 1
     }
 
     /// Translate a key press into a [`Flow`].
@@ -153,36 +131,21 @@ impl Tools {
         let on = searxng.enabled;
 
         match key.code {
-            KeyCode::Up => {
-                self.move_focus(-1, on);
+            KeyCode::Up | KeyCode::Tab if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.move_focus(-1);
                 Flow::Stay
             }
-            KeyCode::Down => {
-                self.move_focus(1, on);
+            KeyCode::Down | KeyCode::Tab => {
+                self.move_focus(1);
                 Flow::Stay
             }
-            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.move_focus(-1, on);
-                Flow::Stay
-            }
-            KeyCode::Tab => {
-                self.move_focus(1, on);
-                Flow::Stay
-            }
-            // Enter toggles on the toggle row, probes on the URL row
-            // (task 026: a typed URL is validated before it is accepted),
-            // starts the setup on the setup row, and advances anywhere else.
+            // Enter toggles on the web-search row, opens the setup on its row,
+            // and advances anywhere else.
             KeyCode::Enter => {
                 if self.focus == 1 {
                     searxng.enabled = !searxng.enabled;
-                    if !searxng.enabled && self.focus == 2 {
-                        self.focus = 1;
-                    }
                     Flow::Stay
-                } else if on && self.focus == 2 {
-                    self.start_url_probe(shared);
-                    Flow::Stay
-                } else if self.focus == Self::setup_row(on) {
+                } else if self.focus == Self::setup_row() {
                     self.start_setup(shared);
                     Flow::Stay
                 } else {
@@ -190,309 +153,163 @@ impl Tools {
                 }
             }
             KeyCode::Left | KeyCode::Right if self.focus == 1 => {
-                searxng.enabled = !searxng.enabled;
-                if !searxng.enabled && self.focus == 2 {
-                    self.focus = 1;
-                }
+                searxng.enabled = !on;
                 Flow::Stay
             }
             KeyCode::Esc => Flow::Back,
-            // The URL row (index 2) exists only when SearXNG is on; when it
-            // is off, index 2 is the setup row.
-            KeyCode::Char(c) if on && self.focus == 2 => {
-                searxng
-                    .base_url
-                    .get_or_insert_with(|| DEFAULT_SEARXNG.to_owned())
-                    .push(c);
-                Flow::Stay
-            }
-            KeyCode::Backspace if on && self.focus == 2 => {
-                if let Some(url) = &mut searxng.base_url {
-                    url.pop();
-                }
-                Flow::Stay
-            }
             _ => Flow::Stay,
         }
     }
 
-    // --- SearXNG guided setup (task 015) ---
-
-    /// Start the setup sub-flow: probe for a running instance in a
-    /// background thread (config value first, then `localhost:8080` and
-    /// `localhost:8888`).
+    /// Start the setup sub-flow: open the mode screen (detection runs first).
     fn start_setup(&mut self, shared: &WizardShared) {
-        self.start_setup_with(searxng::candidates(&shared.config));
+        self.setup = Some(SearxngSetup::starting_detection(searxng::candidates(
+            &shared.config,
+        )));
     }
 
-    /// Start the sub-flow probing exactly these candidates (the Base URL row
-    /// probe, task 026: a manually typed URL is probed before it is
-    /// accepted, so a bad URL never silently "saves ok").
-    fn start_setup_with(&mut self, candidates: Vec<String>) {
-        self.setup = Some(searxng::start_detection(candidates));
-    }
-
-    /// Accepting the Base URL row (Enter) probes the typed URL first
-    /// (task 026): the sub-flow shows its status (up / JSON-blocked with
-    /// the fix / unreachable) instead of silently accepting it. Esc closes
-    /// the sub-flow; the typed URL stays in the draft, unvalidated.
-    fn start_url_probe(&mut self, shared: &WizardShared) {
-        let url = shared
-            .config
-            .tools
-            .searxng
-            .base_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_SEARXNG.to_owned());
-        self.start_setup_with(vec![searxng::normalize(&url)]);
-    }
-
-    /// Close the sub-flow (Esc / Enter on the terminal phases): focus lands
-    /// back on the setup action row.
-    fn close_setup_with(&mut self, shared: &WizardShared) {
+    /// Close the sub-flow; focus lands back on the setup row.
+    fn close_setup(&mut self) {
         self.setup = None;
-        self.focus = Self::setup_row(shared.config.tools.searxng.enabled);
+        self.focus = Self::setup_row();
     }
 
-    /// Translate a sub-flow key into the shared intent (task 027) and apply
-    /// it through the state machine in `crate::setup::searxng`.
+    /// Translate a sub-flow key into the shared intent and apply it.
     fn handle_setup_key(&mut self, key: KeyEvent, shared: &mut WizardShared) -> Flow {
-        let intent = if key.code == KeyCode::Esc {
-            SetupIntent::Close
-        } else {
-            self.setup_intent(key)
-        };
+        // Esc steps back out of the connect screen, and leaves the sub-flow
+        // from every other phase.
+        if key.code == KeyCode::Esc {
+            let connect = matches!(
+                self.setup.as_ref().map(|setup| &setup.phase),
+                Some(SetupPhase::Connect { .. })
+            );
+            let Some(setup) = self.setup.as_mut() else {
+                return Flow::Stay;
+            };
+            let intent = if connect {
+                SetupIntent::Back
+            } else {
+                SetupIntent::Close
+            };
+            if let searxng::SetupHostAction::Close =
+                searxng::setup_handle(setup, &mut shared.config, intent)
+            {
+                self.close_setup();
+            }
+            return Flow::Stay;
+        }
+        let intent = self.setup_intent(key);
         let Some(setup) = self.setup.as_mut() else {
             return Flow::Stay;
         };
-        // Entering the Choosing phase: focus the machine's preferred path.
-        let was_choosing = matches!(&setup.phase, SetupPhase::Choosing { .. });
         match searxng::setup_handle(setup, &mut shared.config, intent) {
             searxng::SetupHostAction::None => {}
-            searxng::SetupHostAction::Close => self.close_setup_with(shared),
-            searxng::SetupHostAction::StartInstall { choice, dir } => {
+            searxng::SetupHostAction::Close => self.close_setup(),
+            searxng::SetupHostAction::StartPrivate { dir } => {
                 let progress = self
                     .setup
                     .as_ref()
                     .and_then(|setup| setup.progress.clone())
                     .unwrap_or_else(|| Arc::new(Mutex::new(SetupProgress::default())));
-                (self.install_fn)(choice, dir, progress.clone());
-                if let Some(setup) = self.setup.as_mut() {
-                    // The tick reads the thread's report through this handle.
-                    setup.progress = Some(progress);
-                    setup.phase = SetupPhase::Running { choice };
+                match SearxngSidecar::new() {
+                    Some(sidecar) => {
+                        (self.install_fn)(sidecar, progress.clone());
+                        if let Some(setup) = self.setup.as_mut() {
+                            setup.progress = Some(progress);
+                            setup.phase = SetupPhase::Installing {
+                                stage: None,
+                                detail: "starting…".to_owned(),
+                            };
+                        }
+                    }
+                    None => {
+                        if let Some(setup) = self.setup.as_mut() {
+                            setup.phase = SetupPhase::Failed {
+                                message: "no home directory: the private instance cannot be \
+                                          installed"
+                                    .to_owned(),
+                                dir: dir.display().to_string(),
+                            };
+                        }
+                    }
                 }
             }
-            searxng::SetupHostAction::Retest { index, url } => {
+            searxng::SetupHostAction::TestConnect { url } => {
                 if let Some(setup) = self.setup.as_mut() {
-                    searxng::start_retest(setup, index, url);
+                    searxng::start_connect_test(setup, url);
                 }
             }
-        }
-        if !was_choosing {
-            self.sync_choosing_focus();
         }
         Flow::Stay
     }
 
-    /// Focus the Choosing option that matches the machine's current path
-    /// (called when the phase enters Choosing, task 036).
-    fn sync_choosing_focus(&mut self) {
-        let Some(setup) = self.setup.as_ref() else {
-            return;
-        };
-        if let SetupPhase::Choosing {
-            choice,
-            docker_ok,
-            uv_ok,
-            git_ok,
-            ..
-        } = &setup.phase
-        {
-            let venv_ok = *uv_ok && *git_ok;
-            self.choosing_focus = match choice {
-                InstallChoice::Docker if *docker_ok => 0,
-                InstallChoice::Venv if venv_ok => usize::from(*docker_ok),
-                _ => 0,
-            };
-        }
-    }
-
-    /// The number of Choosing options: the available install paths (docker
-    /// first, then the uv venv path when BOTH uv and git exist) plus the
-    /// always-available skip (task 036).
-    fn choosing_option_count(&self) -> usize {
-        let mut count = 1; // the skip option
-        if let Some(setup) = self.setup.as_ref() {
-            if let SetupPhase::Choosing {
-                docker_ok,
-                uv_ok,
-                git_ok,
-                ..
-            } = &setup.phase
-            {
-                count += usize::from(*docker_ok) + usize::from(*uv_ok && *git_ok);
-            }
-        }
-        count
-    }
-
-    /// The install path of Choosing option `index`, if it is one (the last
-    /// option is always the skip).
-    fn choosing_option_at(&self, index: usize) -> Option<InstallChoice> {
-        let mut position = 0;
-        let mut found = None;
-        if let Some(setup) = self.setup.as_ref() {
-            if let SetupPhase::Choosing {
-                docker_ok,
-                uv_ok,
-                git_ok,
-                ..
-            } = &setup.phase
-            {
-                if *docker_ok {
-                    if index == position {
-                        found = Some(InstallChoice::Docker);
-                    }
-                    position += 1;
-                }
-                if *uv_ok && *git_ok && index == position {
-                    found = Some(InstallChoice::Venv);
-                }
-            }
-        }
-        found
-    }
-
-    /// The intent for a Choosing key (task 036): ↑/↓ walk the options
-    /// (install paths + skip), ←/→ switch the path on the machine, Enter
-    /// runs the focused option (or skips), and `s` skips from anywhere.
-    fn choosing_intent(&mut self, key: KeyEvent) -> SetupIntent {
-        let skip_index = self.choosing_option_count() - 1;
-        match key.code {
-            KeyCode::Char('s') | KeyCode::Char('S') => SetupIntent::Skip,
-            KeyCode::Up => {
-                self.choosing_focus = self.choosing_focus.saturating_sub(1);
-                self.choosing_focus_intent()
-            }
-            KeyCode::Down => {
-                self.choosing_focus = (self.choosing_focus + 1).min(skip_index);
-                self.choosing_focus_intent()
-            }
-            KeyCode::Left | KeyCode::Right => {
-                // Toggle on the machine, then re-focus its new path.
-                if let Some(setup) = self.setup.as_ref() {
-                    if let SetupPhase::Choosing {
-                        choice,
-                        docker_ok,
-                        uv_ok,
-                        git_ok,
-                        ..
-                    } = &setup.phase
-                    {
-                        let next = choice.toggle();
-                        let next_ok = match next {
-                            InstallChoice::Docker => *docker_ok,
-                            InstallChoice::Venv => *uv_ok && *git_ok,
-                        };
-                        if next_ok {
-                            if let Some(index) = self.choosing_index_of(next) {
-                                self.choosing_focus = index;
-                            }
-                        }
-                    }
-                }
-                SetupIntent::TogglePath
-            }
-            KeyCode::Enter => {
-                if self.choosing_focus == skip_index {
-                    SetupIntent::Skip
-                } else {
-                    SetupIntent::Activate
-                }
-            }
-            _ => SetupIntent::Noop,
-        }
-    }
-
-    /// When the focused option is an install path, make it the machine's
-    /// current path (so Enter runs exactly what is focused).
-    fn choosing_focus_intent(&self) -> SetupIntent {
-        if let Some(path) = self.choosing_option_at(self.choosing_focus) {
-            if let Some(setup) = self.setup.as_ref() {
-                if let SetupPhase::Choosing { choice, .. } = &setup.phase {
-                    if *choice != path {
-                        return SetupIntent::Choose(path);
-                    }
-                }
-            }
-        }
-        SetupIntent::Noop
-    }
-
-    /// The option index of an install path in the Choosing list.
-    fn choosing_index_of(&self, choice: InstallChoice) -> Option<usize> {
-        let mut index = 0;
-        if let Some(setup) = self.setup.as_ref() {
-            if let SetupPhase::Choosing {
-                docker_ok,
-                uv_ok,
-                git_ok,
-                ..
-            } = &setup.phase
-            {
-                if *docker_ok {
-                    if choice == InstallChoice::Docker {
-                        return Some(0);
-                    }
-                    index = 1;
-                }
-                if choice == InstallChoice::Venv && *uv_ok && *git_ok {
-                    return Some(index);
-                }
-            }
-        }
-        None
-    }
-
-    /// The shared intent for a sub-flow key (the settings panel maps its
-    /// keys and mouse clicks to the same intents — one state machine, task
-    /// 027). `s` skips SearXNG from EVERY phase (task 036: web search is
-    /// optional, a bare machine must never be stuck).
-    fn setup_intent(&mut self, key: KeyEvent) -> SetupIntent {
+    /// The shared intent for a sub-flow key. `s` skips web search from every
+    /// phase except the connect screen, where the text fields own the
+    /// keyboard and `Enter` is the documented way out (it continues with web
+    /// search off) — `Ctrl+S` still skips there.
+    fn setup_intent(&self, key: KeyEvent) -> SetupIntent {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let skip = matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'));
         match &self.setup.as_ref().map(|setup| &setup.phase) {
-            Some(SetupPhase::Found { results, .. }) => match key.code {
-                KeyCode::Up if results.len() > 1 => SetupIntent::MoveFocus(-1),
-                KeyCode::Down if results.len() > 1 => SetupIntent::MoveFocus(1),
-                // Enter reuses the focused instance when it is up; on a
-                // JSON-blocked/unreachable candidate it re-tests it.
-                KeyCode::Enter => SetupIntent::Activate,
-                // Explicit re-test of the focused candidate.
-                KeyCode::Char('r') | KeyCode::Char('R') => SetupIntent::Retest,
-                // Decline reuse: offer a fresh install (or a skip) instead.
-                KeyCode::Char('n') | KeyCode::Char('N') => SetupIntent::DeclineReuse,
-                // Skip web search entirely.
-                KeyCode::Char('s') | KeyCode::Char('S') => SetupIntent::Skip,
-                _ => SetupIntent::Noop,
-            },
-            Some(SetupPhase::Choosing { .. }) => self.choosing_intent(key),
-            // Success/Failed: Enter closes (the machine turns Activate into
-            // Close on terminal phases); `s` skips; anything else is a
-            // no-op.
-            Some(SetupPhase::Success { .. } | SetupPhase::Failed { .. }) => match key.code {
-                KeyCode::Enter => SetupIntent::Activate,
-                KeyCode::Char('s') | KeyCode::Char('S') => SetupIntent::Skip,
-                _ => SetupIntent::Noop,
-            },
-            // Skip is valid while an install runs too; anything else is a
-            // no-op (Esc closes via the Close intent in handle_setup_key).
-            Some(SetupPhase::Detecting | SetupPhase::Running { .. }) | None => {
-                if matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+            Some(SetupPhase::Detecting) => {
+                if skip {
                     SetupIntent::Skip
                 } else {
                     SetupIntent::Noop
                 }
             }
+            Some(SetupPhase::Mode { .. }) => match key.code {
+                KeyCode::Up => SetupIntent::MoveFocus(-1),
+                KeyCode::Down | KeyCode::Tab => SetupIntent::MoveFocus(1),
+                KeyCode::Enter => SetupIntent::Activate,
+                _ if skip => SetupIntent::Skip,
+                _ => SetupIntent::Noop,
+            },
+            Some(SetupPhase::Connect { focus, .. }) => {
+                if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+                    return SetupIntent::Test;
+                }
+                if ctrl && skip {
+                    return SetupIntent::Skip;
+                }
+                match key.code {
+                    KeyCode::Up | KeyCode::Down | KeyCode::Tab => SetupIntent::MoveFocus(1),
+                    KeyCode::Enter => SetupIntent::Activate,
+                    KeyCode::Backspace => SetupIntent::Backspace,
+                    KeyCode::Esc => SetupIntent::Back,
+                    // Only the port field is digits-only; the address takes
+                    // anything.
+                    KeyCode::Char(c) => match focus {
+                        ConnectField::Port if !c.is_ascii_digit() => SetupIntent::Noop,
+                        _ => SetupIntent::Input(c),
+                    },
+                    _ => SetupIntent::Noop,
+                }
+            }
+            Some(SetupPhase::Consent { .. }) => match key.code {
+                KeyCode::Enter => SetupIntent::Activate,
+                _ if skip => SetupIntent::Skip,
+                _ => SetupIntent::Noop,
+            },
+            Some(SetupPhase::Installing { .. }) => {
+                if skip {
+                    SetupIntent::Skip
+                } else {
+                    SetupIntent::Noop
+                }
+            }
+            Some(SetupPhase::Success { .. }) => match key.code {
+                KeyCode::Enter => SetupIntent::Activate,
+                _ if skip => SetupIntent::Skip,
+                _ => SetupIntent::Noop,
+            },
+            Some(SetupPhase::Failed { .. }) => match key.code {
+                KeyCode::Enter => SetupIntent::Activate,
+                KeyCode::Char('c') | KeyCode::Char('C') => SetupIntent::ConnectInstead,
+                _ if skip => SetupIntent::Skip,
+                _ => SetupIntent::Noop,
+            },
+            None => SetupIntent::Noop,
         }
     }
 
@@ -505,23 +322,21 @@ impl Tools {
     }
 
     /// Whether the sub-flow is waiting on a background thread (the wizard
-    /// loop uses this to repaint at the install cadence). Covers the
-    /// detection/install threads and a single-candidate re-test in flight.
+    /// loop uses this to repaint at the in-flight cadence).
     #[must_use]
     pub fn setup_in_flight(&self) -> bool {
         searxng::setup_in_flight(&self.setup)
     }
 
-    fn move_focus(&mut self, delta: isize, searxng_on: bool) {
-        let count = Self::row_count(searxng_on) as isize;
+    fn move_focus(&mut self, delta: isize) {
+        let count = Self::row_count() as isize;
         self.focus = (self.focus as isize + delta).rem_euclid(count) as usize;
     }
 
     /// Paint the screen: the required Open Terminal row (with the live
-    /// sidecar install progress, when one is tracked), the SearXNG toggle
-    /// and URL, the "Set up SearXNG…" action, the curl hint, and the action
-    /// hints. While the setup sub-flow is open, it renders instead of the
-    /// rows.
+    /// sidecar install progress, when one is tracked), the web-search row,
+    /// the "Set up web search…" action, and the footer legend. While the
+    /// setup sub-flow is open, it renders instead of the rows.
     pub fn render(&self, f: &mut Frame, shared: &WizardShared, install: Option<&InstallState>) {
         draw_header(f, Screen::Tools);
 
@@ -564,43 +379,30 @@ impl Tools {
             }
         }
 
-        // SearXNG toggle (and URL when on).
-        let on = shared.config.tools.searxng.enabled;
-        let state = if on { "on" } else { "off" };
-        field_row(
-            f,
-            5,
-            "Web search (SearXNG, optional)",
-            state,
-            self.focus == 1,
-        );
-        if on {
-            let url = shared
-                .config
-                .tools
-                .searxng
-                .base_url
-                .as_deref()
-                .unwrap_or(DEFAULT_SEARXNG);
-            field_row(f, 6, "Base URL", url, self.focus == 2);
-        }
+        // Web search: one toggle row plus a read-only state line (the address
+        // itself is edited in the sub-flow, where it can be tested).
+        let searxng = &shared.config.tools.searxng;
+        let state = if searxng.enabled { "on" } else { "off" };
+        field_row(f, 5, "Web search (SearXNG)", state, self.focus == 1);
+        let detail = if !searxng.enabled {
+            "the AI answers from its own knowledge only".to_owned()
+        } else if searxng.managed {
+            "Basher's own instance — it starts and stops with Basher".to_owned()
+        } else {
+            format!(
+                "connected to {}",
+                searxng.base_url.as_deref().unwrap_or("(no address)")
+            )
+        };
+        draw_truncated(f, 4, 6, &detail, dim_style());
 
         // The guided setup action (always the last row).
-        let on = shared.config.tools.searxng.enabled;
         field_row(
             f,
-            7,
-            "Set up SearXNG…",
-            "detect or install a search instance",
-            self.focus == Self::setup_row(on),
-        );
-
-        draw(
-            f,
-            4,
-            9,
-            "web fetch is covered by plain curl for now (no separate tool in v1)",
-            dim_style(),
+            8,
+            "Set up web search…",
+            "connect, install a private instance, or turn it off",
+            self.focus == Self::setup_row(),
         );
 
         draw_footer(f, TOOLS_HINTS, PRIMARY_TOOLS);
@@ -609,269 +411,333 @@ impl Tools {
     /// Paint the open setup sub-flow (replaces the plain rows).
     fn render_setup(&self, f: &mut Frame, setup: &SearxngSetup) {
         let area = f.area();
-        let bottom = area.height.saturating_sub(2);
-        let detail = setup
-            .progress
-            .as_ref()
-            .and_then(|progress| progress.lock().ok())
-            .map(|state| state.detail.clone())
-            .unwrap_or_default();
-
+        let width = area.width.saturating_sub(4).max(1);
         match &setup.phase {
             SetupPhase::Detecting => {
                 draw(
                     f,
                     2,
-                    4,
+                    3,
                     &format!("{} checking for a running SearXNG…", spinner_frame()),
                     plain_style(),
                 );
-                if !detail.is_empty() {
-                    draw(f, 4, 5, &detail, dim_style());
-                }
-                draw(f, 2, bottom, "Esc — cancel", dim_style());
+                draw(
+                    f,
+                    2,
+                    5,
+                    "looking at your configured address and the common local ports",
+                    dim_style(),
+                );
+                draw_footer(f, &[("s", "skip web search"), ("Esc", "back")], 0);
             }
-            SetupPhase::Found {
-                results,
+            SetupPhase::Mode {
+                found,
+                warning,
                 focus,
-                retesting,
+            } => {
+                draw(f, 2, 3, "Where should web search come from?", plain_style());
+                let options = searxng::mode_options(found.as_ref());
+                let mut y: u16 = 5;
+                for (index, option) in options.iter().enumerate() {
+                    let selected = index == *focus;
+                    let marker = if selected { ">" } else { " " };
+                    let (label, note) = searxng::mode_line(option);
+                    draw(
+                        f,
+                        2,
+                        y,
+                        &format!("{marker} {label}"),
+                        if selected {
+                            focused_style()
+                        } else {
+                            plain_style()
+                        },
+                    );
+                    y += 1;
+                    draw_truncated(f, 6, y, &note, dim_style());
+                    y += 1;
+                }
+                if let Some(warning) = warning {
+                    for line in searxng::wrap_detail(warning) {
+                        y = draw_wrapped(f, 2, y, width, &line, error_style());
+                    }
+                }
+                draw_footer(
+                    f,
+                    &[
+                        ("↑/↓", "option"),
+                        ("⏎", "choose"),
+                        ("s", "skip web search"),
+                        ("Esc", "back"),
+                    ],
+                    1,
+                );
+            }
+            SetupPhase::Connect {
+                address,
+                port,
+                focus,
+                test,
+                testing,
                 ..
             } => {
-                draw(f, 2, 4, "SearXNG candidates:", plain_style());
-                let mut y: u16 = 5;
-                for (i, (url, outcome)) in results.iter().enumerate() {
-                    let marker = if i == *focus { ">" } else { " " };
-                    let (status, detail, style) = match outcome {
-                        ProbeOutcome::Up { sample } => (
-                            format!("{marker} ✓ {url} — up"),
-                            format!("test search: {sample}"),
-                            Style::default().fg(theme::ANSI[2]),
-                        ),
-                        ProbeOutcome::JsonBlocked { fix } => (
-                            format!("{marker} ⚠ {url} — JSON API blocked (403)"),
-                            // `fix` already reads as the fix ("SearXNG refused
-                            // the JSON API (403). Fix: set `search.formats: …`")
-                            fix.clone(),
-                            Style::default().fg(theme::ANSI[3]),
-                        ),
-                        ProbeOutcome::Down { reason } => (
-                            format!("{marker} ✗ {url} — unreachable"),
-                            format!("detail: {reason}"),
-                            error_style(),
-                        ),
-                    };
-                    let retesting_this = retesting.is_some_and(|idx| idx == i);
-                    let (status, detail) = if retesting_this {
-                        (
-                            status.replace("✓", "⟳").replace("⚠", "⟳").replace("✗", "⟳"),
-                            "re-testing…".to_owned(),
-                        )
-                    } else {
-                        (status, detail)
-                    };
-                    draw(f, 2, y, &status, style);
+                draw(f, 2, 3, "Connect to a SearXNG instance", plain_style());
+                field_row(f, 5, "Address", address, *focus == ConnectField::Address);
+                field_row(f, 6, "Port", port, *focus == ConnectField::Port);
+                // The composed URL, so there is no doubt what will be tested.
+                let composed = searxng::compose_url(address, port)
+                    .unwrap_or_else(|| "(type an address)".to_owned());
+                draw_truncated(f, 4, 8, &format!("URL: {composed}"), dim_style());
+                let mut y: u16 = 10;
+                if *testing {
+                    draw(
+                        f,
+                        2,
+                        y,
+                        &format!("{} testing {composed}…", spinner()),
+                        dim_style(),
+                    );
                     y += 1;
-                    for line in searxng::wrap_detail(&detail) {
-                        if y < bottom.saturating_sub(1) {
-                            draw(f, 4, y, &line, dim_style());
+                } else {
+                    match test {
+                        Some(ProbeOutcome::Up { sample }) => {
+                            draw(
+                                f,
+                                2,
+                                y,
+                                "✓ connected — the JSON search API answered",
+                                Style::default().fg(theme::ANSI[2]),
+                            );
+                            y += 1;
+                            for line in searxng::wrap_detail(&format!("test search: {sample}")) {
+                                y = draw_wrapped(f, 4, y, width, &line, dim_style());
+                            }
+                        }
+                        Some(ProbeOutcome::JsonBlocked { fix }) => {
+                            draw(
+                                f,
+                                2,
+                                y,
+                                "⚠ reachable, but the JSON API is blocked (403)",
+                                Style::default().fg(theme::ANSI[3]),
+                            );
+                            y += 1;
+                            for line in searxng::wrap_detail(&format!("fix: {fix}")) {
+                                y = draw_wrapped(f, 4, y, width, &line, dim_style());
+                            }
+                        }
+                        Some(ProbeOutcome::Down { reason }) => {
+                            draw(f, 2, y, "✗ not reachable", error_style());
+                            y += 1;
+                            for line in searxng::wrap_detail(reason) {
+                                y = draw_wrapped(f, 4, y, width, &line, error_style());
+                            }
+                        }
+                        None => {
+                            draw(f, 2, y, "— not tested yet  (Ctrl+T tests it)", dim_style());
                             y += 1;
                         }
                     }
                 }
-                draw(
+                let _ = y;
+                draw_footer(
                     f,
+                    &[
+                        ("↑/↓", "field"),
+                        ("Ctrl+T", "test"),
+                        ("⏎", "continue (no web search unless tested)"),
+                        ("Esc", "back"),
+                    ],
                     2,
-                    bottom,
-                    "↑/↓ — select · Enter — use / re-test · n — new · s — skip · Esc — back",
-                    dim_style(),
                 );
             }
-            SetupPhase::Choosing {
-                choice: _,
-                docker_ok,
-                uv_ok,
-                git_ok,
-                dir,
-            } => {
-                // A decision screen (task 036): the available install paths
-                // plus the always-available skip — a bare machine can never
-                // be stuck here.
-                draw(
-                    f,
-                    2,
-                    4,
-                    "No running SearXNG found — what would you like?",
-                    plain_style(),
-                );
-                let venv_ok = *uv_ok && *git_ok;
-                let mut y: u16 = 5;
-                let mut path_index: usize = 0;
-                if *docker_ok {
-                    let focused = self.choosing_focus == path_index;
-                    draw(
-                        f,
-                        4,
-                        y,
-                        &format!(
-                            "{} Install SearXNG (docker compose)",
-                            if focused { ">" } else { " " }
-                        ),
-                        if focused {
-                            focused_style()
-                        } else {
-                            plain_style()
-                        },
-                    );
-                    path_index += 1;
-                    y += 1;
-                }
-                if venv_ok {
-                    let focused = self.choosing_focus == path_index;
-                    draw(
-                        f,
-                        4,
-                        y,
-                        &format!(
-                            "{} Install SearXNG (uv venv)",
-                            if focused { ">" } else { " " }
-                        ),
-                        if focused {
-                            focused_style()
-                        } else {
-                            plain_style()
-                        },
-                    );
-                    path_index += 1;
-                    y += 1;
-                }
-                // The skip option (always available — web search is optional).
-                let skip_index = path_index;
-                let focused = self.choosing_focus == skip_index;
+            SetupPhase::Consent { dir } => {
+                draw(f, 2, 3, "Install Basher's private SearXNG", plain_style());
                 draw(
                     f,
                     4,
-                    y,
-                    &format!(
-                        "{} Skip — no web search (s)",
-                        if focused { ">" } else { " " }
-                    ),
-                    if focused {
-                        focused_style()
-                    } else {
-                        plain_style()
-                    },
-                );
-                y += 1;
-                // The focused install option's details: the install dir and
-                // the exact commands, shown BEFORE anything runs (pure — no
-                // filesystem access in a render path).
-                if path_index > 0 && self.choosing_focus < skip_index {
-                    let shown = self
-                        .choosing_option_at(self.choosing_focus)
-                        .unwrap_or(InstallChoice::Docker);
-                    draw(f, 4, y, &format!("install dir: {dir}"), dim_style());
-                    y += 1;
-                    let uv = searxng::resolve_uv();
-                    let commands =
-                        searxng::install_commands(shown, &PathBuf::from(dir.as_str()), &uv);
-                    for command in commands.iter().take(3) {
-                        draw_truncated(f, 4, y, &format!("$ {command}"), dim_style());
-                        y += 1;
-                    }
-                }
-                draw(
-                    f,
-                    2,
-                    bottom,
-                    "↑/↓ — option · ←/→ — path · Enter — run · s — skip · Esc — back",
+                    5,
+                    "one path, no docker: uv + a private Python environment",
                     dim_style(),
                 );
-            }
-            SetupPhase::Running { choice } => {
+                draw_truncated(f, 4, 6, &format!("install dir: {dir}"), dim_style());
                 draw(
                     f,
-                    2,
                     4,
-                    &format!("Installing SearXNG ({})…", choice.label()),
-                    plain_style(),
+                    7,
+                    "≈150 MB download · no root · starts and stops with Basher",
+                    dim_style(),
                 );
+                for (y, line) in (9_u16..).zip(self.install_preview()) {
+                    draw_truncated(f, 4, y, &format!("$ {line}"), dim_style());
+                }
+                draw_footer(
+                    f,
+                    &[
+                        ("⏎", "install now"),
+                        ("s", "skip web search"),
+                        ("Esc", "back"),
+                    ],
+                    0,
+                );
+            }
+            SetupPhase::Installing { stage, detail } => {
+                draw(f, 2, 3, "Installing SearXNG…", plain_style());
+                let label = stage.map_or("preparing", SearxngStage::label);
+                draw(f, 4, 5, &format!("{} {label}", spinner()), plain_style());
                 if !detail.is_empty() {
-                    draw(
-                        f,
-                        4,
-                        5,
-                        &format!("{} {detail}", spinner_frame()),
-                        dim_style(),
-                    );
+                    draw_truncated(f, 4, 6, detail, dim_style());
                 }
                 draw(
                     f,
-                    2,
-                    bottom,
-                    "s — skip web search · Esc — cancel (thread keeps running)",
+                    4,
+                    8,
+                    "this runs once — the next start is instant",
                     dim_style(),
                 );
-            }
-            SetupPhase::Success { base_url, sample } => {
-                draw(
+                draw_footer(
                     f,
-                    2,
-                    4,
-                    &format!("✓ SearXNG ready at {base_url}"),
-                    Style::default().fg(theme::ANSI[2]),
+                    &[
+                        ("s", "skip web search"),
+                        ("Esc", "back (the install keeps running)"),
+                    ],
+                    0,
                 );
-                draw(f, 4, 5, &format!("test search: {sample}"), dim_style());
-                draw(
-                    f,
-                    4,
-                    6,
-                    "web search is enabled — the config is saved when you finish the wizard",
-                    dim_style(),
-                );
-                draw(f, 2, bottom, "Enter — back to Tools", dim_style());
             }
-            SetupPhase::Failed { message } => {
-                draw(f, 2, 4, "✗ SearXNG setup failed", error_style());
-                // Word-wrapped to the frame width (task 036): the message
-                // names what is missing AND the way out — it must stay
-                // fully readable, never hard-cut.
-                let width = area.width.saturating_sub(4).max(1);
-                let mut row: u16 = 5;
+            SetupPhase::Success {
+                base_url,
+                managed,
+                sample,
+            } => {
+                let what = if *managed {
+                    "✓ Basher's private SearXNG is running"
+                } else {
+                    "✓ web search is connected"
+                };
+                draw(f, 2, 3, what, Style::default().fg(theme::ANSI[2]).bold());
+                draw_truncated(f, 4, 5, base_url, dim_style());
+                let mut y: u16 = 6;
+                for line in searxng::wrap_detail(&format!("test search: {sample}")) {
+                    y = draw_wrapped(f, 4, y, width, &line, dim_style());
+                }
+                draw(f, 4, y + 1, "saved when you finish the wizard", dim_style());
+                draw_footer(f, &[("⏎", "continue"), ("s", "skip web search")], 0);
+            }
+            SetupPhase::Failed { message, dir } => {
+                draw(f, 2, 3, "✗ SearXNG could not be installed", error_style());
+                let mut y: u16 = 5;
                 for line in searxng::wrap_detail(message) {
-                    row = draw_wrapped(f, 4, row, width, &line, error_style());
+                    y = draw_wrapped(f, 2, y, width, &line, error_style());
                 }
-                draw(
-                    f,
-                    4,
-                    row.saturating_add(1),
-                    "Your config was not changed.",
-                    dim_style(),
-                );
-                draw(
+                draw_truncated(
                     f,
                     2,
-                    bottom,
-                    "s — skip web search · Enter — back to Tools · Esc — back",
+                    y + 1,
+                    &format!("install dir: {dir} — the log is searxng.log next to it"),
                     dim_style(),
+                );
+                draw_footer(
+                    f,
+                    &[
+                        ("⏎", "retry"),
+                        ("c", "connect instead"),
+                        ("s", "skip web search"),
+                        ("Esc", "back"),
+                    ],
+                    0,
                 );
             }
         }
+    }
+
+    /// The private install's commands (the consent screen shows them).
+    fn install_preview(&self) -> Vec<String> {
+        let Some(paths) = crate::sidecar::searxng::SearxngPaths::default_dirs() else {
+            return Vec::new();
+        };
+        let uv = crate::sidecar::uv::uv_binary(&paths.uv_dir);
+        crate::sidecar::searxng::install_steps(&uv, &paths.install_root)
+            .iter()
+            .map(|step| step.display())
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
     use crate::config::Config;
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
     fn shared_searxng(on: bool) -> WizardShared {
         let mut config = Config::default();
         config.tools.searxng.enabled = on;
         WizardShared::from_prefill(&config, true)
+    }
+
+    /// A fake install thread: never touches the network.
+    fn fake_install(_sidecar: SearxngSidecar, _progress: Arc<Mutex<SetupProgress>>) {}
+
+    fn mode_setup(found: Option<(String, String)>) -> SearxngSetup {
+        SearxngSetup::with_paths(
+            SetupPhase::Mode {
+                found,
+                warning: None,
+                focus: 0,
+            },
+            Some(PathBuf::from("/tmp/searxng")),
+            false,
+        )
+    }
+
+    /// The text of row `y` of a freshly rendered Tools screen.
+    fn rendered_row(
+        screen: &Tools,
+        shared: &WizardShared,
+        install: Option<&InstallState>,
+        y: u16,
+    ) -> String {
+        let backend = ratatui::backend::TestBackend::new(90, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|f| screen.render(f, shared, install))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let width = 90usize;
+        buffer
+            .content()
+            .iter()
+            .skip(usize::from(y) * width)
+            .take(width)
+            .map(|cell| cell.symbol().to_owned())
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    }
+
+    /// The whole rendered screen as text.
+    fn rendered_text(screen: &Tools, shared: &WizardShared) -> String {
+        let backend = ratatui::backend::TestBackend::new(90, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|f| screen.render(f, shared, None))
+            .expect("draw");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol().to_owned())
+            .collect()
     }
 
     #[test]
@@ -919,42 +785,6 @@ mod tests {
     }
 
     #[test]
-    fn typing_url_row_edits_base_url() {
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(true);
-        screen.focus = 2;
-        screen.handle_key(press(KeyCode::Char('x')), &mut shared);
-        assert!(shared
-            .config
-            .tools
-            .searxng
-            .base_url
-            .as_deref()
-            .unwrap_or("")
-            .ends_with('x'));
-    }
-
-    #[test]
-    fn prefill_keeps_default_url() {
-        let shared = WizardShared::from_prefill(&Config::default(), true);
-        assert_eq!(
-            shared.config.tools.searxng.base_url.as_deref(),
-            Some("http://localhost:8888")
-        );
-    }
-
-    #[test]
-    fn disabling_searxng_keeps_focus_valid() {
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(true);
-        screen.focus = 2;
-        screen.handle_key(press(KeyCode::Up), &mut shared); // → toggle row
-        screen.handle_key(press(KeyCode::Left), &mut shared); // toggle off
-        assert!(!shared.config.tools.searxng.enabled);
-        assert_ne!(screen.focus, 2);
-    }
-
-    #[test]
     fn status_line_is_empty_before_any_report() {
         assert_eq!(sidecar_status_line(&InstallState::default()), None);
     }
@@ -969,15 +799,6 @@ mod tests {
         assert_eq!(
             sidecar_status_line(&installing),
             Some("installing uv…".to_owned())
-        );
-        let starting = InstallState {
-            stage: Some(SidecarStage::Starting),
-            detail: "starting Open Terminal (first run downloads it)…".to_owned(),
-            error: None,
-        };
-        assert_eq!(
-            sidecar_status_line(&starting),
-            Some("starting Open Terminal (first run downloads it)…".to_owned())
         );
     }
 
@@ -1008,43 +829,6 @@ mod tests {
     }
 
     #[test]
-    fn status_line_falls_back_when_the_error_is_missing() {
-        let state = InstallState {
-            stage: Some(SidecarStage::Failed),
-            detail: String::new(),
-            error: None,
-        };
-        assert_eq!(
-            sidecar_status_line(&state),
-            Some("install failed: unknown error".to_owned())
-        );
-    }
-
-    /// The text of row `y` of a freshly rendered Tools screen.
-    fn rendered_row(
-        screen: &Tools,
-        shared: &WizardShared,
-        install: Option<&InstallState>,
-        y: u16,
-    ) -> String {
-        let backend = ratatui::backend::TestBackend::new(80, 24);
-        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
-        terminal
-            .draw(|f| screen.render(f, shared, install))
-            .expect("draw");
-        let row = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .skip(usize::from(y) * 80)
-            .take(80)
-            .map(|cell| cell.symbol().to_owned())
-            .collect::<String>();
-        row.trim().to_owned()
-    }
-
-    #[test]
     fn tools_row_shows_the_install_progress() {
         let screen = Tools::new();
         let shared = shared_searxng(false);
@@ -1059,125 +843,31 @@ mod tests {
     }
 
     #[test]
-    fn tools_row_shows_the_running_port_when_ready() {
+    fn web_search_row_shows_the_mode() {
         let screen = Tools::new();
         let shared = shared_searxng(false);
-        let install = InstallState {
-            stage: Some(SidecarStage::Ready),
-            detail: "✓ running on port 43695".to_owned(),
-            error: None,
-        };
-        let row = rendered_row(&screen, &shared, Some(&install), 3);
-        assert!(row.contains("✓ running on port 43695"), "row was: {row}");
+        assert!(rendered_row(&screen, &shared, None, 5).contains("off"));
+
+        let mut config = Config::default();
+        config.tools.searxng.enabled = true;
+        config.tools.searxng.managed = true;
+        let shared = WizardShared::from_prefill(&config, true);
+        assert!(rendered_row(&screen, &shared, None, 5).contains("on"));
+        assert!(rendered_row(&screen, &shared, None, 6).contains("Basher's own instance"));
+
+        config.tools.searxng.managed = false;
+        config.tools.searxng.base_url = Some("http://box:8080".to_owned());
+        let shared = WizardShared::from_prefill(&config, true);
+        assert!(rendered_row(&screen, &shared, None, 6).contains("http://box:8080"));
     }
 
     #[test]
-    fn tools_row_shows_the_failure_when_failed() {
-        let screen = Tools::new();
-        let shared = shared_searxng(false);
-        let install = InstallState {
-            stage: Some(SidecarStage::Failed),
-            detail: String::new(),
-            error: Some("no network".to_owned()),
-        };
-        let row = rendered_row(&screen, &shared, Some(&install), 3);
-        assert!(row.contains("install failed: no network"), "row was: {row}");
-    }
-
-    #[test]
-    fn tools_row_is_plain_without_install_state() {
-        let screen = Tools::new();
-        let shared = shared_searxng(false);
-        let row = rendered_row(&screen, &shared, None, 3);
-        assert_eq!(row, "required · always on");
-    }
-
-    // --- SearXNG guided setup (task 015) ---
-
-    /// A fake install thread: reports a healthy instance immediately, never
-    /// shells out.
-    fn fake_install_ok(_choice: InstallChoice, _dir: PathBuf, progress: Arc<Mutex<SetupProgress>>) {
-        if let Ok(mut state) = progress.lock() {
-            state.found = Some((
-                "http://localhost:8888".to_owned(),
-                "SearXNG — https://searx.org".to_owned(),
-            ));
-            state.done = true;
-        }
-    }
-
-    /// A fake install thread that fails.
-    fn fake_install_err(
-        _choice: InstallChoice,
-        _dir: PathBuf,
-        progress: Arc<Mutex<SetupProgress>>,
-    ) {
-        if let Ok(mut state) = progress.lock() {
-            state.error = Some(
-                "command failed (exit 1):\ndocker compose …\nport is already allocated".to_owned(),
-            );
-            state.done = true;
-        }
-    }
-
-    fn setup_found() -> SearxngSetup {
-        SearxngSetup {
-            phase: SetupPhase::Found {
-                results: vec![(
-                    "http://localhost:8080".to_owned(),
-                    ProbeOutcome::Up {
-                        sample: "SearXNG — https://searx.org".to_owned(),
-                    },
-                )],
-                focus: 0,
-                retesting: None,
-                docker_ok: true,
-                uv_ok: true,
-                git_ok: true,
-            },
-            progress: None,
-        }
-    }
-
-    /// A Found phase with one Up and one JSON-blocked candidate.
-    fn setup_found_mixed() -> SearxngSetup {
-        SearxngSetup {
-            phase: SetupPhase::Found {
-                results: vec![
-                    (
-                        "http://localhost:8888".to_owned(),
-                        ProbeOutcome::Up {
-                            sample: "SearXNG — https://searx.org".to_owned(),
-                        },
-                    ),
-                    (
-                        "http://localhost:8080".to_owned(),
-                        ProbeOutcome::JsonBlocked {
-                            fix: "SearXNG at http://localhost:8080 refused the JSON API (403) — \
-                                  its settings need `search.formats: [html, json]` to allow it: \
-                                  set `search.formats: [html, json]` in settings.yml (search \
-                                  section) and restart"
-                                .to_owned(),
-                        },
-                    ),
-                ],
-                focus: 0,
-                retesting: None,
-                docker_ok: true,
-                uv_ok: true,
-                git_ok: true,
-            },
-            progress: None,
-        }
-    }
-
-    #[test]
-    fn setup_row_renders_on_the_tools_screen() {
+    fn setup_row_is_always_rendered() {
         for on in [false, true] {
             let screen = Tools::new();
             let shared = shared_searxng(on);
-            let row = rendered_row(&screen, &shared, None, 7);
-            assert!(row.contains("Set up SearXNG…"), "row was: {row}");
+            let row = rendered_row(&screen, &shared, None, 8);
+            assert!(row.contains("Set up web search…"), "row was: {row}");
         }
     }
 
@@ -1185,671 +875,334 @@ mod tests {
     fn enter_on_setup_row_starts_detection() {
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
-        screen.focus = Tools::setup_row(false);
+        screen.focus = Tools::setup_row();
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
             Flow::Stay
-        );
-        assert!(
-            matches!(
-                screen.setup.as_ref().map(|s| &s.phase),
-                Some(SetupPhase::Detecting)
-            ),
-            "setup must be open and detecting"
-        );
-        assert!(screen.setup_in_flight(), "detection thread is in flight");
-    }
-
-    #[test]
-    fn found_enter_reuses_and_wires_the_config() {
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(setup_found());
-        assert_eq!(
-            screen.handle_key(press(KeyCode::Enter), &mut shared),
-            Flow::Stay
-        );
-        assert!(shared.config.tools.searxng.enabled);
-        assert_eq!(
-            shared.config.tools.searxng.base_url.as_deref(),
-            Some("http://localhost:8080")
         );
         assert!(matches!(
             screen.setup.as_ref().map(|s| &s.phase),
-            Some(SetupPhase::Success { .. })
+            Some(SetupPhase::Detecting)
         ));
-    }
-
-    #[test]
-    fn found_n_declines_reuse_and_offers_install() {
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(setup_found());
-        screen.handle_key(press(KeyCode::Char('n')), &mut shared);
-        assert!(
-            matches!(
-                screen.setup.as_ref().map(|s| s.phase.clone()),
-                Some(SetupPhase::Choosing {
-                    choice: InstallChoice::Docker,
-                    ..
-                })
-            ),
-            "docker is preferred when both paths are available"
-        );
-        // The decline must not have touched the config.
-        assert!(!shared.config.tools.searxng.enabled);
-    }
-
-    #[test]
-    fn choosing_arrows_switch_the_path_when_both_are_available() {
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(setup_found());
-        screen.handle_key(press(KeyCode::Char('n')), &mut shared);
-        screen.handle_key(press(KeyCode::Right), &mut shared);
-        assert!(matches!(
-            screen.setup.as_ref().map(|s| s.phase.clone()),
-            Some(SetupPhase::Choosing {
-                choice: InstallChoice::Venv,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn choosing_enter_consent_spawns_the_install_and_succeeds() {
-        let mut screen = Tools::new();
-        screen.install_fn = fake_install_ok;
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(setup_found());
-        screen.handle_key(press(KeyCode::Char('n')), &mut shared); // → Choosing
-        assert_eq!(
-            screen.handle_key(press(KeyCode::Enter), &mut shared),
-            Flow::Stay
-        );
-        assert!(matches!(
-            screen.setup.as_ref().map(|s| s.phase.clone()),
-            Some(SetupPhase::Running {
-                choice: InstallChoice::Docker
-            })
-        ));
-        // The fake thread already finished: the tick applies the result.
-        screen.tick(&mut shared);
-        assert!(matches!(
-            screen.setup.as_ref().map(|s| s.phase.clone()),
-            Some(SetupPhase::Success { .. })
-        ));
-        assert!(shared.config.tools.searxng.enabled);
-        assert_eq!(
-            shared.config.tools.searxng.base_url.as_deref(),
-            Some("http://localhost:8888")
-        );
-    }
-
-    #[test]
-    fn install_failure_leaves_the_config_untouched() {
-        let mut screen = Tools::new();
-        screen.install_fn = fake_install_err;
-        let mut shared = shared_searxng(false);
-        let before = shared.config.clone();
-        screen.setup = Some(setup_found());
-        screen.handle_key(press(KeyCode::Char('n')), &mut shared);
-        screen.handle_key(press(KeyCode::Enter), &mut shared);
-        screen.tick(&mut shared);
-        assert!(
-            matches!(
-                screen.setup.as_ref().map(|s| s.phase.clone()),
-                Some(SetupPhase::Failed { message }) if message.contains("port is already allocated")
-            ),
-            "the failure message must surface the reason"
-        );
-        assert_eq!(shared.config, before, "failure must not touch the config");
-        assert!(!shared.config.tools.searxng.enabled);
-    }
-
-    #[test]
-    fn detecting_tick_without_a_found_instance_falls_to_choosing() {
-        let mut screen = Tools::new();
-        let progress = Arc::new(Mutex::new(SetupProgress {
-            detail: String::new(),
-            docker_ok: false,
-            uv_ok: true,
-            git_ok: true,
-            found: None,
-            error: None,
-            done: true,
-            ..Default::default()
-        }));
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(SearxngSetup {
-            phase: SetupPhase::Detecting,
-            progress: Some(progress),
-        });
-        screen.tick(&mut shared);
-        // No docker → the only available path is offered.
-        assert!(matches!(
-            screen.setup.as_ref().map(|s| s.phase.clone()),
-            Some(SetupPhase::Choosing {
-                choice: InstallChoice::Venv,
-                docker_ok: false,
-                uv_ok: true,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn detecting_tick_with_no_paths_available_fails() {
-        let progress = Arc::new(Mutex::new(SetupProgress {
-            detail: String::new(),
-            docker_ok: false,
-            uv_ok: false,
-            found: None,
-            error: None,
-            done: true,
-            ..Default::default()
-        }));
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(SearxngSetup {
-            phase: SetupPhase::Detecting,
-            progress: Some(progress),
-        });
-        screen.tick(&mut shared);
-        assert!(matches!(
-            screen.setup.as_ref().map(|s| s.phase.clone()),
-            Some(SetupPhase::Failed { message })
-                if message.contains("neither docker nor uv")
-        ));
-        assert!(!shared.config.tools.searxng.enabled);
-    }
-
-    // --- per-candidate Found phase (task 026) ---
-
-    #[test]
-    fn found_phase_renders_a_status_per_candidate() {
-        let screen = Tools {
-            focus: 0,
-            setup: Some(setup_found_mixed()),
-            choosing_focus: 0,
-            install_fn: searxng::spawn_setup_install,
-        };
-        let shared = shared_searxng(false);
-        let backend = ratatui::backend::TestBackend::new(100, 24);
-        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
-        terminal
-            .draw(|f| screen.render(f, &shared, None))
-            .expect("draw");
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol().to_owned())
-            .collect::<String>();
-        assert!(
-            text.contains("http://localhost:8888 — up"),
-            "screen: {text}"
-        );
-        assert!(
-            text.contains("test search: SearXNG — https://searx.org"),
-            "screen: {text}"
-        );
-        assert!(
-            text.contains("http://localhost:8080 — JSON API blocked (403)"),
-            "screen: {text}"
-        );
-        assert!(
-            text.contains("search.formats: [html, json]"),
-            "the JSON-blocked row must show the fix: {text}"
-        );
-    }
-
-    #[test]
-    fn found_focus_moves_and_enter_reuses_the_focused_up_candidate() {
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(setup_found_mixed());
-        // Move the focus onto the JSON-blocked row: Enter re-tests it (the
-        // phase gets a retesting index; the config is untouched).
-        screen.handle_key(press(KeyCode::Down), &mut shared);
-        screen.handle_key(press(KeyCode::Enter), &mut shared);
-        match screen.setup.as_ref().map(|s| s.phase.clone()) {
-            Some(SetupPhase::Found { retesting, .. }) => {
-                assert_eq!(retesting, Some(1), "the blocked row is being re-tested");
-            }
-            other => panic!("expected a re-test, got {other:?}"),
-        }
-        assert!(
-            !shared.config.tools.searxng.enabled,
-            "re-test must not touch the config"
-        );
-    }
-
-    #[test]
-    fn found_r_retests_the_focused_candidate() {
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(setup_found_mixed());
-        screen.handle_key(press(KeyCode::Char('r')), &mut shared);
-        match screen.setup.as_ref().map(|s| s.phase.clone()) {
-            Some(SetupPhase::Found { retesting, .. }) => {
-                assert_eq!(retesting, Some(0));
-            }
-            other => panic!("expected a re-test, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn retest_report_updates_the_row_live() {
-        let progress = Arc::new(Mutex::new(SetupProgress {
-            detail: String::new(),
-            docker_ok: true,
-            uv_ok: true,
-            git_ok: true,
-            results: Vec::new(),
-            found: None,
-            retest: Some((
-                "http://localhost:8080".to_owned(),
-                ProbeOutcome::Up {
-                    sample: "SearXNG — https://searx.org".to_owned(),
-                },
-            )),
-            error: None,
-            done: true,
-        }));
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(SearxngSetup {
-            phase: SetupPhase::Found {
-                results: vec![
-                    (
-                        "http://localhost:8888".to_owned(),
-                        ProbeOutcome::Down {
-                            reason: "x".to_owned(),
-                        },
-                    ),
-                    (
-                        "http://localhost:8080".to_owned(),
-                        ProbeOutcome::JsonBlocked {
-                            fix: "x".to_owned(),
-                        },
-                    ),
-                ],
-                focus: 1,
-                retesting: Some(1),
-                docker_ok: true,
-                uv_ok: true,
-                git_ok: true,
-            },
-            progress: Some(progress),
-        });
-        screen.tick(&mut shared);
-        match screen.setup.as_ref().map(|s| s.phase.clone()) {
-            Some(SetupPhase::Found {
-                results, retesting, ..
-            }) => {
-                assert_eq!(retesting, None, "the re-test is consumed");
-                assert!(
-                    matches!(results[1].1, ProbeOutcome::Up { .. }),
-                    "the row must show the new status: {results:?}"
-                );
-            }
-            other => panic!("expected Found, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn detecting_tick_builds_the_found_phase_focused_on_the_first_up_candidate() {
-        let progress = Arc::new(Mutex::new(SetupProgress {
-            detail: String::new(),
-            docker_ok: true,
-            uv_ok: true,
-            git_ok: true,
-            results: vec![
-                (
-                    "http://a".to_owned(),
-                    ProbeOutcome::Down {
-                        reason: "x".to_owned(),
-                    },
-                ),
-                (
-                    "http://b".to_owned(),
-                    ProbeOutcome::Up {
-                        sample: "s".to_owned(),
-                    },
-                ),
-            ],
-            found: Some(("http://b".to_owned(), "s".to_owned())),
-            retest: None,
-            error: None,
-            done: true,
-        }));
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(SearxngSetup {
-            phase: SetupPhase::Detecting,
-            progress: Some(progress),
-        });
-        screen.tick(&mut shared);
-        match screen.setup.as_ref().map(|s| s.phase.clone()) {
-            Some(SetupPhase::Found { results, focus, .. }) => {
-                assert_eq!(results.len(), 2, "one row per candidate");
-                assert_eq!(focus, 1, "focus starts on the first up candidate");
-            }
-            other => panic!("expected Found, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn found_in_flight_while_a_retest_is_pending() {
-        let progress = Arc::new(Mutex::new(SetupProgress {
-            detail: String::new(),
-            docker_ok: true,
-            uv_ok: true,
-            git_ok: true,
-            results: Vec::new(),
-            found: None,
-            retest: None,
-            error: None,
-            done: true,
-        }));
-        let mut screen = Tools::new();
-        screen.setup = Some(SearxngSetup {
-            phase: SetupPhase::Found {
-                results: vec![(
-                    "http://a".to_owned(),
-                    ProbeOutcome::Down {
-                        reason: "x".to_owned(),
-                    },
-                )],
-                focus: 0,
-                retesting: Some(0),
-                docker_ok: true,
-                uv_ok: true,
-                git_ok: true,
-            },
-            progress: Some(progress),
-        });
         assert!(
             screen.setup_in_flight(),
-            "a pending re-test keeps the 10 Hz repaint cadence"
+            "the detection thread is in flight"
         );
     }
 
     #[test]
-    fn enter_on_the_url_row_probes_the_typed_url_before_accepting() {
+    fn mode_screen_lists_every_option_and_the_skip() {
         let mut screen = Tools::new();
-        let mut shared = shared_searxng(true);
-        shared.config.tools.searxng.base_url = Some("http://example.test:9999".to_owned());
-        screen.focus = 2;
+        screen.install_fn = fake_install;
+        let found = (
+            "http://localhost:8888".to_owned(),
+            "hit — http://x".to_owned(),
+        );
+        screen.setup = Some(mode_setup(Some(found)));
+        let shared = shared_searxng(false);
+        let text = rendered_text(&screen, &shared);
+        assert!(
+            text.contains("Where should web search come from?"),
+            "{text}"
+        );
+        assert!(text.contains("Use the running instance at http://localhost:8888"));
+        assert!(text.contains("Connect to an instance…"));
+        assert!(text.contains("Let Basher install and run its own SearXNG"));
+        assert!(text.contains("Turn web search off"));
+        // The footer documents the skip.
+        assert!(text.contains("skip web search"), "{text}");
+    }
+
+    #[test]
+    fn mode_screen_without_a_found_instance_skips_that_option() {
+        let mut screen = Tools::new();
+        screen.install_fn = fake_install;
+        screen.setup = Some(mode_setup(None));
+        let shared = shared_searxng(false);
+        let text = rendered_text(&screen, &shared);
+        assert!(!text.contains("Use the running instance"));
+        assert!(text.contains("Connect to an instance…"));
+    }
+
+    #[test]
+    fn mode_options_walk_with_the_arrows_and_enter_runs_them() {
+        let mut screen = Tools::new();
+        screen.install_fn = fake_install;
+        screen.setup = Some(mode_setup(None));
+        let mut shared = shared_searxng(false);
+        // Walk down to Off (index 2 when nothing was found) and activate.
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        screen.handle_key(press(KeyCode::Down), &mut shared);
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
-            Flow::Stay,
-            "the URL row must open the probe sub-flow, not advance"
-        );
-        assert!(
-            matches!(
-                screen.setup.as_ref().map(|s| &s.phase),
-                Some(SetupPhase::Detecting)
-            ),
-            "setup must be open and detecting"
-        );
-    }
-
-    #[test]
-    fn esc_cancels_the_setup_subflow() {
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(setup_found());
-        assert_eq!(
-            screen.handle_key(press(KeyCode::Esc), &mut shared),
             Flow::Stay
         );
-        assert!(screen.setup.is_none());
-        assert_eq!(screen.focus, Tools::setup_row(false));
+        assert!(screen.setup.is_none(), "Off closes the sub-flow");
         assert!(!shared.config.tools.searxng.enabled);
     }
 
     #[test]
-    fn setup_in_flight_tracks_the_thread_state() {
+    fn connect_screen_shows_the_fields_and_the_test_line() {
         let mut screen = Tools::new();
-        assert!(!screen.setup_in_flight(), "no setup open");
-
-        let progress = Arc::new(Mutex::new(SetupProgress::default()));
-        screen.setup = Some(SearxngSetup {
-            phase: SetupPhase::Detecting,
-            progress: Some(progress.clone()),
-        });
-        assert!(screen.setup_in_flight(), "no report yet = in flight");
-
-        if let Ok(mut state) = progress.lock() {
-            state.done = true;
-        }
-        assert!(!screen.setup_in_flight(), "done = not in flight");
-    }
-
-    #[test]
-    fn render_of_every_setup_phase_does_not_panic() {
-        let phases = [
-            SetupPhase::Detecting,
-            SetupPhase::Found {
-                results: vec![
-                    (
-                        "http://localhost:8888".to_owned(),
-                        ProbeOutcome::Up {
-                            sample: "SearXNG — https://searx.org".to_owned(),
-                        },
-                    ),
-                    (
-                        "http://localhost:8080".to_owned(),
-                        ProbeOutcome::JsonBlocked {
-                            fix: "set `search.formats: [html, json]` in settings.yml and restart"
-                                .to_owned(),
-                        },
-                    ),
-                    (
-                        "http://other:9999".to_owned(),
-                        ProbeOutcome::Down {
-                            reason: "nothing is listening".to_owned(),
-                        },
-                    ),
-                ],
-                focus: 0,
-                retesting: Some(1),
-                docker_ok: true,
-                uv_ok: true,
-                git_ok: true,
+        screen.install_fn = fake_install;
+        screen.setup = Some(SearxngSetup::with_paths(
+            SetupPhase::Connect {
+                found: None,
+                address: "http://localhost".to_owned(),
+                port: "8888".to_owned(),
+                focus: ConnectField::Address,
+                test: None,
+                testing: false,
             },
-            SetupPhase::Choosing {
-                choice: InstallChoice::Docker,
-                docker_ok: true,
-                uv_ok: true,
-                git_ok: true,
-                dir: "/tmp/basher-setup-render".to_owned(),
-            },
-            SetupPhase::Choosing {
-                choice: InstallChoice::Venv,
-                docker_ok: false,
-                uv_ok: true,
-                git_ok: true,
-                dir: "/tmp/basher-setup-render".to_owned(),
-            },
-            SetupPhase::Running {
-                choice: InstallChoice::Docker,
-            },
-            SetupPhase::Success {
-                base_url: "http://localhost:8888".to_owned(),
-                sample: "SearXNG — https://searx.org".to_owned(),
-            },
-            SetupPhase::Failed {
-                message: "command failed (exit 1):\ndocker compose -f /x up -d\nport 8888 is already allocated by another container".to_owned(),
-            },
-        ];
-        for phase in &phases {
-            let screen = Tools {
-                focus: 0,
-                setup: Some(SearxngSetup {
-                    phase: phase.clone(),
-                    progress: Some(Arc::new(Mutex::new(SetupProgress {
-                        detail: "running: docker compose up -d".to_owned(),
-                        ..Default::default()
-                    }))),
-                }),
-                choosing_focus: 0,
-                install_fn: searxng::spawn_setup_install,
-            };
-            let shared = shared_searxng(false);
-            let backend = ratatui::backend::TestBackend::new(100, 24);
-            let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
-            terminal
-                .draw(|f| screen.render(f, &shared, None))
-                .expect("draw");
-        }
-    }
-
-    // --- task 036: the Choosing decision screen + the always-available skip ---
-
-    fn setup_choosing_all() -> SearxngSetup {
-        SearxngSetup {
-            phase: SetupPhase::Choosing {
-                choice: InstallChoice::Docker,
-                docker_ok: true,
-                uv_ok: true,
-                git_ok: true,
-                dir: "/tmp/basher-setup-choosing".to_owned(),
-            },
-            progress: None,
-        }
-    }
-
-    fn screen_text(screen: &Tools, shared: &WizardShared) -> String {
-        let backend = ratatui::backend::TestBackend::new(80, 24);
-        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
-        terminal
-            .draw(|f| screen.render(f, shared, None))
-            .expect("draw");
-        terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol().to_owned())
-            .collect::<String>()
-    }
-
-    #[test]
-    fn choosing_lists_the_install_paths_and_the_skip() {
-        let screen = Tools {
-            focus: 0,
-            setup: Some(setup_choosing_all()),
-            choosing_focus: 0,
-            install_fn: searxng::spawn_setup_install,
-        };
+            None,
+            false,
+        ));
         let shared = shared_searxng(false);
-        let text = screen_text(&screen, &shared);
-        assert!(text.contains("what would you like?"), "screen: {text}");
-        assert!(
-            text.contains("Install SearXNG (docker compose)"),
-            "screen: {text}"
-        );
-        assert!(text.contains("Install SearXNG (uv venv)"), "screen: {text}");
-        assert!(text.contains("Skip — no web search (s)"), "screen: {text}");
+        let text = rendered_text(&screen, &shared);
+        assert!(text.contains("Connect to a SearXNG instance"), "{text}");
+        assert!(text.contains("Address"), "{text}");
+        assert!(text.contains("Port"), "{text}");
+        assert!(text.contains("URL: http://localhost:8888"), "{text}");
+        assert!(text.contains("not tested yet"), "{text}");
+        assert!(text.contains("Ctrl+T"), "{text}");
     }
 
     #[test]
-    fn choosing_hides_the_unusable_paths_and_keeps_the_skip() {
-        let screen = Tools {
-            focus: 0,
-            setup: Some(SearxngSetup {
-                phase: SetupPhase::Choosing {
-                    choice: InstallChoice::Venv,
-                    docker_ok: false,
-                    uv_ok: true,
-                    git_ok: false, // no git → the venv path is unusable
-                    dir: "/tmp/x".to_owned(),
-                },
-                progress: None,
-            }),
-            choosing_focus: 0,
-            install_fn: searxng::spawn_setup_install,
-        };
-        let shared = shared_searxng(false);
-        let text = screen_text(&screen, &shared);
-        assert!(!text.contains("Install SearXNG"), "screen: {text}");
-        assert!(text.contains("Skip — no web search (s)"), "screen: {text}");
-    }
-
-    #[test]
-    fn choosing_enter_on_the_skip_row_skips_and_closes() {
+    fn connect_screen_types_and_tests() {
         let mut screen = Tools::new();
+        screen.install_fn = fake_install;
+        screen.setup = Some(SearxngSetup::with_paths(
+            SetupPhase::Connect {
+                found: None,
+                address: "http://localhost".to_owned(),
+                port: String::new(),
+                focus: ConnectField::Port,
+                test: None,
+                testing: false,
+            },
+            None,
+            false,
+        ));
         let mut shared = shared_searxng(false);
-        screen.setup = Some(setup_choosing_all());
-        screen.choosing_focus = 2; // the skip row
+        // Digits type into the port field...
+        for c in "8888".chars() {
+            screen.handle_key(press(KeyCode::Char(c)), &mut shared);
+        }
+        match screen.setup.as_ref().map(|s| &s.phase) {
+            Some(SetupPhase::Connect { port, .. }) => assert_eq!(port, "8888"),
+            other => panic!("expected Connect, got {other:?}"),
+        }
+        // ...and letters do not (a bad port can never be typed).
+        screen.handle_key(press(KeyCode::Char('x')), &mut shared);
+        match screen.setup.as_ref().map(|s| &s.phase) {
+            Some(SetupPhase::Connect { port, .. }) => assert_eq!(port, "8888"),
+            other => panic!("expected Connect, got {other:?}"),
+        }
+        // Ctrl+T starts the test (and marks the phase in flight).
+        screen.handle_key(ctrl('t'), &mut shared);
+        assert!(screen.setup_in_flight());
+    }
+
+    #[test]
+    fn connect_enter_without_a_passing_test_continues_without_web_search() {
+        let mut screen = Tools::new();
+        screen.install_fn = fake_install;
+        screen.setup = Some(SearxngSetup::with_paths(
+            SetupPhase::Connect {
+                found: None,
+                address: "http://localhost".to_owned(),
+                port: "8888".to_owned(),
+                focus: ConnectField::Address,
+                test: None,
+                testing: false,
+            },
+            None,
+            false,
+        ));
+        let mut shared = shared_searxng(true);
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
             Flow::Stay
         );
-        assert!(screen.setup.is_none(), "the sub-flow must close");
+        assert!(screen.setup.is_none(), "the sub-flow closed");
+        assert!(!shared.config.tools.searxng.enabled, "web search is off");
+    }
+
+    #[test]
+    fn consent_screen_shows_the_install_plan_and_starts_it() {
+        let mut screen = Tools::new();
+        screen.install_fn = fake_install;
+        screen.setup = Some(SearxngSetup::with_paths(
+            SetupPhase::Consent {
+                dir: "/tmp/searxng".to_owned(),
+            },
+            Some(PathBuf::from("/tmp/searxng")),
+            false,
+        ));
+        let mut shared = shared_searxng(false);
+        let text = rendered_text(&screen, &shared);
+        assert!(text.contains("Install Basher's private SearXNG"), "{text}");
+        assert!(text.contains("no docker"), "{text}");
+        assert!(text.contains("install dir: /tmp/searxng"), "{text}");
+        assert!(text.contains("starts and stops with Basher"), "{text}");
+        assert!(text.contains("$ "), "the commands are shown: {text}");
+
+        // Enter consents: the phase becomes Installing and the (fake) thread
+        // never runs anything.
+        screen.handle_key(press(KeyCode::Enter), &mut shared);
+        assert!(matches!(
+            screen.setup.as_ref().map(|s| &s.phase),
+            Some(SetupPhase::Installing { .. })
+        ));
         assert!(
             !shared.config.tools.searxng.enabled,
-            "skip must disable the tool"
+            "consent alone wires nothing"
         );
     }
 
     #[test]
-    fn choosing_s_skips_from_anywhere() {
+    fn installing_screen_shows_the_stage_and_offers_the_skip() {
         let mut screen = Tools::new();
+        screen.install_fn = fake_install;
+        let progress = Arc::new(Mutex::new(SetupProgress {
+            detail: "installing dependencies…".to_owned(),
+            stage: Some(SearxngStage::Dependencies),
+            ..Default::default()
+        }));
+        let mut setup = SearxngSetup::with_paths(
+            SetupPhase::Installing {
+                stage: Some(SearxngStage::Dependencies),
+                detail: "installing dependencies…".to_owned(),
+            },
+            None,
+            false,
+        );
+        setup.progress = Some(progress);
+        screen.setup = Some(setup);
         let mut shared = shared_searxng(false);
-        screen.setup = Some(setup_choosing_all());
+        let text = rendered_text(&screen, &shared);
+        assert!(text.contains("Installing SearXNG…"), "{text}");
+        assert!(text.contains("installing dependencies"), "{text}");
+        assert!(text.contains("skip web search"), "{text}");
+        // `s` skips.
         assert_eq!(
             screen.handle_key(press(KeyCode::Char('s')), &mut shared),
             Flow::Stay
         );
         assert!(screen.setup.is_none());
-        assert!(!shared.config.tools.searxng.enabled);
     }
 
     #[test]
-    fn choosing_down_walks_to_the_skip_option() {
+    fn success_screen_reports_the_instance() {
         let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(setup_choosing_all());
-        screen.handle_key(press(KeyCode::Down), &mut shared);
-        assert_eq!(screen.choosing_focus, 1, "docker → venv");
-        screen.handle_key(press(KeyCode::Down), &mut shared);
-        assert_eq!(screen.choosing_focus, 2, "venv → skip");
-        // Focusing the venv option also makes it the machine's path.
-        assert!(matches!(
-            screen.setup.as_ref().map(|s| s.phase.clone()),
-            Some(SetupPhase::Choosing {
-                choice: InstallChoice::Venv,
-                ..
-            })
-        ));
-        screen.handle_key(press(KeyCode::Down), &mut shared);
-        assert_eq!(screen.choosing_focus, 2, "the skip is the last option");
-    }
-
-    #[test]
-    fn found_and_running_phases_also_offer_the_skip() {
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(setup_found());
-        screen.handle_key(press(KeyCode::Char('s')), &mut shared);
-        assert!(screen.setup.is_none());
-        assert!(!shared.config.tools.searxng.enabled);
-
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.setup = Some(SearxngSetup {
-            phase: SetupPhase::Running {
-                choice: InstallChoice::Docker,
+        screen.install_fn = fake_install;
+        screen.setup = Some(SearxngSetup::with_paths(
+            SetupPhase::Success {
+                base_url: "http://127.0.0.1:41315".to_owned(),
+                managed: true,
+                sample: "hit — http://x".to_owned(),
             },
-            progress: None,
-        });
-        screen.handle_key(press(KeyCode::Char('s')), &mut shared);
+            None,
+            false,
+        ));
+        let shared = shared_searxng(true);
+        let text = rendered_text(&screen, &shared);
+        assert!(
+            text.contains("Basher's private SearXNG is running"),
+            "{text}"
+        );
+        assert!(text.contains("http://127.0.0.1:41315"), "{text}");
+        assert!(text.contains("hit — http://x"), "{text}");
+    }
+
+    #[test]
+    fn failed_screen_offers_retry_connect_and_skip() {
+        let mut screen = Tools::new();
+        screen.install_fn = fake_install;
+        screen.setup = Some(SearxngSetup::with_paths(
+            SetupPhase::Failed {
+                message: "dependencies failed (exit 1)".to_owned(),
+                dir: "/tmp/searxng".to_owned(),
+            },
+            Some(PathBuf::from("/tmp/searxng")),
+            false,
+        ));
+        let mut shared = shared_searxng(false);
+        let text = rendered_text(&screen, &shared);
+        assert!(text.contains("could not be installed"), "{text}");
+        assert!(text.contains("dependencies failed"), "{text}");
+        assert!(text.contains("retry"), "{text}");
+        assert!(text.contains("connect instead"), "{text}");
+
+        // `c` goes to the connect screen (found is irrelevant there).
+        screen.handle_key(press(KeyCode::Char('c')), &mut shared);
+        assert!(matches!(
+            screen.setup.as_ref().map(|s| &s.phase),
+            Some(SetupPhase::Connect { .. })
+        ));
+    }
+
+    #[test]
+    fn every_non_connect_phase_offers_the_skip() {
+        let phases = vec![
+            SetupPhase::Detecting,
+            SetupPhase::Installing {
+                stage: None,
+                detail: String::new(),
+            },
+            SetupPhase::Success {
+                base_url: "http://x".to_owned(),
+                managed: false,
+                sample: String::new(),
+            },
+            SetupPhase::Failed {
+                message: "boom".to_owned(),
+                dir: "/tmp/x".to_owned(),
+            },
+        ];
+        for phase in phases {
+            let mut screen = Tools::new();
+            screen.install_fn = fake_install;
+            let label = format!("{phase:?}");
+            screen.setup = Some(SearxngSetup::with_paths(phase, None, false));
+            let mut shared = shared_searxng(true);
+            let text = rendered_text(&screen, &shared);
+            assert!(
+                text.contains("skip web search"),
+                "phase {label} must offer the skip:\n{text}"
+            );
+            assert_eq!(
+                screen.handle_key(press(KeyCode::Char('s')), &mut shared),
+                Flow::Stay,
+                "phase {label}"
+            );
+            assert!(screen.setup.is_none(), "phase {label} must close on skip");
+            assert!(!shared.config.tools.searxng.enabled, "phase {label}");
+        }
+    }
+
+    #[test]
+    fn esc_closes_the_sub_flow_from_the_mode_screen() {
+        let mut screen = Tools::new();
+        screen.install_fn = fake_install;
+        screen.setup = Some(mode_setup(None));
+        let mut shared = shared_searxng(false);
+        screen.handle_key(press(KeyCode::Esc), &mut shared);
         assert!(screen.setup.is_none());
-        assert!(!shared.config.tools.searxng.enabled);
+        assert_eq!(screen.focus, Tools::setup_row());
+    }
+
+    #[test]
+    fn install_preview_uses_the_shared_uv_and_no_docker() {
+        let screen = Tools::new();
+        let lines = screen.install_preview();
+        // A home directory exists in the test environment; if it does not,
+        // the preview is legitimately empty.
+        if !lines.is_empty() {
+            let joined = lines.join("\n");
+            assert!(!joined.contains("docker"), "{joined}");
+            assert!(!joined.contains("git "), "{joined}");
+            assert!(joined.contains("venv"), "{joined}");
+        }
     }
 }
