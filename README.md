@@ -136,8 +136,10 @@ plain shell errors. And when you want full AI control, **AI-mode**
   SearXNG you already run (address + port, tested like the LLM endpoint, with the
   403 JSON-API fix spelled out) or let Basher **install and manage one** — a single
   path, no docker, no root: a pinned upstream source tree, a private `uv` Python,
-  and the upstream `granian` server on a dynamically allocated port (≈150 MB,
-  starts and stops with Basher). Web search is **optional** and skippable from
+  and the upstream `granian` server on a dynamically allocated port (≈450 MB on
+  disk including uv, its managed Python and its shared package cache — ≈165 MB of
+  that is the instance itself; starts and stops with Basher). Web search is
+  **optional** and skippable from
   every phase (`s`, wizard and `:settings`); a connection that fails its test is
   never saved — `Enter` then means "continue without web search".
 
