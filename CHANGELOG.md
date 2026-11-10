@@ -9,6 +9,32 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Web search installs, starts, and stops with Basher — on any machine (tasks
+  038/039, DC-037).** The old guided install could not work on a bare box, for
+  five verified reasons: the server was launched from the wrong directory with
+  no `PYTHONPATH` (`No module named searx`, an instant exit), `nohup … &` hid
+  that crash behind a generic 300 s timeout, upstream `searx/version.py` shells
+  out to `git` at import (an uncaught `FileNotFoundError` without git), the port
+  was hard-coded at 8888 ("port already allocated"), and there was no lifecycle
+  at all — no pid, no state file, no reuse, no teardown, and the docker path
+  even used `restart: unless-stopped`, so an instance outlived Basher. Now:
+  **one path, no docker** — the pinned upstream source tarball at a commit SHA,
+  unpacked by Basher itself (pure-Rust `flate2`+`tar`), a `uv`-managed venv
+  (`uv` brings its own CPython: no system Python, no `git`, no build backend,
+  no `pip install .`, no npm, never PyPI — the `searxng` name there is an
+  unrelated package), upstream's own requirement files, and `granian
+  --interface wsgi` with one worker (the official container's server).
+  Basher writes the `searx/version_frozen.py` upstream's own `version.py
+  freeze` generates (removing the `git` dependency) and an `etc/settings.yml`
+  that enables the JSON API, disables the limiter (no redis) and binds to
+  loopback. The port is allocated dynamically (`free_port()`), so a taken port
+  is impossible. The instance is a sidecar like Open Terminal: private `uv`, a
+  JSON state file, a `/healthz` loop, reuse of a healthy pinned instance,
+  SIGTERM to its **process group** (granian's worker dies too), pre-warmed at
+  app start and stopped on exit — verified live: `/healthz` answers `OK`, the
+  JSON search API returns results, the second launch reuses the same port, and
+  Ctrl+Q leaves nothing listening (≈150 MB on disk, no root).
+
 - **The wizard no longer garbles itself and no longer freezes (task 037, DC-036).**
   Two separate defects. (1) The `uv` bootstrap inherited the terminal, so the
   installer's chatter (`everything's installed!`, `WARN: The following commands
@@ -123,6 +149,21 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **The web-search setup is a guided choice, and testing is visible (task 039).**
+  "Set up web search…" now detects what is running and offers a decision screen:
+  **use** the instance it found, **connect** to one by address + port with an
+  async `Ctrl+T` test (the LLM-endpoint pattern — spinner, green `✓`, red `✗`
+  with the reason, and the 403 fix when the JSON API is blocked), **install
+  Basher's private instance** (consent shows the directory, the size and the
+  exact commands; an existing install skips consent and just starts), or **turn
+  web search off**. `s` skips from every phase, in the wizard and the settings
+  panel alike (they share one state machine). A connection that fails its test
+  is never configured: `Enter` then means "continue without web search" and the
+  tool is explicitly disabled. An install failure offers `retry · connect
+  instead · skip` with the reason and the log path — never a dead end. The
+  docker option, `InstallChoice`, the compose writer and the `nohup` launcher
+  are gone.
+
 - **`Enter` always continues through the wizard (task 037, DC-036).** It never
   has a side effect any more: `Ctrl+T` runs the connection test (a bare `t`
   would be swallowed by the address and API-key fields) and `d` opens the model
@@ -137,6 +178,16 @@ and this project adheres to semantic versioning.
   amends DC-020 and reverts DC-019's filter suspension.
 
 ### Added
+
+- **`tools.searxng.managed`** (default `false`): `true` makes the web-search
+  tool resolve Basher's own instance dynamically (its port changes per run);
+  `false` points it at the `base_url` you run yourself.
+
+- **`scripts/smoke_searxng_real.py`** — the opt-in real install, end to end
+  through the wizard (download + venv + dependencies + granian, then `/healthz`,
+  the JSON search API, config wiring, and teardown on quit). Everything lands in
+  a temp tree. The module-level equivalent is
+  `cargo test --bin basher searxng_real -- --ignored`.
 
 - **A wizard shell you can read at a glance (task 037, DC-036).** Every screen
   carries the same chrome: `Basher setup › <title>` and `step N of 5` on row 0,

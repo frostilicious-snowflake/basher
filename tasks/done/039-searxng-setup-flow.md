@@ -65,13 +65,25 @@ Detecting ──found usable instance──▶ Mode { found: Some(url) }
    docker/uv/git/curl; `--wizard`) and add an opt-in `scripts/smoke_searxng_real.py`
    (real download + start + `/healthz` + teardown).
 
+## Verification
+
+- `python3 scripts/smoke_wizard_searxng.py` (bare machine: no docker/uv/git/curl
+  on PATH): 14/14 — detection lands on the decision screen, connect/install/off
+  are offered, `s` skips, the config saves web search off.
+- `python3 scripts/smoke_searxng_real.py` (real machine, opt-in): the wizard
+  installs the private instance, the config is `managed: true` with no fixed URL,
+  the app pre-warms it, `/healthz` + the JSON search API answer, and the instance
+  dies with Ctrl+Q.
+- 975 unit tests pass, including every phase offering the skip and both surfaces
+  rendering from the same state machine.
+
 ## Definition of done
 
-- [ ] Code implemented and run end-to-end
-- [ ] All affected tests pass; clippy + fmt clean
-- [ ] ADR DC-037 referenced from the card
-- [ ] CHANGELOG `[Unreleased]` entry
-- [ ] Card moved to `tasks/done/`
+- [x] Code implemented and run end-to-end
+- [x] All affected tests pass; clippy + fmt clean
+- [x] ADR DC-037 referenced from the card
+- [x] CHANGELOG `[Unreleased]` entry
+- [x] Card moved to `tasks/done/`
 
 ## References
 

@@ -132,11 +132,14 @@ plain shell errors. And when you want full AI control, **AI-mode**
   index and pulls the full recipe with `load_skill`. `:skills` lists them for
   humans. Seeded with `explain`, `commit`, `summarize`.
 - **🐍 Managed services** — the Open Terminal sidecar installs, pins, and tears
-  itself down; SearXNG gets a guided setup (existing-instance detection, docker or
-  uv install paths, always showing the commands before running them). Web search is
-  **optional**: the setup never blocks the wizard — a bare machine lands on a
-  decision screen (install via docker / uv, or **Skip — no web search**) and `s`
-  skips it from any phase (wizard and `:settings`).
+  itself down, and **web search** works the same way: either **connect** to a
+  SearXNG you already run (address + port, tested like the LLM endpoint, with the
+  403 JSON-API fix spelled out) or let Basher **install and manage one** — a single
+  path, no docker, no root: a pinned upstream source tree, a private `uv` Python,
+  and the upstream `granian` server on a dynamically allocated port (≈150 MB,
+  starts and stops with Basher). Web search is **optional** and skippable from
+  every phase (`s`, wizard and `:settings`); a connection that fails its test is
+  never saved — `Enter` then means "continue without web search".
 
 ## Keyboard reference
 
@@ -231,7 +234,8 @@ five steps:
 1. Welcome
 2. LLM — mode, endpoint, API key, model, context size
 3. Tools — Open Terminal (installed and started here automatically, live
-   progress shown) and SearXNG
+   progress shown) and web search (connect to a running instance, install a
+   private one, or skip)
 4. Preferences — theme and splash behaviour
 5. Review — confirm, which saves `~/.config/basher/config.json`
 
@@ -266,7 +270,7 @@ All state (config, sessions, journal, skills) lives per-machine in
 
 - [x] TUI shell-like interface, shell-first execution, AI choice flows
 - [x] Onboarding wizard + single-page settings panel (hot-reload)
-- [x] Open Terminal sidecar + SearXNG (guided setup)
+- [x] Open Terminal sidecar + web search (connect or a managed SearXNG sidecar)
 - [x] AI-mode with sticky conversations, ghost-text memory, compaction
 - [x] Skills, journal + snapshots, `:undo`, fuzzy history, `:resume`, `:export`
 - [x] Trust prefixes + AFK mode, status strip, interactive topbar, mouse support
