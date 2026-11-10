@@ -6,7 +6,19 @@ use ratatui::Frame;
 
 use crate::theme;
 
-use super::{dim_style, draw_centered, plain_style, Flow, WizardShared};
+use super::{
+    dim_style, draw_centered, draw_footer, draw_header, plain_style, Flow, Screen, WizardShared,
+};
+
+/// The footer legend ([`PRIMARY_START`] is rendered bright).
+const WELCOME_HINTS: &[(&str, &str)] = &[
+    ("⏎", "start setup"),
+    ("s", "skip, no AI"),
+    ("Ctrl+Q", "quit"),
+];
+
+/// Index of the footer hint that starts the setup.
+const PRIMARY_START: usize = 0;
 
 /// The Welcome screen (stateless: all data lives in [`WizardShared`]).
 #[derive(Debug, Clone, Default)]
@@ -27,13 +39,15 @@ impl Welcome {
         }
     }
 
-    /// Paint the wordmark, the pitch, the notes, and the two actions.
+    /// Paint the wordmark, the pitch, the notes, and the footer.
     pub fn render(&self, f: &mut Frame) {
+        draw_header(f, Screen::Welcome);
         let mid = f.area().height / 2;
         let wordmark = Style::default().fg(theme::ANSI[15]).bold();
-        // Double height for a "big" wordmark (buffers have no font scaling).
+        // One wordmark only: the old "double height" trick drew the same word
+        // on two consecutive rows and read as a duplication (card 037). Card
+        // 040 replaces it with the large ASCII art.
         draw_centered(f, mid.saturating_sub(7), "Basher", wordmark);
-        draw_centered(f, mid.saturating_sub(6), "Basher", wordmark);
 
         let pitch = Style::default().fg(theme::ANSI[14]);
         draw_centered(
@@ -61,9 +75,7 @@ impl Welcome {
             dim_style(),
         );
 
-        let bottom = f.area().height.saturating_sub(3);
-        draw_centered(f, bottom, "[S] Skip — pure terminal, AI off", dim_style());
-        draw_centered(f, bottom + 1, "Enter — Get started", plain_style());
+        draw_footer(f, WELCOME_HINTS, PRIMARY_START);
     }
 }
 

@@ -34,9 +34,15 @@ use crate::sidecar::SidecarStage;
 use crate::theme;
 
 use super::{
-    dim_style, draw, draw_truncated, draw_wrapped, error_style, field_row, focused_style,
-    plain_style, Flow, WizardShared,
+    dim_style, draw, draw_footer, draw_header, draw_truncated, draw_wrapped, error_style,
+    field_row, focused_style, plain_style, Flow, Screen, WizardShared,
 };
+
+/// The footer legend on the plain tool rows ([`PRIMARY_TOOLS`] is bright).
+const TOOLS_HINTS: &[(&str, &str)] = &[("↑/↓", "row"), ("⏎", "change …"), ("Esc", "back")];
+
+/// Index of the footer hint that opens the focused service.
+const PRIMARY_TOOLS: usize = 1;
 
 /// Default SearXNG base URL (matches the config schema default).
 const DEFAULT_SEARXNG: &str = "http://localhost:8888";
@@ -517,9 +523,7 @@ impl Tools {
     /// hints. While the setup sub-flow is open, it renders instead of the
     /// rows.
     pub fn render(&self, f: &mut Frame, shared: &WizardShared, install: Option<&InstallState>) {
-        let area = f.area();
-        let title = Style::default().fg(theme::ANSI[15]).bold();
-        draw(f, 2, 0, "Tools", title);
+        draw_header(f, Screen::Tools);
 
         if let Some(setup) = &self.setup {
             self.render_setup(f, setup);
@@ -599,8 +603,7 @@ impl Tools {
             dim_style(),
         );
 
-        let bottom = area.height.saturating_sub(2);
-        draw(f, 2, bottom, "Enter — Continue · Esc — Back", dim_style());
+        draw_footer(f, TOOLS_HINTS, PRIMARY_TOOLS);
     }
 
     /// Paint the open setup sub-flow (replaces the plain rows).

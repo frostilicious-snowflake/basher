@@ -6,7 +6,10 @@ use ratatui::Frame;
 
 use crate::theme;
 
-use super::{dim_style, draw_centered, Flow, WizardShared};
+use super::{dim_style, draw_centered, draw_footer, draw_header, Flow, Screen, WizardShared};
+
+/// The footer legend (the only entry — any key finishes).
+const DONE_HINTS: &[(&str, &str)] = &[("any key", "finish")];
 
 /// The Done screen (stateless).
 #[derive(Debug, Clone, Copy, Default)]
@@ -21,10 +24,12 @@ impl Done {
 
     /// Paint the two lines, centered.
     pub fn render(&self, f: &mut Frame) {
+        draw_header(f, Screen::Done);
         let mid = f.area().height / 2;
         let ok = Style::default().fg(theme::ANSI[2]).bold();
         draw_centered(f, mid.saturating_sub(1), "✓ You're all set!", ok);
         draw_centered(f, mid.saturating_add(1), "(press any key)", dim_style());
+        draw_footer(f, DONE_HINTS, 0);
     }
 }
 
