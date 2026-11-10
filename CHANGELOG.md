@@ -9,6 +9,19 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **The AI conversation survives real shell commands (task 034, DC-033 amends DC-016).**
+  Owner-reported: after an AI turn, a short shell detour killed the
+  conversation — the second real command cleared the context. Root cause:
+  `PendingLine::submit` reports the previous line "expired" on the second
+  consecutive real submission (the AI phrase had been consumed by the
+  127-seam), and the main loop cleared the whole session on that flag. The
+  flag is no longer used to clear the context: the conversation now persists
+  for the app's lifetime, with DC-021's shell-log injection and DC-029's
+  compaction bounding growth. `:new` is the explicit reset (below). Verified
+  by `scripts/smoke_persistent_conv.py` (stub LLM): code-word turn → two real
+  commands → second turn answers from the remembered context → `:new` →
+  provably fresh third turn → old conversation saved to disk (7/7).
+
 - **Mobile (44-column) UX hardening: six defects from the owner's real session.**
   Every fix is width-driven and verified at 44×24 and 80×24 by the new
   `scripts/smoke_mobile_ux.py` PTY matrix (pyte screen scraping; stub LLM,
@@ -88,6 +101,20 @@ and this project adheres to semantic versioning.
   amends DC-020 and reverts DC-019's filter suspension.
 
 ### Added
+
+- **`:new` — start a fresh conversation (task 034).** Persists the current
+  conversation to `~/.config/basher/sessions/` (so `:resume` finds it), then
+  clears the session, context meter, and shell-log buffer: "new conversation
+  started — the old one is saved (try :resume)". Refused while a turn is
+  running (Esc first); notices when the AI is disabled or nothing is active.
+
+- **`scripts/dist.sh` — single-binary distribution (task 035, DC-034).**
+  `./scripts/dist.sh` builds `dist/basher` (glibc; recent distros),
+  `--static` builds a fully static musl binary that runs on any x86_64 Linux;
+  the sha256 is printed. The target machine needs nothing but the file — the
+  onboarding wizard runs locally and the sidecar self-bootstraps (network +
+  curl on first use of the Open Terminal tool). README gained a
+  "Distributing to another machine" section.
 
 - **`scripts/smoke_mobile_ux.py`** — the 44×24 / 80×24 PTY E2E matrix for the
   defects above (48 checks, stub LLM; `SMOKE_NO_REAL=1` skips the one live

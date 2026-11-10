@@ -114,8 +114,11 @@ plain shell errors. And when you want full AI control, **AI-mode**
 - **💰 Visible context meter** — the bottom status strip shows mode, context usage
   (amber >70%, red >90%), token totals, and cwd. The ring renders there only, and
   only when a context size is configured.
-- **💾 Sticky conversations** — conversations persist across turns and are saved to
-  `~/.config/basher/sessions/`.
+- **💾 Sticky conversations** — the conversation survives turns *and* real shell
+  commands for the app's lifetime (DC-033): a shell detour never kills the AI
+  context, and every turn re-sends the last shell lines as context. `:new`
+  starts a fresh conversation (the old one is saved to
+  `~/.config/basher/sessions/`, so `:resume` finds it).
 
 ### Configuration and services
 
@@ -144,7 +147,7 @@ plain shell errors. And when you want full AI control, **AI-mode**
 | `Tab` (in a turn) | Expand/collapse reasoning |
 | `Esc` | Stop a running turn / dismiss pickers |
 | `Alt+S` / `Alt+A` / `Alt+R` | Settings / AI toggle / read-only |
-| `:ro` `:undo` `:resume` `:export` `:memory` `:skills` `:trust` `:journal` `:afk` | Built-in commands |
+| `:ro` `:undo` `:resume` `:export` `:memory` `:skills` `:trust` `:journal` `:afk` `:new` | Built-in commands |
 | `Ctrl+Q` | Quit Basher |
 
 ## Configuration
@@ -237,6 +240,24 @@ re-runs the wizard.
 You can reopen the wizard any time with `./basher.sh --wizard`, or — after
 setup — use the single-page settings panel via `:settings` (hot-reloads on
 Save).
+
+## Distributing to another machine
+
+Basher ships as a **single self-contained binary** — no Rust toolchain, no
+system packages, no build step on the target (DC-034):
+
+```bash
+./scripts/dist.sh            # dist/basher (glibc build — recent distros)
+./scripts/dist.sh --static   # dist/basher (static musl build — any x86_64 Linux)
+```
+
+Copy `dist/basher` to the other machine (check the printed sha256), `chmod +x`
+it, and run it. On first launch the onboarding wizard runs locally (API key,
+tools, theme). The Open Terminal sidecar installs its pinned `uv` under
+`~/.local/share/basher/` on first use — that one step needs network + curl;
+without it Basher runs fully, the Open Terminal tool is simply unavailable.
+All state (config, sessions, journal, skills) lives per-machine in
+`~/.config/basher/`.
 
 ## Roadmap
 
