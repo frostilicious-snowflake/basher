@@ -29,9 +29,9 @@ use crate::sidecar::SidecarStage;
 use crate::theme;
 
 use super::{
-    action_row, choice_row, continue_row, dim_style, draw, draw_footer, draw_header,
-    draw_truncated, draw_wrapped, error_style, field_row, focused_style, plain_style, spinner,
-    text_field_row, Flow, Screen, WizardShared,
+    action_row, continue_row, dim_style, draw, draw_footer, draw_header, draw_truncated,
+    draw_wrapped, error_style, field_row, focused_style, plain_style, spinner, text_field_row,
+    Flow, Screen, WizardShared,
 };
 
 /// Spinner frames for in-progress install status (the wizard repaints ~10
@@ -110,9 +110,9 @@ static FETCH_TEST: Mutex<Option<(String, Result<String, String>)>> = Mutex::new(
 
 /// Probe a crawl4ai server on a worker thread and stash the result for the
 /// wizard to pick up.
-fn spawn_fetch_test(url: String) {
+fn spawn_fetch_test(url: String, token: String) {
     std::thread::spawn(move || {
-        let result = probe_crawl4ai(&url);
+        let result = probe_crawl4ai(&url, &token);
         if let Ok(mut slot) = FETCH_TEST.lock() {
             *slot = Some((url, result));
         }
@@ -121,27 +121,59 @@ fn spawn_fetch_test(url: String) {
 
 /// Probe a crawl4ai server: its `/health` endpoint, then its playground, then
 /// the root — the first success wins, a transport error is reported as is.
-fn probe_crawl4ai(base_url: &str) -> Result<String, String> {
+fn probe_crawl4ai(base_url: &str, token: &str) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(2))
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|err| err.to_string())?;
-    let mut last = String::new();
-    for path in ["/health", "/playground/", "/"] {
-        match client.get(format!("{base_url}{path}")).send() {
-            Ok(response) if response.status().is_success() => {
-                return Ok(format!("answered {}{path}", response.status()));
-            }
-            Ok(response) => last = format!("{} answered {}", base_url, response.status()),
-            Err(err) => return Err(format!("{base_url}: {err}")),
-        }
+    // The real contract is `POST /md` (what `fetch_url` uses), not a health
+    // probe: a server can answer `/health` cheerfully and have no `/md` at
+    // all — the owner met exactly one of those, and a green test there is a
+    // trap. `example.com` is the smallest real page there is.
+    let endpoint = format!("{base_url}/md");
+    let mut request = client
+        .post(&endpoint)
+        .json(&serde_json::json!({ "url": "https://example.com" }));
+    if !token.trim().is_empty() {
+        request = request.bearer_auth(token.trim());
     }
-    Err(if last.is_empty() {
-        format!("{base_url} did not answer a crawl4ai health check")
-    } else {
-        last
-    })
+    match request.send() {
+        Ok(response) if response.status().is_success() => {
+            let body = response.text().unwrap_or_default();
+            let answered = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .map(|value| {
+                    value.get("markdown").is_some()
+                        || value.get("results").is_some()
+                        || value.get("success").is_some()
+                })
+                .unwrap_or(false);
+            if answered {
+                Ok("fetched example.com through /md".to_owned())
+            } else {
+                Err(format!(
+                    "{base_url}/md answered but not like crawl4ai (expected a `markdown` answer)"
+                ))
+            }
+        }
+        Ok(response) => {
+            let status = response.status();
+            let body = response.text().unwrap_or_default();
+            let head: String = body.chars().take(160).collect();
+            match status.as_u16() {
+                404 => Err(format!(
+                    "{base_url} has no /md endpoint — page fetching needs a crawl4ai server \
+                     there (or a bridge that exposes /md); it may still answer /health"
+                )),
+                401 | 403 => Err(format!(
+                    "{base_url}/md rejected the token ({status}) — check the API key"
+                )),
+                _ => Err(format!("{base_url}/md answered {status}: {head}")),
+            }
+        }
+        Err(err) => Err(format!("{base_url}: {err}")),
+    }
 }
 
 impl Tools {
@@ -162,9 +194,19 @@ impl Tools {
         6
     }
 
+    /// The focus index of the web-search state row.
+    fn setup_info_row() -> usize {
+        1
+    }
+
     /// The focus index of the "Set up web search…" row.
     fn setup_row() -> usize {
         2
+    }
+
+    /// The focus index of the page-fetching state row.
+    fn fetch_info_row() -> usize {
+        3
     }
 
     /// The focus index of the "Set up page fetching…" row.
@@ -208,10 +250,13 @@ impl Tools {
             // Changing *what* web search is happens in the sub-flow, never
             // by pressing Enter on a row here (the old trap).
             KeyCode::Enter => {
-                if self.focus == Self::setup_row() {
+                if self.focus == Self::setup_row() || self.focus == Self::setup_info_row() {
+                    // Both the state row and its action row open the
+                    // sub-flow: Enter on "Web search (SearXNG): off" must not
+                    // silently leave the step.
                     self.start_setup(shared);
                     Flow::Stay
-                } else if self.focus == Self::fetch_row() {
+                } else if self.focus == Self::fetch_row() || self.focus == Self::fetch_info_row() {
                     self.start_fetch_setup();
                     Flow::Stay
                 } else {
@@ -248,6 +293,11 @@ impl Tools {
         use crate::setup::fetch::{self as flow, Intent};
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Whether the connect screen's text fields have the keyboard.
+        let typing_fields = matches!(
+            self.fetch_setup.as_ref().map(|setup| &setup.phase),
+            Some(flow::Phase::Connect { .. })
+        );
         let intent = match key.code {
             // Esc steps back out of the inner screens (as the web-search
             // sub-flow does) and leaves the sub-flow from the chooser.
@@ -267,8 +317,12 @@ impl Tools {
             KeyCode::Enter => Intent::Activate,
             KeyCode::Backspace => Intent::Backspace,
             KeyCode::Char('t') | KeyCode::Char('T') if ctrl => Intent::Test,
-            KeyCode::Char('s') | KeyCode::Char('S') => Intent::Skip,
-            KeyCode::Char('c') | KeyCode::Char('C') => Intent::ConnectInstead,
+            // On the connect screen the fields own the keyboard: a letter is
+            // *input*. Otherwise the token `homelab_secret_token` would have
+            // triggered the `s` (skip) and `c` (connect instead) shortcuts and
+            // closed the flow mid-typing — which is exactly what happened.
+            KeyCode::Char('s') | KeyCode::Char('S') if !typing_fields => Intent::Skip,
+            KeyCode::Char('c') | KeyCode::Char('C') if !typing_fields => Intent::ConnectInstead,
             KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 Intent::Input(c)
             }
@@ -313,7 +367,7 @@ impl Tools {
                     }
                 });
             }
-            flow::HostAction::TestConnect { url } => spawn_fetch_test(url),
+            flow::HostAction::TestConnect { url, token } => spawn_fetch_test(url, token),
         }
         Flow::Stay
     }
@@ -584,7 +638,18 @@ impl Tools {
         } else {
             "connected".to_owned()
         };
-        choice_row(f, 10, "Page fetching", &fetch_state, false);
+        // The same shape as the row above: informational, focusable, changed
+        // only inside the sub-flow. It used to be drawn with an arrow
+        // affordance that changed nothing and with the focus marker hard-coded
+        // off — so the cursor could never reach it and nothing happened if the
+        // user tried (the owner hit exactly that).
+        field_row(
+            f,
+            10,
+            "Page fetching",
+            &fetch_state,
+            self.focus == Self::fetch_info_row(),
+        );
         let fetch_detail = if !fetch.enabled {
             "the AI works from search snippets only".to_owned()
         } else if fetch.managed {
@@ -647,12 +712,11 @@ impl Tools {
                 focus,
                 state,
             } => {
-                let caret = |field: Field| if *focus == field { "▊" } else { "" };
                 text_field_row(
                     f,
                     5,
                     "Address",
-                    &format!("{address}{}", caret(Field::Address)),
+                    address,
                     *focus == Field::Address,
                     (*focus == Field::Address).then_some("type to edit"),
                 );
@@ -660,22 +724,43 @@ impl Tools {
                     f,
                     6,
                     "Port",
-                    &format!("{port}{}", caret(Field::Port)),
+                    port,
                     *focus == Field::Port,
                     (*focus == Field::Port).then_some("digits only"),
                 );
+                // A crawl4ai deployment usually wants a token; without this
+                // field a token-protected server could never be configured
+                // from the wizard (the owner's bridge needs one).
+                text_field_row(
+                    f,
+                    7,
+                    "API key",
+                    &"*".repeat(setup.token.len()),
+                    *focus == Field::Token,
+                    if *focus == Field::Token {
+                        Some("type to edit · only if the server asks for one")
+                    } else {
+                        None
+                    },
+                );
                 let url = crate::setup::fetch::compose_url(address, port);
-                draw_truncated(f, 2, 8, &format!("Base URL: {url}"), dim_style());
+                draw_truncated(f, 2, 9, &format!("Base URL: {url}"), dim_style());
                 match state {
                     ConnectState::Untested => {
-                        draw_truncated(f, 2, 10, "Connection: — not tested yet", dim_style());
+                        draw_truncated(
+                            f,
+                            2,
+                            11,
+                            "Connection: — not tested yet  (Ctrl+T tests /md)",
+                            dim_style(),
+                        );
                     }
                     ConnectState::Testing => {
                         draw_truncated(
                             f,
                             2,
-                            10,
-                            &format!("Connection: {}  testing {url} …", spinner()),
+                            11,
+                            &format!("Connection: {}  testing {url}/md …", spinner()),
                             plain_style(),
                         );
                     }
@@ -683,7 +768,7 @@ impl Tools {
                         draw_truncated(
                             f,
                             2,
-                            10,
+                            11,
                             &format!("Connection: ✓ {message}"),
                             Style::default().fg(theme::ansi(2)),
                         );
@@ -692,20 +777,29 @@ impl Tools {
                         draw_truncated(
                             f,
                             2,
-                            10,
+                            11,
                             &format!("Connection: ✗ {message}"),
                             error_style(),
                         );
                     }
                 }
-                let y = area.height.saturating_sub(8);
+                let y = area.height.saturating_sub(9);
                 action_row(
                     f,
                     y,
                     "Use this server",
                     matches!(state, ConnectState::Ok(_)),
                 );
-                action_row(f, y + 1, "Continue without page fetching        (s)", false);
+                // A dim hint, not an action row: while the fields own the
+                // keyboard `s` types (it cannot skip from here), and `Esc`
+                // goes back to the chooser where it does.
+                draw_truncated(
+                    f,
+                    4,
+                    y + 1,
+                    "Esc goes back — `s` there turns page fetching off",
+                    dim_style(),
+                );
                 draw_footer(
                     f,
                     &[
@@ -1158,19 +1252,28 @@ mod tests {
 
     #[test]
     fn enter_never_toggles_the_web_search_row() {
-        // Task 044: the row is informational and Enter always moves forward
-        // — the old behaviour toggled the tool on the spot, which is how a
-        // user could press Enter forever without leaving the screen.
+        // Task 044: the row is informational and Enter never flips it on the
+        // spot — the old behaviour toggled the tool, which is how a user could
+        // press Enter forever without leaving the screen. Since task 053 it
+        // *opens the setup* instead of skipping the step (the same as the
+        // action row below it), and still never changes the value.
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
-        screen.focus = 1;
+        screen.focus = Tools::setup_info_row();
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
+        assert!(screen.setup.is_some(), "the setup opens");
+        assert!(!shared.config.tools.searxng.enabled, "and nothing toggles");
+
+        // The Open Terminal row and the continue action still advance.
+        let mut screen = Tools::new();
+        screen.focus = 0;
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
             Flow::Next
         );
-        assert!(!shared.config.tools.searxng.enabled);
-
-        // From the continue row too.
         let mut screen = Tools::new();
         assert_eq!(screen.focus, Tools::continue_row());
         assert_eq!(
@@ -1288,6 +1391,73 @@ mod tests {
         config.tools.searxng.base_url = Some("http://box:8080".to_owned());
         let shared = WizardShared::from_prefill(&config, true);
         assert!(rendered_row(&screen, &shared, None, 6).contains("http://box:8080"));
+    }
+
+    #[test]
+    fn the_page_fetching_row_is_reachable_and_shows_its_state() {
+        // The owner could not move the cursor onto this row: it was drawn with
+        // the focus marker hard-coded off. It is also information, never a
+        // toggle — so it must not be drawn with an arrow affordance.
+        let mut screen = Tools::new();
+        let shared = shared_searxng(false);
+        screen.focus = Tools::fetch_info_row();
+        let row = rendered_row(&screen, &shared, None, 10);
+        assert!(row.starts_with(">"), "row was: {row}");
+        assert!(row.contains("Page fetching"), "row was: {row}");
+        assert!(row.contains("off"), "row was: {row}");
+        assert!(!row.contains('‹'), "no arrow affordance: {row}");
+        // Out of focus, the marker is gone but the row is still shown.
+        let mut other = Tools::new();
+        other.focus = Tools::continue_row();
+        let row = rendered_row(&other, &shared, None, 10);
+        assert!(
+            row.trim_start().starts_with("Page fetching"),
+            "row was: {row}"
+        );
+    }
+
+    #[test]
+    fn the_arrow_keys_walk_every_row_including_both_tool_rows() {
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        let mut seen = vec![screen.focus];
+        for _ in 0..Tools::row_count() {
+            screen.handle_key(press(KeyCode::Up), &mut shared);
+            seen.push(screen.focus);
+        }
+        for row in [
+            0,
+            Tools::setup_info_row(),
+            Tools::setup_row(),
+            Tools::fetch_info_row(),
+            Tools::fetch_row(),
+            Tools::continue_row(),
+        ] {
+            assert!(seen.contains(&row), "row {row} was never focused: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn enter_on_a_tool_state_row_opens_its_setup() {
+        // Enter on "Page fetching: off" must open the page-fetching setup, not
+        // silently advance the step (the owner's second symptom).
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.focus = Tools::fetch_info_row();
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
+        assert!(screen.fetch_setup.is_some(), "the fetch setup must open");
+
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.focus = Tools::setup_info_row();
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
+        assert!(screen.setup.is_some(), "the web-search setup must open");
     }
 
     #[test]
