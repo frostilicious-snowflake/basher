@@ -3,6 +3,7 @@
 pub mod builtins;
 pub mod editor;
 pub mod ghost;
+pub mod palette;
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -127,6 +128,14 @@ pub fn is_compact_key(key: &KeyEvent) -> bool {
     key.kind == KeyEventKind::Press
         && key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))
+}
+
+/// The command palette's key (task 046): `F1` opens the list of every
+/// command and key binding. Taken in shell mode and AI mode alike — it is
+/// information, never input.
+#[must_use]
+pub fn is_palette_key(key: &KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press && matches!(key.code, KeyCode::F(1))
 }
 
 /// The compaction key's routing gate (task 022): the key is taken at the
