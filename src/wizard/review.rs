@@ -1,19 +1,23 @@
 //! The Review screen: a summary of everything the wizard will save.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::style::Style;
 use ratatui::Frame;
 
 use crate::config::{config_path, LlmMode};
-use crate::theme;
+use crate::sidecar::SidecarStage;
 
 use super::{
-    dim_style, draw, draw_wrapped,
+    dim_style, draw, draw_footer, draw_header, draw_wrapped,
     llm::{context_text_to_u64, resolve_api_key},
     plain_style,
     prefs::splash_label,
-    Flow, WizardShared,
+    spinner,
+    tools::InstallState,
+    Flow, Screen, WizardShared,
 };
+
+/// The footer legend (the first entry is the primary action).
+const REVIEW_HINTS: &[(&str, &str)] = &[("⏎", "save & launch"), ("Esc", "back")];
 
 /// The Review screen (stateless: everything is derived from the draft).
 #[derive(Debug, Clone, Copy, Default)]
@@ -34,11 +38,10 @@ impl Review {
         }
     }
 
-    /// Paint the summary.
-    pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
+    /// Paint the summary, the live service state, and the footer.
+    pub fn render(&self, f: &mut Frame, shared: &WizardShared, install: Option<&InstallState>) {
+        draw_header(f, Screen::Review);
         let area = f.area();
-        let title = Style::default().fg(theme::ANSI[15]).bold();
-        draw(f, 2, 0, "Review", title);
 
         let saved_to = config_path()
             .map(|path| path.display().to_string())
@@ -46,20 +49,65 @@ impl Review {
         // Word-wrapped to the frame width (task 036): the LLM line is often
         // longer than a narrow terminal, and a hard cut reads as garbled.
         let width = area.width.saturating_sub(4).max(1);
-        let mut row: u16 = 2;
+        let mut row: u16 = 3;
         for line in &summary_lines(shared, &saved_to) {
             row = draw_wrapped(f, 4, row, width, line, plain_style());
         }
 
-        let bottom = area.height.saturating_sub(2);
+        // The live state of both services (card 037): what is actually running
+        // right now — the thing finishing the wizard accepts.
+        row = row.saturating_add(1);
+        draw(f, 4, row, "Running now", dim_style());
+        row = row.saturating_add(1);
         draw(
             f,
-            2,
-            bottom,
-            "Enter — Save & launch · Esc — Back",
-            dim_style(),
+            6,
+            row,
+            &format!("Open Terminal  {}", terminal_state(install)),
+            plain_style(),
         );
+        row = row.saturating_add(1);
+        draw(
+            f,
+            6,
+            row,
+            &format!("Web search     {}", searxng_state(shared)),
+            plain_style(),
+        );
+
+        draw_footer(f, REVIEW_HINTS, 0);
     }
+}
+
+/// One line describing the background sidecar install's live state.
+#[must_use]
+fn terminal_state(install: Option<&InstallState>) -> String {
+    match install {
+        None => "not started yet (it starts with the first turn)".to_owned(),
+        Some(state) => match state.stage {
+            None => "starting…".to_owned(),
+            Some(SidecarStage::Ready) => state.detail.clone(),
+            Some(SidecarStage::Failed) => format!(
+                "failed — {}",
+                state.error.as_deref().unwrap_or("unknown error")
+            ),
+            Some(_) => format!("{} {}", spinner(), state.detail),
+        },
+    }
+}
+
+/// One line describing the web-search draft.
+#[must_use]
+fn searxng_state(shared: &WizardShared) -> String {
+    let searxng = &shared.config.tools.searxng;
+    if !searxng.enabled {
+        return "off — the AI will not search the web".to_owned();
+    }
+    let url = searxng
+        .base_url
+        .clone()
+        .unwrap_or_else(|| "http://localhost:8888".to_owned());
+    format!("on — {url}")
 }
 
 /// The summary lines (pure; `saved_to` is the resolved config-file path).

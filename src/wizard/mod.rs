@@ -14,13 +14,19 @@
 //! screen transitions and outcomes. Rendering is a thin wrapper over that
 //! state.
 //!
-//! Key bindings:
+//! Key bindings (card 037: `Enter` never has a side effect):
 //! - Up/Down or Tab/Shift+Tab: move field focus (per screen).
-//! - Enter: activate the focused item / advance.
+//! - Enter: continue to the next screen (validating the draft first).
+//! - `t`: run the current screen's connection test. It runs on a background
+//!   thread and reports through a spinner line, so the loop never blocks.
 //! - Esc: back one screen (closes an open dropdown first on the LLM screen).
 //! - Printable chars / Backspace: edit the focused text field.
 //! - `s`/`S` on Welcome: skip. Esc/Ctrl+C/Ctrl+Q on Welcome (or Ctrl+C/Ctrl+Q
 //!   anywhere): abort.
+//!
+//! Every screen renders through the shared chrome ([`draw_header`],
+//! [`draw_footer`]): the header carries the step (`step 2 of 5`) and the
+//! footer one legend line, so navigation is always visible and identical.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,6 +48,7 @@ use crate::terminal::liveness;
 use crate::theme;
 
 mod done;
+mod job;
 mod llm;
 mod prefs;
 mod review;
@@ -49,6 +56,8 @@ mod tools;
 mod welcome;
 
 use self::tools::InstallState;
+
+pub(crate) use self::job::{AsyncJob, TestLine};
 
 // The field-editing helpers, shared with the settings panel (task 027):
 // the panel edits the same fields with the same conventions.
@@ -93,6 +102,9 @@ pub enum Screen {
     Done,
 }
 
+/// How many steps the header advertises (`Welcome` … `Review`).
+pub(crate) const TOTAL_STEPS: u16 = 5;
+
 impl Screen {
     /// The next screen in the flow (`None` after [`Screen::Done`]).
     #[must_use]
@@ -117,6 +129,31 @@ impl Screen {
             Screen::Prefs => Some(Screen::Tools),
             Screen::Review => Some(Screen::Prefs),
             Screen::Done => Some(Screen::Review),
+        }
+    }
+
+    /// The screen's name, shown in the header.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Screen::Welcome => "Welcome",
+            Screen::Llm => "LLM",
+            Screen::Tools => "Tools",
+            Screen::Prefs => "Preferences",
+            Screen::Review => "Review",
+            Screen::Done => "Done",
+        }
+    }
+
+    /// The 1-based step shown in the header (`Done` keeps the last step).
+    #[must_use]
+    pub fn step(self) -> u16 {
+        match self {
+            Screen::Welcome => 1,
+            Screen::Llm => 2,
+            Screen::Tools => 3,
+            Screen::Prefs => 4,
+            Screen::Review | Screen::Done => TOTAL_STEPS,
         }
     }
 }
@@ -165,8 +202,12 @@ pub struct WizardShared {
     pub fetch_error: Option<String>,
     /// True when the context size came from the endpoint, not the user.
     pub context_auto: bool,
-    /// The result of the last connection test, if any.
-    pub last_test: Option<llm::TestLine>,
+    /// The LLM endpoint connection test, running off the UI thread (card 037).
+    pub llm_test: AsyncJob<TestLine>,
+    /// The model-list fetch, running off the UI thread (card 037). The value
+    /// is `(base_url, outcome)` so a result that lands after the user edited
+    /// the URL is still self-describing.
+    pub model_fetch: AsyncJob<(String, Result<Vec<Model>, String>)>,
 }
 
 impl WizardShared {
@@ -187,7 +228,8 @@ impl WizardShared {
             models: Vec::new(),
             fetch_error: None,
             context_auto: false,
-            last_test: None,
+            llm_test: AsyncJob::new(),
+            model_fetch: AsyncJob::new(),
         }
     }
 
@@ -286,7 +328,10 @@ impl Wizard {
                 self.tools.render(f, &self.shared, install.as_deref())
             }
             Screen::Prefs => self.prefs.render(f, &self.shared),
-            Screen::Review => self.review.render(f, &self.shared),
+            Screen::Review => {
+                let install = self.install.as_deref().and_then(|state| state.lock().ok());
+                self.review.render(f, &self.shared, install.as_deref())
+            }
             Screen::Done => self.done.render(f),
         }
     }
@@ -386,8 +431,19 @@ impl Wizard {
         self.install = Some(state);
     }
 
-    /// Whether the background install is still running (the event loop uses
-    /// this to switch to the [`INSTALL_POLL_TIMEOUT`] repaint cadence).
+    /// Whether any background work is in flight (the event loop uses this to
+    /// switch to the [`INSTALL_POLL_TIMEOUT`] repaint cadence, so spinners and
+    /// progress lines animate with no key input). Covers the sidecar install,
+    /// the SearXNG setup sub-flow, the LLM connection test and the model-list
+    /// fetch (card 037).
+    #[must_use]
+    fn animating(&self) -> bool {
+        self.install_in_flight()
+            || self.shared.llm_test.running().is_some()
+            || self.shared.model_fetch.running().is_some()
+    }
+
+    /// Whether the background sidecar install is still running.
     /// Covers the sidecar install and the SearXNG setup sub-flow (task 015).
     #[must_use]
     fn install_in_flight(&self) -> bool {
@@ -401,9 +457,13 @@ impl Wizard {
         sidecar_in_flight || self.tools.setup_in_flight()
     }
 
-    /// Apply the background threads' reports between frames (the SearXNG
-    /// setup sub-flow, task 015): a no-op while nothing is in flight.
+    /// Apply the background threads' reports between frames (card 037): the
+    /// LLM connection test, the model fetch (both consumed by the LLM screen)
+    /// and the SearXNG setup sub-flow. A no-op while nothing is in flight.
     fn tick(&mut self) {
+        self.shared.llm_test.poll();
+        self.shared.model_fetch.poll();
+        self.llm.tick(&mut self.shared);
         if self.screen == Screen::Tools {
             self.tools.tick(&mut self.shared);
         }
@@ -491,9 +551,10 @@ pub fn run_modal(
         if liveness::lost() {
             return Ok(WizardOutcome::Aborted);
         }
-        let event = if wizard.install_in_flight() {
-            // Install in flight: poll so the progress repaints ~10 times a
-            // second even without input.
+        let event = if wizard.animating() {
+            // Something is in flight (sidecar install, SearXNG setup, a
+            // connection test or a model fetch): poll so its progress line
+            // repaints ~10 times a second even without input.
             match event::poll(INSTALL_POLL_TIMEOUT).map_err(AppError::Io)? {
                 true => Some(event::read().map_err(AppError::Io)?),
                 false => None,
@@ -540,6 +601,79 @@ fn draw(f: &mut ratatui::Frame, x: u16, y: u16, text: &str, style: Style) {
 fn draw_centered(f: &mut ratatui::Frame, y: u16, text: &str, style: Style) {
     let x = f.area().width.saturating_sub(text.chars().count() as u16) / 2;
     draw(f, x, y, text, style);
+}
+
+/// The style of a screen title in the header.
+#[must_use]
+fn title_style() -> Style {
+    Style::default().fg(theme::ANSI[15]).bold()
+}
+
+/// The style of the footer's primary action (the key that continues the flow).
+#[must_use]
+fn primary_style() -> Style {
+    Style::default().fg(theme::ANSI[15]).bold()
+}
+
+/// The spinner frames every "working…" indicator shares (card 037): the loop
+/// repaints ~10 times a second while a job is in flight, so motion is visible.
+const SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
+
+/// The current spinner frame, advanced every 250 ms (time-based, so every
+/// spinner on the screen agrees).
+#[must_use]
+pub(crate) fn spinner() -> &'static str {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    SPINNER_FRAMES[(millis / 250 % SPINNER_FRAMES.len() as u128) as usize]
+}
+
+/// Draw a full-width rule (under the header, above the footer).
+pub(crate) fn draw_rule(f: &mut ratatui::Frame, y: u16) {
+    let width = f.area().width as usize;
+    draw(f, 0, y, &"─".repeat(width), dim_style());
+}
+
+/// Draw the shared header on row 0 — `Basher setup › <title>` left, `step N of
+/// 5` right — with a rule under it (row 1). Every screen calls this instead of
+/// drawing its own title.
+pub(crate) fn draw_header(f: &mut ratatui::Frame, screen: Screen) {
+    let area = f.area();
+    let title = screen.title();
+    draw(f, 2, 0, "Basher setup", dim_style());
+    let title_x = 2 + "Basher setup".chars().count() as u16 + 3;
+    draw(f, title_x, 0, &format!("› {title}"), title_style());
+    let right = format!("step {} of {TOTAL_STEPS}", screen.step());
+    let right_x = area
+        .width
+        .saturating_sub(right.chars().count() as u16 + 2)
+        .max(title_x + title.chars().count() as u16 + 4);
+    if right_x + right.chars().count() as u16 <= area.width {
+        draw(f, right_x, 0, &right, dim_style());
+    }
+    draw_rule(f, 1);
+}
+
+/// Draw the footer: a rule above and one legend line at the bottom. `primary`
+/// is the index of the hint that continues the flow (rendered bright); the
+/// rest are dim.
+pub(crate) fn draw_footer(f: &mut ratatui::Frame, hints: &[(&str, &str)], primary: usize) {
+    let area = f.area();
+    let y = area.height.saturating_sub(2);
+    draw_rule(f, y.saturating_sub(1));
+    let mut x: u16 = 2;
+    for (index, (key, label)) in hints.iter().enumerate() {
+        let text = format!("{key}  {label}");
+        let style = if index == primary {
+            primary_style()
+        } else {
+            dim_style()
+        };
+        draw(f, x, y, &text, style);
+        x += text.chars().count() as u16 + 5;
+    }
 }
 
 /// Draw `text` at (x, y), clipped to the frame width with a trailing `…`
@@ -656,6 +790,78 @@ mod tests {
         let mut default = Config::default();
         default.llm.mode = LlmMode::Disabled;
         assert_eq!(config, default);
+    }
+
+    #[test]
+    fn every_screen_carries_a_step_and_a_title() {
+        assert_eq!(Screen::Welcome.step(), 1);
+        assert_eq!(Screen::Llm.step(), 2);
+        assert_eq!(Screen::Tools.step(), 3);
+        assert_eq!(Screen::Prefs.step(), 4);
+        assert_eq!(Screen::Review.step(), TOTAL_STEPS);
+        assert_eq!(Screen::Done.step(), TOTAL_STEPS);
+        assert_eq!(Screen::Llm.title(), "LLM");
+        assert_eq!(Screen::Prefs.title(), "Preferences");
+    }
+
+    /// Card 037: every screen's footer renders one legend line of
+    /// `key  label` pairs, with the primary action highlighted.
+    #[test]
+    fn the_footer_legend_lists_every_key_and_highlights_the_primary() {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        let hints: &[(&str, &str)] = &[("↑/↓", "field"), ("⏎", "continue"), ("Esc", "back")];
+        terminal.draw(|f| draw_footer(f, hints, 1)).expect("draw");
+        let cells = terminal.backend().buffer().content();
+        let row: String = cells
+            .iter()
+            .skip(22 * 80)
+            .take(80)
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+        assert!(row.contains("↑/↓  field"), "row was: {row}");
+        assert!(row.contains("⏎  continue"), "row was: {row}");
+        assert!(row.contains("Esc  back"), "row was: {row}");
+        // The primary hint is bright, the others dim.
+        let primary = cells[22 * 80 + 15].style().fg;
+        let other = cells[22 * 80 + 2].style().fg;
+        assert_ne!(primary, other, "the primary hint must stand out");
+        // The rule sits directly above the legend.
+        let rule_row: String = cells
+            .iter()
+            .skip(21 * 80)
+            .take(8)
+            .map(|cell| cell.symbol().to_owned())
+            .collect();
+        assert_eq!(rule_row, "────────");
+    }
+
+    #[test]
+    fn nothing_in_flight_means_no_animation() {
+        assert!(!wizard(true).animating());
+    }
+
+    /// The event loop polls (and therefore repaints spinners) exactly while a
+    /// background job is in flight.
+    #[test]
+    fn a_job_in_flight_keeps_the_wizard_animated() {
+        let mut wizard = wizard(true);
+        let (release, blocked) = std::sync::mpsc::channel::<String>();
+        let (done, _finished) = std::sync::mpsc::channel::<String>();
+        wizard.shared.model_fetch.start("target", move || {
+            let _ = blocked.recv(); // blocks until the test releases it
+            let _ = done.send("x".to_owned());
+            ("target".to_owned(), Ok(Vec::new()))
+        });
+        assert!(wizard.animating(), "an in-flight fetch animates the loop");
+
+        let _ = release.send("go".to_owned());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && wizard.animating() {
+            wizard.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!wizard.animating(), "the finished job stops the animation");
     }
 
     #[test]

@@ -2,13 +2,25 @@
 //! left/right arrows.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::style::Style;
 use ratatui::Frame;
 
 use crate::config::SplashMode;
-use crate::theme;
 
-use super::{dim_style, draw, focused_style, plain_style, Flow, WizardShared};
+use super::{
+    dim_style, draw, draw_footer, draw_header, focused_style, plain_style, Flow, Screen,
+    WizardShared,
+};
+
+/// The footer legend ([`PRIMARY_PREFS`] is rendered bright).
+const PREFS_HINTS: &[(&str, &str)] = &[
+    ("↑/↓", "field"),
+    ("←/→", "change"),
+    ("⏎", "continue"),
+    ("Esc", "back"),
+];
+
+/// Index of the footer hint that continues the flow.
+const PRIMARY_PREFS: usize = 2;
 
 /// The theme options, in cycle order (placeholder: stored but no effect yet).
 const THEMES: [&str; 3] = ["light", "dark", "auto"];
@@ -104,9 +116,7 @@ impl Prefs {
     /// Paint the screen: the two options, the "more coming" line, and the
     /// action hints.
     pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
-        let area = f.area();
-        let title = Style::default().fg(theme::ANSI[15]).bold();
-        draw(f, 2, 0, "Preferences", title);
+        draw_header(f, Screen::Prefs);
 
         let marker = if self.focus == 0 { ">" } else { " " };
         let style = if self.focus == 0 {
@@ -144,8 +154,7 @@ impl Prefs {
 
         draw(f, 2, 5, "(more options coming soon)", dim_style());
 
-        let bottom = area.height.saturating_sub(2);
-        draw(f, 2, bottom, "Enter — Continue · Esc — Back", dim_style());
+        draw_footer(f, PREFS_HINTS, PRIMARY_PREFS);
     }
 }
 
