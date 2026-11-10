@@ -96,7 +96,8 @@ pub fn first_word(line: &str) -> Option<&str> {
         let prefix = PREFIXES.contains(&token) || token.starts_with('-') || token.starts_with('!');
         // A value that followed a flag (`sudo -u root`) is not the command.
         if assignment || prefix || after_flag {
-            after_flag = token.starts_with('-') || PREFIXES.contains(&token) && !prefix;
+            // Only a flag consumes the next token as its value; a prefix
+            // (`sudo`, `env`, …) is followed by the command itself.
             after_flag = token.starts_with('-');
             tokens.next();
             continue;

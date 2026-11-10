@@ -112,6 +112,10 @@ plain shell errors. And when you want full AI control, **AI-mode**
   assistant**, with no `command not found` in between. A command-shaped
   sentence (`vi höll på att gå igenom kodbasen här`) or an unterminated quote
   **asks** first: `y` to the assistant, `n`/Enter to the shell.
+- **📐 Answers rendered as Markdown** — headings keep their markers and level
+  colours, lists are numbered/nested (with `[ ]`/`[x]` task boxes), code blocks
+  are labelled and barred with their indentation intact, tables align, quotes and
+  rules render, and prose reflows instead of breaking where the model wrapped.
 - **💰 Visible context meter** — the bottom status strip shows mode, context usage
   (amber >70%, red >90%), token totals, and cwd. The ring renders there only, and
   only when a context size is configured.

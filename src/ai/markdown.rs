@@ -1,4 +1,4 @@
-//! Markdown rendering for the model's answers (DC-019).
+//! Markdown rendering for the model's answers (DC-019, task 052).
 //!
 //! The model's answer is rendered in two places that must always agree: the
 //! live inline overlay (ratatui `Line`/`Span`, drawn while the turn runs) and
@@ -7,10 +7,25 @@
 //! parse, so the answer never "morphs" when the turn commits.
 //!
 //! Parsing is done by `pulldown-cmark` (a pure-Rust CommonMark parser); this
-//! module only walks its event stream into a small intermediate form
+//! module walks its event stream into a small intermediate form
 //! ([`MdLine`]/[`MdSpan`]) and renders that form to the two targets.
+//!
+//! What the form carries beyond styled text, because the layout needs it:
+//!
+//! - **block spacing**: a blank line separates paragraphs, headings, lists,
+//!   quotes, code blocks and tables — model answers were arriving as one wall
+//!   of text;
+//! - **hanging indents** ([`MdLine::hang`]): a wrapped list item, code line or
+//!   quote continues under its own text rather than at column 0;
+//! - **structure markers**: `#`-level heading markers, real list numbers,
+//!   nested-list indentation, `[ ]`/`[x]` task boxes, a `| ` code-block bar and
+//!   a `> ` quote marker — drawn dim so the text stays the star;
+//! - **soft breaks reflow**: CommonMark joins a wrapped source line with a
+//!   space, so the model's own line breaks no longer chop the prose;
+//! - **tables**: GFM tables become aligned, two-space-separated columns with a
+//!   dashed header rule.
 
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -22,12 +37,25 @@ use crate::theme;
 enum MdColor {
     /// Normal body text (the theme's default foreground).
     Default,
-    /// A heading (bright, bold).
-    Heading,
-    /// Code (cyan) — both fenced blocks and inline spans.
+    /// A level-1 heading (bright, bold, with a `#` marker).
+    Heading1,
+    /// A level-2 heading (magenta, bold, `##`).
+    Heading2,
+    /// A level-3-or-deeper heading (yellow, bold, `###`…).
+    Heading3,
+    /// Inline code (cyan) — a code token inside a sentence.
     Code,
+    /// A fenced code block's text: the default foreground behind a dim bar,
+    /// deliberately *not* the same colour as inline code so the two read
+    /// differently.
+    CodeBlock,
     /// A link (blue, underlined).
     Link,
+    /// A structural marker: bullets, numbers, task boxes, the code bar, the
+    /// quote prefix (dim).
+    Marker,
+    /// A blockquote's text (italic, behind the `> ` marker).
+    Quote,
 }
 
 /// One styled run of text within a line.
@@ -46,14 +74,53 @@ struct MdSpan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MdLine {
     spans: Vec<MdSpan>,
+    /// The indent (columns) of this line's *first* row: a nested list item's
+    /// nesting depth, `0` for everything else. It cannot live in the spans:
+    /// the wrapper drops incidental leading whitespace, and structural
+    /// indentation must survive it.
+    indent: usize,
+    /// The indent (columns) continuation rows get when this line wraps: the
+    /// first row's indent plus its marker's width. `0` for prose.
+    hang: usize,
+}
+
+/// A line with no hanging indent (prose, headings' text is handled by the
+/// builder).
+impl MdLine {
+    /// A line of `spans` with no indent of its own.
+    fn flat(spans: Vec<MdSpan>) -> Self {
+        Self {
+            spans,
+            indent: 0,
+            hang: 0,
+        }
+    }
+
+    /// A line of `spans` whose first row indents by `indent` and whose
+    /// continuation rows by `hang`.
+    fn hanging(spans: Vec<MdSpan>, indent: usize, hang: usize) -> Self {
+        Self {
+            spans,
+            indent,
+            hang,
+        }
+    }
+
+    /// Whether the line carries no text (a paragraph spacer).
+    fn is_blank(&self) -> bool {
+        self.spans.iter().all(|span| span.text.is_empty())
+    }
 }
 
 /// Parse `markdown` into the intermediate line/span form shared by both
-/// renderers. CommonMark plus GFM strikethrough (common in model output);
-/// tables are left off so a stray `|` line renders as plain text.
+/// renderers. CommonMark plus GFM strikethrough, task lists and tables — the
+/// three extensions model output uses constantly.
 #[must_use]
 pub fn parse(markdown: &str) -> Vec<MdLine> {
-    let options = Options::empty() | Options::ENABLE_STRIKETHROUGH;
+    let options = Options::empty()
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_TABLES;
     let parser = Parser::new_ext(markdown, options);
     let mut builder = Builder::new();
     for event in parser {
@@ -100,106 +167,212 @@ pub fn overlay_tail(text: &str, min_lines: usize) -> &str {
     }
 }
 
+/// Whether two spans carry the same style (so they can merge).
+fn same_style(a: &MdSpan, b: &MdSpan) -> bool {
+    a.color == b.color
+        && a.bold == b.bold
+        && a.italic == b.italic
+        && a.underline == b.underline
+        && a.strike == b.strike
+}
+
+/// Append `text` to a row, merging into the previous span when the style
+/// matches.
+fn push_run(row: &mut Vec<MdSpan>, text: &str, style: &MdSpan) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = row.last_mut() {
+        if same_style(last, style) {
+            last.text.push_str(text);
+            return;
+        }
+    }
+    row.push(MdSpan {
+        text: text.to_owned(),
+        ..style.clone()
+    });
+}
+
+/// Start a continuation row: the hanging indent, then `len` points past it.
+fn push_indent(row: &mut Vec<MdSpan>, len: &mut usize, hang: usize) {
+    *len = 0;
+    if hang == 0 {
+        return;
+    }
+    let style = MdSpan {
+        text: String::new(),
+        color: MdColor::Default,
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+    };
+    push_run(row, &" ".repeat(hang), &style);
+    *len = hang;
+}
+
+/// One span's text, split into `(spaces, word)` pairs: a word and the run of
+/// spaces that precedes it. Space runs are *preserved* — unlike a naive
+/// `split(' ')` — because they carry structure: a table's column padding and
+/// a code line's indentation.
+fn word_tokens(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut spaces = 0usize;
+    let mut word_start: Option<usize> = None;
+    for (index, ch) in text.char_indices() {
+        if ch == ' ' {
+            if let Some(start) = word_start.take() {
+                out.push((spaces, &text[start..index]));
+                spaces = 0;
+            }
+            spaces += 1;
+        } else if word_start.is_none() {
+            word_start = Some(index);
+        }
+    }
+    if let Some(start) = word_start {
+        out.push((spaces, &text[start..]));
+    }
+    out
+}
+
+/// Wrap one parsed line to `width` columns, breaking at spaces (and
+/// hard-breaking a word longer than the width). A row starts with its indent
+/// — the first row with the line's own, continuations with the hanging one —
+/// and never with a leading space.
+fn wrap_line(mline: &MdLine, width: usize) -> Vec<Vec<MdSpan>> {
+    let width = width.max(1);
+    let indent = mline.indent.min(width.saturating_sub(1));
+    let hang = mline.hang.min(width.saturating_sub(1));
+    let mut rows: Vec<Vec<MdSpan>> = Vec::new();
+    let mut row: Vec<MdSpan> = Vec::new();
+    let mut len: usize = 0;
+    let mut at_row_start = true;
+    if indent > 0 {
+        push_indent(&mut row, &mut len, indent);
+    }
+    // A separator space never inherits a colour or an underline from the word
+    // it precedes.
+    let plain = MdSpan {
+        text: String::new(),
+        color: MdColor::Default,
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+    };
+    // The trailing run of one span belongs to the first word of the next (a
+    // marker span is written `"• "`: its space separates it from the text).
+    let mut carry = 0usize;
+    for span in &mline.spans {
+        let mut first = true;
+        for (spaces, word) in word_tokens(&span.text) {
+            let spaces = if first { spaces + carry } else { spaces };
+            first = false;
+            let mut rest: &str = word;
+            loop {
+                let rest_len = rest.chars().count();
+                if !at_row_start && len + spaces + rest_len > width {
+                    // The word does not fit after what is on this row.
+                    rows.push(std::mem::take(&mut row));
+                    push_indent(&mut row, &mut len, hang);
+                    at_row_start = true;
+                }
+                if !at_row_start && spaces > 0 {
+                    let run = " ".repeat(spaces);
+                    push_run(&mut row, &run, &plain);
+                    len += spaces;
+                }
+                if rest_len <= width {
+                    push_run(&mut row, rest, span);
+                    len += rest_len;
+                    rest = "";
+                } else {
+                    // Hard-break a word longer than the row.
+                    let room = width.saturating_sub(hang).max(1);
+                    let cut_len: usize = rest.chars().take(room).map(char::len_utf8).sum();
+                    let piece = &rest[..cut_len];
+                    push_run(&mut row, piece, span);
+                    len += piece.chars().count();
+                    rest = &rest[cut_len..];
+                }
+                at_row_start = false;
+                if rest.is_empty() {
+                    break;
+                }
+                rows.push(std::mem::take(&mut row));
+                push_indent(&mut row, &mut len, hang);
+                at_row_start = true;
+            }
+        }
+        carry = span.text.chars().rev().take_while(|c| *c == ' ').count();
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
 /// Render the parsed form to ratatui lines, word-wrapped to `width`. Used by
 /// the live overlay.
 #[must_use]
 pub fn to_ratatui_lines(md: &[MdLine], width: usize) -> Vec<Line<'static>> {
-    let width = width.max(1);
     let mut out: Vec<Line<'static>> = Vec::new();
-
     for mline in md {
         if mline.spans.is_empty() {
             out.push(Line::default());
             continue;
         }
-
-        // Styled words in source order (whitespace stripped; a single space is
-        // re-inserted between words when a line wraps).
-        let mut words: Vec<(String, Style)> = Vec::new();
-        for span in &mline.spans {
-            let style = style_for_span(span);
-            for word in span.text.split(' ') {
-                if !word.is_empty() {
-                    words.push((word.to_owned(), style));
-                }
-            }
-        }
-
-        let mut line: Vec<Span<'static>> = Vec::new();
-        let mut len: usize = 0;
-
-        for (word, style) in words {
-            let mut rest: &str = &word;
-            loop {
-                let rest_len = rest.chars().count();
-                if rest_len <= width {
-                    // The whole remainder fits on a fresh line: place it,
-                    // starting a new line first if it would not fit next to
-                    // what is already there.
-                    if len > 0 && len + rest_len + 1 > width {
-                        out.push(Line::from(std::mem::take(&mut line)));
-                        len = 0;
-                    }
-                    if len > 0 {
-                        line.push(Span::raw(" "));
-                        len += 1;
-                    }
-                    line.push(Span::styled(rest.to_owned(), style));
-                    len += rest_len;
-                    rest = "";
-                } else {
-                    // Hard-break a word longer than the width.
-                    let cut_len = rest.chars().take(width).map(char::len_utf8).sum();
-                    let piece = &rest[..cut_len];
-                    if len > 0 {
-                        out.push(Line::from(std::mem::take(&mut line)));
-                    }
-                    line.push(Span::styled(piece.to_owned(), style));
-                    len = width;
-                    rest = &rest[cut_len..];
-                }
-                if rest.is_empty() {
-                    break;
-                }
-            }
-        }
-
-        if !line.is_empty() {
-            out.push(Line::from(line));
+        for row in wrap_line(mline, width) {
+            let spans: Vec<Span<'static>> = row
+                .into_iter()
+                .map(|span| Span::styled(span.text.clone(), style_for_span(&span)))
+                .collect();
+            out.push(Line::from(spans));
         }
     }
-
     out
 }
 
-/// Render the parsed form to ANSI/SGR lines (one `String` per line, no
-/// trailing newline, reset at the end of each line). Used by the committed
-/// transcript: the bytes are fed into the alacritty state machine, whose cell
-/// grid themes the indexed colours automatically.
+/// Render one row of spans to an ANSI/SGR string (no trailing newline, reset
+/// at the end when the row opened a style).
+fn ansi_row(row: &[MdSpan]) -> String {
+    let mut s = String::new();
+    let mut styled = false;
+    for span in row {
+        let codes = sgr_for_span(span);
+        if !codes.is_empty() {
+            s.push_str("\x1b[");
+            s.push_str(&codes);
+            s.push('m');
+            styled = true;
+        }
+        s.push_str(&span.text);
+    }
+    if styled {
+        s.push_str("\x1b[0m");
+    }
+    s
+}
+
+/// Render the parsed form to ANSI/SGR lines wrapped to `width`, with the same
+/// hanging indents as [`to_ratatui_lines`]. The commit path uses this so the
+/// scrollback copy matches the overlay exactly (a wrapped list item indents
+/// the same way in both).
 #[must_use]
-pub fn to_ansi_lines(md: &[MdLine]) -> Vec<String> {
-    md.iter()
-        .map(|line| {
-            let mut s = String::new();
-            let mut styled = false;
-            for span in &line.spans {
-                let codes = sgr_for_span(span);
-                if !codes.is_empty() {
-                    s.push_str("\x1b[");
-                    s.push_str(&codes);
-                    s.push('m');
-                    styled = true;
-                }
-                s.push_str(&span.text);
-            }
-            // Reset only when the line actually opened a style (a plain line
-            // stays clean — no stray reset for the scrollback).
-            if styled {
-                s.push_str("\x1b[0m");
-            }
-            s
-        })
-        .collect()
+pub fn to_ansi_lines_wrapped(md: &[MdLine], width: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for mline in md {
+        if mline.spans.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        for row in wrap_line(mline, width) {
+            out.push(ansi_row(&row));
+        }
+    }
+    out
 }
 
 /// The uniform indent prepended to every non-blank answer line (task 011),
@@ -260,13 +433,20 @@ pub fn indent_ansi_lines(lines: Vec<String>) -> Vec<String> {
 fn style_for_span(span: &MdSpan) -> Style {
     let mut style = match span.color {
         MdColor::Default => Style::default().fg(theme::ansi(7)),
-        // The heading's bold comes from the span's `bold` flag (set in the
-        // builder), so both renderers style it identically.
-        MdColor::Heading => Style::default().fg(theme::ansi(13)),
+        // The headings' bold comes from the span's `bold` flag (set in the
+        // builder), so both renderers style them identically.
+        MdColor::Heading1 => Style::default().fg(theme::ansi(15)),
+        MdColor::Heading2 => Style::default().fg(theme::ansi(13)),
+        MdColor::Heading3 => Style::default().fg(theme::ansi(3)),
         MdColor::Code => Style::default().fg(theme::ansi(6)),
+        MdColor::CodeBlock => Style::default().fg(theme::ansi(7)),
         MdColor::Link => Style::default()
             .fg(theme::ansi(4))
             .add_modifier(Modifier::UNDERLINED),
+        MdColor::Marker => Style::default().fg(theme::ansi(8)),
+        MdColor::Quote => Style::default()
+            .fg(theme::ansi(7))
+            .add_modifier(Modifier::ITALIC),
     };
     if span.bold {
         style = style.add_modifier(Modifier::BOLD);
@@ -285,15 +465,24 @@ fn style_for_span(span: &MdSpan) -> Style {
 
 /// The SGR parameter codes for a span (empty = default foreground). The
 /// colours mirror [`style_for_span`] so the overlay and the commit render
-/// identically (indexed 13 = bright magenta, 6 = cyan, 4 = blue; 1/3/4/9 =
+/// identically (indexed 15 = bright white, 13 = bright magenta, 3 = yellow,
+/// 6 = cyan, 4 = blue, 8 = bright black; 1/3/4/9 =
 /// bold/italic/underline/strikethrough).
 fn sgr_for_span(span: &MdSpan) -> String {
     let mut codes: Vec<&str> = Vec::new();
     match span.color {
         MdColor::Default => {}
-        MdColor::Heading => codes.push("95"),
+        MdColor::Heading1 => codes.push("97"),
+        MdColor::Heading2 => codes.push("95"),
+        MdColor::Heading3 => codes.push("33"),
         MdColor::Code => codes.push("36"),
+        MdColor::CodeBlock => codes.push("37"),
         MdColor::Link => codes.push("34"),
+        MdColor::Marker => codes.push("90"),
+        MdColor::Quote => {
+            codes.push("37");
+            codes.push("3");
+        }
     }
     if span.bold {
         codes.push("1");
@@ -310,17 +499,50 @@ fn sgr_for_span(span: &MdSpan) -> String {
     codes.join(";")
 }
 
+/// A nested list's state (its numbering and kind).
+struct ListState {
+    ordered: bool,
+    next: u64,
+}
+
+/// A table under construction: its rows of plain cell text, and how many of
+/// the leading rows are header rows.
+#[derive(Default)]
+struct Table {
+    rows: Vec<Vec<String>>,
+    head_rows: usize,
+    current: Vec<String>,
+    in_head: bool,
+}
+
 /// A small state machine that walks pulldown-cmark events into [`MdLine`]s.
 struct Builder {
     lines: Vec<MdLine>,
     current: Vec<MdSpan>,
-    heading: bool,
+    /// First-row indent for the line being built (see [`MdLine::indent`]).
+    indent: usize,
+    /// Continuation indent for the line being built (see [`MdLine::hang`]).
+    hang: usize,
+    /// The heading level currently open (`None` when not in a heading).
+    heading: Option<u8>,
     code_block: bool,
     inline_code: bool,
     bold: bool,
     italic: bool,
     strike: bool,
     link: bool,
+    /// The open blockquote depth.
+    quote: usize,
+    /// The open lists, outermost first.
+    lists: Vec<ListState>,
+    /// The marker the next line starts with (a list item's bullet/number/task
+    /// box, or a code block's bar), emitted lazily so it lands before the
+    /// first text run of the line.
+    pending: Option<(usize, String)>,
+    /// Whether the current line already carries its marker.
+    prefixed: bool,
+    /// The table being collected, when inside one.
+    table: Option<Table>,
 }
 
 impl Builder {
@@ -328,26 +550,53 @@ impl Builder {
         Self {
             lines: Vec::new(),
             current: Vec::new(),
-            heading: false,
+            indent: 0,
+            hang: 0,
+            heading: None,
             code_block: false,
             inline_code: false,
             bold: false,
             italic: false,
             strike: false,
             link: false,
+            quote: 0,
+            lists: Vec::new(),
+            pending: None,
+            prefixed: false,
+            table: None,
         }
     }
 
     /// The colour of the next text run, from the innermost active role.
     fn color(&self) -> MdColor {
-        if self.code_block || self.inline_code {
+        if self.code_block {
+            MdColor::CodeBlock
+        } else if self.inline_code {
             MdColor::Code
         } else if self.link {
             MdColor::Link
-        } else if self.heading {
-            MdColor::Heading
+        } else if self.heading.is_some() {
+            match self.heading.unwrap_or(1) {
+                1 => MdColor::Heading1,
+                2 => MdColor::Heading2,
+                _ => MdColor::Heading3,
+            }
+        } else if self.quote > 0 {
+            MdColor::Quote
         } else {
             MdColor::Default
+        }
+    }
+
+    /// A marker span (dim), used for bullets, numbers, bars and quotes.
+    fn marker(text: impl Into<String>) -> MdSpan {
+        MdSpan {
+            text: text.into(),
+            color: MdColor::Marker,
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
         }
     }
 
@@ -370,39 +619,81 @@ impl Builder {
         if text.is_empty() {
             return;
         }
+        // Inside a table the text belongs to a cell, not a line.
+        if let Some(table) = self.table.as_mut() {
+            if let Some(cell) = table.current.last_mut() {
+                cell.push_str(text);
+            }
+            return;
+        }
+        // A table's cell text arrives before any span machinery is wanted;
+        // normal runs get their line's marker first.
+        self.ensure_prefix();
         let color = self.color();
         // A heading is always bold; fold that into the span's bold flag so the
         // two renderers treat it identically.
-        let bold = self.bold || self.heading;
-        if let Some(last) = self.current.last_mut() {
-            let same = last.color == color
-                && last.bold == bold
-                && last.italic == self.italic
-                && last.underline == self.link
-                && last.strike == self.strike;
-            if same {
-                last.text.push_str(text);
-                return;
-            }
-        }
-        self.current.push(MdSpan {
-            text: text.to_owned(),
+        let bold = self.bold || self.heading.is_some();
+        let style = MdSpan {
+            text: String::new(),
             color,
             bold,
             italic: self.italic,
             underline: self.link,
             strike: self.strike,
-        });
+        };
+        push_run(&mut self.current, text, &style);
     }
 
-    /// End the current line (skipping it when it is empty).
+    /// Emit the current line's marker (the blockquote prefix, then the pending
+    /// list/code marker) once, and set the hanging indent for continuations.
+    fn ensure_prefix(&mut self) {
+        if self.prefixed {
+            return;
+        }
+        self.prefixed = true;
+        let mut prefix_width = 0usize;
+        if self.quote > 0 {
+            let prefix = "> ".repeat(self.quote);
+            prefix_width += prefix.chars().count();
+            self.current.push(Self::marker(prefix));
+        }
+        if let Some((nesting, marker)) = self.pending.take() {
+            // Nesting is structural indentation, never span text: the wrapper
+            // drops leading whitespace, and structure must survive it.
+            self.indent = nesting;
+            prefix_width += marker.chars().count();
+            self.current.push(Self::marker(marker));
+        }
+        self.hang = self.indent + prefix_width;
+    }
+
+    /// Separate two blocks with a blank line (never leading, never doubled).
+    fn blank(&mut self) {
+        if self.lines.is_empty() {
+            return;
+        }
+        if self.lines.last().is_some_and(|line| !line.is_blank()) {
+            self.lines.push(MdLine::flat(Vec::new()));
+        }
+    }
+
+    /// End the current line (skipping it when it is empty), and start the next
+    /// one with the marker its block requires.
     fn finalize(&mut self) {
         if self.current.iter().any(|span| !span.text.is_empty()) {
-            self.lines.push(MdLine {
-                spans: std::mem::take(&mut self.current),
-            });
+            self.lines.push(MdLine::hanging(
+                std::mem::take(&mut self.current),
+                self.indent,
+                self.hang,
+            ));
         } else {
             self.current.clear();
+        }
+        self.indent = 0;
+        self.hang = 0;
+        self.prefixed = false;
+        if self.code_block {
+            self.pending = Some((0, "| ".to_owned()));
         }
     }
 
@@ -417,20 +708,35 @@ impl Builder {
                 self.push_run(&text);
                 self.inline_code = false;
             }
-            Event::SoftBreak | Event::HardBreak => self.finalize(),
+            // A task list's box replaces the bullet the item opened with.
+            Event::TaskListMarker(checked) => {
+                if !self.code_block {
+                    let nesting = self.pending.as_ref().map_or(0, |(depth, _)| *depth);
+                    self.pending = Some((
+                        nesting,
+                        if checked {
+                            "[x] ".to_owned()
+                        } else {
+                            "[ ] ".to_owned()
+                        },
+                    ));
+                }
+            }
+            // A soft break is a *space* in CommonMark: the model's own line
+            // wrapping must not chop the rendered prose.
+            Event::SoftBreak => {
+                if self.table.is_none() {
+                    self.push_run(" ");
+                }
+            }
+            Event::HardBreak => self.finalize(),
             Event::Rule => {
-                // Horizontal rule: a plain line of dashes.
+                // Horizontal rule: a dim line of dashes.
+                self.blank();
                 self.finalize();
-                self.lines.push(MdLine {
-                    spans: vec![MdSpan {
-                        text: "────────────────".to_owned(),
-                        color: MdColor::Default,
-                        bold: false,
-                        italic: false,
-                        underline: false,
-                        strike: false,
-                    }],
-                });
+                self.lines
+                    .push(MdLine::flat(vec![Self::marker("─".repeat(16))]));
+                self.blank();
             }
             // HTML and any other events are dropped: the answer is rendered
             // from its structure, not from raw HTML.
@@ -440,30 +746,97 @@ impl Builder {
 
     fn start(&mut self, tag: Tag) {
         match tag {
-            Tag::Heading { .. } => {
-                self.finalize();
-                self.heading = true;
+            Tag::Heading { level, .. } => {
+                self.blank();
+                let depth = match level {
+                    pulldown_cmark::HeadingLevel::H1 => 1u8,
+                    pulldown_cmark::HeadingLevel::H2 => 2,
+                    pulldown_cmark::HeadingLevel::H3 => 3,
+                    pulldown_cmark::HeadingLevel::H4 => 4,
+                    pulldown_cmark::HeadingLevel::H5 => 5,
+                    pulldown_cmark::HeadingLevel::H6 => 6,
+                };
+                self.heading = Some(depth);
+                // The marker makes the level legible; the colour scales with
+                // it (h1 bright, h2 magenta, h3+ yellow).
+                let marker = format!("{} ", "#".repeat(depth as usize));
+                self.hang = marker.chars().count();
+                self.prefixed = true;
+                self.current.push(Self::marker(marker));
             }
-            Tag::Paragraph => {}
+            // A paragraph inside a list item is that item's own text: a blank
+            // line there would split one list into many. Between top-level
+            // blocks it is the spacer that makes an answer readable.
+            Tag::Paragraph => {
+                if self.lists.is_empty() {
+                    self.blank();
+                }
+            }
+            Tag::BlockQuote(_) => {
+                self.blank();
+                self.quote += 1;
+            }
             Tag::Emphasis => self.italic = true,
             Tag::Strong => self.bold = true,
             Tag::Strikethrough => self.strike = true,
             Tag::Link { .. } => self.link = true,
-            Tag::CodeBlock(_) => {
+            Tag::CodeBlock(kind) => {
+                self.blank();
                 self.finalize();
                 self.code_block = true;
+                // A fenced block may name its language; it is shown as a dim
+                // label so a reader knows what they are looking at.
+                if let CodeBlockKind::Fenced(lang) = &kind {
+                    let lang = lang.trim();
+                    if !lang.is_empty() {
+                        self.lines
+                            .push(MdLine::flat(vec![Self::marker(format!("· {lang}"))]));
+                    }
+                }
+                self.pending = Some((0, "| ".to_owned()));
+            }
+            Tag::List(start) => {
+                // A nested list continues its parent (a blank line here would
+                // split one list into two); an outer list opens a new block.
+                if self.lists.is_empty() {
+                    self.blank();
+                }
+                self.lists.push(ListState {
+                    ordered: start.is_some(),
+                    next: start.unwrap_or(1),
+                });
             }
             Tag::Item => {
-                // A list item: prefix its content with a bullet.
                 self.finalize();
-                self.current.push(MdSpan {
-                    text: "• ".to_owned(),
-                    color: MdColor::Default,
-                    bold: false,
-                    italic: false,
-                    underline: false,
-                    strike: false,
-                });
+                let depth = self.lists.len().saturating_sub(1);
+                let marker = match self.lists.last_mut() {
+                    Some(list) if list.ordered => {
+                        let number = list.next;
+                        list.next += 1;
+                        format!("{number}. ")
+                    }
+                    _ => "• ".to_owned(),
+                };
+                self.pending = Some((2 * depth, marker));
+            }
+            Tag::Table(_) => {
+                self.blank();
+                self.table = Some(Table::default());
+            }
+            Tag::TableHead => {
+                if let Some(table) = self.table.as_mut() {
+                    table.in_head = true;
+                }
+            }
+            Tag::TableRow => {
+                if let Some(table) = self.table.as_mut() {
+                    table.current.clear();
+                }
+            }
+            Tag::TableCell => {
+                if let Some(table) = self.table.as_mut() {
+                    table.current.push(String::new());
+                }
             }
             _ => {}
         }
@@ -473,7 +846,7 @@ impl Builder {
         match end {
             TagEnd::Heading { .. } => {
                 self.finalize();
-                self.heading = false;
+                self.heading = None;
             }
             TagEnd::Paragraph => self.finalize(),
             TagEnd::Emphasis => self.italic = false,
@@ -483,19 +856,114 @@ impl Builder {
             TagEnd::CodeBlock => {
                 self.finalize();
                 self.code_block = false;
+                self.pending = None;
+            }
+            TagEnd::BlockQuote(_) => {
+                self.finalize();
+                self.quote = self.quote.saturating_sub(1);
             }
             TagEnd::Item => self.finalize(),
+            TagEnd::List(_) => {
+                self.finalize();
+                self.lists.pop();
+                // Only an outermost list ends a block; a nested one continues
+                // its parent (a blank line here split one list in two).
+                if self.lists.is_empty() {
+                    self.blank();
+                }
+            }
+            TagEnd::TableCell => {}
+            TagEnd::TableRow => {
+                if let Some(table) = self.table.as_mut() {
+                    let row = std::mem::take(&mut table.current);
+                    table.rows.push(row);
+                    if table.in_head {
+                        table.head_rows += 1;
+                    }
+                }
+            }
+            TagEnd::TableHead => {
+                if let Some(table) = self.table.as_mut() {
+                    table.in_head = false;
+                    // This parser emits a table's header cells *without* a
+                    // `TableRow` around them, so they are flushed here (the
+                    // guard covers a future version that adds the row).
+                    if table.current.iter().any(|cell| !cell.is_empty()) {
+                        let row = std::mem::take(&mut table.current);
+                        table.rows.push(row);
+                        table.head_rows += 1;
+                    }
+                }
+            }
+            TagEnd::Table => {
+                if let Some(table) = self.table.take() {
+                    self.emit_table(table);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Emit a collected table as aligned, two-space-separated columns with a
+    /// dashed rule under its header rows. No box glyphs: `│`/`┼` are
+    /// East-Asian-width ambiguous and would misalign on some terminals.
+    fn emit_table(&mut self, table: Table) {
+        if table.rows.is_empty() {
+            return;
+        }
+        let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
+        // Column widths: the longest cell, capped so one huge cell cannot
+        // push everything off the row.
+        const CELL_CAP: usize = 32;
+        let mut widths = vec![0usize; columns];
+        for row in &table.rows {
+            for (index, cell) in row.iter().enumerate() {
+                let width = cell.chars().count().min(CELL_CAP);
+                widths[index] = widths[index].max(width);
+            }
+        }
+        for (row_index, row) in table.rows.iter().enumerate() {
+            let mut spans: Vec<MdSpan> = Vec::new();
+            for (index, column) in widths.iter().enumerate() {
+                let cell = row.get(index).map(String::as_str).unwrap_or("");
+                let mut text: String = cell.chars().take(CELL_CAP).collect();
+                if index + 1 < columns {
+                    let width = text.chars().count();
+                    text.push_str(&" ".repeat(column.saturating_sub(width) + 2));
+                }
+                let style = MdSpan {
+                    text: String::new(),
+                    color: MdColor::Default,
+                    bold: row_index < table.head_rows,
+                    italic: false,
+                    underline: false,
+                    strike: false,
+                };
+                push_run(&mut spans, &text, &style);
+            }
+            self.lines.push(MdLine::flat(spans));
+            if row_index + 1 == table.head_rows {
+                // The header rule.
+                let mut rule = String::new();
+                for (index, width) in widths.iter().enumerate() {
+                    rule.push_str(&"─".repeat(*width));
+                    if index + 1 < widths.len() {
+                        rule.push_str("  ");
+                    }
+                }
+                self.lines.push(MdLine::flat(vec![Self::marker(rule)]));
+            }
+        }
+        self.blank();
     }
 
     fn finish(self) -> Vec<MdLine> {
         let mut lines = self.lines;
         // Trim leading and trailing blank lines.
-        while lines.first().is_some_and(|line| line.spans.is_empty()) {
+        while lines.first().is_some_and(|line| line.is_blank()) {
             lines.remove(0);
         }
-        while lines.last().is_some_and(|line| line.spans.is_empty()) {
+        while lines.last().is_some_and(|line| line.is_blank()) {
             lines.pop();
         }
         lines
@@ -532,12 +1000,19 @@ mod tests {
     }
 
     #[test]
-    fn a_heading_is_bold_and_bright() {
+    fn a_heading_keeps_its_level_marker_and_colour() {
         let md = parse("# Title");
         assert_eq!(md.len(), 1);
-        assert_eq!(md[0].spans[0].text, "Title");
-        assert_eq!(md[0].spans[0].color, MdColor::Heading);
-        assert!(md[0].spans[0].bold);
+        // The `#` marker stays (dim), so the level is legible at a glance.
+        assert_eq!(md[0].spans[0].text, "# ");
+        assert_eq!(md[0].spans[0].color, MdColor::Marker);
+        assert_eq!(md[0].spans[1].text, "Title");
+        assert_eq!(md[0].spans[1].color, MdColor::Heading1);
+        assert!(md[0].spans[1].bold);
+        // Deeper levels step down in colour.
+        assert_eq!(parse("## Two")[0].spans[1].color, MdColor::Heading2);
+        assert_eq!(parse("### Three")[0].spans[1].color, MdColor::Heading3);
+        assert_eq!(parse("### Three")[0].spans[0].text, "### ");
     }
 
     #[test]
@@ -550,13 +1025,152 @@ mod tests {
     }
 
     #[test]
-    fn a_code_block_is_cyan_and_keeps_lines() {
+    fn a_code_block_gets_a_bar_and_keeps_lines() {
         let md = parse("```\na\nb\n```");
         assert_eq!(md.len(), 2);
-        assert_eq!(md[0].spans[0].text, "a");
-        assert_eq!(md[0].spans[0].color, MdColor::Code);
-        assert_eq!(md[1].spans[0].text, "b");
-        assert_eq!(md[1].spans[0].color, MdColor::Code);
+        assert_eq!(md[0].spans[0].text, "| ");
+        assert_eq!(md[0].spans[0].color, MdColor::Marker);
+        assert_eq!(md[0].spans[1].text, "a");
+        assert_eq!(md[0].spans[1].color, MdColor::CodeBlock);
+        assert_eq!(md[1].spans[0].text, "| ");
+        assert_eq!(md[1].spans[1].text, "b");
+    }
+
+    #[test]
+    fn a_fenced_block_names_its_language() {
+        let md = parse("```rust\nlet x = 1;\n```");
+        assert_eq!(md.len(), 2);
+        assert_eq!(md[0].spans[0].text, "· rust");
+        assert_eq!(md[0].spans[0].color, MdColor::Marker);
+        assert_eq!(md[1].spans[1].text, "let x = 1;");
+    }
+
+    #[test]
+    fn blocks_are_separated_by_a_blank_line() {
+        let md = parse("first\n\nsecond");
+        assert_eq!(md.len(), 3);
+        assert!(
+            md[1].is_blank(),
+            "paragraphs run together without the spacer"
+        );
+        // A heading, its body and a list are all distinct blocks.
+        let md = parse("# H\n\ntext\n\n- one\n- two");
+        let blanks = md.iter().filter(|line| line.is_blank()).count();
+        assert_eq!(blanks, 2, "heading/body/list spacing");
+        // ...but a tight list's items stay adjacent.
+        let md = parse("- one\n- two\n- three");
+        assert!(md.iter().all(|line| !line.is_blank()));
+    }
+
+    #[test]
+    fn an_ordered_list_keeps_its_numbers() {
+        let md = parse("1. one\n2. two");
+        assert_eq!(md.len(), 2);
+        assert_eq!(md[0].spans[0].text, "1. ");
+        assert_eq!(md[0].spans[1].text, "one");
+        assert_eq!(md[1].spans[0].text, "2. ");
+        // A list that starts at another number keeps the author's numbering.
+        let md = parse("3. three\n4. four");
+        assert_eq!(md[0].spans[0].text, "3. ");
+        assert_eq!(md[1].spans[0].text, "4. ");
+    }
+
+    #[test]
+    fn a_nested_list_is_indented() {
+        let md = parse("- one\n  - deep\n- two");
+        let texts: Vec<String> = md
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.text.clone()).collect())
+            .collect();
+        assert_eq!(texts[0], "• one");
+        // The nesting lives in the line's indent, not in its text (leading
+        // whitespace in a span would be dropped by the wrapper).
+        assert_eq!(md[1].indent, 2);
+        assert_eq!(md[1].hang, 4);
+        assert_eq!(texts[1], "• deep");
+        assert_eq!(texts[2], "• two");
+        assert_eq!(md[2].indent, 0);
+        // And it survives rendering.
+        let rendered: Vec<String> = to_ratatui_lines(&md, 40)
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(rendered[1], "  • deep");
+        // A deep item still wraps under its own text.
+        let md = parse("- one\n  - alpha bravo charlie delta echo foxtrot");
+        let lines = to_ratatui_lines(&md, 16);
+        let render = |line: &ratatui::text::Line<'static>| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(render(&lines[1]), "  • alpha bravo");
+        assert_eq!(render(&lines[2]), "    charlie");
+    }
+
+    #[test]
+    fn a_task_list_shows_its_box() {
+        let md = parse("- [x] done\n- [ ] todo");
+        let texts: Vec<String> = md
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.text.clone()).collect())
+            .collect();
+        assert_eq!(texts[0], "[x] done");
+        assert_eq!(texts[1], "[ ] todo");
+    }
+
+    #[test]
+    fn a_soft_break_reflows_into_one_line() {
+        // CommonMark joins a wrapped source line with a space: the model's own
+        // line breaks must not chop the rendered prose.
+        let md = parse("one two\nthree four");
+        assert_eq!(md.len(), 1);
+        let text: String = md[0].spans.iter().map(|s| s.text.clone()).collect();
+        assert_eq!(text, "one two three four");
+    }
+
+    #[test]
+    fn a_blockquote_gets_a_marker() {
+        let md = parse("> quoted words");
+        assert_eq!(md.len(), 1);
+        assert_eq!(md[0].spans[0].text, "> ");
+        assert_eq!(md[0].spans[0].color, MdColor::Marker);
+        assert_eq!(md[0].spans[1].text, "quoted words");
+        assert_eq!(md[0].spans[1].color, MdColor::Quote);
+    }
+
+    #[test]
+    fn a_wrapped_list_item_indents_under_its_text() {
+        let md = parse("- alpha bravo charlie delta echo foxtrot");
+        let lines = to_ratatui_lines(&md, 16);
+        assert!(lines.len() > 1, "the item must wrap");
+        let render = |line: &ratatui::text::Line<'static>| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(render(&lines[0]), "• alpha bravo");
+        // The continuation starts under the text (two columns, the bullet's
+        // width), never at column 0.
+        assert_eq!(render(&lines[1]), "  charlie delta");
+    }
+
+    #[test]
+    fn a_table_renders_as_aligned_columns() {
+        let md = parse("| name | status |\n| --- | --- |\n| foo | ok |\n");
+        let texts: Vec<String> = md
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.text.clone()).collect())
+            .collect();
+        // The header, a dashed rule, then the row — columns padded to align.
+        assert!(texts[0].starts_with("name  status"), "{texts:?}");
+        assert!(texts[1].starts_with('─'), "{texts:?}");
+        assert!(texts[2].starts_with("foo   ok"), "{texts:?}");
+        // The header is bold; the body is not.
+        let header_bold = md[0].spans.iter().any(|span| span.bold);
+        assert!(header_bold);
     }
 
     #[test]
@@ -574,8 +1188,10 @@ mod tests {
     fn a_list_item_gets_a_bullet() {
         let md = parse("- one\n- two");
         assert_eq!(md.len(), 2);
-        assert_eq!(md[0].spans[0].text, "• one");
-        assert_eq!(md[1].spans[0].text, "• two");
+        assert_eq!(md[0].spans[0].text, "• ");
+        assert_eq!(md[0].spans[0].color, MdColor::Marker);
+        assert_eq!(md[0].spans[1].text, "one");
+        assert_eq!(md[1].spans[1].text, "two");
     }
 
     #[test]
@@ -615,7 +1231,7 @@ mod tests {
     #[test]
     fn to_ansi_lines_emits_sgr_and_resets() {
         let md = parse("a **bold**");
-        let lines = to_ansi_lines(&md);
+        let lines = to_ansi_lines_wrapped(&md, 400);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("a \x1b[1m"));
         assert!(lines[0].contains("bold"));
@@ -625,10 +1241,30 @@ mod tests {
     #[test]
     fn to_ansi_lines_colours_headings_and_code() {
         let md = parse("# H\n`c`");
-        let lines = to_ansi_lines(&md);
-        // Heading = bold (1) + bright magenta (95); code = cyan (36).
-        assert!(lines[0].starts_with("\x1b[95;1mH\x1b[0m"));
-        assert!(lines[1].starts_with("\x1b[36mc\x1b[0m"));
+        let lines = to_ansi_lines_wrapped(&md, 400);
+        // Heading marker (dim, 90) then bold (1) + bright white (97) text.
+        assert!(
+            lines[0].starts_with("\x1b[90m# \x1b[97;1mH\x1b[0m"),
+            "{:?}",
+            lines[0]
+        );
+        // ...and a blank line separates the heading from the paragraph.
+        assert!(lines[1].is_empty());
+        // Inline code stays cyan (36).
+        assert!(lines[2].starts_with("\x1b[36mc\x1b[0m"), "{:?}", lines[2]);
+    }
+
+    #[test]
+    fn to_ansi_lines_wrapped_indents_a_wrapped_item_like_the_overlay() {
+        let md = parse("- alpha bravo charlie delta echo");
+        let ansi = to_ansi_lines_wrapped(&md, 16);
+        assert!(ansi.len() > 1);
+        assert!(strip_sgr(&ansi[0]).starts_with("• alpha bravo"));
+        assert!(
+            strip_sgr(&ansi[1]).starts_with("  charlie"),
+            "{:?}",
+            ansi[1]
+        );
     }
 
     /// Strip every ANSI SGR sequence (`\x1b[...m`) from `s`.
@@ -780,7 +1416,7 @@ mod tests {
         // The same parse feeds both renderers, so a given line has the same
         // text in both (the commit must not "morph" the overlay).
         let md = parse("a **bold** line");
-        let ansi: Vec<String> = to_ansi_lines(&md);
+        let ansi: Vec<String> = to_ansi_lines_wrapped(&md, 400);
         let ui = to_ratatui_lines(&md, 80);
         let ansi_text = strip_sgr(&ansi[0]);
         let ui_text: String = ui[0].spans.iter().map(|s| s.content.as_ref()).collect();

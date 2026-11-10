@@ -323,15 +323,12 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                 };
                 HostAction::None
             }
-            Intent::MoveFocus(delta) => {
+            Intent::MoveFocus(_) => {
                 setup.phase = Phase::Connect {
                     address,
                     port,
-                    focus: if delta >= 0 {
-                        focus.other()
-                    } else {
-                        focus.other()
-                    },
+                    // Two focus rows: the move wraps between them.
+                    focus: focus.other(),
                     state,
                 };
                 HostAction::None

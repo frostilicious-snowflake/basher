@@ -158,7 +158,7 @@ pub struct ToolsConfig {
 
 /// Page fetching (task 050): either Basher's own browserless fetcher
 /// (`managed`) or an already-running crawl4ai server (`base_url`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "snake_case")]
 pub struct FetchConfig {
     /// Whether the `fetch_url` tool is offered to the agent at all.
@@ -171,17 +171,6 @@ pub struct FetchConfig {
     /// Use Basher's own fetcher: a private uv environment running trafilatura
     /// (no browser, no system packages, ≈20 MB).
     pub managed: bool,
-}
-
-impl Default for FetchConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            base_url: None,
-            api_key: None,
-            managed: false,
-        }
-    }
 }
 
 impl Default for ToolsConfig {

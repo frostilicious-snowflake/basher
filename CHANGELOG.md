@@ -9,6 +9,22 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **The rendered answer keeps its structure (task 052, DC-045).** The Markdown
+  walker flattened nearly everything a model writes: no blank line between
+  paragraphs/headings/lists/code, heading levels lost (every `#` rendered as the
+  same bold magenta text), ordered lists turned into bullets, nested items
+  indistinguishable from their parents, no task boxes, code blocks the same
+  colour as inline code with their indentation destroyed, a table left as raw
+  `| a | b |` lines, and soft-wrapped prose chopped into one line per source
+  line. Now: blocks are spaced, heading markers and levels are kept (h1 bright,
+  h2 magenta, h3+ yellow), lists are numbered/nested/hanging and show `[ ]`/`[x]`,
+  a fenced block carries a `· lang` label and a dim `| ` bar with its
+  indentation intact, a soft break reflows as a space, GFM tables render as
+  aligned columns under a dashed header rule, and a quote gets a `>` marker.
+  A separator space is plain too, so a space before a link no longer inherits
+  the link's underline. Verified by `scripts/smoke_markdown.py` (8 checks
+  asserting the visible structure at 80×24).
+
 - **Startup work moved off the critical path (task 047).** `journal::init`
   (retention rewrites the entire journal and walks the snapshot tree — O of
   the history) now runs on a background thread, and opening the web-search
