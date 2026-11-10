@@ -34,7 +34,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::config::Config;
-use crate::sidecar::searxng::{SearxngSidecar, SearxngStage};
+use crate::sidecar::searxng::{SearxngInfo, SearxngSidecar, SearxngStage};
 
 /// The local ports detection probes besides the configured URL: 8888 (the
 /// classic SearXNG port, and what Basher's own docs suggest) and 8080 (the
@@ -401,7 +401,7 @@ pub fn mode_line(option: &ModeOption) -> (String, String) {
         ),
         ModeOption::InstallPrivate => (
             "Let Basher install and run its own SearXNG".to_owned(),
-            "≈150 MB, no root, starts and stops with Basher".to_owned(),
+            "≈450 MB on disk, no root, starts and stops with Basher".to_owned(),
         ),
         ModeOption::Off => (
             "Turn web search off".to_owned(),
@@ -947,8 +947,23 @@ pub fn setup_in_flight(setup: &Option<SearxngSetup>) -> bool {
     }
 }
 
+/// Clear a shared progress report before a new job starts.
+///
+/// The handle is reused across a sub-flow's steps (detection → install →
+/// connect tests), and a *finished* job leaves `done` — and its payload — set.
+/// Without this reset the next phase's first tick would read the previous
+/// job's `done` and "complete" instantly with no result (the exact bug that
+/// made a fresh install report "the install ended without reporting a
+/// result").
+fn reset_progress(progress: &Arc<Mutex<SetupProgress>>) {
+    if let Ok(mut state) = progress.lock() {
+        *state = SetupProgress::default();
+    }
+}
+
 /// Spawn the detection thread (probe every candidate, then report).
 pub fn spawn_detection(candidates: Vec<String>, progress: Arc<Mutex<SetupProgress>>) {
+    reset_progress(&progress);
     std::thread::spawn(move || {
         let results = probe_all(&candidates);
         if let Ok(mut state) = progress.lock() {
@@ -965,6 +980,7 @@ pub fn start_connect_test(setup: &mut SearxngSetup, url: String) {
         .progress
         .clone()
         .unwrap_or_else(|| Arc::new(Mutex::new(SetupProgress::default())));
+    reset_progress(&progress);
     let sink = progress.clone();
     std::thread::spawn(move || {
         let outcome = probe(&url);
@@ -989,13 +1005,7 @@ pub fn run_private_install(sidecar: &SearxngSidecar, progress: &Arc<Mutex<SetupP
         }
     };
     let outcome = match sidecar.ensure_running_with_progress(&report) {
-        Ok(info) => match probe(&info.base_url()) {
-            ProbeOutcome::Up { sample } => Ok((info.base_url(), sample)),
-            ProbeOutcome::JsonBlocked { fix } => Err(format!(
-                "the private instance started but blocks the JSON API — {fix}"
-            )),
-            ProbeOutcome::Down { reason } => Err(reason),
-        },
+        Ok(info) => usable_outcome(sidecar, &info),
         Err(err) => Err(err.to_string()),
     };
     if let Ok(mut state) = progress.lock() {
@@ -1004,9 +1014,54 @@ pub fn run_private_install(sidecar: &SearxngSidecar, progress: &Arc<Mutex<SetupP
     }
 }
 
+/// How many times the post-install "is it usable" search is attempted, and
+/// how long to wait between attempts.
+const PROBE_ATTEMPTS: u32 = 3;
+const PROBE_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// What a success with a slow first search reports as its sample.
+const SLOW_SEARCH_NOTE: &str =
+    "the first search was slow (an engine hung) — the instance is up and will warm up";
+
+/// Confirm the freshly started private instance is usable.
+///
+/// A first search can be slow — SearXNG waits for every engine, and a hanging
+/// engine (or a CAPTCHA) routinely pushes it past the probe timeout. The
+/// install is not a failure in that case, so: retry the search a couple of
+/// times, and accept "the server answers /healthz" as success — the wizard's
+/// promise is "installed and running", never "every engine is fast today".
+/// A JSON-blocked instance is still an honest failure: it is our own
+/// settings, so it is actionable.
+fn usable_outcome(
+    sidecar: &SearxngSidecar,
+    info: &SearxngInfo,
+) -> Result<(String, String), String> {
+    let base = info.base_url();
+    let mut last = None;
+    for attempt in 0..PROBE_ATTEMPTS {
+        match probe(&base) {
+            ProbeOutcome::Up { sample } => return Ok((base, sample)),
+            ProbeOutcome::JsonBlocked { fix } => {
+                return Err(format!(
+                    "the private instance started but blocks the JSON API — {fix}"
+                ));
+            }
+            ProbeOutcome::Down { reason } => last = Some(reason),
+        }
+        if attempt + 1 < PROBE_ATTEMPTS {
+            std::thread::sleep(PROBE_RETRY_DELAY);
+        }
+    }
+    if sidecar.healthy_instance().is_some() {
+        return Ok((base, SLOW_SEARCH_NOTE.to_owned()));
+    }
+    Err(last.unwrap_or_else(|| format!("the private instance did not answer at {base}")))
+}
+
 /// Spawn the private install thread (detached, like the sidecar install: if
 /// the user cancels or quits, the thread dies with the process).
 pub fn spawn_private_install(sidecar: SearxngSidecar, progress: Arc<Mutex<SetupProgress>>) {
+    reset_progress(&progress);
     std::thread::spawn(move || run_private_install(&sidecar, &progress));
 }
 
@@ -1653,5 +1708,65 @@ mod tests {
             config.tools.searxng.base_url.as_deref(),
             Some("http://box:8080")
         );
+    }
+
+    #[test]
+    fn a_new_job_clears_the_previous_report() {
+        // The real bug this guards: the shared handle keeps `done` (and its
+        // payload) after detection finishes, so the install's first tick
+        // would read the stale `done` and fail with "ended without reporting
+        // a result" — a fresh install reported as failed.
+        let progress = Arc::new(Mutex::new(SetupProgress {
+            detail: "detection finished".to_owned(),
+            results: vec![(
+                "http://localhost:8888".to_owned(),
+                ProbeOutcome::Down {
+                    reason: "unreachable".to_owned(),
+                },
+            )],
+            outcome: Some(Err("stale".to_owned())),
+            found: None,
+            test: None,
+            stage: None,
+            done: true,
+        }));
+        reset_progress(&progress);
+        let state = progress.lock().expect("progress lock");
+        assert!(
+            !state.done,
+            "a finished job must not mark the next one done"
+        );
+        assert!(state.outcome.is_none(), "no stale outcome");
+        assert!(state.results.is_empty(), "no stale results");
+        assert!(state.detail.is_empty(), "no stale detail");
+    }
+
+    #[test]
+    fn an_install_over_a_finished_detection_stays_installing() {
+        // Model the exact sequence: detection finished (done = true), then
+        // the wizard starts the install on the same handle.
+        let progress = Arc::new(Mutex::new(SetupProgress {
+            results: vec![],
+            done: true,
+            ..Default::default()
+        }));
+        let mut setup = SearxngSetup::with_paths(
+            SetupPhase::Installing {
+                stage: None,
+                detail: "starting…".to_owned(),
+            },
+            Some(PathBuf::from("/tmp/searxng")),
+            true,
+        );
+        setup.progress = Some(progress.clone());
+        reset_progress(&progress); // what spawn_private_install does
+        let mut config = Config::default();
+        setup_tick(&mut setup, &mut config);
+        assert!(
+            matches!(setup.phase, SetupPhase::Installing { .. }),
+            "the install must still be running, got {:?}",
+            setup.phase
+        );
+        assert!(!config.tools.searxng.enabled, "nothing wired yet");
     }
 }
