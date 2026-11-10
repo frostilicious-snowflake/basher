@@ -33,6 +33,10 @@ import pyte
 
 BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "basher")
 
+# The engines a plain (category-less) search may query: the curated set's
+# general-category engines (DC-037).
+KEPT_GENERAL = {"brave", "duckduckgo", "wikipedia", "wikidata", "startpage"}
+
 _LIVE_PROCS = []
 
 
@@ -79,6 +83,7 @@ class Session:
         for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"):
             os.makedirs(env[key], exist_ok=True)
         self.config_home = env["XDG_CONFIG_HOME"]
+        self.state_home = env["XDG_STATE_HOME"]
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
         self.proc = subprocess.Popen(
@@ -126,6 +131,9 @@ class Session:
 
     def config_file(self):
         return os.path.join(self.config_home, "basher", "config.json")
+
+    def install_root(self):
+        return os.path.join(self.state_home, "basher", "searxng")
 
 
 def http_get(url, timeout=10):
@@ -329,6 +337,90 @@ def main():
                 ("instance: the JSON search API answers with results",
                  results_ok,
                  f"status={status} body={body[:160]!r}")
+            )
+
+            # ---- The settings contract, audited on the LIVE instance the
+            # agent talks to (DC-037): JSON, a curated engine set, bounded
+            # latency, no autocomplete/metrics, and the plugin block left to
+            # upstream (a partial `plugins:` block would replace it whole).
+            settings_path = os.path.join(session.install_root(), "etc", "settings.yml")
+            settings = ""
+            if os.path.isfile(settings_path):
+                with open(settings_path) as f:
+                    settings = f.read()
+            wanted = [
+                ("json format", "    - json"),
+                ("no autocomplete calls", 'autocomplete: ""'),
+                ("no metrics endpoint", "enable_metrics: false"),
+                ("an engine allow-list", "keep_only:"),
+                ("bounded engine timeout", "request_timeout: 2.5"),
+                ("bounded worst case", "max_request_timeout: 5.0"),
+                ("no limiter", "limiter: false"),
+                ("private bind", 'bind_address: "127.0.0.1"'),
+                ("a secret is set", 'secret_key: "'),
+            ]
+            missing = [name for name, needle in wanted if needle not in settings]
+            if "ultrasecretkey" in settings:
+                missing.append("the secret is not upstream's placeholder")
+            if "instead of merging it" not in settings:
+                missing.append("the file is the current template")
+            checks.append(
+                ("settings: the managed instance runs Basher's tuned settings.yml",
+                 not missing,
+                 ("missing: " + ", ".join(missing)) if missing else "all present")
+            )
+            checks.append(
+                ("settings: `plugins:` is never written (upstream's block is kept)",
+                 not any(
+                     line.startswith("plugins:") for line in settings.splitlines()
+                 ),
+                 settings[-200:])
+            )
+
+            # Which engines does a plain, category-less search actually query?
+            status, body = http_get(f"http://127.0.0.1:{port}/config")
+            configured = []
+            if status == 200:
+                try:
+                    configured = [
+                        e.get("name")
+                        for e in json.loads(body).get("engines", [])
+                        if "general" in (e.get("categories") or [])
+                    ]
+                except ValueError:
+                    configured = []
+            checks.append(
+                ("engines: only curated general engines are configured",
+                 bool(configured) and all(n in KEPT_GENERAL for n in configured),
+                 f"/config general engines: {sorted(configured)}")
+            )
+
+            # A real search: how long it takes and who answered.
+            start = time.time()
+            status, body = http_get(
+                f"http://127.0.0.1:{port}/search?q=rust+ownership+model&format=json",
+                timeout=30,
+            )
+            elapsed = time.time() - start
+            answered, unresponsive = [], []
+            if status == 200:
+                try:
+                    data = json.loads(body)
+                    for result in data.get("results", []):
+                        for name in result.get("engines") or []:
+                            if name not in answered:
+                                answered.append(name)
+                    unresponsive = [e[0] for e in (data.get("unresponsive_engines") or [])]
+                except ValueError:
+                    pass
+            print(
+                f"      live search: {elapsed:.1f}s, "
+                f"answered={sorted(answered)}, unresponsive={sorted(unresponsive)}"
+            )
+            checks.append(
+                ("latency: a real search answers well inside the tool's 30 s timeout",
+                 status == 200 and elapsed < 15,
+                 f"status={status} elapsed={elapsed:.1f}s")
             )
 
         # ---- Quit: the instance dies with Basher. ----
