@@ -14,6 +14,11 @@ dirs = "7.0.0"
 # pure-Rust CommonMark parser (no system deps): the single markdown parser for
 # the model's answer, rendered by two thin renderers (ratatui + ANSI/SGR).
 pulldown-cmark = { version = "0.13", default-features = false }
+# Display width (task 052): a table's columns and a wrapped line must be laid
+# out by *screen* columns, not chars — a CJK glyph or an emoji is two cells
+# wide, and a variation selector is none. Pure Rust (ratatui already depends on
+# it), so the static musl artifact is unaffected.
+unicode-width = "0.2"
 portable-pty = "0.9.0"
 ratatui = "0.30.2"
 sha2 = "0.10"

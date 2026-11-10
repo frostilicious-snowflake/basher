@@ -28,8 +28,50 @@
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme;
+
+/// The number of *screen columns* `text` occupies. Not `chars().count()`: a
+/// CJK glyph or an emoji is two cells wide and a variation selector (the
+/// `\u{fe0f}` in `⚠️`) is none — measuring by chars is what garbled a table in
+/// the owner's screenshot.
+#[must_use]
+pub fn display_width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+/// The byte index of the longest prefix of `text` that fits `room` columns
+/// (always at least one character, so a too-narrow column still shows one).
+fn cut_index(text: &str, room: usize) -> usize {
+    let mut width = 0usize;
+    let mut cut = 0usize;
+    for (index, ch) in text.char_indices() {
+        let glyph = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + glyph > room {
+            break;
+        }
+        width += glyph;
+        cut = index + ch.len_utf8();
+    }
+    if cut == 0 {
+        text.chars().next().map_or(0, char::len_utf8)
+    } else {
+        cut
+    }
+}
+
+/// `text` limited to `width` columns, with a trailing `…` when something was
+/// cut. Returns the text and whether it was cut.
+fn truncate_display(text: &str, width: usize) -> (String, bool) {
+    if display_width(text) <= width {
+        return (text.to_owned(), false);
+    }
+    let cut = cut_index(text, width.saturating_sub(1));
+    let mut out = text[..cut].to_owned();
+    out.push('…');
+    (out, true)
+}
 
 /// The block/role that colours a span. Inline emphasis (bold, italic, …) is
 /// tracked separately and layered on top of this.
@@ -115,14 +157,26 @@ impl MdLine {
 /// Parse `markdown` into the intermediate line/span form shared by both
 /// renderers. CommonMark plus GFM strikethrough, task lists and tables — the
 /// three extensions model output uses constantly.
+///
+/// Tables are laid out to their natural width; use [`parse_with_width`] when
+/// the rendering width is known (a table wider than the terminal would
+/// otherwise be wrapped by the renderer and lose its alignment).
 #[must_use]
 pub fn parse(markdown: &str) -> Vec<MdLine> {
+    parse_with_width(markdown, 0)
+}
+
+/// Parse `markdown`, laying tables out to fit `width` columns (`0` = no
+/// constraint).
+#[must_use]
+pub fn parse_with_width(markdown: &str, width: usize) -> Vec<MdLine> {
     let options = Options::empty()
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_TABLES;
     let parser = Parser::new_ext(markdown, options);
     let mut builder = Builder::new();
+    builder.width = width;
     for event in parser {
         builder.handle(event);
     }
@@ -272,7 +326,7 @@ fn wrap_line(mline: &MdLine, width: usize) -> Vec<Vec<MdSpan>> {
             first = false;
             let mut rest: &str = word;
             loop {
-                let rest_len = rest.chars().count();
+                let rest_len = display_width(rest);
                 if !at_row_start && len + spaces + rest_len > width {
                     // The word does not fit after what is on this row.
                     rows.push(std::mem::take(&mut row));
@@ -289,12 +343,13 @@ fn wrap_line(mline: &MdLine, width: usize) -> Vec<Vec<MdSpan>> {
                     len += rest_len;
                     rest = "";
                 } else {
-                    // Hard-break a word longer than the row.
+                    // Hard-break a word longer than the row (by display
+                    // width: a CJK word is half the chars it looks like).
                     let room = width.saturating_sub(hang).max(1);
-                    let cut_len: usize = rest.chars().take(room).map(char::len_utf8).sum();
+                    let cut_len = cut_index(rest, room);
                     let piece = &rest[..cut_len];
                     push_run(&mut row, piece, span);
-                    len += piece.chars().count();
+                    len += display_width(piece);
                     rest = &rest[cut_len..];
                 }
                 at_row_start = false;
@@ -543,6 +598,8 @@ struct Builder {
     prefixed: bool,
     /// The table being collected, when inside one.
     table: Option<Table>,
+    /// The rendering width, for laying tables out (0 = unconstrained).
+    width: usize,
 }
 
 impl Builder {
@@ -564,6 +621,7 @@ impl Builder {
             pending: None,
             prefixed: false,
             table: None,
+            width: 0,
         }
     }
 
@@ -725,7 +783,13 @@ impl Builder {
             // A soft break is a *space* in CommonMark: the model's own line
             // wrapping must not chop the rendered prose.
             Event::SoftBreak => {
-                if self.table.is_none() {
+                if let Some(table) = self.table.as_mut() {
+                    // A cell's own line break is a word break, not a line
+                    // break: dropping it glued two words together.
+                    if let Some(cell) = table.current.last_mut() {
+                        cell.push(' ');
+                    }
+                } else {
                     self.push_run(" ");
                 }
             }
@@ -907,29 +971,69 @@ impl Builder {
     /// Emit a collected table as aligned, two-space-separated columns with a
     /// dashed rule under its header rows. No box glyphs: `│`/`┼` are
     /// East-Asian-width ambiguous and would misalign on some terminals.
+    /// Emit a collected table as aligned columns with a dashed rule under its
+    /// header rows.
+    ///
+    /// Everything here is measured in **screen columns**: a cell's padding
+    /// uses [`display_width`] (a CJK glyph or an emoji is two), and when the
+    /// natural layout is wider than the rendering width the widest columns are
+    /// shrunk (down to [`MIN_COLUMN`]) and their cells cut with an ellipsis.
+    /// A table that did not fit would be wrapped by the renderer, which is
+    /// exactly how a table turns into the garbled block the owner saw.
+    ///
+    /// No box glyphs: `│`/`┼` are East-Asian-width ambiguous and would
+    /// misalign on some terminals. Two spaces separate the columns.
     fn emit_table(&mut self, table: Table) {
+        /// One column's width is never grown past this (a paragraph pasted
+        /// into a cell must not push every other column off the row).
+        const CELL_CAP: usize = 40;
+        /// A column is never shrunk below this either.
+        const MIN_COLUMN: usize = 6;
+
         if table.rows.is_empty() {
             return;
         }
         let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
-        // Column widths: the longest cell, capped so one huge cell cannot
-        // push everything off the row.
-        const CELL_CAP: usize = 32;
+        if columns == 0 {
+            return;
+        }
         let mut widths = vec![0usize; columns];
         for row in &table.rows {
             for (index, cell) in row.iter().enumerate() {
-                let width = cell.chars().count().min(CELL_CAP);
-                widths[index] = widths[index].max(width);
+                widths[index] = widths[index].max(display_width(cell).min(CELL_CAP));
+            }
+        }
+        // Fit the available width by shrinking the widest column, one cell at
+        // a time (fair: the widest gives first).
+        let separators = 2 * columns.saturating_sub(1);
+        let available = if self.width == 0 {
+            usize::MAX
+        } else {
+            self.width.saturating_sub(separators)
+        };
+        while widths.iter().sum::<usize>() > available {
+            let widest = widths
+                .iter()
+                .enumerate()
+                .filter(|(_, width)| **width > MIN_COLUMN)
+                .max_by_key(|(_, width)| **width)
+                .map(|(index, _)| index);
+            match widest {
+                Some(index) => widths[index] -= 1,
+                // Every column is at the floor: a pathological table (more
+                // columns than the row can hold) keeps its natural width and
+                // the renderer wraps it.
+                None => break,
             }
         }
         for (row_index, row) in table.rows.iter().enumerate() {
             let mut spans: Vec<MdSpan> = Vec::new();
             for (index, column) in widths.iter().enumerate() {
                 let cell = row.get(index).map(String::as_str).unwrap_or("");
-                let mut text: String = cell.chars().take(CELL_CAP).collect();
+                let (mut text, _cut) = truncate_display(cell, *column);
                 if index + 1 < columns {
-                    let width = text.chars().count();
-                    text.push_str(&" ".repeat(column.saturating_sub(width) + 2));
+                    let pad = column.saturating_sub(display_width(&text));
+                    text.push_str(&" ".repeat(pad + 2));
                 }
                 let style = MdSpan {
                     text: String::new(),
@@ -1155,6 +1259,92 @@ mod tests {
         // The continuation starts under the text (two columns, the bullet's
         // width), never at column 0.
         assert_eq!(render(&lines[1]), "  charlie delta");
+    }
+
+    #[test]
+    fn display_width_counts_screen_columns_not_chars() {
+        // A CJK glyph is two cells; the variation selector in `⚠️` is none —
+        // measuring by chars is what garbled a table.
+        assert_eq!(display_width("ab"), 2);
+        assert_eq!(display_width("日本"), 4);
+        // A variation selector adds nothing; the sign's own width is the
+        // table's business (and the library is the truth both targets share).
+        // Standalone, the selector occupies nothing; after a glyph it selects
+        // the *emoji* presentation, which is two cells wide (`⚠` alone is
+        // one). Both facts matter for a table's padding.
+        assert_eq!(display_width("\u{fe0f}"), 0);
+        assert_eq!(display_width("\u{26a0}"), 1);
+        assert_eq!(display_width("\u{26a0}\u{fe0f}"), 2);
+        assert_eq!(display_width("\u{2705}"), 2);
+    }
+
+    #[test]
+    fn truncation_marks_what_it_cuts() {
+        assert_eq!(truncate_display("abcdef", 6), ("abcdef".to_owned(), false));
+        assert_eq!(truncate_display("abcdef", 4), ("abc…".to_owned(), true));
+        // Wide glyphs: one CJK char plus the ellipsis fits in four columns.
+        let (cut, was_cut) = truncate_display("日本語", 4);
+        assert_eq!(cut, "日…");
+        assert!(was_cut);
+    }
+
+    #[test]
+    fn a_wide_glyph_table_stays_aligned() {
+        let md = parse_with_width(
+            "| a | b |\n| --- | --- |\n| \u{2705} | yes |\n| \u{65e5}\u{672c}\u{8a9e} | no |\n",
+            40,
+        );
+        let text = |line: &MdLine| {
+            line.spans
+                .iter()
+                .map(|s| s.text.clone())
+                .collect::<String>()
+        };
+        // The second column starts at the same screen column on every row
+        // (the header's first cell is padded, so measuring a prefix by
+        // splitting on spaces would lie).
+        let cell_start = |line: &MdLine, needle: &str| {
+            let whole = text(line);
+            let byte = whole.find(needle).expect("cell text");
+            display_width(&whole[..byte])
+        };
+        let body: Vec<MdLine> = md.iter().filter(|line| !line.is_blank()).cloned().collect();
+        let offsets = [
+            cell_start(&body[0], "b"),
+            cell_start(&body[2], "yes"),
+            cell_start(&body[3], "no"),
+        ];
+        assert!(
+            offsets.windows(2).all(|pair| pair[0] == pair[1]),
+            "{offsets:?}"
+        );
+        // The wide-glyph row is padded by *display* width (the char count of
+        // its first cell is one, its width two).
+        assert!(text(&body[2]).starts_with("\u{2705} "));
+        assert!(text(&body[3]).starts_with("\u{65e5}\u{672c}\u{8a9e} "));
+    }
+
+    #[test]
+    fn a_table_wider_than_the_width_is_shrunk_to_fit() {
+        let long = "a note long enough that it cannot possibly fit beside the other columns";
+        let md = parse_with_width(
+            &format!("| one | two | three |\n| --- | --- | --- |\n| a | b | {long} |\n"),
+            40,
+        );
+        for line in md.iter().filter(|line| !line.is_blank()) {
+            let whole: String = line.spans.iter().map(|s| s.text.clone()).collect();
+            assert!(
+                display_width(&whole) <= 40,
+                "row too wide: {whole:?} ({})",
+                display_width(&whole)
+            );
+        }
+        // The cut is visible rather than silent.
+        let all: String = md
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|s| s.text.clone()))
+            .collect();
+        assert!(all.contains('…'), "{all:?}");
     }
 
     #[test]
