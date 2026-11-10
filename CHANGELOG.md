@@ -9,6 +9,17 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **`:`-commands work in AI mode, and the header's memory figure covers the
+  whole stack (task 046, DC-040 / task 045).** Two independent defects. (1) In
+  AI mode every line went to the model, so typing `:compress` (or `:new`,
+  `:settings`, …) was *chat input*: the assistant dutifully answered with "a
+  summary of the conversation" and nothing was evicted. The built-in dispatch
+  now serves both input paths, and an unknown `:`-command hints instead of
+  reaching the model. (2) The memory badge read only Basher's own RSS (~7 MB),
+  hiding the services Basher runs — a managed SearXNG is ~150 MB. It now sums
+  the whole process tree (this process, the shell it drives, every sidecar),
+  cached for a second, so "how much memory Basher uses" means what it says.
+
 - **The wizard navigates like a form (task 044, DC-039).** `Enter` used to be
   overloaded: on the web-search row of the Tools screen it **toggled** the
   tool, so pressing Enter repeatedly flipped it on and off and never left the
@@ -251,6 +262,19 @@ and this project adheres to semantic versioning.
   amends DC-020 and reverts DC-019's filter suspension.
 
 ### Added
+
+- **`:compress [focus]` — replace the conversation with a summary (task 046).**
+  The compaction engine on demand: the summary takes the place of everything
+  the user has moved past (only the last exchange stays verbatim), the full
+  transcript is kept on disk in the session's sidecar, and the status strip's
+  usage drops immediately. `:compress what we decided about the sidecar` steers
+  the summary. Ctrl+K remains the interactive form.
+
+- **The command palette — `F1` (`:help`, `:commands`) (task 046).** Every
+  built-in and key binding in one overlay: type to filter (`cpr` finds
+  `:compress`, `clipboard` finds `:export clip`), ↑/↓ to move, Enter to run,
+  Esc to close. Discoverability was the one thing inline `:`-commands could
+  never offer — the header now advertises the key (`F1 commands`).
 
 - **`tools.searxng.managed`** (default `false`): `true` makes the web-search
   tool resolve Basher's own instance dynamically (its port changes per run);

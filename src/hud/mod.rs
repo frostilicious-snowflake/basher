@@ -107,7 +107,9 @@ fn left_segments(state: &TopbarState) -> Vec<Segment> {
 fn right_items(state: &TopbarState) -> Vec<(String, Style)> {
     let mut items = vec![(
         format!(
-            "{}{SEP}{}{SEP}{}",
+            // The palette hint rides the always-kept info block
+            // (task 046): every command and key binding is one key away.
+            "{}{SEP}{}{SEP}{}{SEP}F1 commands",
             badges::version_badge(),
             ram::badge(),
             clock::now_hms()

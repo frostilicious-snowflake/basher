@@ -80,6 +80,10 @@ const POLL_TIMEOUT: Duration = Duration::from_millis(16);
 /// lets the next drain pick the echo up immediately instead of once per full
 /// [`POLL_TIMEOUT`] (which measured a ~33 ms keystroke latency).
 const ECHO_POLL_TIMEOUT: Duration = Duration::from_millis(2);
+
+/// How many exchanges `:compress` keeps verbatim (task 046): exactly the last
+/// one, so the summary replaces everything the user has moved past.
+const COMPRESS_KEEP_TURNS: usize = 1;
 /// HUD refresh cadence.
 const HUD_TICK: Duration = Duration::from_millis(1000);
 /// How long a one-line notice (e.g. an unknown `:`-command) stays visible.
@@ -579,6 +583,86 @@ impl HistoryView {
         self.entries = crate::history::filter(&self.all, &self.query, self.scope, cwd, session);
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
     }
+}
+
+/// Compose the command palette's overlay lines (task 046): a header, one row
+/// per matching command (`keys  help`, the selected row highlighted), and a
+/// hint when nothing matches. Rows are truncated, never wrapped.
+fn palette_view_lines(
+    palette: &crate::input::palette::Palette,
+    width: usize,
+    capacity: usize,
+) -> Vec<Line<'static>> {
+    use crate::input::palette::ENTRIES;
+
+    let mut lines = Vec::new();
+    let header = if palette.query().is_empty() {
+        "commands — type to filter · Esc closes".to_owned()
+    } else {
+        format!("commands — filter: {} · Esc closes", palette.query())
+    };
+    lines.push(Line::styled(
+        header,
+        Style::default()
+            .fg(theme::ANSI[15])
+            .add_modifier(Modifier::BOLD),
+    ));
+    if palette.is_empty() {
+        lines.push(Line::styled(
+            format!("no command matches {:?}", palette.query()),
+            Style::default().fg(theme::ANSI[1]),
+        ));
+        return lines;
+    }
+    let selected_keys = palette.selected().map(|entry| entry.keys);
+    let selected = palette
+        .matches()
+        .iter()
+        .position(|index| ENTRIES.get(*index).map(|e| e.keys) == selected_keys)
+        .unwrap_or(0);
+    // Keep the selected row visible: a window of `capacity - 2` rows.
+    let window = capacity.saturating_sub(2).max(1);
+    let first = selected
+        .saturating_sub(window / 2)
+        .min(palette.len().saturating_sub(window));
+    for offset in 0..window {
+        let Some(index) = palette.matches().get(first + offset) else {
+            break;
+        };
+        let Some(entry) = ENTRIES.get(*index) else {
+            continue;
+        };
+        let is_selected = first + offset == selected;
+        let text = format!(
+            "{} {:<22} {}",
+            if is_selected { "▸" } else { " " },
+            entry.keys,
+            entry.help
+        );
+        let text: String = text.chars().take(width).collect();
+        let style = if is_selected {
+            Style::default()
+                .fg(theme::BG)
+                .bg(theme::ANSI[4])
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::ANSI[7])
+        };
+        lines.push(Line::styled(text, style));
+    }
+    lines.push(Line::styled(
+        "↑/↓ move · ⏎ run · F1/Ctrl+K are pressed, not run".to_owned(),
+        Style::default()
+            .fg(theme::ANSI[8])
+            .add_modifier(Modifier::DIM),
+    ));
+    // Pad to the previous frame's height so a narrowed list cannot leave the
+    // rows it no longer fills on screen (the overlay paints only what it
+    // returns).
+    while lines.len() < capacity {
+        lines.push(Line::default());
+    }
+    lines
 }
 
 /// Compose the history picker's overlay lines (task 019): the header
@@ -1487,6 +1571,12 @@ struct App {
     /// AI mode (DC-021): Basher owns the prompt row and every submitted
     /// line goes to the AI. Toggled with Ctrl+Space.
     ai_mode: bool,
+    /// A built-in run from AI mode asked to leave (task 046): the event loop
+    /// performs the teardown when this is set.
+    quit_requested: bool,
+    /// The open command palette (task 046): every command and key binding,
+    /// filterable, `F1` to open.
+    palette: Option<crate::input::palette::Palette>,
     /// The shell's prompt text captured from the grid's cursor row (used to
     /// compose the AI-mode editor row); empty until captured.
     ai_prompt: String,
@@ -1696,6 +1786,8 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         read_only: false,
         afk: false,
         ai_mode: false,
+        quit_requested: false,
+        palette: None,
         ai_prompt: String::new(),
         prompt_capture: PromptCapture::default(),
         ai_prompt_frozen_until: None,
@@ -2005,6 +2097,15 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         if app.toggle_ai_mode()? {
                             echo_pending = true;
                         }
+                    } else if app.palette.is_some() {
+                        // The command palette owns the keyboard (task 046):
+                        // typing filters, arrows move, Enter runs, Esc
+                        // closes.
+                        app.handle_palette_key(key);
+                    } else if input::is_palette_key(&key) {
+                        // F1: the command list, in shell mode and AI mode
+                        // alike.
+                        app.open_palette();
                     } else if app.ai_mode {
                         // AI mode: Basher owns the input line — no key
                         // reaches the shell (the agent runs commands through
@@ -2040,136 +2141,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         app.ghost_pending_at = None;
                         app.ghost_remembered = false;
                         app.ghost_stale = false;
-                        match builtin {
-                            builtins::Builtin::Settings => {
-                                // The shared `:settings` path (also the
-                                // Settings segment / Alt+S).
-                                if app.open_settings() {
-                                    app.cleanup();
-                                    return Ok(());
-                                }
-                            }
-                            builtins::Builtin::ReadOnly => {
-                                // The shared `:ro` path (also the RO
-                                // segment / Alt+R).
-                                app.toggle_read_only();
-                            }
-                            builtins::Builtin::Skills => {
-                                // Human inspection only (DC-023): a listing,
-                                // never an invocation. A small directory
-                                // read, only when the user asks.
-                                let loaded = crate::skills::load_current();
-                                app.notice = Some((
-                                    crate::skills::render_listing(&loaded.skills),
-                                    Instant::now(),
-                                ));
-                                app.dirty = true;
-                            }
-                            builtins::Builtin::Journal => {
-                                // Journal stats (DC-024): one-line notice —
-                                // entries, sizes, retention. A small read
-                                // (file sizes + a line count), only when
-                                // asked.
-                                let line = crate::journal::stats_line()
-                                    .unwrap_or_else(|| "journal: not initialized".to_owned());
-                                app.notice = Some((line, Instant::now()));
-                                app.dirty = true;
-                            }
-                            builtins::Builtin::Undo => {
-                                // The undo list (DC-024): an inline overlay
-                                // below the shell cursor (the `:settings`
-                                // pattern — the Enter was already swallowed
-                                // and the line killed above).
-                                app.open_undo();
-                            }
-                            builtins::Builtin::Explain => {
-                                // Explain the last output (task 017): the
-                                // `Ctrl+X` path as a typed command.
-                                app.explain_last_output();
-                            }
-                            builtins::Builtin::Export { clip } => {
-                                // Transcript export (task 024): a Markdown
-                                // file in the home directory, or the
-                                // clipboard via OSC 52.
-                                app.export_session(clip);
-                            }
-                            builtins::Builtin::Resume => {
-                                // The session picker (task 020): an inline
-                                // overlay below the shell cursor (the
-                                // `:undo` pattern — the Enter was already
-                                // swallowed and the line killed above).
-                                app.open_resume();
-                            }
-                            builtins::Builtin::Memory { rm } => {
-                                // NL→command memory (task 023): a one-line
-                                // listing notice, or a deletion (journaled
-                                // as a tombstone in memory.jsonl).
-                                let line = match rm {
-                                    Some(target) => match app.memory.remove(&target) {
-                                        Some(entry) => {
-                                            format!("memory: removed '{}'", entry.phrase)
-                                        }
-                                        None => "memory: no such entry".to_owned(),
-                                    },
-                                    None => app.memory.render_listing(),
-                                };
-                                app.notice = Some((line, Instant::now()));
-                                app.dirty = true;
-                            }
-                            builtins::Builtin::Trust { clear } => {
-                                // The session's trust rules (task 021): a
-                                // one-line listing notice, or a clear. The
-                                // rules live on the turn while one is
-                                // running, on the sticky session otherwise.
-                                let line = if clear {
-                                    match &mut app.turn {
-                                        Some(turn) => {
-                                            turn.trust.clear();
-                                            "trust: all rules cleared".to_owned()
-                                        }
-                                        _ => match &mut app.ai {
-                                            Some(session) => {
-                                                session.trust.clear();
-                                                "trust: all rules cleared".to_owned()
-                                            }
-                                            None => "trust: no rules".to_owned(),
-                                        },
-                                    }
-                                } else {
-                                    let rules = app
-                                        .turn
-                                        .as_ref()
-                                        .map(|t| t.trust.clone())
-                                        .or_else(|| app.ai.as_ref().map(|s| s.trust.clone()));
-                                    rules
-                                        .map(|r| r.render_listing())
-                                        .unwrap_or_else(|| "trust: no rules".to_owned())
-                                };
-                                app.notice = Some((line, Instant::now()));
-                                app.dirty = true;
-                            }
-                            builtins::Builtin::Afk => {
-                                // AFK mode (task 025, DC-030): an
-                                // approval-policy overlay — read-only
-                                // commands auto-run, mutating ones still
-                                // ask.
-                                app.toggle_afk();
-                            }
-                            builtins::Builtin::New => {
-                                // A fresh conversation (task 034, DC-033):
-                                // the explicit reset — the current one is
-                                // saved, the AI state is cleared.
-                                app.start_new_conversation();
-                            }
-                            builtins::Builtin::Unknown(name) => {
-                                app.notice = Some((
-                                    format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :trust, :afk, :new"
-                                    ),
-                                    Instant::now(),
-                                ));
-                                app.dirty = true;
-                            }
+                        if app.run_builtin(builtin) {
+                            app.cleanup();
+                            return Ok(());
                         }
                     } else {
                         // Ghost text (task 018): this key (a printable
@@ -3883,14 +3857,191 @@ impl App {
         if changed {
             self.dirty = true;
         }
-        false
+        // A built-in run from AI mode may ask to leave (task 046): the event
+        // loop performs the teardown when this is set.
+        std::mem::take(&mut self.quit_requested)
     }
 
     /// Submit an AI-mode line to the AI (DC-021): echo it into the grid (the
     /// shell never receives it) so the prompt row reads like the shell had
     /// echoed the input, then start the turn. The committed transcript lands
     /// directly below it, and the fresh prompt reappears under that.
+    /// Run a built-in `:`-command (task 046). One dispatch serves both
+    /// input paths: the shell prompt (a `:`-line intercepted by
+    /// `LineWatcher`, DC-011) and AI mode (where the line would otherwise be
+    /// sent to the model as chat). Returns `true` when the caller must leave
+    /// the event loop to re-enter a modal (the settings panel).
+    fn run_builtin(&mut self, builtin: builtins::Builtin) -> bool {
+        match builtin {
+            builtins::Builtin::Settings => {
+                // The shared `:settings` path (also the
+                // Settings segment / Alt+S).
+                if self.open_settings() {
+                    // The caller performs the teardown.
+                    return true;
+                }
+            }
+            builtins::Builtin::ReadOnly => {
+                // The shared `:ro` path (also the RO
+                // segment / Alt+R).
+                self.toggle_read_only();
+            }
+            builtins::Builtin::Skills => {
+                // Human inspection only (DC-023): a listing,
+                // never an invocation. A small directory
+                // read, only when the user asks.
+                let loaded = crate::skills::load_current();
+                self.notice = Some((
+                    crate::skills::render_listing(&loaded.skills),
+                    Instant::now(),
+                ));
+                self.dirty = true;
+            }
+            builtins::Builtin::Journal => {
+                // Journal stats (DC-024): one-line notice —
+                // entries, sizes, retention. A small read
+                // (file sizes + a line count), only when
+                // asked.
+                let line = crate::journal::stats_line()
+                    .unwrap_or_else(|| "journal: not initialized".to_owned());
+                self.notice = Some((line, Instant::now()));
+                self.dirty = true;
+            }
+            builtins::Builtin::Undo => {
+                // The undo list (DC-024): an inline overlay
+                // below the shell cursor (the `:settings`
+                // pattern — the Enter was already swallowed
+                // and the line killed above).
+                self.open_undo();
+            }
+            builtins::Builtin::Explain => {
+                // Explain the last output (task 017): the
+                // `Ctrl+X` path as a typed command.
+                self.explain_last_output();
+            }
+            builtins::Builtin::Export { clip } => {
+                // Transcript export (task 024): a Markdown
+                // file in the home directory, or the
+                // clipboard via OSC 52.
+                self.export_session(clip);
+            }
+            builtins::Builtin::Resume => {
+                // The session picker (task 020): an inline
+                // overlay below the shell cursor (the
+                // `:undo` pattern — the Enter was already
+                // swallowed and the line killed above).
+                self.open_resume();
+            }
+            builtins::Builtin::Memory { rm } => {
+                // NL→command memory (task 023): a one-line
+                // listing notice, or a deletion (journaled
+                // as a tombstone in memory.jsonl).
+                let line = match rm {
+                    Some(target) => match self.memory.remove(&target) {
+                        Some(entry) => {
+                            format!("memory: removed '{}'", entry.phrase)
+                        }
+                        None => "memory: no such entry".to_owned(),
+                    },
+                    None => self.memory.render_listing(),
+                };
+                self.notice = Some((line, Instant::now()));
+                self.dirty = true;
+            }
+            builtins::Builtin::Trust { clear } => {
+                // The session's trust rules (task 021): a
+                // one-line listing notice, or a clear. The
+                // rules live on the turn while one is
+                // running, on the sticky session otherwise.
+                let line = if clear {
+                    match &mut self.turn {
+                        Some(turn) => {
+                            turn.trust.clear();
+                            "trust: all rules cleared".to_owned()
+                        }
+                        _ => match &mut self.ai {
+                            Some(session) => {
+                                session.trust.clear();
+                                "trust: all rules cleared".to_owned()
+                            }
+                            None => "trust: no rules".to_owned(),
+                        },
+                    }
+                } else {
+                    let rules = self
+                        .turn
+                        .as_ref()
+                        .map(|t| t.trust.clone())
+                        .or_else(|| self.ai.as_ref().map(|s| s.trust.clone()));
+                    rules
+                        .map(|r| r.render_listing())
+                        .unwrap_or_else(|| "trust: no rules".to_owned())
+                };
+                self.notice = Some((line, Instant::now()));
+                self.dirty = true;
+            }
+            builtins::Builtin::Afk => {
+                // AFK mode (task 025, DC-030): an
+                // approval-policy overlay — read-only
+                // commands auto-run, mutating ones still
+                // ask.
+                self.toggle_afk();
+            }
+            builtins::Builtin::New => {
+                // A fresh conversation (task 034, DC-033):
+                // the explicit reset — the current one is
+                // saved, the AI state is cleared.
+                self.start_new_conversation();
+            }
+            builtins::Builtin::Compress { focus } => {
+                // `:compress [focus]` (task 046): compact the
+                // conversation now, keeping only the last
+                // exchange verbatim.
+                self.compress_now(focus);
+            }
+            builtins::Builtin::Help => {
+                // `:help` / `:commands` (task 046): the same list F1 opens.
+                self.open_palette();
+            }
+            builtins::Builtin::Unknown(name) => {
+                self.notice = Some((
+                                    format!(
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :trust, :afk, :new, :compress"
+                                    ),
+                                    Instant::now(),
+                                ));
+                self.dirty = true;
+            }
+        }
+        false
+    }
+
     fn submit_ai_line(&mut self, line: String) {
+        // Task 046: a built-in `:`-command runs in AI mode too. Without this
+        // the line went to the model as chat — which is how `:compress`
+        // produced "a summary of the conversation" and evicted nothing.
+        if let Some(builtin) = builtins::parse_line(&line) {
+            self.state.feed(format!("{line}\r\n").as_bytes());
+            match builtin {
+                builtins::Builtin::Unknown(name) => {
+                    self.notice = Some((
+                        format!(
+                            "unknown built-in command '{name}' — press F1 for the command list"
+                        ),
+                        Instant::now(),
+                    ));
+                    self.dirty = true;
+                }
+                builtin => {
+                    if self.run_builtin(builtin) {
+                        // The built-in asked to leave (the settings panel's
+                        // quit): the event loop takes the teardown.
+                        self.quit_requested = true;
+                    }
+                }
+            }
+            return;
+        }
         self.state.feed(format!("{line}\r\n").as_bytes());
         self.start_turn(line);
     }
@@ -4939,24 +5090,62 @@ impl App {
     fn submit_compaction(&mut self) {
         let steering = self.compact_editor.buffer().trim().to_owned();
         self.compact_open = false;
+        let steering = if steering.is_empty() {
+            None
+        } else {
+            Some(steering)
+        };
+        self.submit_compaction_with(crate::agent::compaction::DEFAULT_KEEP_TURNS, steering);
+    }
+
+    /// `:compress [focus]` (task 046): compact the conversation on demand.
+    /// Unlike Ctrl+K this keeps only the last exchange verbatim — the
+    /// strongest "replace the context with a summary" form, which is what
+    /// `:compress` is for. The full transcript stays in the session's
+    /// sidecar, so nothing is lost.
+    fn compress_now(&mut self, focus: Option<String>) {
+        if self.turn.is_some() {
+            self.notice = Some((
+                "a turn is running — wait for it (or press Esc) before :compress".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        if self.ai.is_none() {
+            self.notice = Some((
+                "no conversation to compress (start an AI conversation first)".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        // A context size is what the engine divides by; without it there is
+        // nothing to measure (and the summary call would still cost a call).
+        if crate::agent::compaction::auto_threshold(self.config.llm.context_size).is_none() {
+            self.notice = Some((
+                "compaction needs a context size — set one with :settings".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        self.submit_compaction_with(COMPRESS_KEEP_TURNS, focus);
+    }
+
+    /// The compaction engine's submit path (task 022, shared by Ctrl+K and
+    /// `:compress`): plan on the UI thread, summarize on a worker.
+    fn submit_compaction_with(&mut self, keep_turns: usize, steering: Option<String>) {
         let Some(session) = self.ai.as_ref() else {
             return;
         };
-        let Some(plan) = crate::agent::compaction::plan(
-            &session.state,
-            crate::agent::compaction::DEFAULT_KEEP_TURNS,
-        ) else {
+        let Some(plan) = crate::agent::compaction::plan(&session.state, keep_turns) else {
             self.notice = Some((
                 "nothing to compact yet (the conversation is too short)".to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
             return;
-        };
-        let steering = if steering.is_empty() {
-            None
-        } else {
-            Some(steering)
         };
         let base_url = self.config.llm.base_url.clone();
         let api_key = self.config.llm.api_key.clone();
@@ -5662,6 +5851,75 @@ impl App {
         Ok(())
     }
 
+    /// Open the command palette (task 046). A no-op while another modal
+    /// picker owns the overlay (they would fight for the same rows).
+    fn open_palette(&mut self) {
+        if self.history_view.is_some() || self.undo_view.is_some() || self.resume_view.is_some() {
+            return;
+        }
+        self.palette = Some(crate::input::palette::Palette::new());
+        self.dirty = true;
+    }
+
+    /// The palette's keys: type to filter, ↑/↓ (or Tab) to move, Enter runs
+    /// the selected command, Esc closes.
+    fn handle_palette_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.palette = None;
+                self.dirty = true;
+            }
+            KeyCode::Up => {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.move_by(-1);
+                }
+                self.dirty = true;
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.move_by(1);
+                }
+                self.dirty = true;
+            }
+            KeyCode::Enter => self.run_palette_selection(),
+            KeyCode::Backspace => {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.backspace();
+                }
+                self.dirty = true;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.insert(c);
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Run the palette's selected row: a typed command goes through the same
+    /// dispatch the prompt uses. A key binding only closes the palette — the
+    /// user presses the key themselves; the palette must never fake input.
+    fn run_palette_selection(&mut self) {
+        let command = self
+            .palette
+            .as_ref()
+            .and_then(|p| p.selected())
+            .and_then(|e| e.command);
+        self.palette = None;
+        self.dirty = true;
+        if let Some(builtin) = builtins::parse_line(command.unwrap_or_default()) {
+            if self.run_builtin(builtin) {
+                self.quit_requested = true;
+            }
+        }
+    }
+
     /// Compose the ghost-text view for [`App::draw`] (task 018), or `None`
     /// when there is nothing to paint: a modal or a turn owns the view, AI
     /// mode paints its own row, the mirror is disarmed (the shell's line
@@ -5673,6 +5931,7 @@ impl App {
             || self.quote_choice.is_some()
             || self.undo_view.is_some()
             || self.history_view.is_some()
+            || self.palette.is_some()
         {
             return None;
         }
@@ -5731,6 +5990,7 @@ impl App {
             && self.undo_view.is_none()
             && self.history_view.is_none()
             && self.resume_view.is_none()
+            && self.palette.is_none()
             && !self.compact_open
             && self.compact_note.is_none()
         {
@@ -5754,6 +6014,13 @@ impl App {
 
         // The undo list (DC-024): anchored below the shell cursor like the
         // other overlays, clamped to the terminal bottom by the caller.
+        // The command palette (task 046): the only overlay that is pure
+        // information, so it wins over everything else.
+        if let Some(palette) = &self.palette {
+            let lines = palette_view_lines(palette, term_area.width as usize, capacity);
+            return Some(Overlay { anchor_row, lines });
+        }
+
         if let Some(view) = &self.undo_view {
             let lines = undo_view_lines(view, capacity);
             return Some(Overlay { anchor_row, lines });

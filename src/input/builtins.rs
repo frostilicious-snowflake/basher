@@ -53,9 +53,34 @@ pub enum Builtin {
     /// one is saved (it stays resumable via `:resume`), the AI state is
     /// cleared, and the next turn starts from scratch.
     New,
+    /// `:compress [focus]` (task 046) — compact the conversation *now*: the
+    /// summary replaces the context (everything but the last exchange), the
+    /// full history stays on disk, and the status strip's usage drops. The
+    /// optional text steers the summary ("focus on the sidecar work").
+    Compress { focus: Option<String> },
+    /// `:help` (task 046) — open the command palette: every built-in and key
+    /// binding in one searchable list (the same list `F1` opens).
+    Help,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
+}
+
+/// Parse a complete line as a built-in `:`-command (task 046): `None` when the
+/// line is not a `:`-command at all, `Some(Unknown)` when it is one we do not
+/// know.
+///
+/// Implemented by driving a fresh [`LineWatcher`] with the line's characters
+/// and then Enter — the exact matching the shell prompt uses, so AI mode (where
+/// a `:`-command must run instead of being sent to the model as chat) can never
+/// drift from it.
+#[must_use]
+pub fn parse_line(line: &str) -> Option<Builtin> {
+    let mut watcher = LineWatcher::new();
+    for c in line.chars() {
+        let _ = watcher.observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    watcher.observe(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
 }
 
 /// Mirrors the shell's current readline line from the keys Basher forwards,
@@ -195,6 +220,22 @@ impl LineWatcher {
                         } else if rest == "new" {
                             // A fresh conversation (task 034, DC-033).
                             Some(Builtin::New)
+                        } else if rest == "help" || rest == "commands" {
+                            // The command palette (task 046).
+                            Some(Builtin::Help)
+                        } else if rest == "compress" {
+                            // Compact the conversation now (task 046).
+                            Some(Builtin::Compress { focus: None })
+                        } else if let Some(focus) = rest.strip_prefix("compress ") {
+                            // `:compress <focus>` steers the summary.
+                            let focus = focus.trim();
+                            if focus.is_empty() {
+                                Some(Builtin::Compress { focus: None })
+                            } else {
+                                Some(Builtin::Compress {
+                                    focus: Some(focus.to_owned()),
+                                })
+                            }
                         } else {
                             Some(Builtin::Unknown(rest.to_owned()))
                         };
@@ -560,6 +601,48 @@ mod tests {
         let mut watcher = LineWatcher::new();
         type_str(&mut watcher, ":new");
         assert_eq!(watcher.observe(&press(KeyCode::Enter)), Some(Builtin::New));
+    }
+
+    #[test]
+    fn compress_command_is_intercepted_with_an_optional_focus() {
+        assert_eq!(
+            parse_line(":compress"),
+            Some(Builtin::Compress { focus: None })
+        );
+        assert_eq!(
+            parse_line(":compress  the sidecar work "),
+            Some(Builtin::Compress {
+                focus: Some("the sidecar work".to_owned())
+            })
+        );
+        // A bare `:`compress<space>` is the same as no focus at all.
+        assert_eq!(
+            parse_line(":compress "),
+            Some(Builtin::Compress { focus: None })
+        );
+        // Case-sensitive and exact, like every other built-in.
+        assert_eq!(
+            parse_line(":Compress"),
+            Some(Builtin::Unknown("Compress".to_owned()))
+        );
+        assert_eq!(
+            parse_line(":compressed"),
+            Some(Builtin::Unknown("compressed".to_owned()))
+        );
+    }
+
+    #[test]
+    fn parse_line_only_matches_builtin_lines() {
+        // Not a `:`-command at all: AI mode must send these to the model.
+        assert_eq!(parse_line("explain the widget"), None);
+        assert_eq!(parse_line(""), None);
+        assert_eq!(parse_line("  :new  "), Some(Builtin::New));
+        // A `:`-command we do not know still parses (so AI mode can hint
+        // instead of asking the model to interpret it).
+        assert_eq!(
+            parse_line(":nope"),
+            Some(Builtin::Unknown("nope".to_owned()))
+        );
     }
 
     #[test]
