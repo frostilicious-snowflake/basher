@@ -1503,6 +1503,13 @@ struct App {
     size: (u16, u16),
     pty: Pty,
     state: TerminalState,
+    /// Whether a full-screen app currently owns the alternate screen (task
+    /// 057, DC-047). Kept in sync with [`TerminalState::app_owns_screen`] by
+    /// [`App::sync_app_mode`], which also runs the transition side effects
+    /// (disarm/re-arm the line mirror, clear pending state, abort ghost
+    /// text). The routing reads this field so a transition's bookkeeping can
+    /// never be skipped while a key is being routed.
+    app_owns_screen: bool,
     seam: CommandNotFoundDetector,
     /// The PTY→VT output filter that hides the 127 line from the grid while
     /// AI is enabled (DC-019). Disabled (byte pass-through) when AI is off.
@@ -1764,6 +1771,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         size: (size.width, size.height),
         pty,
         state,
+        app_owns_screen: false,
         seam,
         filter,
         capture: OutputCapture::new(),
@@ -1909,6 +1917,12 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             app.capture.feed(&flushed);
             app.dirty = true;
         }
+
+        // Full-screen app ownership (task 057, DC-047): the alt-screen bit
+        // toggles live with the app's output, so the transition (and its
+        // disarm/re-arm bookkeeping) is applied here, before any key can be
+        // routed against a stale mode.
+        app.sync_app_mode();
 
         // Drain the agent turn's events (non-blocking).
         if app.turn.is_some() {
@@ -2082,6 +2096,39 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // expands the full summary, Esc/Enter dismiss.
                         // Display-only: every other key falls through to the
                         // normal routing.
+                    } else if app.palette.is_some() {
+                        // The command palette owns the keyboard (task 046):
+                        // typing filters, arrows move, Enter runs, Esc
+                        // closes. It is checked before the app-mode gate
+                        // (task 057): `Ctrl+Alt+B` opens it *over* a
+                        // full-screen app, and once open its keys must stay
+                        // its own rather than leaking into the app.
+                        app.handle_palette_key(key);
+                    } else if app.app_owns_screen {
+                        // A full-screen app owns the keyboard (task 057,
+                        // DC-047). The whole Basher keyboard surface above
+                        // (modals) and below (hotkeys, ghost text, the line
+                        // mirror, intent routing, shell/journal
+                        // bookkeeping) is bypassed: exactly one chord is
+                        // Basher's, everything else is the app's, byte for
+                        // byte. In particular Ctrl+Q is 0x11 (not Quit) and
+                        // Ctrl+X is 0x18 (not explain). No `KILL_LINE` is
+                        // ever written here. Making Ctrl+X unreachable also
+                        // keeps `OutputCapture` out of a turn started over an
+                        // app: it splits on newlines and cannot represent a
+                        // cursor-addressed screen (task 058 will attach a
+                        // grid snapshot instead).
+                        match input::app_mode_key_action(&key) {
+                            // The interim "Basher menu" (task 058 will turn
+                            // the same chord into the side-panel toggle):
+                            // the existing command palette.
+                            input::AppKeyAction::BasherMenu => app.open_palette(),
+                            input::AppKeyAction::Forward(bytes) => {
+                                writer.write(&bytes)?;
+                                echo_pending = true;
+                            }
+                            input::AppKeyAction::None => {}
+                        }
                     } else if !app.ai_mode && input::is_history_key(&key) {
                         // Ctrl+R: the fuzzy history picker (task 019) — the
                         // same gate as the topbar hotkeys (no turn, no
@@ -2126,14 +2173,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         if app.toggle_ai_mode()? {
                             echo_pending = true;
                         }
-                    } else if app.palette.is_some() {
-                        // The command palette owns the keyboard (task 046):
-                        // typing filters, arrows move, Enter runs, Esc
-                        // closes.
-                        app.handle_palette_key(key);
                     } else if input::is_palette_key(&key) {
                         // F1: the command list, in shell mode and AI mode
-                        // alike.
+                        // alike (and, in app mode, F1 belongs to the app —
+                        // the app-mode gate above handles that).
                         app.open_palette();
                     } else if app.ai_mode {
                         // AI mode: Basher owns the input line — no key
@@ -2285,7 +2328,16 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                 }
                 Event::Paste(text) => {
                     if app.turn.is_none() {
-                        if app.ai_mode {
+                        if app.app_owns_screen {
+                            // A full-screen app owns the screen (task 057):
+                            // the paste is raw app input, never AI-editor
+                            // text — even when AI mode was left on before
+                            // the app started. No ghost bookkeeping either.
+                            if let InputAction::Raw(bytes) = input::from_paste(&text) {
+                                writer.write(&bytes)?;
+                                echo_pending = true;
+                            }
+                        } else if app.ai_mode {
                             // AI mode: the paste goes into the editor, not
                             // the shell (newlines collapse to spaces).
                             app.editor.insert_paste(&text);
@@ -2722,7 +2774,43 @@ impl App {
             read_only: self.read_only,
             ai_active: self.turn.is_some() || self.ai_mode,
             ai_enabled: AiAvailability::from_config(&self.config).is_enabled(),
+            // Task 057's discoverability requirement: while an app owns the
+            // screen the topbar says so and advertises the one escape chord.
+            // Task 058 will replace this hint with the persistent clickable
+            // `Panel(Ctrl+Alt+B)` segment.
+            app_owns_screen: self.app_owns_screen,
         }
+    }
+
+    /// Keep the app-mode flag in sync with the terminal state machine and run
+    /// the transition's side effects (task 057, DC-047).
+    ///
+    /// The alt-screen bit is live state: it is set when the app feeds
+    /// `ESC[?1049h` and cleared by `ESC[?1049l`, so shortcuts return by
+    /// themselves when the app exits. On entry the shell-line mirror is
+    /// disarmed and any pending line is dropped — the app's keys must never
+    /// become a fake shell command, a `:`-builtin, or an AI turn. On exit the
+    /// mirror is re-armed at an empty prompt, because the shell is back at
+    /// its own line editor. Ghost text is aborted on both transitions (the
+    /// suggestion belongs to a shell line that no longer exists).
+    fn sync_app_mode(&mut self) {
+        let now = self.state.app_owns_screen();
+        if now == self.app_owns_screen {
+            return;
+        }
+        self.app_owns_screen = now;
+        if now {
+            self.watcher.disarm();
+        } else {
+            self.watcher.rearm_at_prompt();
+        }
+        self.pending.take();
+        self.ghost.abort();
+        self.ghost_input_at = None;
+        self.ghost_pending_at = None;
+        self.ghost_remembered = false;
+        self.ghost_stale = false;
+        self.dirty = true;
     }
 
     /// The status strip's state (task 016) — the single input to its
@@ -4162,7 +4250,13 @@ impl App {
     /// clean prompt (transient partial frames self-correct on the next
     /// draw).
     fn compose_ai_row_view(&mut self, term_area: Rect) -> Option<AiRow> {
-        if !self.ai_mode || self.turn.is_some() || self.quote_choice.is_some() {
+        // Task 057: while a full-screen app owns the screen its cursor row is
+        // not the shell's prompt — Basher paints nothing over the app.
+        if !self.ai_mode
+            || self.turn.is_some()
+            || self.quote_choice.is_some()
+            || self.app_owns_screen
+        {
             // The row is not painted: stop forcing settle frames (the last
             // settled prompt is kept for when the row returns).
             self.prompt_capture.pause();
@@ -4542,6 +4636,19 @@ impl App {
         if self.turn.is_some() {
             // A running turn owns the keyboard (the routing gate already
             // excludes this; the guard keeps the method safe standalone).
+            return;
+        }
+        // Task 057: the rolling capture is a byte stream and cannot represent
+        // a cursor-addressed full-screen app. Ctrl+X is unreachable in app
+        // mode, but the command palette (the interim `Ctrl+Alt+B` menu) can
+        // still select `:explain`; refuse here so no turn can attach the
+        // misleading capture. Task 058 will replace this with a grid snapshot.
+        if self.app_owns_screen {
+            self.notice = Some((
+                "explain is unavailable while a full-screen app owns the screen".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
             return;
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
@@ -6019,6 +6126,7 @@ impl App {
     /// cell.
     fn compose_ghost_view(&mut self, term_area: Rect) -> Option<GhostView> {
         if self.ai_mode
+            || self.app_owns_screen
             || self.turn.is_some()
             || self.quote_choice.is_some()
             || self.undo_view.is_some()

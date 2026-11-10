@@ -41,7 +41,9 @@ plain shell errors. And when you want full AI control, **AI-mode**
 - **Terminal emulation**: Basher is a real terminal — it spawns your `$SHELL -i -l`
   in a PTY (`portable-pty`), feeds the bytes into an `alacritty_terminal` state
   machine, and renders the live cell grid with `ratatui`. Full-screen apps
-  (`less`, `htop`, `vim`) work, including mouse-forwarding to apps that request it.
+  (`less`, `htop`, `vim`) work, including mouse-forwarding to apps that request it
+  — and while an app owns the alternate screen it also owns the keyboard
+  (DC-047; one reserved `Ctrl+Alt+B` escape).
 - **AI agent loop**: native tool-calling with streamed reasoning, tool steps,
   and markdown answers; approval gates; sticky conversations.
 - **Open Terminal sidecar**: a Basher-managed service (pinned version, private
@@ -65,6 +67,9 @@ plain shell errors. And when you want full AI control, **AI-mode**
 
 - **🎨 Bash-like TUI** — your real shell (`$SHELL -i -l`) in a real terminal: native
   rendering, scrollback (10k lines, mouse wheel + `Ctrl+Alt+↑/↓`), full-screen apps.
+  When a full-screen app is up, every key is the app's — `Ctrl+X` exits nano,
+  `Ctrl+Q` is the app's own, and only `Ctrl+Alt+B` comes back to Basher
+  (see [Full-screen apps](#full-screen-apps)).
 - **⚡ Ghost-text** — type natural language at the real prompt and Basher suggests a
   shell command as a dim ghost suffix (`Tab`/`→` accepts, any other key dismisses).
   Accepted pairs are **remembered locally**: similar phrases get an instant
@@ -161,6 +166,25 @@ plain shell errors. And when you want full AI control, **AI-mode**
   every phase (`s`, wizard and `:settings`); a connection that fails its test is
   never saved — `Enter` then means "continue without web search".
 
+## Full-screen apps
+
+`nano`, `vim`, `less`, `htop` and friends take over the alternate screen
+(`ESC[?1049h`). Basher detects that live from its terminal state machine, and
+while it is true **the app owns the keyboard**:
+
+- every key is forwarded verbatim — `Ctrl+X` is nano's exit, `Ctrl+Q` is the
+  app's (`less` uses it), `F1` is the app's help, and Alt/Meta keys arrive as
+  `ESC`-prefixed sequences. Basher does not start an AI turn, run a
+  `:`-command, suggest ghost text, or record the app's keystrokes as shell
+  history;
+- paste goes straight to the app;
+- the one exception is **`Ctrl+Alt+B`**, which opens the Basher menu (the
+  command palette). The topbar shows `APP · Ctrl+Alt+B` while an app owns the
+  screen, and the topbar itself stays clickable (DC-022/DC-047).
+
+Exit the app and every Basher key returns immediately. `Ctrl+Q` resumes
+meaning "quit Basher" only at the shell prompt or in a Basher surface.
+
 ## Keyboard reference
 
 | Key | Action |
@@ -175,7 +199,8 @@ plain shell errors. And when you want full AI control, **AI-mode**
 | `Esc` | Stop a running turn / dismiss pickers |
 | `Alt+S` / `Alt+A` / `Alt+R` | Settings / AI toggle / read-only |
 | `:ro` `:undo` `:resume` `:export` `:memory` `:skills` `:trust` `:journal` `:afk` `:new` `:compress` `:help` | Built-in commands (they work in AI mode too; `F1` lists them all) |
-| `Ctrl+Q` | Quit Basher |
+| `Ctrl+Q` | Quit Basher (at the shell prompt; inside a full-screen app it is the app's key) |
+| `Ctrl+Alt+B` | While a full-screen app owns the screen: open the Basher menu (the palette) — the one key the app never receives |
 
 ## Configuration
 

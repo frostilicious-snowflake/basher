@@ -76,6 +76,27 @@ impl TerminalState {
         *self.term.mode()
     }
 
+    /// Whether a full-screen app currently owns the screen (task 057,
+    /// DC-047): the alternate screen is active.
+    ///
+    /// nano, vim, less, htop and friends enter the alternate screen with
+    /// `ESC[?1049h` and leave it with `ESC[?1049l`; the alacritty `Term`
+    /// tracks that as `TermMode::ALT_SCREEN`, toggled live by the same state
+    /// machine that parses the app's output. It is therefore the single
+    /// source of truth for "the app owns the keyboard", like [`mouse_mode`]
+    /// is for DC-022's mouse routing — no separate app-mode flag can drift
+    /// from what the app actually did.
+    ///
+    /// Only DECSET `1049` is tracked by the vendored alacritty_terminal 0.26
+    /// (the older `?47h` / `?1047h` are parsed as unknown modes and dropped);
+    /// every app that matters here uses 1049.
+    ///
+    /// [`mouse_mode`]: TerminalState::mouse_mode
+    #[must_use]
+    pub fn app_owns_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
     /// Resize the grid to a new `rows` x `cols`.
     pub fn resize(&mut self, rows: usize, cols: usize) {
         let dimensions = TermSize { rows, cols };
@@ -167,6 +188,42 @@ mod tests {
         state.feed(b"\x1b[?1000h");
         state.feed(b"\x1b[?1015h");
         assert!(!state.mouse_mode().contains(TermMode::SGR_MOUSE));
+    }
+
+    #[test]
+    fn alt_screen_sets_and_clears_the_app_ownership_bit() {
+        let mut state = TerminalState::new(24, 80);
+        assert!(
+            !state.app_owns_screen(),
+            "the grid starts on the main screen"
+        );
+        state.feed(b"\x1b[?1049h");
+        assert!(
+            state.app_owns_screen(),
+            "nano/vim/less/htop enter with 1049h"
+        );
+        state.feed(b"\x1b[?1049l");
+        assert!(
+            !state.app_owns_screen(),
+            "leaving restores Basher's keyboard"
+        );
+    }
+
+    #[test]
+    fn the_older_alternate_screen_modes_are_not_tracked() {
+        // alacritty_terminal 0.26 maps only DECSET 1049; ?47h/?47l are parsed
+        // as unknown modes and dropped. No app Basher ships against uses them
+        // (nano/vim/less/htop all send 1049), but the limitation is pinned
+        // here rather than assumed.
+        let mut state = TerminalState::new(24, 80);
+        state.feed(b"\x1b[?47h");
+        assert!(!state.app_owns_screen());
+        state.feed(b"\x1b[?1049h");
+        state.feed(b"\x1b[?47l");
+        assert!(
+            state.app_owns_screen(),
+            "a stray ?47l must not clear the tracked 1049 state"
+        );
     }
 
     #[test]
