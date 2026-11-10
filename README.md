@@ -98,7 +98,8 @@ plain shell errors. And when you want full AI control, **AI-mode**
   Undo is itself undoable.
 - **Context compaction** — at ~70% context usage the conversation folds older
   turns into a summary (auto, between turns; visible collapsible line;
-  `Ctrl+K` to steer manually). Full history stays on disk.
+  `Ctrl+K` to steer manually). Full history stays on disk. `:compress [focus]`
+  does it on demand and keeps only the last exchange verbatim.
 
 ### AI-mode and conversations
 
@@ -125,6 +126,8 @@ plain shell errors. And when you want full AI control, **AI-mode**
 - **⚙️ Settings panel** — `:settings` (or click **Settings** in the topbar) opens a
   single-page panel (AI / Tools / Behavior) with mouse + keyboard parity and
   explicit Save (hot-reload) / Cancel. First launch keeps the step-by-step wizard.
+- **🧭 Command palette** — `F1` (or `:help`) opens every command and key binding
+  in one filterable overlay: type to narrow, Enter to run.
 - **🖱️ Interactive topbar** — `Settings(S)  AI(A)  RO(R)` clickable segments with
   hover feedback, plus `Alt+S`/`Alt+A`/`Alt+R` hotkeys. Uniform full-width bar.
 - **🧠 Skills** — `~/.config/basher/skills/*.toml` recipes (name, description,
@@ -155,10 +158,11 @@ plain shell errors. And when you want full AI control, **AI-mode**
 | `Ctrl+R` / `Alt+Enter` | Fuzzy history picker / insert + run |
 | `Ctrl+X` | Explain the last output |
 | `Ctrl+K` | Compact the conversation now (steering prompt) |
+| `F1` | Command palette: every command and key binding, filterable |
 | `Tab` (in a turn) | Expand/collapse reasoning |
 | `Esc` | Stop a running turn / dismiss pickers |
 | `Alt+S` / `Alt+A` / `Alt+R` | Settings / AI toggle / read-only |
-| `:ro` `:undo` `:resume` `:export` `:memory` `:skills` `:trust` `:journal` `:afk` `:new` | Built-in commands |
+| `:ro` `:undo` `:resume` `:export` `:memory` `:skills` `:trust` `:journal` `:afk` `:new` `:compress` `:help` | Built-in commands (they work in AI mode too; `F1` lists them all) |
 | `Ctrl+Q` | Quit Basher |
 
 ## Configuration
