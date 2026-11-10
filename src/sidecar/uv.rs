@@ -75,37 +75,67 @@ pub fn ensure_uv(uv_dir: &Path) -> Result<PathBuf, AppError> {
 }
 
 /// Download the installer script and run it into `uv_dir`.
+///
+/// The child's output is **captured, never inherited**: the wizard owns the
+/// terminal while it installs, and the installer's chatter would garble the
+/// screen (card 037). Only a failure surfaces the tail of the output, which is
+/// where the reason lives.
 fn install(uv_dir: &Path) -> Result<(), AppError> {
     std::fs::create_dir_all(uv_dir)?;
 
     let script = std::env::temp_dir().join(format!("basher-uv-install-{}.sh", std::process::id()));
 
-    let status = download_command(INSTALLER_URL, &script)
-        .status()
+    let output = download_command(INSTALLER_URL, &script)
+        .output()
         .map_err(|err| {
             AppError::Sidecar(format!(
                 "failed to run curl to download the uv installer (is curl installed?): {err}"
             ))
         })?;
-    if !status.success() {
+    if !output.status.success() {
         let _ = std::fs::remove_file(&script);
         return Err(AppError::Sidecar(format!(
-            "failed to download the uv installer from {INSTALLER_URL} (curl exited with {status})"
+            "failed to download the uv installer from {INSTALLER_URL} (curl exited with {}){}",
+            output.status,
+            output_tail(&output)
         )));
     }
 
-    let status = install_script_command(&script, uv_dir)
-        .status()
+    let output = install_script_command(&script, uv_dir)
+        .output()
         .map_err(|err| {
             AppError::Sidecar(format!("failed to run the uv installer script: {err}"))
         })?;
     let _ = std::fs::remove_file(&script);
-    if !status.success() {
+    if !output.status.success() {
         return Err(AppError::Sidecar(format!(
-            "the uv installer script failed (exited with {status})"
+            "the uv installer script failed (exited with {}){}",
+            output.status,
+            output_tail(&output)
         )));
     }
     Ok(())
+}
+
+/// The last few hundred characters of a command's combined output, prefixed
+/// with a newline for the failure message (`""` when there is nothing to show).
+fn output_tail(output: &std::process::Output) -> String {
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    let tail: String = combined
+        .chars()
+        .rev()
+        .take(400)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let trimmed = tail.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("\n{trimmed}")
+    }
 }
 
 #[cfg(test)]
