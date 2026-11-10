@@ -1,10 +1,14 @@
-//! The LLM screen: mode, endpoint, model (combobox), context size, and a
-//! connection test.
+//! The LLM screen: how Basher should talk to a model, the endpoint fields, the
+//! model picker, the context size, and an asynchronous connection test.
 //!
-//! OpenAI-compatible mode shows all fields; Native mode shows a placeholder
-//! info bar and always advances. The model combobox lazily fetches the
-//! endpoint's model list (blocking, ≤5s — acceptable for a modal wizard) when
-//! the Model field gains focus, and degrades to a free-text field on failure.
+//! `Enter` continues (card 037: it never has a side effect). `Ctrl+T` runs the
+//! connection test and `d` opens the model picker; both run in the background
+//! and report through a spinner line, so the event loop never blocks. The model
+//! list is fetched the same way and degrades to a free-text field on failure.
+//!
+//! The mode row offers two honest choices: an OpenAI-compatible endpoint, or no
+//! AI at all (`LlmMode::Disabled`). A prefilled `native` config (card 041 turns
+//! it into a managed llama.cpp) is shown as such but is not offered.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -17,8 +21,8 @@ use crate::theme;
 use crate::widgets::combobox::Combobox;
 
 use super::{
-    dim_style, draw, draw_truncated, error_style, field_row, focused_style, plain_style, Flow,
-    WizardShared,
+    dim_style, draw, draw_footer, draw_header, draw_truncated, draw_wrapped, error_style,
+    field_row, focused_style, plain_style, spinner, Flow, Screen, TestLine, WizardShared,
 };
 
 /// The LLM screen's fields, in focus order.
@@ -29,27 +33,32 @@ pub enum Field {
     ApiKey,
     Model,
     ContextSize,
-    Test,
 }
 
 /// Focus order (Down/Tab walks forward, Up/Shift+Tab backward, wrapping).
-const FOCUS_ORDER: [Field; 6] = [
+const FOCUS_ORDER: [Field; 5] = [
     Field::Mode,
     Field::BaseUrl,
     Field::ApiKey,
     Field::Model,
     Field::ContextSize,
-    Field::Test,
 ];
 
-/// A one-line connection-test result for display.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TestLine {
-    /// Whether the test succeeded.
-    pub ok: bool,
-    /// Human-readable summary ("connected · 7 models · 84ms" / the failure).
-    pub message: String,
-}
+/// The footer legend; the entry at [`PRIMARY_CONTINUE`] is rendered bright.
+const LLM_HINTS: &[(&str, &str)] = &[
+    ("↑/↓", "field"),
+    ("←/→", "change"),
+    ("Ctrl+T", "test"),
+    ("⏎", "continue"),
+    ("Esc", "back"),
+];
+
+/// Index of the footer hint that continues the flow.
+const PRIMARY_CONTINUE: usize = 3;
+
+/// The key that runs the connection test (a bare `t` would be swallowed by
+/// the address and key fields; card 037).
+const TEST_KEY: &str = "Ctrl+T";
 
 /// The state of the model fetch relative to the current base URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +78,9 @@ pub struct LlmScreen {
     model_box: Combobox,
     /// Inline validation error shown when the user tries to advance.
     error: Option<String>,
+    /// Open the model dropdown as soon as the in-flight fetch lands (`d`, or
+    /// entering the Model row).
+    open_on_fetch: bool,
 }
 
 impl LlmScreen {
@@ -81,6 +93,7 @@ impl LlmScreen {
             focus: Field::Mode,
             model_box,
             error: None,
+            open_on_fetch: false,
         }
     }
 
@@ -89,6 +102,13 @@ impl LlmScreen {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
             return Flow::Abort;
+        }
+
+        // Ctrl+T tests the connection from any row and in any state: a bare
+        // `t` stays available to the address and key fields.
+        if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+            self.start_test(shared);
+            return Flow::Stay;
         }
 
         // While the dropdown is open, the combobox owns the keys.
@@ -116,6 +136,11 @@ impl LlmScreen {
             KeyCode::Left | KeyCode::Right if self.focus == Field::Mode => {
                 toggle_mode(&mut shared.config);
                 self.error = None;
+                Flow::Stay
+            }
+            // `d` on the model row opens the picker (fetching if needed).
+            KeyCode::Char('d') | KeyCode::Char('D') if self.focus == Field::Model => {
+                self.open_model_picker(shared);
                 Flow::Stay
             }
             KeyCode::Enter => self.on_enter(shared),
@@ -192,64 +217,66 @@ impl LlmScreen {
     /// Gained focus on the Model field: fetch the model list for the current
     /// base URL when it has not been fetched, then open the dropdown (or
     /// degrade to free text on failure / empty URL).
+    /// Entering the model row warms the endpoint's list in the background
+    /// (card 037: the fetch never blocks the UI). A ready list opens the
+    /// dropdown; a failure leaves the field as free text.
     fn on_model_focus(&mut self, shared: &mut WizardShared) {
-        let url = shared.config.llm.base_url.trim().to_owned();
-        if url.is_empty() {
+        if shared.config.llm.base_url.trim().is_empty() {
             self.model_box.close();
             self.model_box.set_items(Vec::new());
             shared.fetch_error = Some("set the base URL first".to_owned());
             return;
         }
-        if shared.fetch_state() == FetchState::Pending {
-            let client = LlmClient::new(&url, api_key_for_request(shared));
-            match client.list_models() {
-                Ok(models) => {
-                    apply_fetch_result(shared, &url, Ok(models));
-                    self.model_box
-                        .set_items(shared.models.iter().map(|m| m.id.clone()).collect());
-                    self.model_box.open();
-                }
-                Err(err) => {
-                    apply_fetch_result(shared, &url, Err(err.to_string()));
-                    self.model_box.close();
+        match shared.fetch_state() {
+            FetchState::Ready => self.model_box.open(),
+            FetchState::Pending => {
+                self.open_on_fetch = true;
+                if shared.model_fetch.running().is_none() {
+                    self.start_model_fetch(shared);
                 }
             }
-        } else if shared.fetch_state() == FetchState::Ready {
-            self.model_box.open();
+            // Failed: stays closed; typing goes straight into the model field.
+            FetchState::Failed => self.model_box.close(),
         }
-        // Failed: stays closed; typing goes straight into the model field.
     }
 
-    /// Enter: run the test when focused there, otherwise validate and advance.
+    /// Enter: validate the draft and continue. Card 037: `Enter` never has a
+    /// side effect — the connection test moved to `Ctrl+T`, the model picker
+    /// to `d`.
     fn on_enter(&mut self, shared: &mut WizardShared) -> Flow {
-        if self.focus == Field::Test {
-            self.run_test(shared);
-            return Flow::Stay;
-        }
         match validate(shared) {
             Some(message) => {
                 self.error = Some(message);
                 Flow::Stay
             }
-            None => Flow::Next,
+            None => {
+                self.error = None;
+                Flow::Next
+            }
         }
     }
 
     fn on_char(&mut self, c: char, shared: &mut WizardShared) {
         self.error = None;
         match self.focus {
-            Field::Mode | Field::Test => {}
-            Field::BaseUrl => shared.config.llm.base_url.push(c),
+            Field::Mode => {}
+            Field::BaseUrl => {
+                shared.config.llm.base_url.push(c);
+                // An address change invalidates the last test (card 037): the
+                // connection line must never describe a URL that is gone.
+                shared.llm_test.clear();
+            }
             Field::ApiKey => shared.config.llm.api_key.push(c),
-            Field::Model => {
-                if shared.fetch_state() == FetchState::Failed {
-                    shared.config.llm.model.push(c);
-                } else {
+            Field::Model => match shared.fetch_state() {
+                FetchState::Ready => {
                     // Typing re-opens the dropdown and filters again.
                     self.model_box.open();
                     self.model_box.type_char(c);
                 }
-            }
+                // The list is on its way (or absent): the character edits the
+                // model name directly, so typing is never lost (card 037).
+                _ => shared.config.llm.model.push(c),
+            },
             Field::ContextSize => {
                 if c.is_ascii_digit() {
                     shared.context_text.push(c);
@@ -263,6 +290,7 @@ impl LlmScreen {
         match self.focus {
             Field::BaseUrl => {
                 shared.config.llm.base_url.pop();
+                shared.llm_test.clear();
             }
             Field::ApiKey => {
                 shared.config.llm.api_key.pop();
@@ -279,117 +307,242 @@ impl LlmScreen {
                     shared.context_auto = false;
                 }
             }
-            Field::Mode | Field::Test => {}
+            Field::Mode => {}
         }
     }
 
-    /// Run a (blocking) connection test and keep the last result visible.
-    fn run_test(&mut self, shared: &mut WizardShared) {
-        if shared.config.llm.mode == LlmMode::Native {
-            shared.last_test = Some(TestLine {
-                ok: false,
-                message: "native mode has no endpoint to test".to_owned(),
-            });
+    /// `Ctrl+T`: run the connection test on a background thread (card 037).
+    /// The spinner line renders while it runs; the result replaces it.
+    fn start_test(&mut self, shared: &mut WizardShared) {
+        self.error = None;
+        if shared.config.llm.mode == LlmMode::Disabled {
+            shared
+                .llm_test
+                .set(TestLine::failed("no AI is configured — nothing to test"));
             return;
         }
         let url = shared.config.llm.base_url.trim().to_owned();
         if url.is_empty() {
-            shared.last_test = Some(TestLine {
-                ok: false,
-                message: "set the base URL first".to_owned(),
-            });
+            shared
+                .llm_test
+                .set(TestLine::failed("set the base URL first"));
             return;
         }
-        let client = LlmClient::new(&url, api_key_for_request(shared));
+        let key = api_key_for_request(shared);
         let model = shared.config.llm.model.trim().to_owned();
-        let line = match client.test(Some(&model)) {
-            Ok(report) => TestLine {
-                ok: true,
-                message: report.message,
-            },
-            Err(err) => TestLine {
-                ok: false,
-                message: err.to_string(),
-            },
-        };
-        shared.last_test = Some(line);
+        shared.llm_test.start(url.clone(), move || {
+            let client = LlmClient::new(&url, key);
+            match client.test(Some(&model)) {
+                Ok(report) => TestLine::ok(report.message),
+                Err(err) => TestLine::failed(err.to_string()),
+            }
+        });
     }
 
-    /// Paint the screen: title, fields (or the native info bar), the fetch and
-    /// test status, and the action hints.
-    pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
-        let area = f.area();
-        let title = Style::default().fg(theme::ANSI[15]).bold();
-        draw(f, 2, 0, "LLM", title);
+    /// `d`: open the model picker, fetching the list first when needed.
+    fn open_model_picker(&mut self, shared: &mut WizardShared) {
+        match shared.fetch_state() {
+            FetchState::Ready => self.model_box.open(),
+            FetchState::Pending => {
+                self.open_on_fetch = true;
+                if shared.model_fetch.running().is_none() {
+                    self.start_model_fetch(shared);
+                }
+            }
+            FetchState::Failed => {
+                // The endpoint lists no models: type the name by hand.
+                self.error = Some(
+                    shared
+                        .fetch_error
+                        .clone()
+                        .unwrap_or_else(|| "the endpoint listed no models".to_owned()),
+                );
+            }
+        }
+    }
 
-        if shared.config.llm.mode == LlmMode::Native {
-            self.render_native(f);
+    /// Fetch the endpoint's model list on a background thread (card 037); the
+    /// result is consumed by [`LlmScreen::tick`].
+    fn start_model_fetch(&mut self, shared: &mut WizardShared) {
+        let url = shared.config.llm.base_url.trim().to_owned();
+        if url.is_empty() {
+            shared.fetch_error = Some("set the base URL first".to_owned());
             return;
         }
+        let key = api_key_for_request(shared);
+        shared.model_fetch.start(url.clone(), move || {
+            let client = LlmClient::new(&url, key);
+            match client.list_models() {
+                Ok(models) => (url, Ok(models)),
+                Err(err) => (url, Err(err.to_string())),
+            }
+        });
+    }
 
-        // Mode: both options, the active one bright, the other dim.
-        let mode_focused = self.focus == Field::Mode;
-        let label_style = if mode_focused {
+    /// Consume a finished model fetch between frames (card 037): the dropdown
+    /// gets the fetched items and opens when the user asked for it; a failure
+    /// degrades the field to free text with the error inline.
+    pub fn tick(&mut self, shared: &mut WizardShared) {
+        while let Some((url, outcome)) = shared.model_fetch.take() {
+            let ok = outcome.is_ok();
+            apply_fetch_result(shared, &url, outcome);
+            if ok {
+                self.model_box
+                    .set_items(shared.models.iter().map(|model| model.id.clone()).collect());
+                if self.open_on_fetch {
+                    self.model_box.open();
+                }
+            } else {
+                self.model_box.close();
+            }
+            self.open_on_fetch = false;
+        }
+    }
+
+    /// Paint the screen: the mode choice, the endpoint fields (or the no-AI
+    /// note), the connection line, and the footer.
+    pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
+        draw_header(f, Screen::Llm);
+        draw(f, 2, 2, "How should Basher talk to a model?", plain_style());
+        self.render_mode_row(f, shared, 3);
+        match shared.config.llm.mode {
+            LlmMode::OpenAiCompatible => self.render_endpoint(f, shared),
+            LlmMode::Native => {
+                draw(
+                    f,
+                    4,
+                    5,
+                    "Local model (Basher runs it) — not wired up yet.",
+                    plain_style(),
+                );
+                draw(
+                    f,
+                    4,
+                    6,
+                    "Pick an endpoint for now; :settings will offer it later.",
+                    dim_style(),
+                );
+                self.render_error(f);
+                draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
+            }
+            LlmMode::Disabled => {
+                draw(
+                    f,
+                    4,
+                    5,
+                    "Basher runs as a plain terminal — no model, no network calls.",
+                    plain_style(),
+                );
+                draw(
+                    f,
+                    4,
+                    6,
+                    "You can add one later with  :settings  or  basher --wizard.",
+                    dim_style(),
+                );
+                self.render_error(f);
+                draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
+            }
+        }
+    }
+
+    /// The mode row: the two honest choices (card 037), the active one bright.
+    fn render_mode_row(&self, f: &mut Frame, shared: &WizardShared, y: u16) {
+        let focused = self.focus == Field::Mode;
+        let label_style = if focused {
             focused_style()
         } else {
             plain_style()
         };
-        let marker = if mode_focused { ">" } else { " " };
-        draw(f, 2, 2, &format!("{marker} Mode: "), label_style);
+        let marker = if focused { ">" } else { " " };
+        draw(f, 2, y, &format!("{marker} Mode:"), label_style);
         let active = Style::default().fg(theme::ANSI[15]).bold();
-        match shared.config.llm.mode {
-            LlmMode::OpenAiCompatible => {
-                draw(f, 10, 2, "OpenAI-compatible", active);
-                draw(f, 29, 2, " | Native", dim_style());
+        let option_style = |selected: bool| {
+            if selected {
+                if focused {
+                    focused_style()
+                } else {
+                    active
+                }
+            } else {
+                dim_style()
             }
-            _ => {
-                draw(f, 10, 2, "OpenAI-compatible", dim_style());
-                draw(f, 29, 2, " | Native", active);
-            }
-        }
+        };
+        let endpoint = shared.config.llm.mode == LlmMode::OpenAiCompatible;
+        let no_ai = shared.config.llm.mode == LlmMode::Disabled;
+        draw(
+            f,
+            12,
+            y,
+            &format!(
+                "{} An OpenAI-compatible endpoint",
+                if endpoint { "(•)" } else { "( )" }
+            ),
+            option_style(endpoint),
+        );
+        draw(
+            f,
+            46,
+            y,
+            &format!("{} No AI", if no_ai { "(•)" } else { "( )" }),
+            option_style(no_ai),
+        );
+    }
 
+    /// The endpoint fields, the fetch state and the connection line.
+    fn render_endpoint(&self, f: &mut Frame, shared: &WizardShared) {
+        let area = f.area();
         field_row(
             f,
-            3,
+            4,
             "Base URL",
             &shared.config.llm.base_url,
             self.focus == Field::BaseUrl,
         );
         let masked = "*".repeat(shared.config.llm.api_key.len());
-        field_row(f, 4, "API key", &masked, self.focus == Field::ApiKey);
+        field_row(f, 5, "API key", &masked, self.focus == Field::ApiKey);
 
-        let mut y: u16 = 6;
+        let mut y: u16 = 7;
         if self.model_box.is_open() {
             let visible = shared.models.len().min(8) as u16;
             self.model_box.render(
                 f,
-                Rect::new(4, 5, area.width.saturating_sub(4), 1 + visible),
+                Rect::new(4, 6, area.width.saturating_sub(4), 1 + visible),
             );
-            y = 5 + 1 + visible;
+            y = 6 + 1 + visible;
         } else {
             field_row(
                 f,
-                5,
+                6,
                 "Model",
                 &shared.config.llm.model,
                 self.focus == Field::Model,
             );
-            if shared.fetch_state() == FetchState::Ready {
-                let info = format!("{} models", shared.models.len());
+            if shared.model_fetch.running().is_some() {
+                let info = format!("{} listing models…", spinner());
                 draw(
                     f,
-                    area.width.saturating_sub(info.len() as u16 + 2),
-                    5,
+                    area.width.saturating_sub(info.chars().count() as u16 + 2),
+                    6,
+                    &info,
+                    dim_style(),
+                );
+            } else if shared.fetch_state() == FetchState::Ready {
+                let info = format!("d  pick from {} found", shared.models.len());
+                draw(
+                    f,
+                    area.width.saturating_sub(info.chars().count() as u16 + 2),
+                    6,
                     &info,
                     dim_style(),
                 );
             }
             if let Some(err) = &shared.fetch_error {
-                draw_truncated(f, 4, 6, err, error_style());
+                draw_truncated(f, 6, 7, err, error_style());
+                y = 8;
             }
         }
 
-        // Context size (plus the required-hint when empty).
         let context = if shared.context_auto {
             format!("{} (auto)", shared.context_text)
         } else {
@@ -405,7 +558,7 @@ impl LlmScreen {
         if context_text_to_u64(&shared.context_text) == 0 {
             draw(
                 f,
-                4,
+                6,
                 y + 1,
                 "required — the compressor needs an accurate value",
                 dim_style(),
@@ -413,87 +566,68 @@ impl LlmScreen {
         }
         y = y.saturating_add(2);
 
-        // Test connection.
-        let test_text = match &shared.last_test {
-            Some(line) if line.ok => format!("✓ {}", line.message),
-            Some(line) => format!("✗ {}", line.message),
-            None => "(press Enter to run)".to_owned(),
-        };
-        let test_focused = self.focus == Field::Test;
-        let test_style = if test_focused {
-            focused_style()
-        } else {
-            match &shared.last_test {
-                Some(line) if line.ok => Style::default().fg(theme::ANSI[2]),
-                Some(_) => error_style(),
-                None => plain_style(),
+        // The connection line (card 037): a spinner while the test runs, the
+        // result afterwards — never a frozen screen.
+        match shared.llm_test.running() {
+            Some(in_flight) => {
+                let text = format!(
+                    "Connection: {}  testing {} … {}s",
+                    spinner(),
+                    in_flight.target,
+                    in_flight.elapsed().as_secs()
+                );
+                draw_truncated(f, 2, y, &text, plain_style());
             }
-        };
-        let marker = if test_focused { ">" } else { " " };
-        draw_truncated(f, 2, y, &format!("{marker} Test: {test_text}"), test_style);
-
-        // Bottom: actions, then the inline validation error (clipped to the
-        // frame width — task 036).
-        let bottom = area.height.saturating_sub(2);
-        draw(f, 2, bottom, "Enter — Continue · Esc — Back", dim_style());
-        if let Some(err) = &self.error {
-            draw_truncated(f, 2, bottom + 1, err, error_style());
+            None => match shared.llm_test.last() {
+                Some(line) if line.ok => {
+                    let text = format!("Connection: ✓ {}", line.message);
+                    draw_truncated(f, 2, y, &text, Style::default().fg(theme::ANSI[2]));
+                }
+                Some(line) => {
+                    draw_truncated(f, 2, y, "Connection: ✗ failed", error_style());
+                    let width = area.width.saturating_sub(6).max(1);
+                    draw_wrapped(f, 6, y + 1, width, &line.message, error_style());
+                }
+                None => draw_truncated(
+                    f,
+                    2,
+                    y,
+                    &format!("Connection: — not tested yet  ({TEST_KEY} tests it)"),
+                    dim_style(),
+                ),
+            },
         }
+
+        self.render_error(f);
+        draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
     }
 
-    /// Native mode: the mode row plus the placeholder info bar.
-    fn render_native(&self, f: &mut Frame) {
-        let area = f.area();
-        let mode_focused = self.focus == Field::Mode;
-        let label_style = if mode_focused {
-            focused_style()
-        } else {
-            plain_style()
-        };
-        let marker = if mode_focused { ">" } else { " " };
-        draw(f, 2, 2, &format!("{marker} Mode: "), label_style);
-        draw(f, 10, 2, "OpenAI-compatible", dim_style());
-        let active = Style::default().fg(theme::ANSI[15]).bold();
-        draw(f, 29, 2, " | Native", active);
-
-        draw(
-            f,
-            4,
-            4,
-            "Basher runs its own embedded llama.cpp + model.",
-            plain_style(),
-        );
-        draw(
-            f,
-            4,
-            5,
-            "This significantly increases RAM usage and downloads a model",
-            plain_style(),
-        );
-        draw(f, 4, 6, "on first run. (placeholder.)", plain_style());
-
-        let bottom = area.height.saturating_sub(2);
-        draw(f, 2, bottom, "Enter — Continue · Esc — Back", dim_style());
+    /// The inline validation error, just above the footer rule.
+    fn render_error(&self, f: &mut Frame) {
         if let Some(err) = &self.error {
-            draw_truncated(f, 2, bottom + 1, err, error_style());
+            let y = f.area().height.saturating_sub(4);
+            draw_truncated(f, 2, y, &format!("⚠ {err}"), error_style());
         }
     }
 }
 
-/// Toggle between OpenAI-compatible and Native (Disabled is never toggled to).
+/// Toggle between an OpenAI-compatible endpoint and no AI at all (card 037:
+/// the wizard offers honest modes only). `Native` (card 041's managed
+/// llama.cpp) is never reached from here, and a prefilled `native` config
+/// switches to the endpoint form.
 pub fn toggle_mode(config: &mut Config) {
     config.llm.mode = match config.llm.mode {
-        LlmMode::OpenAiCompatible => LlmMode::Native,
+        LlmMode::OpenAiCompatible => LlmMode::Disabled,
         _ => LlmMode::OpenAiCompatible,
     };
 }
 
 /// The inline error when the user tries to advance with an incomplete
-/// OpenAI-compatible setup; `None` when the screen may advance. Native mode
-/// always advances.
+/// OpenAI-compatible setup; `None` when the screen may advance. Any mode other
+/// than an endpoint always advances (nothing to validate, card 037).
 #[must_use]
 pub fn validate(shared: &WizardShared) -> Option<String> {
-    if shared.config.llm.mode == LlmMode::Native {
+    if shared.config.llm.mode != LlmMode::OpenAiCompatible {
         return None;
     }
     let mut missing: Vec<&str> = Vec::new();
@@ -593,6 +727,10 @@ mod tests {
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
     }
 
     fn shared_with_url() -> WizardShared {
@@ -770,7 +908,16 @@ mod tests {
         let mut config = Config::default();
         assert_eq!(config.llm.mode, LlmMode::OpenAiCompatible);
         toggle_mode(&mut config);
-        assert_eq!(config.llm.mode, LlmMode::Native);
+        assert_eq!(config.llm.mode, LlmMode::Disabled);
+        toggle_mode(&mut config);
+        assert_eq!(config.llm.mode, LlmMode::OpenAiCompatible);
+    }
+
+    #[test]
+    fn mode_toggle_from_a_prefilled_native_config_reaches_the_endpoint() {
+        // Card 041 owns `native`; the wizard must still be able to leave it.
+        let mut config = Config::default();
+        config.llm.mode = LlmMode::Native;
         toggle_mode(&mut config);
         assert_eq!(config.llm.mode, LlmMode::OpenAiCompatible);
     }
@@ -781,9 +928,98 @@ mod tests {
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         assert_eq!(screen.focus, Field::Mode);
         screen.handle_key(press(KeyCode::Left), &mut shared);
-        assert_eq!(shared.config.llm.mode, LlmMode::Native);
+        assert_eq!(shared.config.llm.mode, LlmMode::Disabled);
         screen.handle_key(press(KeyCode::Right), &mut shared);
         assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
+    }
+
+    /// Card 037: `Enter` continues and never has a side effect — the Test row
+    /// is gone and `Ctrl+T` is the only way to start a test.
+    #[test]
+    fn enter_continues_without_starting_a_test() {
+        let mut screen = LlmScreen::new();
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        // The draft is incomplete: Enter reports the problem and stays.
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
+        assert!(screen.error.is_some());
+        assert!(shared.llm_test.running().is_none());
+        assert!(shared.llm_test.last().is_none());
+
+        // A complete draft advances.
+        shared.config.llm.base_url = "http://127.0.0.1:11434/v1".to_owned();
+        shared.config.llm.model = "qwen2.5-coder:14b".to_owned();
+        shared.context_text = "32768".to_owned();
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Next
+        );
+    }
+
+    #[test]
+    fn no_ai_mode_advances_without_fields() {
+        let mut screen = LlmScreen::new();
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        shared.config.llm.mode = LlmMode::Disabled;
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Next
+        );
+    }
+
+    #[test]
+    fn a_bare_t_still_types_into_the_address_field() {
+        // `Ctrl+T` tests; `t` must keep working in URLs (card 037).
+        let mut screen = LlmScreen::new();
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        screen.handle_key(press(KeyCode::Down), &mut shared); // → BaseUrl
+        screen.handle_key(press(KeyCode::Char('t')), &mut shared);
+        assert!(
+            shared.config.llm.base_url.ends_with('t'),
+            "url was: {:?}",
+            shared.config.llm.base_url
+        );
+    }
+
+    /// `Ctrl+T` with nothing to test reports at once (no thread, no network).
+    #[test]
+    fn ctrl_t_without_a_url_reports_immediately() {
+        let mut screen = LlmScreen::new();
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        shared.config.llm.base_url.clear();
+        let flow = screen.handle_key(ctrl(KeyCode::Char('t')), &mut shared);
+        assert_eq!(flow, Flow::Stay);
+        assert!(shared.llm_test.running().is_none());
+        let line = shared.llm_test.last().expect("a result");
+        assert!(!line.ok);
+        assert!(line.message.contains("base URL"), "was: {}", line.message);
+    }
+
+    #[test]
+    fn ctrl_t_in_no_ai_mode_says_there_is_nothing_to_test() {
+        let mut screen = LlmScreen::new();
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        shared.config.llm.mode = LlmMode::Disabled;
+        screen.handle_key(ctrl(KeyCode::Char('t')), &mut shared);
+        let line = shared.llm_test.last().expect("a result");
+        assert!(!line.ok);
+        assert!(line.message.contains("no AI"), "was: {}", line.message);
+    }
+
+    /// `d` on the model row asks for the list without blocking the UI.
+    #[test]
+    fn d_on_the_model_row_requests_the_list_without_blocking() {
+        let mut screen = LlmScreen::new();
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        // An empty base URL: the request fails at once, on the UI thread.
+        shared.config.llm.base_url.clear();
+        screen.focus = Field::Model;
+        let flow = screen.handle_key(press(KeyCode::Char('d')), &mut shared);
+        assert_eq!(flow, Flow::Stay);
+        assert!(shared.model_fetch.running().is_none());
+        assert!(shared.fetch_error.is_some());
     }
 
     #[test]
