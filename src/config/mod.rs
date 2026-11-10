@@ -76,6 +76,12 @@ pub struct ToolConfig {
     /// Only meaningful for tools that talk to a server (e.g. SearXNG).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// SearXNG only (DC-037): `true` means Basher manages its own instance —
+    /// the sidecar in `src/sidecar/searxng.rs` — and `base_url` is ignored in
+    /// favour of that instance's dynamically allocated port. `false` means
+    /// `base_url` points at a server the user runs. Default **false**: an
+    /// existing instance is never hijacked.
+    pub managed: bool,
 }
 
 /// Journal + snapshot settings (DC-024, task card 013).
@@ -153,10 +159,12 @@ impl Default for ToolsConfig {
             open_terminal: ToolConfig {
                 enabled: true,
                 base_url: None,
+                managed: false,
             },
             searxng: ToolConfig {
                 enabled: false,
                 base_url: Some("http://localhost:8888".to_owned()),
+                managed: false,
             },
             journal: JournalConfig::default(),
             memory: MemoryConfig::default(),

@@ -119,7 +119,7 @@ fn install(uv_dir: &Path) -> Result<(), AppError> {
 
 /// The last few hundred characters of a command's combined output, prefixed
 /// with a newline for the failure message (`""` when there is nothing to show).
-fn output_tail(output: &std::process::Output) -> String {
+pub(crate) fn output_tail(output: &std::process::Output) -> String {
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&output.stderr));
     let tail: String = combined
