@@ -565,7 +565,14 @@ impl Tools {
                     f,
                     4,
                     7,
-                    "≈150 MB download · no root · starts and stops with Basher",
+                    "≈450 MB on disk · no root · starts and stops with Basher",
+                    dim_style(),
+                );
+                draw(
+                    f,
+                    4,
+                    8,
+                    "includes uv's managed Python and its shareable package cache",
                     dim_style(),
                 );
                 for (y, line) in (9_u16..).zip(self.install_preview()) {

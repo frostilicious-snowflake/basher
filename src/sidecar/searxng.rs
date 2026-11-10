@@ -12,7 +12,8 @@
 //! dynamically allocated port on `127.0.0.1`, a runtime state file, a
 //! health-check loop, reuse of a healthy instance, and SIGTERM teardown.
 //! It is deliberately **not** docker: one install path, no daemon, no root,
-//! ≈150 MB of disk instead of a container runtime.
+//! a private Python environment instead of a container runtime (≈165 MB
+//! for the instance itself; ≈450 MB total including uv and its caches).
 //!
 //! The install is a source checkout (never PyPI: the `searxng` name there
 //! belongs to an unrelated package) unpacked from GitHub's archive tarball
@@ -1401,7 +1402,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The real end-to-end install (network + ≈150 MB, no docker, no git, no
+    /// The real end-to-end install (network + ≈165 MB, no docker, no git, no
     /// root). Opt-in:
     ///
     /// ```text
@@ -1412,7 +1413,7 @@ mod tests {
     /// requirement files + `granian`, then `/healthz` and the JSON search
     /// API, then reuse of the healthy instance, then teardown.
     #[test]
-    #[ignore = "downloads ~150 MB and starts a real server"]
+    #[ignore = "downloads ~140 MB of packages and starts a real server"]
     fn searxng_real_install_and_search() {
         // The shared `uv` install (already present on any machine that ran
         // the Open Terminal sidecar); the SearXNG install goes to a
@@ -1476,7 +1477,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         let still_serving = health_check(info.port, Duration::from_millis(300));
-        // Clean up the ≈150 MB install even when the assertion below fails.
+        // Clean up the install even when the assertion below fails.
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             !still_serving,
