@@ -35,6 +35,7 @@ mod terminal;
 mod theme;
 #[allow(dead_code)]
 mod tools;
+mod trace;
 mod widgets;
 mod wizard;
 
@@ -94,12 +95,31 @@ impl Drop for StderrLog {
 }
 
 fn main() -> Result<(), AppError> {
+    // Opt-in tracing (task 047): `BASHER_TRACE=1` writes a timing log to
+    // ~/.local/state/basher/trace-<unix>.log. A no-op otherwise.
+    let started = std::time::Instant::now();
+    trace::log(format!(
+        "start: basher {}, argv {:?}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::args().skip(1).collect::<Vec<_>>()
+    ));
+
     let cli = Cli::parse();
 
     // Load the config (defaults when the file is missing — that is also what
     // "first launch" means) and let it drive the splash decision.
     let mut config = Config::load()?;
     let first_launch = config::first_launch();
+    trace::log(format!(
+        "config loaded (first launch: {first_launch}, theme {}, text width {}, llm {:?}, open_terminal {}, searxng {}{})",
+        config.ui.theme,
+        config.ui.text_width,
+        config.llm.mode,
+        config.tools.open_terminal.enabled,
+        config.tools.searxng.enabled,
+        if config.tools.searxng.managed { " (managed)" } else { "" },
+    ));
+    trace::took("config load", started.elapsed());
 
     // Watch the terminal that drives Basher: if it goes away (the outer pty's
     // master closed — a driver that finished or died), every event loop below
@@ -118,6 +138,12 @@ fn main() -> Result<(), AppError> {
             SplashMode::FirstLaunch => !splash::has_been_seen(),
         };
     let mut typeahead: Vec<u8> = Vec::new();
+    trace::log(if show_splash {
+        "splash: start"
+    } else {
+        "splash: skipped"
+    });
+    let splash_at = std::time::Instant::now();
     if show_splash {
         match splash::run() {
             Ok(collected) => {
@@ -137,7 +163,12 @@ fn main() -> Result<(), AppError> {
     // The onboarding wizard: on first launch (no config file) or when forced
     // with `--wizard`. Splash type-ahead is deliberately held back — it must
     // not reach the wizard, and is forwarded to the shell after it.
+    if show_splash {
+        trace::took("splash", splash_at.elapsed());
+    }
+    let wizard_at = std::time::Instant::now();
     if cli.wizard || first_launch {
+        trace::log("wizard: start");
         match wizard::run(&config, first_launch)? {
             WizardOutcome::Saved(saved) => {
                 // Persist (on first launch this creates the file); the app
@@ -153,6 +184,10 @@ fn main() -> Result<(), AppError> {
         }
     }
 
+    if cli.wizard || first_launch {
+        trace::took("wizard", wizard_at.elapsed());
+    }
+
     // Seed the skills/ and plugins/ config folders (task 012): built-in
     // skill files (never overwriting user edits) and the plugins
     // placeholder. Best-effort — a missing config dir skips it.
@@ -162,11 +197,21 @@ fn main() -> Result<(), AppError> {
     // 0700 journal/ and snapshots/ trees and apply startup retention
     // pruning. Best-effort — a failure means "no journaling", never a
     // crash. Must run after the wizard, which may replace the config.
-    journal::init(&config);
+    // Journal init (retention pruning rewrites the whole journal, and the
+    // snapshot budget walks the tree) is O(history): off the startup path
+    // (task 047). It is best-effort by design — until it lands the app simply
+    // has no journal.
+    {
+        let config = config.clone();
+        std::thread::spawn(move || {
+            crate::trace::span("journal init (background)", || journal::init(&config));
+        });
+    }
 
     // Keep main-thread stderr off the TUI screen for the app's lifetime.
     #[cfg(unix)]
     let _stderr_log = StderrLog::start();
 
+    trace::took("startup (to the app loop)", started.elapsed());
     app::run(&typeahead, &config)
 }
