@@ -53,15 +53,28 @@ pub enum Field {
     Address,
     /// The port.
     Port,
+    /// The API key/token, when the service wants one.
+    Token,
 }
 
 impl Field {
-    /// The other field (Enter walks the two in order).
+    /// The next field, in the order Enter walks them.
     #[must_use]
-    pub fn other(self) -> Self {
+    pub fn next(self) -> Self {
         match self {
             Field::Address => Field::Port,
+            Field::Port => Field::Token,
+            Field::Token => Field::Address,
+        }
+    }
+
+    /// The previous field (↑ walks back).
+    #[must_use]
+    pub fn previous(self) -> Self {
+        match self {
+            Field::Address => Field::Token,
             Field::Port => Field::Address,
+            Field::Token => Field::Port,
         }
     }
 }
@@ -134,6 +147,8 @@ pub enum HostAction {
     TestConnect {
         /// The composed URL.
         url: String,
+        /// The token to present, when one was typed.
+        token: String,
     },
 }
 
@@ -167,6 +182,11 @@ pub enum Intent {
 pub struct FetchSetup {
     /// The current phase.
     pub phase: Phase,
+    /// The API key/token typed on the connect screen (a crawl4ai deployment,
+    /// or a bridge in front of one, usually wants one). It lives here rather
+    /// than in [`Phase::Connect`] because the phase is rebuilt on every
+    /// keystroke.
+    pub token: String,
     /// The managed environment is already installed (the consent screen is
     /// skipped).
     pub installed: bool,
@@ -191,6 +211,7 @@ impl FetchSetup {
     pub fn starting(installed: bool) -> Self {
         Self {
             phase: Phase::Choosing { focus: 0 },
+            token: String::new(),
             installed,
             progress: None,
         }
@@ -297,6 +318,10 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                     // Digits only: a port is a number.
                     Field::Port if c.is_ascii_digit() => port.push(c),
                     Field::Port => {}
+                    // A token can be any printable character (no spaces: they
+                    // cannot survive a URL-form or a CLI flag anyway).
+                    Field::Token if !c.is_whitespace() => setup.token.push(c),
+                    Field::Token => {}
                 }
                 setup.phase = Phase::Connect {
                     address,
@@ -314,6 +339,9 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                     Field::Port => {
                         port.pop();
                     }
+                    Field::Token => {
+                        setup.token.pop();
+                    }
                 }
                 setup.phase = Phase::Connect {
                     address,
@@ -323,12 +351,15 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                 };
                 HostAction::None
             }
-            Intent::MoveFocus(_) => {
+            Intent::MoveFocus(delta) => {
                 setup.phase = Phase::Connect {
                     address,
                     port,
-                    // Two focus rows: the move wraps between them.
-                    focus: focus.other(),
+                    focus: if delta < 0 {
+                        focus.previous()
+                    } else {
+                        focus.next()
+                    },
                     state,
                 };
                 HostAction::None
@@ -350,7 +381,10 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                         focus,
                         state: ConnectState::Testing,
                     };
-                    HostAction::TestConnect { url }
+                    HostAction::TestConnect {
+                        url,
+                        token: setup.token.clone(),
+                    }
                 }
             },
             Intent::Activate => match state {
@@ -359,7 +393,7 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                 // save of an untested address).
                 ConnectState::Ok(message) => {
                     let url = compose_url(&address, &port);
-                    wire_connected(config, &url);
+                    wire_connected(config, &url, &setup.token);
                     setup.phase = Phase::Success {
                         detail: format!("connected to {url} — {message}"),
                     };
@@ -367,11 +401,13 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                 }
                 ConnectState::Testing => HostAction::None,
                 _ => {
-                    if focus == Field::Address {
+                    // Enter walks the fields; the last one (the token) tests
+                    // the connection instead of advancing.
+                    if focus == Field::Address || focus == Field::Port {
                         setup.phase = Phase::Connect {
                             address,
                             port,
-                            focus: Field::Port,
+                            focus: focus.next(),
                             state,
                         };
                         HostAction::None
@@ -393,7 +429,10 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                                     focus,
                                     state: ConnectState::Testing,
                                 };
-                                HostAction::TestConnect { url }
+                                HostAction::TestConnect {
+                                    url,
+                                    token: setup.token.clone(),
+                                }
                             }
                         }
                     }
@@ -537,10 +576,14 @@ pub fn wire_managed(config: &mut Config) {
 }
 
 /// Write the config for a crawl4ai server.
-pub fn wire_connected(config: &mut Config, base_url: &str) {
+pub fn wire_connected(config: &mut Config, base_url: &str, token: &str) {
     config.tools.fetch.enabled = true;
     config.tools.fetch.managed = false;
     config.tools.fetch.base_url = Some(base_url.trim_end_matches('/').to_owned());
+    // An empty token clears a stale key: the flow must never leave a secret
+    // from an earlier setup behind.
+    let token = token.trim();
+    config.tools.fetch.api_key = (!token.is_empty()).then(|| token.to_owned());
 }
 
 /// Turn page fetching off.
@@ -548,6 +591,7 @@ pub fn disable(config: &mut Config) {
     config.tools.fetch.enabled = false;
     config.tools.fetch.managed = false;
     config.tools.fetch.base_url = None;
+    config.tools.fetch.api_key = None;
 }
 
 #[cfg(test)]
@@ -612,6 +656,7 @@ mod tests {
         config.tools.fetch.enabled = true;
         config.tools.fetch.managed = true;
         let mut setup = FetchSetup {
+            token: String::new(),
             phase: Phase::Choosing { focus: 2 },
             installed: true,
             progress: None,
@@ -628,6 +673,7 @@ mod tests {
     fn connecting_tests_before_it_saves() {
         let mut config = Config::default();
         let mut setup = FetchSetup {
+            token: String::new(),
             phase: Phase::Connect {
                 address: "localhost".to_owned(),
                 port: "11235".to_owned(),
@@ -637,7 +683,7 @@ mod tests {
             installed: false,
             progress: None,
         };
-        // Enter on the address moves to the port…
+        // Enter walks the fields: address → port → token…
         assert_eq!(
             handle(&mut setup, &mut config, Intent::Activate),
             HostAction::None
@@ -649,11 +695,28 @@ mod tests {
                 ..
             }
         ));
-        // …and Enter on the port tests instead of saving.
+        assert_eq!(
+            handle(&mut setup, &mut config, Intent::Activate),
+            HostAction::None
+        );
+        assert!(
+            matches!(
+                setup.phase,
+                Phase::Connect {
+                    focus: Field::Token,
+                    ..
+                }
+            ),
+            "the token field must be reachable — it was not, so a token-protected \
+             server could never be configured"
+        );
+        // …and Enter on the last field tests instead of saving.
+        setup.token = "s3cret".to_owned();
         assert_eq!(
             handle(&mut setup, &mut config, Intent::Activate),
             HostAction::TestConnect {
-                url: "http://localhost:11235".to_owned()
+                url: "http://localhost:11235".to_owned(),
+                token: "s3cret".to_owned(),
             }
         );
         assert!(
@@ -677,12 +740,50 @@ mod tests {
             Some("http://localhost:11235")
         );
         assert!(!config.tools.fetch.managed);
+        assert_eq!(config.tools.fetch.api_key.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn connecting_without_a_token_clears_a_stale_key() {
+        let mut config = Config::default();
+        config.tools.fetch.api_key = Some("from-a-previous-setup".to_owned());
+        let mut setup = FetchSetup {
+            token: "   ".to_owned(),
+            phase: Phase::Connect {
+                address: "box".to_owned(),
+                port: String::new(),
+                focus: Field::Token,
+                state: ConnectState::Ok("fetched example.com".to_owned()),
+            },
+            installed: false,
+            progress: None,
+        };
+        assert_eq!(
+            handle(&mut setup, &mut config, Intent::Activate),
+            HostAction::None
+        );
+        assert!(config.tools.fetch.enabled);
+        assert_eq!(config.tools.fetch.api_key, None, "a stale key is cleared");
+
+        // …and "off" clears it too.
+        crate::setup::fetch::disable(&mut config);
+        assert_eq!(config.tools.fetch.base_url, None);
+        assert_eq!(config.tools.fetch.api_key, None);
+    }
+
+    #[test]
+    fn the_field_walk_visits_all_three_and_wraps() {
+        assert_eq!(Field::Address.next(), Field::Port);
+        assert_eq!(Field::Port.next(), Field::Token);
+        assert_eq!(Field::Token.next(), Field::Address);
+        assert_eq!(Field::Address.previous(), Field::Token);
     }
 
     #[test]
     fn typing_a_port_keeps_digits_only() {
         let mut config = Config::default();
         let mut setup = FetchSetup {
+            token: String::new(),
             phase: Phase::Connect {
                 address: String::new(),
                 port: String::new(),
@@ -705,6 +806,7 @@ mod tests {
     #[test]
     fn a_stale_test_result_is_dropped() {
         let mut setup = FetchSetup {
+            token: String::new(),
             phase: Phase::Connect {
                 address: "localhost".to_owned(),
                 port: "11235".to_owned(),
@@ -751,6 +853,7 @@ mod tests {
             let mut config = Config::default();
             config.tools.fetch.enabled = true;
             let mut setup = FetchSetup {
+                token: String::new(),
                 phase: phase.clone(),
                 installed: false,
                 progress: None,
@@ -768,6 +871,7 @@ mod tests {
     fn the_install_report_lands_on_the_screens() {
         let mut config = Config::default();
         let mut setup = FetchSetup {
+            token: String::new(),
             phase: Phase::Installing {
                 detail: "starting…".to_owned(),
             },
@@ -802,6 +906,7 @@ mod tests {
     fn a_failure_offers_retry_and_connect() {
         let mut config = Config::default();
         let mut setup = FetchSetup {
+            token: String::new(),
             phase: Phase::Failed {
                 message: "boom".to_owned(),
             },
@@ -813,6 +918,7 @@ mod tests {
             HostAction::StartInstall
         );
         let mut setup = FetchSetup {
+            token: String::new(),
             phase: Phase::Failed {
                 message: "boom".to_owned(),
             },
