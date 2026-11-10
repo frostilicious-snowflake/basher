@@ -1,5 +1,5 @@
-//! The SearXNG sub-flow in the settings panel's visual language (task 027,
-//! mockup B).
+//! The web-search sub-flow in the settings panel's visual language (task 027,
+//! reworked by task 039).
 //!
 //! The STATE MACHINE is the shared one from `crate::setup::searxng` (the
 //! first-run wizard and this view drive the same `SearxngSetup`); this
@@ -11,43 +11,35 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 
-use crate::setup::searxng::{
-    self, wrap_detail, InstallChoice, ProbeOutcome, SearxngSetup, SetupPhase,
-};
+use crate::setup::searxng::{self, ConnectField, ProbeOutcome, SearxngSetup, SetupPhase};
+use crate::sidecar::searxng::SearxngStage;
 use crate::theme;
 
 /// One line of the sub-flow's scrollable area.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubflowLine {
-    /// A section header ("Found instances", "No instance — install one").
+    /// A section header.
     Header(String),
-    /// A candidate row (focusable): per-candidate status (task 026).
-    Candidate {
-        index: usize,
-        url: String,
-        outcome: ProbeOutcome,
-        retesting: bool,
-    },
-    /// A wrapped detail line under a candidate (test search, the 403 fix).
-    Detail { index: usize, text: String },
-    /// The "Remote / custom instance" row (probed with [Test]).
-    Custom { url: String },
-    /// An install path row (Choosing phase); `note` explains a missing
-    /// prerequisite ("needs git", task 036).
-    Path {
+    /// A focusable option row (the mode screen).
+    Option {
         index: usize,
         label: String,
-        available: bool,
         note: String,
     },
-    /// The "Skip — no web search (s)" row (Choosing; task 036: web search
-    /// is optional, a bare machine must never be stuck).
-    Skip,
-    /// Meta text (install dir, the "scanning" line).
+    /// A focusable text field (the connect screen).
+    Field {
+        index: usize,
+        label: String,
+        value: String,
+        focused: bool,
+    },
+    /// Meta text (the install dir, a live detail line).
     Meta(String),
     /// An exact install command (`$ …`).
     Command(String),
-    /// A terminal status line (Success / Failed / Running detail).
+    /// The always-available "Skip — no web search (s)" row.
+    Skip,
+    /// A terminal status line.
     Status { text: String, kind: StatusKind },
 }
 
@@ -65,20 +57,12 @@ pub enum StatusKind {
 /// What a mouse position lands on in the sub-flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubflowHit {
-    /// A candidate row (its index in the Found results).
-    Candidate(usize),
-    /// The custom URL row.
-    Custom,
-    /// The install-consent area (Choosing phase).
-    Consent,
-    /// The skip row (Choosing phase; task 036).
+    /// An option row (its index in the mode screen's option list).
+    Option(usize),
+    /// A connect-screen text field (0 = address, 1 = port).
+    Field(usize),
+    /// The skip row.
     Skip,
-    /// The [Use this instance] button.
-    Use,
-    /// The [Re-test] button.
-    Retest,
-    /// The [Test] button on the custom URL row.
-    CustomTest,
     /// The [Cancel]/[Done] button.
     Cancel,
     /// Nothing.
@@ -92,12 +76,6 @@ pub struct SubflowLayout {
     pub line_y: Vec<Option<u16>>,
     /// The clamped scroll offset actually used.
     pub scroll: u16,
-    /// The [Use this instance] button (Found, focused candidate is Up).
-    pub use_rect: Option<Rect>,
-    /// The [Re-test] button (Found).
-    pub retest_rect: Option<Rect>,
-    /// The [Test] button on the custom URL row.
-    pub custom_test_rect: Option<Rect>,
     /// The [Cancel]/[Done] button.
     pub cancel_rect: Rect,
     /// The hint row.
@@ -108,155 +86,175 @@ pub struct SubflowLayout {
 
 /// Build the sub-flow's line model for the current phase. Pure.
 #[must_use]
-pub fn build_lines(setup: &SearxngSetup, custom_url: &str) -> Vec<SubflowLine> {
+pub fn build_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
     let mut lines = Vec::new();
     match &setup.phase {
         SetupPhase::Detecting => {
             lines.push(SubflowLine::Meta(
                 "scanning for a running instance…".to_owned(),
             ));
-            if let Some(progress) = &setup.progress {
-                if let Ok(state) = progress.lock() {
-                    if !state.detail.is_empty() {
-                        lines.push(SubflowLine::Meta(state.detail.clone()));
-                    }
-                }
-            }
         }
-        SetupPhase::Found {
-            results, retesting, ..
-        } => {
-            lines.push(SubflowLine::Header("found instances".to_owned()));
-            for (i, (url, outcome)) in results.iter().enumerate() {
-                lines.push(SubflowLine::Candidate {
-                    index: i,
-                    url: url.clone(),
-                    outcome: outcome.clone(),
-                    retesting: *retesting == Some(i),
-                });
-                for detail in candidate_detail(outcome) {
-                    lines.push(SubflowLine::Detail {
-                        index: i,
-                        text: detail,
+        SetupPhase::Mode { found, warning, .. } => {
+            lines.push(SubflowLine::Header(
+                "where should web search come from?".to_owned(),
+            ));
+            for (index, option) in searxng::mode_options(found.as_ref()).iter().enumerate() {
+                let (label, note) = searxng::mode_line(option);
+                lines.push(SubflowLine::Option { index, label, note });
+            }
+            if let Some(warning) = warning {
+                for line in searxng::wrap_detail(warning) {
+                    lines.push(SubflowLine::Status {
+                        text: line,
+                        kind: StatusKind::Err,
                     });
                 }
             }
-            lines.push(SubflowLine::Custom {
-                url: custom_url.to_owned(),
-            });
         }
-        SetupPhase::Choosing {
-            choice,
-            docker_ok,
-            uv_ok,
-            git_ok,
-            dir,
+        SetupPhase::Connect {
+            address,
+            port,
+            focus,
+            test,
+            testing,
+            ..
         } => {
             lines.push(SubflowLine::Header(
-                "no instance found — install one, or skip".to_owned(),
+                "connect to a SearXNG instance".to_owned(),
             ));
-            lines.push(SubflowLine::Path {
+            lines.push(SubflowLine::Field {
                 index: 0,
-                label: "docker compose".to_owned(),
-                available: *docker_ok,
-                note: if *docker_ok {
-                    String::new()
-                } else {
-                    "needs docker".to_owned()
-                },
+                label: "Address".to_owned(),
+                value: address.clone(),
+                focused: *focus == ConnectField::Address,
             });
-            let venv_available = *uv_ok && *git_ok;
-            let venv_note = if venv_available {
-                String::new()
-            } else if *uv_ok {
-                "needs git (the clone step)".to_owned()
-            } else if *git_ok {
-                "needs uv".to_owned()
-            } else {
-                "needs uv and git".to_owned()
-            };
-            lines.push(SubflowLine::Path {
+            lines.push(SubflowLine::Field {
                 index: 1,
-                label: "uv venv".to_owned(),
-                available: venv_available,
-                note: venv_note,
+                label: "Port".to_owned(),
+                value: port.clone(),
+                focused: *focus == ConnectField::Port,
             });
-            // The always-available skip (task 036).
-            lines.push(SubflowLine::Skip);
-            lines.push(SubflowLine::Meta(format!("install dir: {dir}")));
-            let uv = searxng::resolve_uv();
-            let commands =
-                searxng::install_commands(*choice, &std::path::PathBuf::from(dir.as_str()), &uv);
-            for command in commands.iter().take(4) {
-                lines.push(SubflowLine::Command(command.clone()));
-            }
-            if commands.len() > 4 {
-                lines.push(SubflowLine::Meta(format!(
-                    "… {} more commands",
-                    commands.len() - 4
-                )));
-            }
-        }
-        SetupPhase::Running { choice } => {
-            lines.push(SubflowLine::Status {
-                text: format!("installing SearXNG ({} )…", choice.label()),
-                kind: StatusKind::Busy,
-            });
-            if let Some(progress) = &setup.progress {
-                if let Ok(state) = progress.lock() {
-                    if !state.detail.is_empty() {
+            lines.push(SubflowLine::Meta(format!(
+                "URL: {}",
+                searxng::compose_url(address, port)
+                    .unwrap_or_else(|| "(type an address)".to_owned())
+            )));
+            if *testing {
+                lines.push(SubflowLine::Status {
+                    text: "testing…".to_owned(),
+                    kind: StatusKind::Busy,
+                });
+            } else {
+                match test {
+                    Some(ProbeOutcome::Up { sample }) => {
                         lines.push(SubflowLine::Status {
-                            text: state.detail.clone(),
-                            kind: StatusKind::Busy,
+                            text: "✓ connected — the JSON search API answered".to_owned(),
+                            kind: StatusKind::Ok,
+                        });
+                        for line in searxng::wrap_detail(&format!("test search: {sample}")) {
+                            lines.push(SubflowLine::Status {
+                                text: line,
+                                kind: StatusKind::Busy,
+                            });
+                        }
+                    }
+                    Some(ProbeOutcome::JsonBlocked { fix }) => {
+                        lines.push(SubflowLine::Status {
+                            text: "⚠ reachable, but the JSON API is blocked (403)".to_owned(),
+                            kind: StatusKind::Err,
+                        });
+                        for line in searxng::wrap_detail(&format!("fix: {fix}")) {
+                            lines.push(SubflowLine::Status {
+                                text: line,
+                                kind: StatusKind::Busy,
+                            });
+                        }
+                    }
+                    Some(ProbeOutcome::Down { reason }) => {
+                        lines.push(SubflowLine::Status {
+                            text: format!("✗ {reason}"),
+                            kind: StatusKind::Err,
                         });
                     }
+                    None => lines.push(SubflowLine::Status {
+                        text: "— not tested yet (Ctrl+T)".to_owned(),
+                        kind: StatusKind::Busy,
+                    }),
                 }
             }
+            lines.push(SubflowLine::Skip);
         }
-        SetupPhase::Success { base_url, sample } => {
+        SetupPhase::Consent { dir } => {
+            lines.push(SubflowLine::Header(
+                "install Basher's private SearXNG".to_owned(),
+            ));
+            lines.push(SubflowLine::Meta(
+                "one path, no docker: uv + a private Python environment".to_owned(),
+            ));
+            lines.push(SubflowLine::Meta(format!("install dir: {dir}")));
+            lines.push(SubflowLine::Meta(
+                "≈150 MB · no root · starts and stops with Basher".to_owned(),
+            ));
+            if let Some(paths) = crate::sidecar::searxng::SearxngPaths::default_dirs() {
+                let uv = crate::sidecar::uv::uv_binary(&paths.uv_dir);
+                for step in crate::sidecar::searxng::install_steps(&uv, &paths.install_root) {
+                    lines.push(SubflowLine::Command(step.display()));
+                }
+            }
+            lines.push(SubflowLine::Skip);
+        }
+        SetupPhase::Installing { stage, detail } => {
+            let label = stage.map_or("preparing", SearxngStage::label);
             lines.push(SubflowLine::Status {
-                text: format!("✓ SearXNG ready at {base_url}"),
+                text: format!("installing SearXNG — {label}"),
+                kind: StatusKind::Busy,
+            });
+            if !detail.is_empty() {
+                lines.push(SubflowLine::Meta(detail.clone()));
+            }
+            lines.push(SubflowLine::Skip);
+        }
+        SetupPhase::Success {
+            base_url,
+            managed,
+            sample,
+        } => {
+            lines.push(SubflowLine::Status {
+                text: if *managed {
+                    "✓ Basher's private SearXNG is running".to_owned()
+                } else {
+                    "✓ web search is connected".to_owned()
+                },
                 kind: StatusKind::Ok,
             });
-            lines.push(SubflowLine::Status {
-                text: format!("test search: {sample}"),
-                kind: StatusKind::Busy,
-            });
-            lines.push(SubflowLine::Status {
-                text: "web search is enabled — saved with this panel".to_owned(),
-                kind: StatusKind::Busy,
-            });
+            lines.push(SubflowLine::Meta(base_url.clone()));
+            for line in searxng::wrap_detail(&format!("test search: {sample}")) {
+                lines.push(SubflowLine::Meta(line));
+            }
+            lines.push(SubflowLine::Meta(
+                "enabled — saved with this panel".to_owned(),
+            ));
         }
-        SetupPhase::Failed { message } => {
+        SetupPhase::Failed { message, dir } => {
             lines.push(SubflowLine::Status {
-                text: "✗ SearXNG setup failed".to_owned(),
+                text: "✗ SearXNG could not be installed".to_owned(),
                 kind: StatusKind::Err,
             });
-            for line in wrap_detail(message) {
+            for line in searxng::wrap_detail(message) {
                 lines.push(SubflowLine::Status {
                     text: line,
                     kind: StatusKind::Err,
                 });
             }
+            lines.push(SubflowLine::Meta(format!("install dir: {dir}")));
             lines.push(SubflowLine::Status {
                 text: "your draft was not changed".to_owned(),
                 kind: StatusKind::Busy,
             });
+            lines.push(SubflowLine::Skip);
         }
     }
     lines
-}
-
-/// The detail text(s) shown under a candidate row (the test search for an
-/// Up candidate, the exact fix for a JSON-blocked one).
-fn candidate_detail(outcome: &ProbeOutcome) -> Vec<String> {
-    match outcome {
-        ProbeOutcome::Up { sample } => vec![format!("test search: {sample}")],
-        ProbeOutcome::JsonBlocked { fix } => {
-            wrap_detail(&format!("JSON API blocked (403). Fix: {fix}"))
-        }
-        ProbeOutcome::Down { reason } => vec![reason.clone()],
-    }
 }
 
 /// Compute the sub-flow geometry. Pure: same lines + size + scroll, same
@@ -267,7 +265,6 @@ pub fn layout_subflow(
     height: u16,
     lines: &[SubflowLine],
     scroll: u16,
-    focus: usize,
 ) -> SubflowLayout {
     let button_y = height.saturating_sub(2);
     let hint_y = height.saturating_sub(1);
@@ -283,68 +280,21 @@ pub fn layout_subflow(
         }
     }
 
-    // Buttons ride the right edge of their line.
-    let right = |y: u16, w: u16| Rect::new(width.saturating_sub(w), y, w, 1);
-    let mut use_rect = None;
-    let mut retest_rect = None;
-    let mut custom_test_rect = None;
-    for (i, line) in lines.iter().enumerate() {
-        let Some(y) = line_y[i] else {
-            continue;
-        };
-        match line {
-            SubflowLine::Candidate {
-                index,
-                outcome,
-                retesting,
-                ..
-            } => {
-                if *index == focus {
-                    // [ Re-test ] on the right edge, [ Use this instance ] to
-                    // its left — the rects never overlap, so the hit-test is
-                    // unambiguous.
-                    retest_rect = Some(right(y, 11));
-                    if outcome.is_up() && !retesting {
-                        // "[ Use this instance ]" is 21 cells.
-                        let x = right(y, 21).x.saturating_sub(11);
-                        use_rect = Some(Rect::new(x, y, 21, 1));
-                    }
-                }
-            }
-            SubflowLine::Custom { .. } => {
-                custom_test_rect = Some(right(y, 6));
-            }
-            _ => {}
-        }
-    }
-
     SubflowLayout {
         line_y,
         scroll,
-        use_rect,
-        retest_rect,
-        custom_test_rect,
-        cancel_rect: right(button_y, 10),
+        cancel_rect: Rect::new(width.saturating_sub(10), button_y, 10, 1),
         hint_y,
         width,
     }
 }
 
 impl SubflowLayout {
-    /// What a mouse position lands on (buttons first: they are sub-rects of
-    /// their line).
+    /// What a mouse position lands on (the button first: it is a sub-rect of
+    /// its line).
     #[must_use]
     pub fn hit_test(&self, lines: &[SubflowLine], x: u16, y: u16) -> SubflowHit {
         let pos = Position { x, y };
-        if self.use_rect.is_some_and(|rect| rect.contains(pos)) {
-            return SubflowHit::Use;
-        }
-        if self.retest_rect.is_some_and(|rect| rect.contains(pos)) {
-            return SubflowHit::Retest;
-        }
-        if self.custom_test_rect.is_some_and(|rect| rect.contains(pos)) {
-            return SubflowHit::CustomTest;
-        }
         if self.cancel_rect.contains(pos) {
             return SubflowHit::Cancel;
         }
@@ -356,12 +306,9 @@ impl SubflowLayout {
                 continue;
             }
             return match line {
-                SubflowLine::Candidate { index, .. } => SubflowHit::Candidate(*index),
-                SubflowLine::Custom { .. } => SubflowHit::Custom,
+                SubflowLine::Option { index, .. } => SubflowHit::Option(*index),
+                SubflowLine::Field { index, .. } => SubflowHit::Field(*index),
                 SubflowLine::Skip => SubflowHit::Skip,
-                SubflowLine::Path { .. }
-                | SubflowLine::Meta { .. }
-                | SubflowLine::Command { .. } => SubflowHit::Consent,
                 _ => SubflowHit::None,
             };
         }
@@ -373,19 +320,20 @@ impl SubflowLayout {
 #[must_use]
 pub fn hint_line(setup: &SearxngSetup) -> String {
     match &setup.phase {
-        SetupPhase::Detecting => "Esc — back to settings".to_owned(),
-        // `s` skips SearXNG from every phase (task 036: web search is
-        // optional, a bare machine must never be stuck).
-        SetupPhase::Running { .. } => "s — skip · Esc — back (thread keeps running)".to_owned(),
-        SetupPhase::Found { .. } => {
-            "↑/↓ — select · Enter — reuse · r — re-test · Tab — custom · s — skip · Esc — back"
-                .to_owned()
+        SetupPhase::Detecting => "s — skip web search · Esc — back".to_owned(),
+        SetupPhase::Mode { .. } => {
+            "↑/↓ — option · Enter — choose · s — skip web search · Esc — back".to_owned()
         }
-        SetupPhase::Choosing { .. } => {
-            "←/→ — path · Enter — run · s — skip · Esc — back".to_owned()
+        SetupPhase::Connect { .. } => {
+            "↑/↓ — field · Ctrl+T — test · Enter — use (only once tested) · Esc — back".to_owned()
         }
-        SetupPhase::Success { .. } | SetupPhase::Failed { .. } => {
-            "s — skip · Enter — back to settings · Esc — back".to_owned()
+        SetupPhase::Consent { .. } => "Enter — install now · s — skip · Esc — back".to_owned(),
+        SetupPhase::Installing { .. } => {
+            "s — skip · Esc — back (the install keeps running)".to_owned()
+        }
+        SetupPhase::Success { .. } => "Enter — done · s — skip · Esc — back".to_owned(),
+        SetupPhase::Failed { .. } => {
+            "Enter — retry · c — connect instead · s — skip · Esc — back".to_owned()
         }
     }
 }
@@ -397,14 +345,16 @@ pub fn render_subflow(
     setup: &SearxngSetup,
     lines: &[SubflowLine],
     layout: &SubflowLayout,
-    focus: usize,
     hovered: Option<usize>,
-    editing_custom: bool,
 ) {
     let title = Style::default().fg(theme::ANSI[15]).bold();
-    draw(f, 2, 0, "basher — SearXNG", title);
+    draw(f, 2, 0, "basher — web search", title);
 
     let is_success = matches!(setup.phase, SetupPhase::Success { .. });
+    let focused_option = match &setup.phase {
+        SetupPhase::Mode { focus, .. } => Some(*focus),
+        _ => None,
+    };
 
     for (i, line) in lines.iter().enumerate() {
         let Some(y) = layout.line_y[i] else {
@@ -414,128 +364,33 @@ pub fn render_subflow(
             SubflowLine::Header(text) => {
                 draw(f, 2, y, text, Style::default().fg(theme::ANSI[15]).bold());
             }
-            SubflowLine::Candidate {
-                index,
-                url,
-                outcome,
-                retesting,
-            } => {
-                let focused = *index == focus && !editing_custom;
-                let is_hovered = hovered == Some(*index);
-                let symbol = match outcome {
-                    ProbeOutcome::Up { .. } => "✓",
-                    ProbeOutcome::JsonBlocked { .. } => "⚠",
-                    ProbeOutcome::Down { .. } => "✗",
-                };
-                let status_text = if *retesting {
-                    "re-testing…".to_owned()
-                } else {
-                    match outcome {
-                        ProbeOutcome::Up { .. } => "up".to_owned(),
-                        ProbeOutcome::JsonBlocked { .. } => "JSON API blocked (403)".to_owned(),
-                        ProbeOutcome::Down { .. } => "unreachable".to_owned(),
-                    }
-                };
-                let marker = if focused { ">" } else { " " };
-                let base = if focused || is_hovered {
-                    focused_style()
-                } else {
-                    Style::default().fg(theme::FG)
-                };
-                draw(
-                    f,
-                    2,
-                    y,
-                    &format!("{marker} {symbol} {url} — {status_text}"),
-                    base,
-                );
-                // The per-candidate buttons ride the right edge.
-                if focused {
-                    if let Some(rect) = &layout.use_rect {
-                        draw(
-                            f,
-                            rect.x,
-                            rect.y,
-                            "[ Use this instance ]",
-                            Style::default().fg(theme::ANSI[2]).bold(),
-                        );
-                    }
-                    if let Some(rect) = &layout.retest_rect {
-                        draw(
-                            f,
-                            rect.x,
-                            rect.y,
-                            "[ Re-test ]",
-                            Style::default().fg(theme::ANSI[6]).bold(),
-                        );
-                    }
-                }
-            }
-            SubflowLine::Detail { text, .. } => {
-                draw(f, 5, y, text, Style::default().fg(theme::ANSI[8]));
-            }
-            SubflowLine::Custom { url } => {
-                let focused = editing_custom;
-                let is_hovered = hovered == Some(CUSTOM_ELEMENT);
-                let marker = if focused { ">" } else { " " };
-                let base = if focused || is_hovered {
-                    focused_style()
-                } else {
-                    Style::default().fg(theme::FG)
-                };
-                let cursor = if focused { "▏" } else { "" };
-                draw(
-                    f,
-                    2,
-                    y,
-                    &format!("{marker} Remote / custom instance: {url}{cursor}"),
-                    base,
-                );
-                if let Some(rect) = &layout.custom_test_rect {
-                    draw(
-                        f,
-                        rect.x,
-                        rect.y,
-                        "[Test]",
-                        Style::default().fg(theme::ANSI[6]).bold(),
-                    );
-                }
-            }
-            SubflowLine::Path {
-                index,
-                label,
-                available,
-                note,
-            } => {
-                let selected = match &setup.phase {
-                    SetupPhase::Choosing { choice, .. } => {
-                        (*index == 0 && *choice == InstallChoice::Docker)
-                            || (*index == 1 && *choice == InstallChoice::Venv)
-                    }
-                    _ => false,
-                };
+            SubflowLine::Option { index, label, note } => {
+                let selected = focused_option == Some(*index);
                 let marker = if selected { ">" } else { " " };
-                let availability = if *available { "" } else { " — not available" };
                 let base = if selected || hovered == Some(*index) {
                     focused_style()
                 } else {
                     Style::default().fg(theme::FG)
                 };
-                let text = if note.is_empty() {
-                    format!("{marker} ({index}) {label}{availability}")
-                } else {
-                    format!("{marker} ({index}) {label}{availability} ({note})")
-                };
-                draw(f, 2, y, &text, base);
+                draw(f, 2, y, &format!("{marker} {label}"), base);
+                if !note.is_empty() {
+                    draw(f, 6, y + 1, note, Style::default().fg(theme::ANSI[8]));
+                }
             }
-            SubflowLine::Skip => {
-                draw(
-                    f,
-                    2,
-                    y,
-                    "  Skip — no web search (s)",
-                    Style::default().fg(theme::FG),
-                );
+            SubflowLine::Field {
+                label,
+                value,
+                focused,
+                ..
+            } => {
+                let marker = if *focused { ">" } else { " " };
+                let base = if *focused {
+                    focused_style()
+                } else {
+                    Style::default().fg(theme::FG)
+                };
+                let cursor = if *focused { "▏" } else { "" };
+                draw(f, 2, y, &format!("{marker} {label}: {value}{cursor}"), base);
             }
             SubflowLine::Meta(text) => {
                 draw(f, 4, y, text, Style::default().fg(theme::ANSI[8]));
@@ -547,6 +402,15 @@ pub fn render_subflow(
                     y,
                     &format!("$ {text}"),
                     Style::default().fg(theme::ANSI[8]),
+                );
+            }
+            SubflowLine::Skip => {
+                draw(
+                    f,
+                    2,
+                    y,
+                    "  Skip — no web search (s)",
+                    Style::default().fg(theme::FG),
                 );
             }
             SubflowLine::Status { text, kind } => {
@@ -578,10 +442,6 @@ pub fn render_subflow(
     );
 }
 
-/// The hover element index for the custom URL row (kept out of the
-/// candidate index space).
-const CUSTOM_ELEMENT: usize = usize::MAX;
-
 /// A one-line text draw (the panel skin's buffer write).
 fn draw(f: &mut Frame, x: u16, y: u16, text: &str, style: Style) {
     let area = f.area();
@@ -603,131 +463,160 @@ fn focused_style() -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::searxng::SearxngSetup;
+    use std::path::PathBuf;
 
-    fn found(results: Vec<(String, ProbeOutcome)>) -> SearxngSetup {
-        SearxngSetup {
-            phase: SetupPhase::Found {
-                results,
-                focus: 0,
-                retesting: None,
-                docker_ok: true,
-                uv_ok: true,
-                git_ok: true,
+    fn setup(phase: SetupPhase) -> SearxngSetup {
+        SearxngSetup::with_paths(phase, Some(PathBuf::from("/tmp/searxng")), false)
+    }
+
+    #[test]
+    fn mode_lines_list_every_option() {
+        let found = ("http://localhost:8888".to_owned(), "hit".to_owned());
+        let lines = build_lines(&setup(SetupPhase::Mode {
+            found: Some(found),
+            warning: None,
+            focus: 0,
+        }));
+        assert!(matches!(lines[0], SubflowLine::Header(_)));
+        let options = lines
+            .iter()
+            .filter(|l| matches!(l, SubflowLine::Option { .. }))
+            .count();
+        assert_eq!(options, 4, "found + connect + install + off");
+    }
+
+    #[test]
+    fn mode_lines_show_a_403_warning() {
+        let lines = build_lines(&setup(SetupPhase::Mode {
+            found: None,
+            warning: Some("http://localhost:8080 blocks the JSON API".to_owned()),
+            focus: 0,
+        }));
+        assert!(lines.iter().any(|l| matches!(
+            l,
+            SubflowLine::Status {
+                kind: StatusKind::Err,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn connect_lines_carry_both_fields_and_a_skip() {
+        let lines = build_lines(&setup(SetupPhase::Connect {
+            found: None,
+            address: "http://localhost".to_owned(),
+            port: "8888".to_owned(),
+            focus: ConnectField::Port,
+            test: None,
+            testing: false,
+        }));
+        let fields = lines
+            .iter()
+            .filter(|l| matches!(l, SubflowLine::Field { .. }))
+            .count();
+        assert_eq!(fields, 2);
+        // The focused flag follows the phase.
+        assert!(lines.iter().any(|l| matches!(
+            l,
+            SubflowLine::Field {
+                focused: true,
+                value,
+                ..
+            } if value == "8888"
+        )));
+        assert!(lines.iter().any(|l| matches!(l, SubflowLine::Skip)));
+        assert!(lines
+            .iter()
+            .any(|l| matches!(l, SubflowLine::Meta(t) if t.contains("http://localhost:8888"))));
+    }
+
+    #[test]
+    fn consent_lines_show_the_dir_and_the_commands() {
+        let lines = build_lines(&setup(SetupPhase::Consent {
+            dir: "/tmp/searxng".to_owned(),
+        }));
+        assert!(lines
+            .iter()
+            .any(|l| matches!(l, SubflowLine::Meta(t) if t.contains("/tmp/searxng"))));
+        assert!(lines.iter().any(|l| matches!(l, SubflowLine::Command(_))));
+        assert!(lines.iter().any(|l| matches!(l, SubflowLine::Skip)));
+    }
+
+    #[test]
+    fn every_phase_offers_the_skip() {
+        let phases = vec![
+            SetupPhase::Detecting,
+            SetupPhase::Consent {
+                dir: "/tmp/x".to_owned(),
             },
-            progress: None,
+            SetupPhase::Installing {
+                stage: Some(SearxngStage::Dependencies),
+                detail: "deps".to_owned(),
+            },
+            SetupPhase::Success {
+                base_url: "http://x".to_owned(),
+                managed: true,
+                sample: "s".to_owned(),
+            },
+            SetupPhase::Failed {
+                message: "boom".to_owned(),
+                dir: "/tmp/x".to_owned(),
+            },
+        ];
+        for phase in phases {
+            let label = format!("{phase:?}");
+            let hints = hint_line(&setup(phase.clone()));
+            assert!(hints.contains("skip"), "phase {label}: {hints}");
         }
     }
 
     #[test]
-    fn found_lines_carry_every_candidate_and_the_custom_row() {
-        let setup = found(vec![
-            (
-                "http://a".to_owned(),
-                ProbeOutcome::Up {
-                    sample: "s".to_owned(),
-                },
-            ),
-            (
-                "http://b".to_owned(),
-                ProbeOutcome::Down {
-                    reason: "r".to_owned(),
-                },
-            ),
-        ]);
-        let lines = build_lines(&setup, "http://custom");
-        assert!(matches!(lines[0], SubflowLine::Header(_)));
-        assert!(matches!(&lines[1], SubflowLine::Candidate { index: 0, .. }));
-        assert!(matches!(&lines[3], SubflowLine::Candidate { index: 1, .. }));
-        assert!(matches!(&lines.last(), Some(SubflowLine::Custom { .. })));
-    }
-
-    #[test]
-    fn hit_test_finds_candidates_buttons_and_cancel() {
-        let setup = found(vec![(
-            "http://a".to_owned(),
-            ProbeOutcome::Up {
-                sample: "s".to_owned(),
-            },
-        )]);
-        let lines = build_lines(&setup, "");
-        let lay = layout_subflow(80, 24, &lines, 0, 0);
-        // Candidate 0 (the first line is the header — find the candidate's).
-        let cand_line = lines
+    fn hit_test_finds_options_fields_the_skip_and_cancel() {
+        let phase = SetupPhase::Mode {
+            found: None,
+            warning: None,
+            focus: 0,
+        };
+        let lines = build_lines(&setup(phase));
+        let lay = layout_subflow(80, 24, &lines, 0);
+        let option_line = lines
             .iter()
-            .position(|l| matches!(l, SubflowLine::Candidate { index: 0, .. }))
-            .expect("candidate line");
-        let cand_y = lay.line_y[cand_line].expect("candidate visible");
-        assert_eq!(lay.hit_test(&lines, 5, cand_y), SubflowHit::Candidate(0));
-        // The [Use] button (candidate 0 is Up and focused).
-        let use_rect = lay.use_rect.expect("use button");
-        assert_eq!(
-            lay.hit_test(&lines, use_rect.x + 1, use_rect.y),
-            SubflowHit::Use
-        );
-        // The [Re-test] button.
-        let retest_rect = lay.retest_rect.expect("retest button");
-        assert_eq!(
-            lay.hit_test(&lines, retest_rect.x + 1, retest_rect.y),
-            SubflowHit::Retest
-        );
-        // [Cancel].
+            .position(|l| matches!(l, SubflowLine::Option { index: 0, .. }))
+            .expect("option line");
+        let y = lay.line_y[option_line].expect("visible");
+        assert_eq!(lay.hit_test(&lines, 5, y), SubflowHit::Option(0));
         assert_eq!(
             lay.hit_test(&lines, lay.cancel_rect.x + 1, lay.cancel_rect.y),
             SubflowHit::Cancel
         );
+
+        // The connect screen's fields.
+        let lines = build_lines(&setup(SetupPhase::Connect {
+            found: None,
+            address: "http://localhost".to_owned(),
+            port: "8888".to_owned(),
+            focus: ConnectField::Address,
+            test: None,
+            testing: false,
+        }));
+        let lay = layout_subflow(80, 24, &lines, 0);
+        let port_line = lines
+            .iter()
+            .position(|l| matches!(l, SubflowLine::Field { index: 1, .. }))
+            .expect("port line");
+        let y = lay.line_y[port_line].expect("visible");
+        assert_eq!(lay.hit_test(&lines, 5, y), SubflowHit::Field(1));
     }
 
     #[test]
-    fn choosing_lines_show_paths_the_skip_and_commands() {
-        let setup = SearxngSetup {
-            phase: SetupPhase::Choosing {
-                choice: InstallChoice::Docker,
-                docker_ok: true,
-                uv_ok: true,
-                git_ok: true,
-                dir: "/tmp/x".to_owned(),
-            },
-            progress: None,
-        };
-        let lines = build_lines(&setup, "");
-        assert!(lines
-            .iter()
-            .any(|l| matches!(l, SubflowLine::Path { index: 0, .. })));
-        assert!(lines
-            .iter()
-            .any(|l| matches!(l, SubflowLine::Path { index: 1, .. })));
-        // The skip row is always present (task 036).
-        assert!(lines.iter().any(|l| matches!(l, SubflowLine::Skip)));
-        assert!(lines.iter().any(|l| matches!(l, SubflowLine::Command(_))));
-    }
-
-    #[test]
-    fn choosing_path_notes_name_the_missing_prerequisite() {
-        // uv present, git missing → the venv path says "needs git".
-        let setup = SearxngSetup {
-            phase: SetupPhase::Choosing {
-                choice: InstallChoice::Venv,
-                docker_ok: false,
-                uv_ok: true,
-                git_ok: false,
-                dir: "/tmp/x".to_owned(),
-            },
-            progress: None,
-        };
-        let lines = build_lines(&setup, "");
-        let venv = lines
-            .iter()
-            .find(|l| matches!(l, SubflowLine::Path { index: 1, .. }))
-            .expect("venv row");
-        match venv {
-            SubflowLine::Path {
-                available, note, ..
-            } => {
-                assert!(!available, "no git → the venv path is unusable");
-                assert!(note.contains("git"), "note: {note}");
-            }
-            other => panic!("expected a Path row, got {other:?}"),
-        }
+    fn installing_lines_stream_the_stage() {
+        let lines = build_lines(&setup(SetupPhase::Installing {
+            stage: Some(SearxngStage::Dependencies),
+            detail: "installing dependencies…".to_owned(),
+        }));
+        assert!(lines.iter().any(
+            |l| matches!(l, SubflowLine::Status { text, .. } if text.contains("installing dependencies"))
+        ));
     }
 }

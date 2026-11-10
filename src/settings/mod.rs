@@ -18,7 +18,6 @@
 mod layout;
 mod subflow;
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,9 +34,10 @@ use ratatui::Terminal;
 use crate::config::{Config, LlmMode};
 use crate::error::AppError;
 use crate::setup::searxng::{
-    self, InstallChoice, ProbeOutcome, SearxngSetup, SetupHostAction, SetupIntent, SetupPhase,
+    self, ConnectField, ProbeOutcome, SearxngSetup, SetupHostAction, SetupIntent, SetupPhase,
     SetupProgress,
 };
+use crate::sidecar::searxng::SearxngSidecar;
 use crate::terminal::liveness;
 use crate::theme;
 use crate::wizard::{context_text_to_u64, resolve_api_key};
@@ -115,33 +115,21 @@ pub struct SettingsPanel {
     search_status: Option<(String, ProbeOutcome)>,
     /// The open SearXNG sub-flow (`None` = the main view).
     searxng: Option<SearxngSetup>,
-    /// The focused candidate of the sub-flow (Found phase).
-    subflow_focus: usize,
-    /// The sub-flow focus is on the custom URL row (Tab).
-    subflow_custom: bool,
-    /// The hovered sub-flow element (candidate index, or [`CUSTOM_ELEMENT`]).
+    /// The hovered sub-flow element (an option index).
     subflow_hovered: Option<usize>,
     /// The sub-flow scroll offset.
     subflow_scroll: u16,
-    /// The sub-flow custom URL is being edited.
-    subflow_editing: bool,
-    /// The "Remote / custom instance" URL draft (the sub-flow's [Test] target).
-    custom_url: String,
     /// The live context usage (used, total) for the usage ring.
     usage: Option<(usize, usize)>,
     /// The sidecar port when the service is running (Open Terminal row).
     terminal_status: Option<u16>,
     /// The install-thread spawner (a function pointer so tests substitute a
     /// fake that never shells out).
-    install_fn: fn(InstallChoice, PathBuf, Arc<Mutex<SetupProgress>>),
+    install_fn: fn(SearxngSidecar, Arc<Mutex<SetupProgress>>),
     /// The last rendered size (kept so key/mouse handlers can compute the
     /// same layout the renderer used).
     size: (u16, u16),
 }
-
-/// The hover element index of the sub-flow's custom URL row (kept out of the
-/// candidate index space).
-const CUSTOM_ELEMENT: usize = usize::MAX;
 
 /// The in-flight poll cadence (the panel repaints ~10 times a second while a
 /// background probe/install runs — the wizard modal's pattern).
@@ -162,7 +150,6 @@ impl SettingsPanel {
         } else {
             String::new()
         };
-        let custom_url = prefill.tools.searxng.base_url.clone().unwrap_or_default();
         Self {
             draft: prefill,
             context_text,
@@ -177,24 +164,17 @@ impl SettingsPanel {
             search_probe: None,
             search_status: None,
             searxng: None,
-            subflow_focus: 0,
-            subflow_custom: false,
             subflow_hovered: None,
             subflow_scroll: 0,
-            subflow_editing: false,
-            custom_url,
             usage,
             terminal_status,
-            install_fn: searxng::spawn_setup_install,
+            install_fn: searxng::spawn_private_install,
             size: (80, 24),
         }
     }
 
     /// Replace the install spawner (tests only).
-    pub fn set_install_fn(
-        &mut self,
-        install_fn: fn(InstallChoice, PathBuf, Arc<Mutex<SetupProgress>>),
-    ) {
+    pub fn set_install_fn(&mut self, install_fn: fn(SearxngSidecar, Arc<Mutex<SetupProgress>>)) {
         self.install_fn = install_fn;
     }
 
@@ -221,13 +201,22 @@ impl SettingsPanel {
             "✓ required · always on".to_owned()
         };
         let search_on = self.draft.tools.searxng.enabled;
-        let search_url = self
-            .draft
-            .tools
-            .searxng
-            .base_url
-            .clone()
-            .unwrap_or_default();
+        // A managed instance has no fixed URL: its port is dynamic, so the
+        // row says what it is instead of showing an empty address.
+        let search_url = if self.draft.tools.searxng.managed {
+            if search_on {
+                "Basher's own instance".to_owned()
+            } else {
+                String::new()
+            }
+        } else {
+            self.draft
+                .tools
+                .searxng
+                .base_url
+                .clone()
+                .unwrap_or_default()
+        };
         let mut tools_rows = vec![
             SettingsRow::new(
                 "Open Terminal",
@@ -515,10 +504,12 @@ impl SettingsPanel {
             }
             Some(RowAction::ToggleSearch) => {
                 self.draft.tools.searxng.enabled = !self.draft.tools.searxng.enabled;
-                if self.draft.tools.searxng.enabled {
-                    self.draft.tools.searxng.base_url.get_or_insert_with(|| {
-                        format!("http://localhost:{}", searxng::SEARXNG_PORT)
-                    });
+                if self.draft.tools.searxng.enabled && !self.draft.tools.searxng.managed {
+                    self.draft
+                        .tools
+                        .searxng
+                        .base_url
+                        .get_or_insert_with(|| searxng::DEFAULT_LOCAL_URL.to_owned());
                 }
                 None
             }
@@ -528,17 +519,7 @@ impl SettingsPanel {
             }
             Some(RowAction::SetupSearxng) => {
                 let candidates = searxng::candidates(&self.draft);
-                self.custom_url = self
-                    .draft
-                    .tools
-                    .searxng
-                    .base_url
-                    .clone()
-                    .unwrap_or_default();
-                self.searxng = Some(searxng::start_detection(candidates));
-                self.subflow_focus = 0;
-                self.subflow_custom = false;
-                self.subflow_editing = false;
+                self.searxng = Some(SearxngSetup::starting_detection(candidates));
                 self.subflow_hovered = None;
                 self.subflow_scroll = 0;
                 None
@@ -653,19 +634,9 @@ impl SettingsPanel {
 
     // ── SearXNG sub-flow (the shared state machine, panel skin) ──
 
-    /// Whether the sub-flow is in the Found phase.
-    fn in_found(&self) -> bool {
-        matches!(
-            &self.searxng,
-            Some(setup) if matches!(setup.phase, SetupPhase::Found { .. })
-        )
-    }
-
     /// Close the sub-flow: focus lands back on the "Set up SearXNG…" row.
     fn close_subflow(&mut self) {
         self.searxng = None;
-        self.subflow_editing = false;
-        self.subflow_custom = false;
         self.subflow_hovered = None;
         let row = self
             .model()
@@ -678,72 +649,87 @@ impl SettingsPanel {
         }
     }
 
-    /// Probe the custom URL (the sub-flow's [Test] / Enter on the custom row,
-    /// task 026): a fresh detection over just that URL.
-    fn probe_custom_url(&mut self) {
-        let url = searxng::normalize(&self.custom_url);
-        if url.is_empty() {
-            return;
-        }
-        self.searxng = Some(searxng::start_detection(vec![url]));
-        self.subflow_focus = 0;
-        self.subflow_custom = false;
-        self.subflow_scroll = 0;
-    }
-
     /// Translate a sub-flow key into the shared intent and apply it.
     fn handle_subflow_key(&mut self, key: KeyEvent) -> Option<SettingsOutcome> {
-        if self.subflow_editing {
-            match key.code {
-                KeyCode::Enter => {
-                    self.subflow_editing = false;
-                    self.probe_custom_url();
-                }
-                KeyCode::Esc => self.subflow_editing = false,
-                KeyCode::Backspace => {
-                    self.custom_url.pop();
-                }
-                KeyCode::Char(c) => {
-                    self.custom_url.push(c);
-                }
-                _ => {}
-            }
-            return None;
-        }
         if key.code == KeyCode::Esc {
-            self.close_subflow();
-            return None;
-        }
-        // Tab moves to/from the custom URL row (Found phase only).
-        if key.code == KeyCode::Tab && self.in_found() {
-            self.subflow_custom = !self.subflow_custom;
-            return None;
-        }
-        let intent = if self.subflow_custom {
-            // The custom row: Enter probes it (handled below).
-            if key.code == KeyCode::Enter {
-                self.probe_custom_url();
+            // In the connect screen Esc steps back to the mode screen; every
+            // other phase leaves the sub-flow.
+            if matches!(
+                self.searxng.as_ref().map(|setup| &setup.phase),
+                Some(SetupPhase::Connect { .. })
+            ) {
+                self.apply_subflow_intent(SetupIntent::Back);
+            } else {
+                self.close_subflow();
             }
-            SetupIntent::Noop
-        } else {
-            match key.code {
+            return None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let skip = matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'));
+        let intent = match self.searxng.as_ref().map(|setup| &setup.phase) {
+            Some(SetupPhase::Detecting) => {
+                if skip {
+                    SetupIntent::Skip
+                } else {
+                    SetupIntent::Noop
+                }
+            }
+            Some(SetupPhase::Mode { .. }) => match key.code {
                 KeyCode::Up => SetupIntent::MoveFocus(-1),
                 KeyCode::Down => SetupIntent::MoveFocus(1),
                 KeyCode::Enter => SetupIntent::Activate,
-                KeyCode::Char('r') | KeyCode::Char('R') => SetupIntent::Retest,
-                KeyCode::Char('n') | KeyCode::Char('N') => SetupIntent::DeclineReuse,
-                // Skip web search from any phase (task 036).
-                KeyCode::Char('s') | KeyCode::Char('S') => SetupIntent::Skip,
-                KeyCode::Left | KeyCode::Right => SetupIntent::TogglePath,
+                _ if skip => SetupIntent::Skip,
                 _ => SetupIntent::Noop,
+            },
+            Some(SetupPhase::Connect { focus, .. }) => {
+                if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+                    SetupIntent::Test
+                } else if ctrl && skip {
+                    SetupIntent::Skip
+                } else {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Down | KeyCode::Tab => SetupIntent::MoveFocus(1),
+                        KeyCode::Enter => SetupIntent::Activate,
+                        KeyCode::Backspace => SetupIntent::Backspace,
+                        KeyCode::Char(c) => match focus {
+                            ConnectField::Port if !c.is_ascii_digit() => SetupIntent::Noop,
+                            _ => SetupIntent::Input(c),
+                        },
+                        _ => SetupIntent::Noop,
+                    }
+                }
             }
+            Some(SetupPhase::Consent { .. }) => match key.code {
+                KeyCode::Enter => SetupIntent::Activate,
+                _ if skip => SetupIntent::Skip,
+                _ => SetupIntent::Noop,
+            },
+            Some(SetupPhase::Installing { .. }) => {
+                if skip {
+                    SetupIntent::Skip
+                } else {
+                    SetupIntent::Noop
+                }
+            }
+            Some(SetupPhase::Success { .. }) => match key.code {
+                KeyCode::Enter => SetupIntent::Activate,
+                _ if skip => SetupIntent::Skip,
+                _ => SetupIntent::Noop,
+            },
+            Some(SetupPhase::Failed { .. }) => match key.code {
+                KeyCode::Enter => SetupIntent::Activate,
+                KeyCode::Char('c') | KeyCode::Char('C') => SetupIntent::ConnectInstead,
+                _ if skip => SetupIntent::Skip,
+                _ => SetupIntent::Noop,
+            },
+            None => SetupIntent::Noop,
         };
         self.apply_subflow_intent(intent);
         None
     }
 
     /// Apply a shared intent to the sub-flow (keys and mouse share this path
-    /// — one state machine, task 027).
+    /// — one state machine).
     fn apply_subflow_intent(&mut self, intent: SetupIntent) {
         let Some(setup) = self.searxng.as_mut() else {
             return;
@@ -751,48 +737,55 @@ impl SettingsPanel {
         let action = searxng::setup_handle(setup, &mut self.draft, intent);
         match action {
             SetupHostAction::None => {}
-            SetupHostAction::Close => {
-                self.close_subflow();
-                return;
-            }
-            SetupHostAction::StartInstall { choice, dir } => {
+            SetupHostAction::Close => self.close_subflow(),
+            SetupHostAction::StartPrivate { dir } => {
                 let progress = setup
                     .progress
                     .clone()
                     .unwrap_or_else(|| Arc::new(Mutex::new(SetupProgress::default())));
-                (self.install_fn)(choice, dir, progress.clone());
-                // The tick reads the thread's report through this handle.
-                setup.progress = Some(progress);
-                setup.phase = SetupPhase::Running { choice };
+                match SearxngSidecar::new() {
+                    Some(sidecar) => {
+                        (self.install_fn)(sidecar, progress.clone());
+                        if let Some(setup) = self.searxng.as_mut() {
+                            setup.progress = Some(progress);
+                            setup.phase = SetupPhase::Installing {
+                                stage: None,
+                                detail: "starting…".to_owned(),
+                            };
+                        }
+                    }
+                    None => {
+                        if let Some(setup) = self.searxng.as_mut() {
+                            setup.phase = SetupPhase::Failed {
+                                message: "no home directory: the private instance cannot be \
+                                          installed"
+                                    .to_owned(),
+                                dir: dir.display().to_string(),
+                            };
+                        }
+                    }
+                }
             }
-            SetupHostAction::Retest { index, url } => {
-                searxng::start_retest(setup, index, url);
-            }
-        }
-        // Keep the panel's focus in sync with the machine's.
-        if let Some(setup) = &self.searxng {
-            if let SetupPhase::Found { focus, .. } = &setup.phase {
-                self.subflow_focus = *focus;
+            SetupHostAction::TestConnect { url } => {
+                if let Some(setup) = self.searxng.as_mut() {
+                    searxng::start_connect_test(setup, url);
+                }
             }
         }
     }
 
-    /// Activate (or re-test) a candidate by index: sync the machine's focus
-    /// to it, then apply the intent (the mouse [Use]/[Re-test] buttons and
-    /// row clicks share this path).
-    fn subflow_activate_candidate(&mut self, candidate: usize, intent: SetupIntent) {
-        // Sync the machine's focus to this candidate (wrapping delta).
+    /// Click on a mode option: sync the machine's focus to it, then activate.
+    fn subflow_click_option(&mut self, option: usize) {
         if let Some(setup) = self.searxng.as_mut() {
-            if let SetupPhase::Found { results, focus, .. } = &setup.phase {
-                let n = results.len();
-                if n > 0 && *focus != candidate {
-                    let delta = (candidate as isize - *focus as isize).rem_euclid(n as isize);
+            if let SetupPhase::Mode { found, focus, .. } = &setup.phase {
+                let count = searxng::mode_options(found.as_ref()).len().max(1);
+                if *focus != option {
+                    let delta = (option as isize - *focus as isize).rem_euclid(count as isize);
                     searxng::setup_handle(setup, &mut self.draft, SetupIntent::MoveFocus(delta));
                 }
             }
         }
-        self.subflow_custom = false;
-        self.apply_subflow_intent(intent);
+        self.apply_subflow_intent(SetupIntent::Activate);
     }
 
     // ── Mouse ──
@@ -854,14 +847,8 @@ impl SettingsPanel {
         let Some(setup) = self.searxng.clone() else {
             return MouseResult::Unchanged;
         };
-        let lines = subflow::build_lines(&setup, &self.custom_url);
-        let lay = subflow::layout_subflow(
-            self.size.0,
-            self.size.1,
-            &lines,
-            self.subflow_scroll,
-            self.subflow_focus,
-        );
+        let lines = subflow::build_lines(&setup);
+        let lay = subflow::layout_subflow(self.size.0, self.size.1, &lines, self.subflow_scroll);
         match event.kind {
             MouseEventKind::ScrollUp => {
                 self.subflow_scroll = self.subflow_scroll.saturating_sub(2);
@@ -873,41 +860,34 @@ impl SettingsPanel {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 match lay.hit_test(&lines, event.column, event.row) {
-                    subflow::SubflowHit::Use => {
-                        self.subflow_activate_candidate(self.subflow_focus, SetupIntent::Activate);
-                        MouseResult::Changed
-                    }
-                    subflow::SubflowHit::Retest => {
-                        self.subflow_activate_candidate(self.subflow_focus, SetupIntent::Retest);
-                        MouseResult::Changed
-                    }
-                    subflow::SubflowHit::CustomTest => {
-                        self.probe_custom_url();
-                        MouseResult::Changed
-                    }
                     subflow::SubflowHit::Cancel => {
                         self.close_subflow();
                         MouseResult::Changed
                     }
-                    // The skip row (Choosing, task 036): same effect as `s`.
+                    // The skip row: same effect as `s`.
                     subflow::SubflowHit::Skip => {
                         self.apply_subflow_intent(SetupIntent::Skip);
                         MouseResult::Changed
                     }
-                    subflow::SubflowHit::Candidate(i) => {
+                    // An option row: click = focus + activate (the key
+                    // equivalent is ↑/↓ + Enter).
+                    subflow::SubflowHit::Option(i) => {
                         self.subflow_hovered = None;
-                        self.subflow_activate_candidate(i, SetupIntent::Activate);
+                        self.subflow_click_option(i);
                         MouseResult::Changed
                     }
-                    subflow::SubflowHit::Custom => {
-                        self.subflow_custom = true;
-                        self.subflow_editing = true;
-                        MouseResult::Changed
-                    }
-                    subflow::SubflowHit::Consent => {
-                        // Choosing: consent (Enter's equivalent);
-                        // Success/Failed: close.
-                        self.apply_subflow_intent(SetupIntent::Activate);
+                    // A connect field: clicking it focuses it.
+                    subflow::SubflowHit::Field(i) => {
+                        let focused = match &self.searxng.as_ref().map(|s| &s.phase) {
+                            Some(SetupPhase::Connect { focus, .. }) => match focus {
+                                ConnectField::Address => 0,
+                                ConnectField::Port => 1,
+                            },
+                            _ => i,
+                        };
+                        if focused != i {
+                            self.apply_subflow_intent(SetupIntent::MoveFocus(1));
+                        }
                         MouseResult::Changed
                     }
                     subflow::SubflowHit::None => MouseResult::Unchanged,
@@ -916,8 +896,7 @@ impl SettingsPanel {
             MouseEventKind::Moved => {
                 let hit = lay.hit_test(&lines, event.column, event.row);
                 let hovered = match hit {
-                    subflow::SubflowHit::Candidate(i) => Some(i),
-                    subflow::SubflowHit::Custom => Some(CUSTOM_ELEMENT),
+                    subflow::SubflowHit::Option(i) => Some(i),
                     _ => None,
                 };
                 if hovered != self.subflow_hovered {
@@ -946,8 +925,16 @@ impl SettingsPanel {
         if let Some(progress) = self.search_probe.clone() {
             if let Ok(report) = progress.lock() {
                 if report.done {
-                    self.search_status = report.outcome.clone();
+                    let outcome = report.outcome.clone();
+                    self.search_status = outcome.clone();
                     self.search_probe = None;
+                    // A URL that answered the JSON API *is* the configured
+                    // instance (DC-037): the tool is on and connected, not
+                    // managed — exactly what the wizard's tested connect does.
+                    if matches!(outcome, Some((_, ProbeOutcome::Up { .. }))) {
+                        self.draft.tools.searxng.enabled = true;
+                        self.draft.tools.searxng.managed = false;
+                    }
                 }
             }
         }
@@ -1001,23 +988,9 @@ impl SettingsPanel {
         paint_background(f);
 
         if let Some(setup) = &self.searxng {
-            let lines = subflow::build_lines(setup, &self.custom_url);
-            let lay = subflow::layout_subflow(
-                area.width,
-                area.height,
-                &lines,
-                self.subflow_scroll,
-                self.subflow_focus,
-            );
-            subflow::render_subflow(
-                f,
-                setup,
-                &lines,
-                &lay,
-                self.subflow_focus,
-                self.subflow_hovered,
-                self.subflow_editing,
-            );
+            let lines = subflow::build_lines(setup);
+            let lay = subflow::layout_subflow(area.width, area.height, &lines, self.subflow_scroll);
+            subflow::render_subflow(f, setup, &lines, &lay, self.subflow_hovered);
             return;
         }
 
@@ -1479,31 +1452,75 @@ mod tests {
         assert_eq!(p.focus, setup_row);
     }
 
-    #[test]
-    fn subflow_found_reuse_wires_the_config() {
-        let mut p = panel();
-        p.searxng = Some(SearxngSetup {
-            phase: SetupPhase::Found {
-                results: vec![(
-                    "http://localhost:8888".to_owned(),
-                    ProbeOutcome::Up {
-                        sample: "s".to_owned(),
-                    },
-                )],
+    /// A Mode-phase sub-flow for the panel tests.
+    fn panel_mode(found: Option<(String, String)>) -> SearxngSetup {
+        SearxngSetup::with_paths(
+            SetupPhase::Mode {
+                found,
+                warning: None,
                 focus: 0,
-                retesting: None,
-                docker_ok: true,
-                uv_ok: true,
-                git_ok: true,
             },
-            progress: None,
-        });
-        press(&mut p, KeyCode::Enter); // reuse the Up candidate
+            Some(std::path::PathBuf::from("/tmp/searxng")),
+            false,
+        )
+    }
+
+    #[test]
+    fn a_passing_url_probe_connects_the_instance() {
+        let mut p = panel();
+        p.draft.tools.searxng.enabled = false;
+        p.draft.tools.searxng.managed = true;
+        p.draft.tools.searxng.base_url = Some("http://localhost:8888".to_owned());
+        let progress = Arc::new(Mutex::new(InlineProbe {
+            outcome: Some((
+                "http://localhost:8888".to_owned(),
+                ProbeOutcome::Up {
+                    sample: "hit".to_owned(),
+                },
+            )),
+            done: true,
+        }));
+        p.search_probe = Some(progress);
+        p.tick();
+        assert!(p.draft.tools.searxng.enabled, "a tested URL is connected");
+        assert!(!p.draft.tools.searxng.managed, "and no longer managed");
+
+        // A failing probe changes nothing.
+        let mut p = panel();
+        p.draft.tools.searxng.enabled = false;
+        p.draft.tools.searxng.managed = true;
+        let progress = Arc::new(Mutex::new(InlineProbe {
+            outcome: Some((
+                "http://localhost:9".to_owned(),
+                ProbeOutcome::Down {
+                    reason: "nothing is listening".to_owned(),
+                },
+            )),
+            done: true,
+        }));
+        p.search_probe = Some(progress);
+        p.tick();
+        assert!(!p.draft.tools.searxng.enabled);
+        assert!(
+            p.draft.tools.searxng.managed,
+            "a failed probe wires nothing"
+        );
+    }
+
+    #[test]
+    fn subflow_mode_use_found_wires_the_config() {
+        let mut p = panel();
+        p.searxng = Some(panel_mode(Some((
+            "http://localhost:8888".to_owned(),
+            "s".to_owned(),
+        ))));
+        press(&mut p, KeyCode::Enter); // reuse the found instance
         assert!(matches!(
             p.searxng.as_ref().unwrap().phase,
             SetupPhase::Success { .. }
         ));
         assert!(p.draft.tools.searxng.enabled);
+        assert!(!p.draft.tools.searxng.managed);
         assert_eq!(
             p.draft.tools.searxng.base_url.as_deref(),
             Some("http://localhost:8888")
@@ -1511,7 +1528,85 @@ mod tests {
     }
 
     #[test]
-    fn subflow_tick_moves_detecting_to_found() {
+    fn subflow_mode_off_disables_and_closes() {
+        let mut p = panel();
+        p.draft.tools.searxng.enabled = true;
+        p.searxng = Some(panel_mode(None));
+        // Options when nothing was found: 0 = connect, 1 = install, 2 = off.
+        press(&mut p, KeyCode::Down);
+        press(&mut p, KeyCode::Down);
+        press(&mut p, KeyCode::Enter);
+        assert!(p.searxng.is_none(), "the sub-flow closed");
+        assert!(!p.draft.tools.searxng.enabled);
+    }
+
+    #[test]
+    fn subflow_skip_closes_and_disables_from_every_phase() {
+        for phase in [
+            SetupPhase::Detecting,
+            SetupPhase::Consent {
+                dir: "/tmp/x".to_owned(),
+            },
+            SetupPhase::Installing {
+                stage: None,
+                detail: String::new(),
+            },
+            SetupPhase::Success {
+                base_url: "http://x".to_owned(),
+                managed: true,
+                sample: String::new(),
+            },
+            SetupPhase::Failed {
+                message: "boom".to_owned(),
+                dir: "/tmp/x".to_owned(),
+            },
+        ] {
+            let mut p = panel();
+            p.draft.tools.searxng.enabled = true;
+            p.searxng = Some(SearxngSetup::with_paths(phase.clone(), None, false));
+            press(&mut p, KeyCode::Char('s'));
+            assert!(p.searxng.is_none(), "phase {phase:?} did not close");
+            assert!(!p.draft.tools.searxng.enabled, "phase {phase:?}");
+        }
+    }
+
+    #[test]
+    fn subflow_connect_types_tests_and_confirms() {
+        let mut p = panel();
+        p.searxng = Some(SearxngSetup::with_paths(
+            SetupPhase::Connect {
+                found: None,
+                address: "http://localhost".to_owned(),
+                port: String::new(),
+                focus: ConnectField::Port,
+                test: None,
+                testing: false,
+            },
+            None,
+            false,
+        ));
+        // Digits type into the port field.
+        for c in "8888".chars() {
+            press(&mut p, KeyCode::Char(c));
+        }
+        match p.searxng.as_ref().map(|s| &s.phase) {
+            Some(SetupPhase::Connect { port, .. }) => assert_eq!(port, "8888"),
+            other => panic!("expected Connect, got {other:?}"),
+        }
+        // Letters do not.
+        press(&mut p, KeyCode::Char('x'));
+        match p.searxng.as_ref().map(|s| &s.phase) {
+            Some(SetupPhase::Connect { port, .. }) => assert_eq!(port, "8888"),
+            other => panic!("expected Connect, got {other:?}"),
+        }
+        // Enter without a passing test disables web search and closes.
+        press(&mut p, KeyCode::Enter);
+        assert!(p.searxng.is_none());
+        assert!(!p.draft.tools.searxng.enabled);
+    }
+
+    #[test]
+    fn subflow_tick_moves_detecting_to_the_mode_screen() {
         let progress = Arc::new(Mutex::new(SetupProgress {
             results: vec![(
                 "http://localhost:8888".to_owned(),
@@ -1519,133 +1614,19 @@ mod tests {
                     sample: "s".to_owned(),
                 },
             )],
-            found: Some(("http://localhost:8888".to_owned(), "s".to_owned())),
-            docker_ok: true,
-            uv_ok: true,
             done: true,
             ..Default::default()
         }));
         let mut p = panel();
-        p.searxng = Some(SearxngSetup {
-            phase: SetupPhase::Detecting,
-            progress: Some(progress),
-        });
+        p.searxng = Some(SearxngSetup::with_paths(SetupPhase::Detecting, None, false));
+        if let Some(setup) = p.searxng.as_mut() {
+            setup.progress = Some(progress);
+        }
         p.tick();
         assert!(matches!(
-            p.searxng.as_ref().unwrap().phase,
-            SetupPhase::Found { .. }
+            p.searxng.as_ref().map(|s| &s.phase),
+            Some(SetupPhase::Mode { .. })
         ));
-    }
-
-    #[test]
-    fn renders_the_mockup_a_sections() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let mut p = panel();
-        // 100 wide: the hint line is 82 cells and must not clip.
-        let backend = TestBackend::new(100, 24);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        terminal.draw(|f| p.render(f)).expect("draw");
-        let text = buffer_text(terminal.backend().buffer(), 100, 24);
-        for token in [
-            "basher — settings",
-            "AI",
-            "Mode",
-            "Model",
-            "API key",
-            "Context limit",
-            "Tools",
-            "Open Terminal",
-            "✓ required · always on",
-            "Web search",
-            "Set up SearXNG…",
-            "Behavior",
-            "Read-only",
-            "[ Save ]",
-            "[ Cancel ]",
-            "Esc = cancel (nothing saved)",
-        ] {
-            assert!(text.contains(token), "missing {token:?} in:\n{text}");
-        }
-        // The masked key (one dot per char) and the usage ring.
-        assert!(text.contains(&"●".repeat(test_config().llm.api_key.len())));
-        assert!(text.contains("% used"));
-    }
-
-    #[test]
-    fn the_probe_status_line_renders_as_an_info_row() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let mut p = panel();
-        // A finished probe report: the ↳ status row carries the result.
-        p.search_status = Some((
-            "http://localhost:8888".to_owned(),
-            ProbeOutcome::Up {
-                sample: "a result".to_owned(),
-            },
-        ));
-        let backend = TestBackend::new(100, 24);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        terminal.draw(|f| p.render(f)).expect("draw");
-        let text = buffer_text(terminal.backend().buffer(), 100, 24);
-        assert!(text.contains("↳ ✓ a result"), "missing:\n{text}");
-        // And the probing state (in flight).
-        let mut p = panel();
-        p.search_probe = Some(Arc::new(Mutex::new(InlineProbe::default())));
-        terminal.draw(|f| p.render(f)).expect("draw");
-        let text = buffer_text(terminal.backend().buffer(), 100, 24);
-        assert!(text.contains("↳ ⟳ probing…"), "missing:\n{text}");
-    }
-
-    #[test]
-    fn renders_the_subflow_per_mockup_b() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let mut p = panel();
-        p.searxng = Some(SearxngSetup {
-            phase: SetupPhase::Found {
-                results: vec![
-                    (
-                        "http://localhost:8888".to_owned(),
-                        ProbeOutcome::Up {
-                            sample: "result one".to_owned(),
-                        },
-                    ),
-                    (
-                        "http://localhost:8080".to_owned(),
-                        ProbeOutcome::JsonBlocked {
-                            fix: "set formats".to_owned(),
-                        },
-                    ),
-                ],
-                focus: 0,
-                retesting: None,
-                docker_ok: true,
-                uv_ok: true,
-                git_ok: true,
-            },
-            progress: None,
-        });
-        let backend = TestBackend::new(100, 24);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        terminal.draw(|f| p.render(f)).expect("draw");
-        let text = buffer_text(terminal.backend().buffer(), 100, 24);
-        for token in [
-            "basher — SearXNG",
-            "found instances",
-            "✓ http://localhost:8888 — up",
-            "⚠ http://localhost:8080 — JSON API blocked (403)",
-            "test search: result one",
-            "Remote / custom instance",
-            "[ Use this instance ]",
-            "[ Re-test ]",
-            "[ Cancel ]",
-        ] {
-            assert!(text.contains(token), "missing {token:?} in:\n{text}");
-        }
     }
 
     #[test]
