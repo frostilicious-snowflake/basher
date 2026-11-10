@@ -2,7 +2,7 @@
 """Opt-in REAL end-to-end test of the private SearXNG instance (task 038/039).
 
 Unlike every other smoke script this one is not hermetic: it downloads the
-pinned SearXNG source, a private CPython and the dependency set (≈150 MB) and
+pinned SearXNG source, a private CPython and the dependency set (~165 MB) and
 actually starts the server — no docker, no git, no root. Run it when you want
 to prove the real recipe still works:
 
@@ -142,8 +142,34 @@ def http_get(url, timeout=10):
         return None, str(err)
 
 
+def report(checks):
+    """Print every check; returns True when they all passed."""
+    ok = True
+    for name, passed, detail in checks:
+        print(f"[{'PASS' if passed else 'FAIL'}] {name}", flush=True)
+        if not passed:
+            print(f"       {detail}", flush=True)
+        ok = ok and passed
+    print(f"\n{len(checks)} checks, {'ALL PASSED' if ok else 'FAILURES'}", flush=True)
+    return ok
+
+
+def dump_screen(session, label):
+    print(f"      !! {label}; screen follows:", flush=True)
+    for line in session.text().splitlines():
+        if line.strip():
+            print(f"      | {line}", flush=True)
+
+
 def main():
-    root = tempfile.mkdtemp(prefix="basher-smoke-searxng-real-")
+    # A fixed root (BASHER_SMOKE_ROOT) makes re-runs cheap: the install root
+    # and the uv cache survive, so the instance is already installed.
+    keep_root = os.environ.get("BASHER_SMOKE_ROOT")
+    if keep_root:
+        root = keep_root
+        os.makedirs(root, exist_ok=True)
+    else:
+        root = tempfile.mkdtemp(prefix="basher-smoke-searxng-real-")
     wrapper = make_clean_shell(root)
     session = Session(root, wrapper)
     checks = []
@@ -153,8 +179,12 @@ def main():
         session.wait_for(lambda s: "takes about a minute" in s.text(), timeout=20)
         session.send("\r")
         session.wait_for(lambda s: "OpenAI-compatible" in s.text(), timeout=10)
-        session.send("\x1b[D")  # Left → No AI
-        session.pump(0.3)
+        # Select "No AI" — but a re-run against a root whose saved config is
+        # already "No AI" would toggle the other way, so only press when it is
+        # not selected yet.
+        if "( ) No AI" in session.text():
+            session.send("\x1b[D")  # Left → No AI
+            session.pump(0.3)
         session.send("\r")
         tools_up = session.wait_for(lambda s: "Set up web search" in s.text(), timeout=10)
         checks.append(("wizard: reached the Tools screen", tools_up, session.text()[-300:]))
@@ -187,18 +217,31 @@ def main():
         session.send("\r")
         consent = session.wait_for(lambda s: "Install Basher's private SearXNG" in s.text(),
                                    timeout=10)
+        if consent:
+            # Confirm the plan. (An already-installed instance starts the
+            # install straight away — a second Enter there would land on the
+            # success screen and *close* the sub-flow.)
+            session.send("\r")
+        # An already-installed instance skips the consent screen and starts
+        # the install immediately — the plan was shown on the previous run.
+        already_installed = "Installing SearXNG" in session.text() or (
+            "Basher's private SearXNG is running" in session.text()
+        )
         checks.append(
             ("consent: the plan names the path and the size (no docker question)",
-             consent and "no docker" in session.text() and "≈150 MB" in session.text(),
+             (consent and "no docker" in session.text()
+              and "MB on disk" in session.text()) or already_installed,
              session.text()[-400:])
         )
-        session.send("\r")
         streaming = session.wait_for(
             lambda s: "Installing SearXNG" in s.text(), timeout=30
         )
+        # With an already-installed root the install takes seconds, so the
+        # success screen is equally valid proof that nothing froze.
         checks.append(
             ("install: the wizard streams the install (not a freeze)",
-             streaming, session.text()[-400:])
+             streaming or "Basher's private SearXNG is running" in session.text(),
+             session.text()[-400:])
         )
         # The real download + venv + dependencies take a couple of minutes.
         success = session.wait_for(
@@ -209,6 +252,8 @@ def main():
              success, session.text()[-500:])
         )
         if not success:
+            dump_screen(session, "the wizard never showed the success screen")
+            report(checks)
             raise SystemExit(1)
 
         # ---- Finish the wizard; the app starts with the managed instance. ----
@@ -324,17 +369,11 @@ def main():
                 size += os.path.getsize(os.path.join(dirpath, name))
             except OSError:
                 pass
-    print(f"      install footprint: {size / 1e6:.0f} MB in {install_root}")
-    shutil.rmtree(root, ignore_errors=True)
+    print(f"      install footprint: {size / 1e6:.0f} MB in {install_root}", flush=True)
+    if not keep_root:
+        shutil.rmtree(root, ignore_errors=True)
 
-    ok = True
-    for name, passed, detail in checks:
-        print(f"[{'PASS' if passed else 'FAIL'}] {name}")
-        if not passed:
-            print(f"       {detail}")
-        ok = ok and passed
-    print(f"\n{len(checks)} checks, {'ALL PASSED' if ok else 'FAILURES'}")
-    if not ok:
+    if not report(checks):
         sys.exit(1)
     print("\nREAL SearXNG SMOKE TEST PASSED")
 
