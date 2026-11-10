@@ -330,37 +330,103 @@ pub fn version_frozen_source() -> String {
     )
 }
 
-/// The managed `settings.yml`: upstream defaults plus the JSON API (which is
-/// what the `web_search` tool speaks), no limiter (no redis/valkey), and a
-/// private bind address.
+/// The `secret_key` of an existing `settings.yml`, when it carries one.
+///
+/// Used to refresh the file on every start without invalidating sessions: a
+/// missing file, the shipped placeholder (`ultrasecretkey`), an empty value,
+/// or an unreadable file yields `None`, and the caller generates a fresh one.
+#[must_use]
+fn existing_secret(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("secret_key:")?;
+        let value = rest.trim().trim_matches('"').trim();
+        (!value.is_empty() && value != "ultrasecretkey").then(|| value.to_owned())
+    })
+}
+
+/// The managed `settings.yml`: upstream defaults, the JSON API the
+/// `web_search` tool speaks, and the knobs that matter to an agent — a small
+/// high-signal engine set, bounded search latency, and no autocomplete,
+/// metrics, or other outbound calls.
+///
+/// Every value here follows upstream's own settings.yml (checked against the
+/// pinned revision) and is re-applied on every start, so this function is the
+/// instance's effective configuration.
 #[must_use]
 pub fn settings_yaml(secret_key: &str) -> String {
     format!(
-        "# Basher-managed SearXNG instance (DC-037).\n\
-         # Generated on first start; the file is only written when it is missing,\n\
-         # so local edits survive. It is an ordinary SearXNG settings.yml.\n\
-         \n\
-         use_default_settings: true\n\
-         \n\
-         general:\n\
-         \x20 debug: false\n\
-         \x20 instance_name: \"Basher web search\"\n\
-         \n\
-         search:\n\
-         \x20 safe_search: 0\n\
-         \x20 autocomplete: \"\"\n\
-         \x20 # `json` is what the web_search tool needs; `html` keeps the\n\
-         \x20 # instance browsable.\n\
-         \x20 formats:\n\
-         \x20   - html\n\
-         \x20   - json\n\
-         \n\
-         server:\n\
-         \x20 bind_address: \"127.0.0.1\"\n\
-         \x20 limiter: false\n\
-         \x20 public_instance: false\n\
-         \x20 image_proxy: false\n\
-         \x20 secret_key: \"{secret_key}\"\n"
+        r##"# Basher-managed SearXNG instance (DC-037).
+#
+# Basher owns this file: it is rewritten on every start (the secret_key is
+# carried over). To run your own configuration instead, use the "Connect to
+# an instance…" option in the web-search setup and point Basher at it.
+#
+# Tuned for the agent's web_search tool: JSON output, a small high-signal
+# engine set, bounded latency, and no outbound calls beyond the engines.
+
+use_default_settings:
+  engines:
+    keep_only:
+      # General web (the only category a plain search queries)
+      - brave
+      - startpage
+      - duckduckgo
+      - wikipedia
+      - wikidata
+      # Developer docs, code and Q&A
+      - github
+      - stackoverflow
+      - askubuntu
+      - superuser
+      - mdn
+      - mankier
+      - pypi
+      # Research
+      - arxiv
+      # News
+      - brave.news
+      - duckduckgo news
+
+general:
+  debug: false
+  instance_name: "Basher web search"
+  # No /metrics endpoint and no stats: a private, single-user instance.
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  # The agent needs no autocomplete, and blank keeps every call on-instance.
+  autocomplete: ""
+  favicon_resolver: ""
+  # `json` is what the web_search tool speaks; `html` keeps the instance
+  # browsable at http://127.0.0.1:<port>/.
+  formats:
+    - html
+    - json
+  # A failing engine comes back sooner than upstream's 5s / 120s.
+  ban_time_on_fail: 3
+  max_ban_time_on_fail: 60
+
+outgoing:
+  # A search returns when every engine has answered or timed out, so the
+  # per-engine timeout is the agent's worst-case search latency.
+  request_timeout: 2.5
+  max_request_timeout: 5.0
+
+server:
+  bind_address: "127.0.0.1"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  secret_key: "{secret_key}"
+
+# No `plugins:` key on purpose: SearXNG REPLACES the whole plugin block
+# instead of merging it (`settings_loader.update_settings`), so a partial
+# block would silently unload every plugin it does not list. The upstream
+# defaults are already right for a headless JSON client.
+"##,
+        secret_key = secret_key
     )
 }
 
@@ -826,24 +892,26 @@ impl SearxngSidecar {
             run_step(&step, root)?;
         }
 
-        // The generated files: `version_frozen.py` always (it is tiny and
-        // pins the reported version), `settings.yml` only when missing (so
-        // local edits survive).
+        // The generated files: `version_frozen.py` (it pins the revision the
+        // server reports) and `settings.yml`. Both belong to Basher and are
+        // rewritten on every start, so the instance always runs the settings
+        // this build intends — a file left in place would silently keep an
+        // older engine set or timeout. The `secret_key` is carried over so a
+        // restart does not invalidate anything holding a session.
         let version_file = src_dir(root).join("searx").join("version_frozen.py");
         std::fs::write(&version_file, version_frozen_source()).map_err(|err| {
             AppError::Sidecar(format!("could not write {}: {err}", version_file.display()))
         })?;
 
         let settings = settings_path(root);
-        if !settings.is_file() {
-            if let Some(parent) = settings.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let secret = generate_api_key_random().unwrap_or_else(|_| "basher".to_owned());
-            std::fs::write(&settings, settings_yaml(&secret)).map_err(|err| {
-                AppError::Sidecar(format!("could not write {}: {err}", settings.display()))
-            })?;
+        if let Some(parent) = settings.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        let secret = existing_secret(&settings)
+            .unwrap_or_else(|| generate_api_key_random().unwrap_or_else(|_| "basher".to_owned()));
+        std::fs::write(&settings, settings_yaml(&secret)).map_err(|err| {
+            AppError::Sidecar(format!("could not write {}: {err}", settings.display()))
+        })?;
 
         std::fs::write(pin_marker(root), format!("{SEARXNG_PIN}\n")).map_err(|err| {
             AppError::Sidecar(format!(
@@ -1099,7 +1167,7 @@ mod tests {
     #[test]
     fn settings_enable_the_json_api_without_a_limiter() {
         let yaml = settings_yaml("deadbeef");
-        assert!(yaml.contains("use_default_settings: true"));
+        assert!(yaml.contains("use_default_settings:"));
         assert!(yaml.contains("    - json"));
         assert!(yaml.contains("    - html"));
         assert!(yaml.contains("limiter: false"));
@@ -1107,6 +1175,101 @@ mod tests {
         assert!(yaml.contains("bind_address: \"127.0.0.1\""));
         assert!(yaml.contains("secret_key: \"deadbeef\""));
         assert!(!yaml.contains("redis"), "no limiter means no redis");
+    }
+
+    #[test]
+    fn settings_curate_the_engine_set_for_an_agent() {
+        let yaml = settings_yaml("s");
+        assert!(
+            yaml.contains("  engines:\n    keep_only:"),
+            "an explicit allow-list:\n{yaml}"
+        );
+        for engine in [
+            "brave",
+            "duckduckgo",
+            "wikipedia",
+            "wikidata",
+            "github",
+            "stackoverflow",
+            "mdn",
+            "pypi",
+            "arxiv",
+        ] {
+            assert!(
+                yaml.contains(&format!("      - {engine}\n")),
+                "keeps {engine}"
+            );
+        }
+        // Engines that need Tor, an API key, or a public instance stay out.
+        for dropped in ["ahmia", "torch", "kickass", "genius", "chefkoch", "google"] {
+            assert!(
+                !yaml.contains(&format!("      - {dropped}\n")),
+                "drops {dropped}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_bound_the_latency_and_drop_the_outbound_extras() {
+        let yaml = settings_yaml("s");
+        assert!(yaml.contains("request_timeout: 2.5"));
+        assert!(yaml.contains("max_request_timeout: 5.0"));
+        assert!(
+            yaml.contains("enable_metrics: false"),
+            "no /metrics endpoint"
+        );
+        assert!(
+            yaml.contains("autocomplete: \"\""),
+            "no external autocomplete calls"
+        );
+        assert!(yaml.contains("favicon_resolver: \"\""));
+        assert!(yaml.contains("debug: false"));
+        assert!(yaml.contains("safe_search: 0"));
+        assert!(yaml.contains("ban_time_on_fail: 3"));
+    }
+
+    #[test]
+    fn settings_never_replace_the_plugin_block() {
+        // SearXNG *replaces* `plugins` instead of merging it, so a partial
+        // block would silently unload every plugin it does not list.
+        let yaml = settings_yaml("s");
+        assert!(
+            !yaml.lines().any(|line| line.starts_with("plugins:")),
+            "the plugin block must stay inherited:\n{yaml}"
+        );
+    }
+
+    #[test]
+    fn existing_secret_is_carried_over_and_placeholders_are_not() {
+        let dir = temp_dir("secret");
+        let file = dir.join("settings.yml");
+        assert_eq!(existing_secret(&file), None, "a missing file has no secret");
+
+        std::fs::write(&file, "server:\n  secret_key: \"abc123\"\n").expect("write");
+        assert_eq!(existing_secret(&file).as_deref(), Some("abc123"));
+
+        std::fs::write(&file, "server:\n  secret_key: ultrasecretkey\n").expect("write");
+        assert_eq!(
+            existing_secret(&file),
+            None,
+            "the shipped placeholder is not a secret"
+        );
+
+        std::fs::write(&file, "server:\n  secret_key: \"\"\n").expect("write");
+        assert_eq!(
+            existing_secret(&file),
+            None,
+            "an empty secret is not a secret"
+        );
+
+        // The whole round trip: a refresh keeps the secret, a fresh file gets one.
+        std::fs::write(&file, settings_yaml("keepme")).expect("write");
+        assert_eq!(existing_secret(&file).as_deref(), Some("keepme"));
+        assert_eq!(
+            existing_secret(&dir.join("nope.yml")),
+            None,
+            "a new install generates its own"
+        );
     }
 
     #[test]
