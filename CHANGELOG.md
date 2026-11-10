@@ -9,6 +9,13 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Startup work moved off the critical path (task 047).** `journal::init`
+  (retention rewrites the entire journal and walks the snapshot tree — O of
+  the history) now runs on a background thread, and opening the web-search
+  setup no longer health-probes a recorded private instance on the UI thread
+  (that could freeze the screen for a full second where the port is filtered;
+  it reads the state file instead and lets the background detection probe).
+
 - **`:`-commands work in AI mode, and the header's memory figure covers the
   whole stack (task 046, DC-040 / task 045).** Two independent defects. (1) In
   AI mode every line went to the model, so typing `:compress` (or `:new`,
@@ -262,6 +269,13 @@ and this project adheres to semantic versioning.
   amends DC-020 and reverts DC-019's filter suspension.
 
 ### Added
+
+- **`BASHER_TRACE=1` — a timing log when the interface feels slow (task 047).**
+  Writes to `~/.local/state/basher/trace-<unix>.log`: the startup phases, every
+  frame over 25 ms, every loop pass over 50 ms, each turn's end (size, steps,
+  reason) and the whole process tree's memory every 5 s. Nothing is written
+  unless the variable is set. The README shows how to use it and what to send
+  back.
 
 - **`:compress [focus]` — replace the conversation with a summary (task 046).**
   The compaction engine on demand: the summary takes the place of everything

@@ -1871,6 +1871,11 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             return Ok(());
         }
 
+        // Tracing (task 047): how long one pass of the loop takes. The poll
+        // alone accounts for up to POLL_TIMEOUT, so a pass over ~50 ms means
+        // real work (or starvation) happened.
+        let iteration_at = std::time::Instant::now();
+
         // Drain all pending PTY output into the state machine and the AI
         // seam. Order matters (DC-012/DC-013): the seam sees the *raw* chunk
         // before the state machine does, and the 127-line filter (DC-019)
@@ -1923,6 +1928,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         if app.last_hud.elapsed() >= HUD_TICK {
             app.last_hud = Instant::now();
             app.strip_cwd = app.pty.cwd();
+            // Tracing (task 047): a memory sample every 5 s, so a runaway
+            // sidecar shows up in the timeline next to the timings.
+            if crate::trace::every(5) {
+                if let Some(kb) = crate::hud::ram::tree_rss_kb() {
+                    crate::trace::log(format!("rss {} kB (whole tree)", kb));
+                }
+            }
             app.dirty = true;
         }
 
@@ -1937,6 +1949,8 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             }
         }
 
+        // Tracing (task 047): the process tree's memory, so a runaway
+        // sidecar shows up in the timeline next to the timings.
         // Advance the ghost spinner while a suggestion is in flight (the
         // same mid-loop animation tick as the turn spinner).
         if app.ghost.is_pending() && app.spinner_at.elapsed() >= SPINNER_TICK {
@@ -1960,8 +1974,18 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // in a fresh `event::poll` before the render that echoes it, which
         // measured as a ~33 ms typed-character latency.
         if app.dirty {
+            // Tracing (task 047): a frame that takes tens of milliseconds is
+            // what "the interface slugs" looks like in numbers.
+            let frame_at = std::time::Instant::now();
             match app.draw() {
-                Ok(()) => app.dirty = app.prompt_capture.settling(),
+                Ok(()) => {
+                    crate::trace::slow(
+                        "frame (draw)",
+                        frame_at.elapsed(),
+                        std::time::Duration::from_millis(25),
+                    );
+                    app.dirty = app.prompt_capture.settling();
+                }
                 Err(err) => {
                     // A frame write can fail because the driving terminal
                     // vanished mid-iteration (EIO): that is a clean shutdown,
@@ -1984,6 +2008,11 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         } else {
             POLL_TIMEOUT
         };
+        crate::trace::slow(
+            "iteration",
+            iteration_at.elapsed(),
+            std::time::Duration::from_millis(50),
+        );
         echo_pending = false;
         let event = match liveness::wait(poll_timeout)? {
             InputWait::Event(evt) => Some(evt),
@@ -5274,6 +5303,14 @@ impl App {
     /// in the scrollback, DC-019), drop the approval channel, and reclaim the
     /// conversation state (dropping the conversation on failure).
     fn end_turn(&mut self, reason: Option<FinishReason>) {
+        if let Some(turn) = self.turn.as_ref() {
+            crate::trace::log(format!(
+                "turn end: {} answer chars, {} steps, {:?}",
+                turn.answer.chars().count(),
+                turn.activity.len(),
+                reason
+            ));
+        }
         // (Task 010) `reason` may be a synthesized `Error` from a dead agent
         // thread (see [`death_reason`]); `end_turn` handles it like any other
         // failure: the outcome channel times out, the join reaps the thread

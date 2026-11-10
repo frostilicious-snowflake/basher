@@ -249,12 +249,17 @@ pub fn candidates(config: &Config) -> Vec<String> {
     out
 }
 
-/// A healthy private instance's base URL, when one is recorded (the sidecar
-/// state file) — detection then offers it like any other running instance.
+/// A recorded private instance's base URL, when one is in the state file.
+///
+/// Deliberately **no HTTP probe** (task 047): this is called on the UI thread
+/// when the setup screen opens, and a health probe there meant a full
+/// `REUSE_PROBE_TIMEOUT` (1 s) freeze whenever the recorded port was filtered
+/// (a VPN or a firewall). The background detection probes the URL properly a
+/// moment later — it is just another candidate then.
 #[must_use]
 pub fn running_managed_instance() -> Option<String> {
     let sidecar = SearxngSidecar::new()?;
-    sidecar.healthy_instance().map(|info| info.base_url())
+    sidecar.recorded_instance().map(|info| info.base_url())
 }
 
 /// Where Basher installs its private instance, when a home directory exists.

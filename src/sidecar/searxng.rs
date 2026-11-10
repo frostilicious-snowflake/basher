@@ -706,6 +706,23 @@ impl SearxngSidecar {
     /// and runs the pinned revision. Callers use this to skip a "starting…"
     /// notice without taking the lifecycle lock.
     #[must_use]
+    /// The recorded instance from the state file, with **no** health probe
+    /// (task 047): the UI thread needs a base URL to *offer*, not a verdict,
+    /// and a probe there froze the screen for `REUSE_PROBE_TIMEOUT` whenever
+    /// the port was filtered. [`SearxngSidecar::healthy_instance`] is the
+    /// probing variant, for the paths that genuinely need a verdict.
+    pub fn recorded_instance(&self) -> Option<SearxngInfo> {
+        let state = load_state(&self.paths.state_file)?;
+        Some(SearxngInfo {
+            pid: state.pid,
+            port: state.port,
+            version: state.version,
+        })
+    }
+
+    /// The recorded instance, verified healthy and still on the pinned
+    /// version.
+    #[must_use]
     pub fn healthy_instance(&self) -> Option<SearxngInfo> {
         let state = load_state(&self.paths.state_file)?;
         if !should_reuse(
