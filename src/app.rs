@@ -1746,11 +1746,12 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     // Pre-warm the managed web-search service the same way (DC-037): the
     // owner's rule is that both services start with Basher and die with it.
     // Only when web search is on AND Basher manages the instance — a
-    // connected instance is the user's own server, never touched.
-    if config.tools.searxng.enabled
-        && config.tools.searxng.managed
-        && AiAvailability::from_config(config).is_enabled()
-    {
+    // connected instance is the user's own server, never touched. Unlike the
+    // Open Terminal sidecar this is NOT gated on the AI being enabled: the
+    // wizard promised "it starts and stops with Basher" to whoever installed
+    // it, so an installed instance is honored whether or not a model is
+    // configured yet.
+    if config.tools.searxng.enabled && config.tools.searxng.managed {
         if let Some(searxng) = SearxngSidecar::new() {
             app.searxng = Some(searxng.clone());
             std::thread::spawn(move || {
