@@ -270,6 +270,19 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Page fetching: `fetch_url(url)` → Markdown (task 050).** The agent could
+  search the web but not read a page. It now can: a `fetch_url` tool that turns
+  a URL into clean Markdown. By default Basher installs **trafilatura** into a
+  private uv environment (≈20 MB, no browser, no system packages, installed on
+  the first fetch); alternatively, point `tools.fetch.base_url` at a
+  **crawl4ai** server you run yourself — which is also what renders
+  JavaScript-only pages. Wired into the wizard's Tools step ("Set up page
+  fetching…": install it, connect to a crawl4ai server with an address, port
+  and test, or turn it off) and into the config as
+  `tools.fetch { enabled, base_url, api_key, managed }`. Verified by
+  `scripts/smoke_fetch_real.py`, which really installs the environment and
+  fetches a page.
+
 - **Four themes, and `ui.theme` finally takes effect (task 048).** The setting
   was written to the config, cycled by the wizard and read by nothing — the
   palette was three compile-time constants. There are now four real palettes:

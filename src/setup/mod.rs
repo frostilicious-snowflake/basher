@@ -5,4 +5,5 @@
 //! fully parameterized (explicit paths, injectable probes) so the wizard and
 //! the unit tests drive it without touching the real machine state.
 
+pub mod fetch;
 pub mod searxng;

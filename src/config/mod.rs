@@ -149,8 +149,39 @@ impl Default for MemoryConfig {
 pub struct ToolsConfig {
     pub open_terminal: ToolConfig,
     pub searxng: ToolConfig,
+    /// Page fetching (task 050): a `fetch_url` tool that returns a web page as
+    /// Markdown. Off by default.
+    pub fetch: FetchConfig,
     pub journal: JournalConfig,
     pub memory: MemoryConfig,
+}
+
+/// Page fetching (task 050): either Basher's own browserless fetcher
+/// (`managed`) or an already-running crawl4ai server (`base_url`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct FetchConfig {
+    /// Whether the `fetch_url` tool is offered to the agent at all.
+    pub enabled: bool,
+    /// An external crawl4ai server's base URL (e.g. `http://localhost:11235`);
+    /// when set it wins over the managed fetcher, and it renders JavaScript.
+    pub base_url: Option<String>,
+    /// The bearer token for that server, when it requires one.
+    pub api_key: Option<String>,
+    /// Use Basher's own fetcher: a private uv environment running trafilatura
+    /// (no browser, no system packages, ≈20 MB).
+    pub managed: bool,
+}
+
+impl Default for FetchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: None,
+            api_key: None,
+            managed: false,
+        }
+    }
 }
 
 impl Default for ToolsConfig {
@@ -166,6 +197,7 @@ impl Default for ToolsConfig {
                 base_url: Some("http://localhost:8888".to_owned()),
                 managed: false,
             },
+            fetch: FetchConfig::default(),
             journal: JournalConfig::default(),
             memory: MemoryConfig::default(),
         }

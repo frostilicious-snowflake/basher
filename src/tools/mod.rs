@@ -13,6 +13,7 @@
 //! `load_skill` (skill recipes, DC-023; registered only when skills
 //! exist).
 
+pub mod fetch_url;
 pub mod load_skill;
 pub mod open_terminal;
 pub mod subagent;
@@ -212,6 +213,36 @@ pub fn build_default_registry(cfg: &Config, sidecar: Option<&SidecarInfo>) -> To
             registry.register(Box::new(open_terminal::WriteFileTool::new(client())));
             registry.register(Box::new(open_terminal::ListDirTool::new(client())));
             registry.register(Box::new(open_terminal::SearchTool::new(client())));
+        }
+    }
+
+    // Page fetching (task 050): the managed trafilatura environment, or an
+    // external crawl4ai server when one is configured (which also renders
+    // JavaScript).
+    if cfg.tools.fetch.enabled {
+        let fetch_cfg = &cfg.tools.fetch;
+        let external = fetch_cfg
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        match (external, fetch_cfg.managed) {
+            (Some(base_url), _) => registry.register(Box::new(fetch_url::FetchUrlTool::new(
+                fetch_url::Backend::Crawl4ai {
+                    base_url: base_url.trim_end_matches('/').to_owned(),
+                    api_key: fetch_cfg.api_key.clone(),
+                },
+            ))),
+            (None, true) => {
+                if let Some(paths) = crate::sidecar::fetch::FetchPaths::default_dirs() {
+                    registry.register(Box::new(fetch_url::FetchUrlTool::new(
+                        fetch_url::Backend::Managed(paths),
+                    )));
+                }
+            }
+            // Enabled with neither backend: nothing to register. The setup
+            // screens never write that combination.
+            (None, false) => {}
         }
     }
 

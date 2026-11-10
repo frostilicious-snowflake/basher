@@ -10,6 +10,7 @@
 //! ones (mirroring the config module's `load`/`load_from` split).
 
 pub mod client;
+pub mod fetch;
 pub mod searxng;
 pub mod uv;
 
@@ -375,6 +376,36 @@ fn state_from_info(info: &SidecarInfo) -> SidecarState {
 
 /// Open (and create) the sidecar log file in append mode; `None` when it
 /// cannot be created (the process then logs to null).
+/// Run a command and wait at most `timeout` for it, killing it otherwise.
+///
+/// The page fetcher is the caller (task 050): a page that never answers must
+/// not hang a tool call forever. stdout/stderr are captured.
+pub fn run_with_timeout(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, AppError> {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(_) => return Ok(child.wait_with_output()?),
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                return Err(AppError::Sidecar(format!(
+                    "it took longer than {} s and was stopped",
+                    timeout.as_secs()
+                )));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
 pub(crate) fn open_log_file(path: &Path) -> Option<std::fs::File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok()?;
