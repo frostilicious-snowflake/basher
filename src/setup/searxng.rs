@@ -406,7 +406,7 @@ pub fn mode_line(option: &ModeOption) -> (String, String) {
         ),
         ModeOption::InstallPrivate => (
             "Let Basher install and run its own SearXNG".to_owned(),
-            "≈450 MB on disk, no root, starts and stops with Basher".to_owned(),
+            "≈450 MB on disk · runs as your user · starts and stops with Basher".to_owned(),
         ),
         ModeOption::Off => (
             "Turn web search off".to_owned(),

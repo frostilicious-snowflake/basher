@@ -3,7 +3,7 @@
 
 Unlike every other smoke script this one is not hermetic: it downloads the
 pinned SearXNG source, a private CPython and the dependency set (~165 MB) and
-actually starts the server — no docker, no git, no root. Run it when you want
+actually starts the server — no git needed, nothing installed system-wide. Run it
 to prove the real recipe still works:
 
     python3 scripts/smoke_searxng_real.py
@@ -217,7 +217,7 @@ def main():
         focused = "> Let Basher install and run its own SearXNG" in session.text()
         checks.append(
             ("setup: the private install option is focused and described",
-             focused and "no root" in session.text(),
+             focused and "MB on disk" in session.text(),
              session.text()[-400:])
         )
 
@@ -236,9 +236,10 @@ def main():
             "Basher's private SearXNG is running" in session.text()
         )
         checks.append(
-            ("consent: the plan names the path and the size (no docker question)",
-             (consent and "no docker" in session.text()
-              and "MB on disk" in session.text()) or already_installed,
+            ("consent: the plan names the path, the size and both ways forward",
+             (consent and "MB on disk" in session.text()
+              and "Install and continue" in session.text()
+              and "Continue without web search" in session.text()) or already_installed,
              session.text()[-400:])
         )
         streaming = session.wait_for(
