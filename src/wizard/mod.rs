@@ -105,6 +105,10 @@ pub enum Screen {
 /// How many steps the header advertises (`Welcome` … `Review`).
 pub(crate) const TOTAL_STEPS: u16 = 5;
 
+/// The short step labels of the five wizard steps, shown in the header's step
+/// bar (task 044).
+pub(crate) const STEP_LABELS: [&str; 5] = ["Welcome", "AI", "Tools", "Look", "Review"];
+
 impl Screen {
     /// The next screen in the flow (`None` after [`Screen::Done`]).
     #[must_use]
@@ -645,13 +649,38 @@ pub(crate) fn draw_header(f: &mut ratatui::Frame, screen: Screen) {
     draw(f, 2, 0, "Basher setup", dim_style());
     let title_x = 2 + "Basher setup".chars().count() as u16 + 3;
     draw(f, title_x, 0, &format!("› {title}"), title_style());
-    let right = format!("step {} of {TOTAL_STEPS}", screen.step());
-    let right_x = area
-        .width
-        .saturating_sub(right.chars().count() as u16 + 2)
-        .max(title_x + title.chars().count() as u16 + 4);
-    if right_x + right.chars().count() as u16 <= area.width {
-        draw(f, right_x, 0, &right, dim_style());
+    // The step bar (task 044): where this screen sits in the five steps, so
+    // "where am I / how do I move on" is never a guess. The current step is
+    // bright, the others dim.
+    let step = usize::from(screen.step());
+    let mut bar = String::new();
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    for (index, label) in STEP_LABELS.iter().enumerate() {
+        if index > 0 {
+            bar.push_str(" · ");
+        }
+        let text = format!("{} {label}", index + 1);
+        segments.push((bar.chars().count(), text.chars().count()));
+        bar.push_str(&text);
+    }
+    let bar_x = area.width.saturating_sub(bar.chars().count() as u16 + 2);
+    if bar_x > title_x + title.chars().count() as u16 + 3 {
+        draw(f, bar_x, 0, &bar, dim_style());
+        if let Some((offset, len)) = segments.get(step.saturating_sub(1)) {
+            let text: String = bar.chars().skip(*offset).take(*len).collect();
+            draw(f, bar_x + *offset as u16, 0, &text, primary_style());
+        }
+    } else {
+        // Too narrow for the bar: the plain step counter still says where
+        // this screen sits.
+        let right = format!("step {} of {TOTAL_STEPS}", screen.step());
+        let right_x = area
+            .width
+            .saturating_sub(right.chars().count() as u16 + 2)
+            .max(title_x + title.chars().count() as u16 + 4);
+        if right_x + right.chars().count() as u16 <= area.width {
+            draw(f, right_x, 0, &right, dim_style());
+        }
     }
     draw_rule(f, 1);
 }
@@ -765,6 +794,72 @@ fn field_row(f: &mut ratatui::Frame, y: u16, label: &str, value: &str, focused: 
     };
     let marker = if focused { ">" } else { " " };
     draw(f, 2, y, &format!("{marker} {label}: {value}"), style);
+}
+
+/// The column where a row's value starts (labels are shorter than this).
+pub(crate) const VALUE_COLUMN: u16 = 22;
+
+/// A row whose value is chosen with ←/→: `label  ‹ value ›` (task 044). The
+/// arrows are drawn so the row reads as changeable; `Enter` never changes a
+/// value, it continues.
+pub(crate) fn choice_row(f: &mut ratatui::Frame, y: u16, label: &str, value: &str, focused: bool) {
+    let style = if focused {
+        focused_style()
+    } else {
+        plain_style()
+    };
+    let marker = if focused { ">" } else { " " };
+    draw(f, 2, y, &format!("{marker} {label}"), style);
+    draw(f, VALUE_COLUMN, y, &format!("‹ {value} ›"), style);
+}
+
+/// A row whose value is typed: `label  [ value▊ ]` (task 044). The brackets
+/// and the caret are the affordance that says "type here" — the wizard's
+/// fields used to read as static text.
+pub(crate) fn text_field_row(
+    f: &mut ratatui::Frame,
+    y: u16,
+    label: &str,
+    value: &str,
+    focused: bool,
+    hint: Option<&str>,
+) {
+    let style = if focused {
+        focused_style()
+    } else {
+        plain_style()
+    };
+    let marker = if focused { ">" } else { " " };
+    let shown = if focused {
+        format!("[ {value}▊ ]")
+    } else {
+        format!("[ {value} ]")
+    };
+    draw(f, 2, y, &format!("{marker} {label}"), style);
+    draw(f, VALUE_COLUMN, y, &shown, style);
+    if let Some(hint) = hint {
+        let x = VALUE_COLUMN + shown.chars().count() as u16 + 2;
+        draw_truncated(f, x, y, hint, dim_style());
+    }
+}
+
+/// An action row (task 044): the explicit target that performs the screen's
+/// step. Every screen ends with one, so `Enter` never has to guess.
+pub(crate) fn action_row(f: &mut ratatui::Frame, y: u16, label: &str, focused: bool) {
+    let style = if focused {
+        primary_style()
+    } else {
+        plain_style()
+    };
+    let marker = if focused { "▸" } else { " " };
+    draw(f, 2, y, &format!("{marker} {label}"), style);
+}
+
+/// The screen's continue action, drawn just above the footer (task 044).
+/// Sits one row above the error line so both stay visible.
+pub(crate) fn continue_row(f: &mut ratatui::Frame, label: &str, focused: bool) {
+    let y = f.area().height.saturating_sub(5);
+    action_row(f, y, label, focused);
 }
 
 #[cfg(test)]

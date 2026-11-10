@@ -7,7 +7,7 @@ use crate::config::{config_path, LlmMode};
 use crate::sidecar::SidecarStage;
 
 use super::{
-    dim_style, draw, draw_footer, draw_header, draw_wrapped,
+    continue_row, dim_style, draw, draw_footer, draw_header, draw_wrapped,
     llm::{context_text_to_u64, resolve_api_key},
     plain_style,
     prefs::splash_label,
@@ -75,6 +75,7 @@ impl Review {
             plain_style(),
         );
 
+        continue_row(f, "Save and launch", true);
         draw_footer(f, REVIEW_HINTS, 0);
     }
 }

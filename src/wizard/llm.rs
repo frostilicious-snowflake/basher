@@ -21,8 +21,9 @@ use crate::theme;
 use crate::widgets::combobox::Combobox;
 
 use super::{
-    dim_style, draw, draw_footer, draw_header, draw_truncated, draw_wrapped, error_style,
-    field_row, focused_style, plain_style, spinner, Flow, Screen, TestLine, WizardShared,
+    continue_row, dim_style, draw, draw_footer, draw_header, draw_truncated, draw_wrapped,
+    error_style, focused_style, plain_style, spinner, text_field_row, Flow, Screen, TestLine,
+    WizardShared,
 };
 
 /// The LLM screen's fields, in focus order.
@@ -33,15 +34,18 @@ pub enum Field {
     ApiKey,
     Model,
     ContextSize,
+    /// The screen's continue action (task 044).
+    Continue,
 }
 
 /// Focus order (Down/Tab walks forward, Up/Shift+Tab backward, wrapping).
-const FOCUS_ORDER: [Field; 5] = [
+const FOCUS_ORDER: [Field; 6] = [
     Field::Mode,
     Field::BaseUrl,
     Field::ApiKey,
     Field::Model,
     Field::ContextSize,
+    Field::Continue,
 ];
 
 /// The footer legend; the entry at [`PRIMARY_CONTINUE`] is rendered bright.
@@ -221,6 +225,9 @@ impl LlmScreen {
     /// (card 037: the fetch never blocks the UI). A ready list opens the
     /// dropdown; a failure leaves the field as free text.
     fn on_model_focus(&mut self, shared: &mut WizardShared) {
+        // Task 044: focusing the field never opens the picker by itself —
+        // Enter must always mean "continue", so the dropdown is opened
+        // deliberately with `d` (or by the `d` fetch landing).
         if shared.config.llm.base_url.trim().is_empty() {
             self.model_box.close();
             self.model_box.set_items(Vec::new());
@@ -228,14 +235,15 @@ impl LlmScreen {
             return;
         }
         match shared.fetch_state() {
-            FetchState::Ready => self.model_box.open(),
+            // Ready/Pending: closed, but the list may be warmed up so the
+            // picker opens instantly when asked for.
+            FetchState::Ready => self.model_box.close(),
             FetchState::Pending => {
-                self.open_on_fetch = true;
+                self.open_on_fetch = false;
                 if shared.model_fetch.running().is_none() {
                     self.start_model_fetch(shared);
                 }
             }
-            // Failed: stays closed; typing goes straight into the model field.
             FetchState::Failed => self.model_box.close(),
         }
     }
@@ -283,6 +291,7 @@ impl LlmScreen {
                     shared.context_auto = false;
                 }
             }
+            Field::Continue => {}
         }
     }
 
@@ -307,7 +316,7 @@ impl LlmScreen {
                     shared.context_auto = false;
                 }
             }
-            Field::Mode => {}
+            Field::Mode | Field::Continue => {}
         }
     }
 
@@ -422,6 +431,7 @@ impl LlmScreen {
                     "Pick an endpoint for now; :settings will offer it later.",
                     dim_style(),
                 );
+                self.render_continue(f);
                 self.render_error(f);
                 draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
             }
@@ -440,6 +450,7 @@ impl LlmScreen {
                     "You can add one later with  :settings  or  basher --wizard.",
                     dim_style(),
                 );
+                self.render_continue(f);
                 self.render_error(f);
                 draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
             }
@@ -492,15 +503,23 @@ impl LlmScreen {
     /// The endpoint fields, the fetch state and the connection line.
     fn render_endpoint(&self, f: &mut Frame, shared: &WizardShared) {
         let area = f.area();
-        field_row(
+        text_field_row(
             f,
             4,
             "Base URL",
             &shared.config.llm.base_url,
             self.focus == Field::BaseUrl,
+            (self.focus == Field::BaseUrl).then_some("type to edit"),
         );
         let masked = "*".repeat(shared.config.llm.api_key.len());
-        field_row(f, 5, "API key", &masked, self.focus == Field::ApiKey);
+        text_field_row(
+            f,
+            5,
+            "API key",
+            &masked,
+            self.focus == Field::ApiKey,
+            (self.focus == Field::ApiKey).then_some("type to edit"),
+        );
 
         let mut y: u16 = 7;
         if self.model_box.is_open() {
@@ -511,12 +530,13 @@ impl LlmScreen {
             );
             y = 6 + 1 + visible;
         } else {
-            field_row(
+            text_field_row(
                 f,
                 6,
                 "Model",
                 &shared.config.llm.model,
                 self.focus == Field::Model,
+                (self.focus == Field::Model).then_some("type to edit · d pick"),
             );
             if shared.model_fetch.running().is_some() {
                 let info = format!("{} listing models…", spinner());
@@ -548,12 +568,13 @@ impl LlmScreen {
         } else {
             shared.context_text.clone()
         };
-        field_row(
+        text_field_row(
             f,
             y,
             "Context size",
             &context,
             self.focus == Field::ContextSize,
+            (self.focus == Field::ContextSize).then_some("tokens · type to edit"),
         );
         if context_text_to_u64(&shared.context_text) == 0 {
             draw(
@@ -598,8 +619,14 @@ impl LlmScreen {
             },
         }
 
+        self.render_continue(f);
         self.render_error(f);
         draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
+    }
+
+    /// The screen's continue action row (task 044).
+    fn render_continue(&self, f: &mut Frame) {
+        continue_row(f, "Continue", self.focus == Field::Continue);
     }
 
     /// The inline validation error, just above the footer rule.

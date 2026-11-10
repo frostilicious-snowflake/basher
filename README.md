@@ -247,6 +247,11 @@ five steps:
 4. Preferences — theme and splash behaviour
 5. Review — confirm, which saves `~/.config/basher/config.json`
 
+Every screen works the same way: **Enter continues** (it commits the
+field you are on), `←`/`→` change a value, `↑`/`↓` move between rows, and `Esc`
+goes back one step. Each screen ends with an explicit `▸ Continue` row, and
+text fields are drawn in brackets — type into them directly.
+
 Pressing **Skip** on the Welcome screen finishes with AI disabled (all other
 settings keep their defaults) and saves the config, so the wizard does not run
 again. Aborting (Esc / Ctrl+C / Ctrl+Q) saves nothing, and the next launch

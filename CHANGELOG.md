@@ -9,6 +9,19 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **The wizard navigates like a form (task 044, DC-039).** `Enter` used to be
+  overloaded: on the web-search row of the Tools screen it **toggled** the
+  tool, so pressing Enter repeatedly flipped it on and off and never left the
+  screen — the one way forward (land on the "Open Terminal" row, then Enter)
+  was invisible; and the AI screen's fields read as static text, so nothing
+  said "type here". Now **`Enter` always continues** (it commits the focused
+  field and advances), values change with `←`/`→`, every screen ends with an
+  explicit `▸ Continue` row, text fields render as `[ value▊ ]` with a "type to
+  edit" hint, and the header carries a step bar (`1 Welcome · 2 AI · 3 Tools ·
+  4 Look · 5 Review`) so the position in the flow is never a guess. The Model
+  picker also no longer opens just because the field gained focus (`d` opens
+  it), so Enter can never land inside a dropdown by surprise.
+
 - **The AI's answer is readable, and it streams like real output (task 043,
   DC-038).** Two defects on a wide terminal: (1) every line of the answer ran
   the full width — on a 200-column terminal that meant 200-column prose — and
