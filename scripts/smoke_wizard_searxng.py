@@ -8,7 +8,7 @@ wizard is robust and web search is optional, end to end:
      empty XDG dirs and a PATH that contains NO docker, NO uv, NO git and
      NO curl (the sidecar bootstrap needs curl, so no sidecar uv exists
      either — the deterministic "nothing available" case).
-  2. The wizard runs with a no-config first launch: Welcome → LLM (Native
+  2. The wizard runs with a no-config first launch: Welcome → LLM (No AI
      mode, no HTTP, no sidecar) → Tools → "Set up SearXNG…" → detection.
   3. Detection can end in one of three phases, and EVERY phase must offer
      a way out:
@@ -21,10 +21,10 @@ wizard is robust and web search is optional, end to end:
          search") — the old dead end is gone.
   4. `s` skips: the sub-flow closes, the Tools rows are back, the Review
      screen shows "SearXNG: off", the app starts, Ctrl+Q exits 0, and the
-     saved config has `llm.mode: "native"` and `tools.searxng.enabled:
+     saved config has `llm.mode: "disabled"` and `tools.searxng.enabled:
      false`.
 
-No real LLM calls (Native mode), no network installs (nothing runs).
+No real LLM calls (No AI mode), no network installs (nothing runs).
 """
 import fcntl
 import json
@@ -166,7 +166,7 @@ def main():
              welcome, session.text()[-400:])
         )
 
-        # ---- 2. LLM screen: switch to Native (no HTTP, no sidecar). ----
+        # ---- 2. LLM screen: choose "No AI" (no HTTP, no sidecar). ----
         session.send("\r")  # Welcome → LLM
         llm_up = session.wait_for(
             lambda s: "OpenAI-compatible" in s.text() and "Mode" in s.text(),
@@ -174,9 +174,9 @@ def main():
         )
         checks.append(("llm: the LLM screen is up (Mode row visible)", llm_up,
                        session.text()[-400:]))
-        session.send("\x1b[D")  # Left → Native
+        session.send("\x1b[D")  # Left → No AI
         session.pump(0.3)
-        session.send("\r")  # Native mode always advances → Tools
+        session.send("\r")  # No AI advances without fields → Tools
 
         # ---- 3. Tools screen: open the SearXNG setup. ----
         tools_up = session.wait_for(
@@ -275,15 +275,15 @@ def main():
             session.proc.kill()
         os.close(session.master)
 
-    # ---- 9. The saved config: Native LLM, web search off. ----
+    # ---- 9. The saved config: No AI, web search off. ----
     config_path = os.path.join(session.config_home, "basher", "config.json")
     saved = None
     if os.path.isfile(config_path):
         with open(config_path) as f:
             saved = json.load(f)
     checks.append(
-        ("config: saved with llm.mode \"native\"",
-         bool(saved) and saved.get("llm", {}).get("mode") == "native",
+        ("config: saved with llm.mode \"disabled\"",
+         bool(saved) and saved.get("llm", {}).get("mode") == "disabled",
          json.dumps(saved.get("llm", {})) if saved else "no config file")
     )
     checks.append(
