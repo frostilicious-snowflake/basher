@@ -9,6 +9,30 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **A pasted line is routed like typed input, and the shell opens where
+  Basher was launched (task 064).** Two owner-reported defects. (1) *"All I
+  see is 'can'"*: asking Basher a **pasted** question reached the assistant as
+  only its first word. The parent shell leaves bracketed-paste mode on the
+  terminal, so a paste arrives as one crossterm `Event::Paste(text)`; the
+  paste handler wrote the bytes to the PTY but never fed the `LineWatcher`
+  (DC-018), so on `Enter` the mirror had no line, the pre-shell router
+  (DC-044) was skipped, bash printed `command not found` for the first word,
+  and the 127 seam's fallback started a turn whose input was that bare word
+  (`input_for_seam(None, "can")`). The paste handler now mirrors the pasted
+  text (`LineWatcher::observe_paste`): a single-line paste appends, and a
+  paste containing a control character (a line break readline would run, a
+  tab, …) disarms the mirror so a miss stays a miss. A new check in
+  `scripts/smoke_intent_routing.py` sends a real bracketed paste and asserts
+  the stub LLM receives the whole line. (2) *"It always starts in the user's
+  home directory"*: `portable_pty::CommandBuilder::as_command` falls back to
+  `$HOME` for the child's working directory when `cwd` is unset, so the
+  embedded shell always opened in the home directory regardless of where
+  Basher ran. `Pty::spawn` now pins the child's cwd to Basher's own working
+  directory (via the testable `spawn_in`), and `basher.sh` builds in the repo
+  but `exec`s from the caller's directory instead of `cd`-ing into the repo.
+  `scripts/smoke_memory.py` (which had seeded its pairs with `cwd = $HOME`,
+  encoding the old behaviour) now seeds the launch directory.
+
 - **Typing lag: shell output now wakes the event loop instead of waiting out a
   poll timeout (task 063, DC-051).** The main loop blocked in a crossterm poll
   on the tty and drained the PTY reader thread's channel only at the top of
@@ -2000,3 +2024,47 @@ guards both properties: fast echo p90 ≤ 8 ms, and a 5 ms app's overhead ≤ 12
 `smoke_test.py` fails identically with and without this change (it drives the
 real `~/.config`/model and checks a stderr marker that DC-013 redirects to
 `basher.log`), so it is pre-existing and unrelated.
+
+### Session — 2026-11-11 (task 064: pasted lines and the shell's startup directory)
+
+Two owner-reported bugs, both reproduced with PTY harnesses before touching
+code.
+
+**1. "All I see is 'can'".** The owner pasted `can you read README.md and
+summarize it for me?` and the assistant answered as if the message were the
+single word `can`. Reproduced: a crossterm `Event::Paste` carrying the phrase
+made a recording stub receive exactly `can`. Root cause: Basher does not
+enable bracketed paste itself, but the parent shell leaves the mode on the
+terminal, so a paste arrives as one `Event::Paste(text)`; the paste handler
+wrote the bytes to the PTY but never fed the `LineWatcher`, so `Enter` found
+an empty mirror, the DC-044 pre-shell router was skipped, bash printed
+`command not found` for the first word, and the 127 seam's fallback
+(`input_for_seam(None, "can")`) started a turn on that bare word. Fix:
+`LineWatcher::observe_paste` — a single-line paste appends to the mirrored
+line; a paste containing a control character (a line break readline would
+run, a tab, …) or a paste into an already-disarmed mirror disarms it, so the
+miss stays a miss. `Event::Paste`'s shell branch calls it before forwarding.
+(DC-052.)
+
+**2. "It always starts in the user's home directory".** Reproduced: launching
+Basher from a temp directory and running `pwd` in the shell printed
+`/home/user`. Root cause: `portable_pty::CommandBuilder::as_command`
+falls back to `$HOME` for the child's working directory when `cwd` is unset,
+and Basher never set it. Fix: `Pty::spawn` pins the child's cwd to Basher's
+own working directory (through a testable `spawn_in` seam, DC-025), and
+`basher.sh` now builds in the repo directory but `exec`s the binary from the
+caller's directory instead of `cd`-ing into the repo. `scripts/smoke_memory.py`
+had encoded the old behaviour (it seeded its pairs with `cwd = $HOME`); it now
+seeds the launch directory.
+
+Verification: `cargo test` **1152 passed** / 0 failed / 1 ignored (five new
+tests: `observe_paste` append / disarm-on-control / disarmed, and the shell
+starts in the given directory); `cargo fmt` clean. New E2E check in
+`scripts/smoke_intent_routing.py` (6/6): a real bracketed paste must reach the
+assistant as the whole line — the stub echoes the user message, so the
+assertion is about what the model received, not just that a turn started.
+Re-ran `smoke_memory` (12/12), `smoke_ai_output` (5/5), `smoke_app_mode`
+(15/15), `smoke_split_panel` (16/16), `smoke_latency` (2/2),
+`smoke_interactive` (3/3), `smoke_terminal_loss` (2/2) — all green.
+`smoke_test.py` still fails on its pre-existing stderr-marker assertion
+(DC-013 redirects that log to `basher.log`); unrelated to this change.

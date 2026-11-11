@@ -9,7 +9,11 @@ and flashed `command not found`. Now:
   2. a real command runs in the shell and starts no turn;
   3. a command-shaped *sentence* (`ls vi har många filer här`) **asks**:
      `y` sends it to the assistant, `n`/Enter runs it in the shell;
-  4. an unterminated quote with a command first word still asks (DC-020).
+  4. an unterminated quote with a command first word still asks (DC-020);
+  5. a **bracketed paste** reaches the assistant as the whole line, not just
+     its first word (task 064: the paste must feed the line mirror, or the
+     pre-shell router never sees the line and the 127 seam sends the bare
+     command name).
 
 Stub LLM only: no real calls.
 """
@@ -24,89 +28,119 @@ from smoke_ai_output import Session, StubServer, reap_children  # noqa: E402
 ANSWER = "Understood — here is my answer."
 
 
+def llm_config(base_url):
+    return {
+        "mode": "openai_compatible",
+        "base_url": base_url,
+        "api_key": "sk-stub",
+        "model": "stub",
+        "context_size": 5_000,
+    }
+
+
 def main():
     root = tempfile.mkdtemp(prefix="basher-smoke-intent-")
-    stub = StubServer([ANSWER], 0.0)
-    session = Session(
-        os.path.join(root, "p"),
-        100,
-        30,
-        {
-            "mode": "openai_compatible",
-            "base_url": stub.base_url(),
-            "api_key": "sk-stub",
-            "model": "stub",
-            "context_size": 5_000,
-        },
-    )
     checks = []
     try:
-        session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
+        # ---- The typed-input routing cases (task 051). ----
+        stub = StubServer([ANSWER], 0.0)
+        session = Session(os.path.join(root, "p"), 100, 30, llm_config(stub.base_url()))
+        try:
+            session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
 
-        # 1. A phrase: straight to the assistant, no shell error.
-        session.send("explain the widget\r")
-        answered = session.wait_for(lambda s: ANSWER in s.text(), timeout=20)
-        text = session.text()
-        checks.append(
-            (
-                "a phrase reaches the assistant without `command not found`",
-                answered and "command not found" not in text,
-                text[-300:],
+            # 1. A phrase: straight to the assistant, no shell error.
+            session.send("explain the widget\r")
+            answered = session.wait_for(lambda s: ANSWER in s.text(), timeout=20)
+            text = session.text()
+            checks.append(
+                (
+                    "a phrase reaches the assistant without `command not found`",
+                    answered and "command not found" not in text,
+                    text[-300:],
+                )
             )
-        )
 
-        # 2. A real command: the shell runs it, no turn.
-        session.send("seq 1 3\r")
-        ran = session.wait_for(lambda s: "\n3" in s.text(), timeout=10)
-        session.pump(1.5)
-        checks.append(
-            (
-                "a real command still runs in the shell (and starts no turn)",
-                ran and ANSWER not in session.text().split("seq 1 3")[-1],
-                session.text()[-300:],
+            # 2. A real command: the shell runs it, no turn.
+            session.send("seq 1 3\r")
+            ran = session.wait_for(lambda s: "\n3" in s.text(), timeout=10)
+            session.pump(1.5)
+            checks.append(
+                (
+                    "a real command still runs in the shell (and starts no turn)",
+                    ran and ANSWER not in session.text().split("seq 1 3")[-1],
+                    session.text()[-300:],
+                )
             )
-        )
 
-        # 3. A command-shaped sentence asks; `n` gives it to the shell.
-        session.send("ls vi har många filer här\r")
-        asked = session.wait_for(
-            lambda s: "reads like a sentence" in s.text(), timeout=10
-        )
-        session.send("n")
-        session.pump(1.5)
-        shell_ran = "ls: cannot access" in session.text() or "cannot access" in session.text()
-        checks.append(
-            (
-                "a command-shaped sentence asks, and `n` runs it in the shell",
-                asked and shell_ran,
-                session.text()[-400:],
+            # 3. A command-shaped sentence asks; `n` gives it to the shell.
+            session.send("ls vi har många filer här\r")
+            asked = session.wait_for(
+                lambda s: "reads like a sentence" in s.text(), timeout=10
             )
-        )
+            session.send("n")
+            session.pump(1.5)
+            shell_ran = (
+                "ls: cannot access" in session.text() or "cannot access" in session.text()
+            )
+            checks.append(
+                (
+                    "a command-shaped sentence asks, and `n` runs it in the shell",
+                    asked and shell_ran,
+                    session.text()[-400:],
+                )
+            )
 
-        # 4. The same sentence with `y`: the assistant gets it.
-        session.send("ls vi har många filer här\r")
-        session.wait_for(lambda s: "reads like a sentence" in s.text(), timeout=10)
-        session.send("y")
-        answered2 = session.wait_for(lambda s: ANSWER in s.text(), timeout=20)
-        checks.append(
-            ("`y` on that question sends the line to the assistant", answered2,
-             session.text()[-300:])
-        )
+            # 4. The same sentence with `y`: the assistant gets it.
+            session.send("ls vi har många filer här\r")
+            session.wait_for(lambda s: "reads like a sentence" in s.text(), timeout=10)
+            session.send("y")
+            answered2 = session.wait_for(lambda s: ANSWER in s.text(), timeout=20)
+            checks.append(
+                ("`y` on that question sends the line to the assistant", answered2,
+                 session.text()[-300:])
+            )
 
-        # 5. An unterminated quote with a command first word still asks.
-        session.send("echo \"hello\r")
-        quoted = session.wait_for(
-            lambda s: "unterminated quote" in s.text(), timeout=10
+            # 5. An unterminated quote with a command first word still asks.
+            session.send("echo \"hello\r")
+            quoted = session.wait_for(
+                lambda s: "unterminated quote" in s.text(), timeout=10
+            )
+            session.send("n")
+            session.pump(1.5)
+            checks.append(
+                ("an unterminated quote with a command first word still asks (DC-020)",
+                 quoted, session.text()[-300:])
+            )
+        finally:
+            session.quit()
+            stub.stop()
+
+        # ---- 6. A bracketed paste reaches the assistant as the whole line
+        # (task 064). The stub echoes the user message back, so the assertion
+        # is about *what the model received*, not just that a turn started.
+        echo_stub = StubServer([], 0.0, echo=True)
+        echo_session = Session(
+            os.path.join(root, "e"), 100, 30, llm_config(echo_stub.base_url())
         )
-        session.send("n")
-        session.pump(1.5)
-        checks.append(
-            ("an unterminated quote with a command first word still asks (DC-020)",
-             quoted, session.text()[-300:])
-        )
+        try:
+            echo_session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
+            phrase = "please tell me the magic word zebra"
+            # Exactly what a terminal with bracketed paste on sends for a
+            # paste (Basher enables it for the shell it drives).
+            echo_session.send("\x1b[200~" + phrase + "\x1b[201~")
+            echo_session.pump(0.3)
+            echo_session.send("\r")
+            echoed = echo_session.wait_for(
+                lambda s: "ECHO:" + phrase in s.text(), timeout=20
+            )
+            checks.append(
+                ("a pasted line reaches the assistant as the whole line, not its first word",
+                 echoed, echo_session.text()[-300:])
+            )
+        finally:
+            echo_session.quit()
+            echo_stub.stop()
     finally:
-        session.quit()
-        stub.stop()
         shutil.rmtree(root, ignore_errors=True)
 
     ok = True

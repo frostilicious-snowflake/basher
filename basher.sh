@@ -6,16 +6,21 @@
 # - puts the Rust toolchain on PATH (rustup installs to ~/.cargo/bin)
 # - builds a release binary if missing or if sources are newer than it
 # - execs the binary so signals/child shell lifecycle stay intact
+#
+# The build runs in the script's directory (that is where Cargo.toml lives),
+# but the binary is exec'd from the caller's directory: the embedded shell
+# starts in Basher's working directory, which must be the directory the user
+# launched from — not the repository (task 064).
 set -euo pipefail
 
-cd "$(dirname "$0")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-BIN=target/release/basher
+BIN="$SCRIPT_DIR/target/release/basher"
 
-if [[ ! -x $BIN ]] || [[ -n $(find src Cargo.toml -newer "$BIN" -print -quit) ]]; then
+if [[ ! -x $BIN ]] || [[ -n $(find "$SCRIPT_DIR/src" "$SCRIPT_DIR/Cargo.toml" -newer "$BIN" -print -quit) ]]; then
     echo "[basher.sh] building release binary..."
-    cargo build --release
+    (cd "$SCRIPT_DIR" && cargo build --release)
 fi
 
 exec "$BIN" "$@"
