@@ -294,6 +294,31 @@ impl LineWatcher {
         }
     }
 
+    /// Observe a pasted chunk that is being forwarded to the shell (task 064).
+    ///
+    /// A bracketed paste arrives as one `Event::Paste(text)` and the shell's
+    /// readline inserts the text at the cursor. When the mirror is armed the
+    /// cursor is at the end of the mirrored line (it only tracks appends and
+    /// Backspace), so the paste is a plain append — without this the pasted
+    /// text was never mirrored, the pre-shell intent routing (DC-044) saw no
+    /// line, and a pasted phrase reached the assistant as only its first word
+    /// (the 127 seam's bare-command fallback).
+    ///
+    /// A paste that cannot be mirrored — it contains a control character (a
+    /// line break would make readline run each line) or the mirror is already
+    /// disarmed — disarms it, so the miss stays a miss and never falsely
+    /// fires.
+    pub fn observe_paste(&mut self, text: &str) {
+        if !self.armed {
+            return;
+        }
+        if text.chars().any(char::is_control) {
+            self.disarm();
+            return;
+        }
+        self.line.push_str(text);
+    }
+
     /// The line completed by the most recent Enter that reached the shell,
     /// consumed (returns `None` the second time, and `None` when the last
     /// Enter was on an empty line or on a swallowed built-in).
@@ -998,5 +1023,57 @@ mod tests {
         event.kind = KeyEventKind::Release;
         assert!(watcher.observe(&event).is_none());
         assert_eq!(watcher.line, "");
+    }
+
+    #[test]
+    fn a_pasted_line_is_mirrored_and_routed() {
+        // Task 064: a bracketed paste must extend the mirror so the pre-shell
+        // intent routing sees the whole line on Enter, not just its first
+        // word.
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "can ");
+        watcher.observe_paste("you read README.md");
+        assert_eq!(watcher.line(), "can you read README.md");
+        assert!(watcher.armed());
+        // Enter reports the whole pasted line, not a fragment.
+        assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
+        assert_eq!(
+            watcher.take_submitted_line(),
+            Some("can you read README.md".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_paste_into_an_armed_mirror_appends() {
+        let mut watcher = LineWatcher::new();
+        watcher.observe_paste("ls -la");
+        assert_eq!(watcher.line(), "ls -la");
+        assert!(watcher.armed());
+    }
+
+    #[test]
+    fn a_paste_with_a_line_break_disarms() {
+        // readline would run each line of a multi-line paste: the mirror
+        // cannot track it and must not falsely fire.
+        for text in ["a\nb", "a\rb", "a\tb", "a\u{7}b"] {
+            let mut watcher = LineWatcher::new();
+            watcher.observe_paste("prefix ");
+            watcher.observe_paste(text);
+            assert!(!watcher.armed(), "{text:?} must disarm");
+            assert_eq!(watcher.line(), "");
+            // A disarmed mirror reports nothing on the next Enter.
+            assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
+            assert_eq!(watcher.take_submitted_line(), None);
+        }
+    }
+
+    #[test]
+    fn a_paste_into_a_disarmed_mirror_stays_disarmed() {
+        let mut watcher = LineWatcher::new();
+        assert!(watcher.observe(&press(KeyCode::Esc)).is_none());
+        assert!(!watcher.armed());
+        watcher.observe_paste(":settings");
+        assert!(!watcher.armed());
+        assert_eq!(watcher.line(), "");
     }
 }

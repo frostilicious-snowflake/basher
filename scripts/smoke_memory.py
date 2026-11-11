@@ -5,9 +5,10 @@ No LLM is involved: a config file is pre-seeded (so the first-launch
 wizard is skipped) with a *dead* LLM endpoint (`http://127.0.0.1:9`) so
 any model fall-through fails locally with a connection refusal — zero
 real LLM calls. Two phrase→command pairs are pre-seeded into
-<config_home>/basher/journal/memory.jsonl, both with cwd = $HOME (Basher's
-PTY spawn starts there; `tools.memory.same_cwd_only` defaults to true, so
-a cross-cwd seed would never fire):
+<config_home>/basher/journal/memory.jsonl, both with cwd = the directory
+Basher is launched from (Basher's PTY spawn starts the shell in its own
+working directory; `tools.memory.same_cwd_only` defaults to true, so a
+cross-cwd seed would never fire):
 
 1. A STALE pair: the command references /tmp/afolder-XXXX which the
    driver creates and then deletes. Typing its phrase must NOT produce an
@@ -191,10 +192,10 @@ def make_clean_shell(config_home):
 def seed_memory(config_home, afolder, home):
     """Write the two remembered pairs into <config_home>/basher/journal/.
 
-    Both carry cwd = $HOME (the PTY's starting directory — under
-    same_cwd_only a cross-cwd seed would never fire). The stale pair's
-    target directory is created by the caller and deleted before the app
-    starts."""
+    Both carry cwd = the directory Basher is launched from (the shell's
+    starting directory — under same_cwd_only a cross-cwd seed would never
+    fire). The stale pair's target directory is created by the caller and
+    deleted before the app starts."""
     journal = os.path.join(config_home, "basher", "journal")
     os.makedirs(journal, exist_ok=True)
     now_ms = int(time.time() * 1000)
@@ -223,7 +224,10 @@ def seed_memory(config_home, afolder, home):
 
 def main():
     config_home = tempfile.mkdtemp(prefix="basher-smoke-memory-")
-    home = os.path.expanduser("~")
+    # The shell starts in the directory Basher is launched from: this
+    # process's cwd (Popen inherits it), which is what the seeded pairs must
+    # carry for the same-cwd memory scope to match.
+    home = os.getcwd()
     afolder = os.path.join("/tmp", "afolder-" + secrets.token_hex(4))
     os.makedirs(afolder)
     seed_config(config_home)

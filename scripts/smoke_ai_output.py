@@ -60,6 +60,10 @@ class StubHandler(BaseHTTPRequestHandler):
     chunks = []
     delay = 0.0
     pause_before_done = 0.0
+    # When set, stream the last user message back prefixed with `ECHO:`
+    # instead of `chunks` — a test can then prove the assistant received the
+    # whole line (task 064's paste regression).
+    echo = False
 
     def log_message(self, *args):  # noqa: A003
         pass
@@ -68,10 +72,22 @@ class StubHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", 0))
         body = self.rfile.read(length).decode("utf-8", "replace")
         if '"stream":true' in body or '"stream": true' in body:
+            chunks = self.chunks
+            if self.echo:
+                try:
+                    messages = json.loads(body).get("messages", [])
+                    users = [
+                        m.get("content", "")
+                        for m in messages
+                        if m.get("role") == "user"
+                    ]
+                    chunks = ["ECHO:" + (users[-1] if users else "")]
+                except Exception:
+                    chunks = ["ECHO:?"]
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            for chunk in self.chunks:
+            for chunk in chunks:
                 data = {"choices": [{"delta": {"content": chunk}, "finish_reason": None}]}
                 self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
                 self.wfile.flush()
@@ -98,7 +114,7 @@ class StubHandler(BaseHTTPRequestHandler):
 
 
 class StubServer:
-    def __init__(self, chunks, delay, pause_before_done=0.0):
+    def __init__(self, chunks, delay, pause_before_done=0.0, echo=False):
         handler = type(
             "H",
             (StubHandler,),
@@ -106,6 +122,7 @@ class StubServer:
                 "chunks": chunks,
                 "delay": delay,
                 "pause_before_done": pause_before_done,
+                "echo": echo,
             },
         )
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)

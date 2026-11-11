@@ -75,6 +75,28 @@ impl Pty {
     /// Spawn `$SHELL` (default `/bin/bash`) as an interactive login shell
     /// (`-i -l`) inside a PTY of the given size, and start the reader thread.
     pub fn spawn(rows: u16, cols: u16) -> Result<Self, AppError> {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| DEFAULT_SHELL.to_owned());
+        // The directory Basher was launched from; the shell must start here
+        // rather than in `$HOME` (see `spawn_in`).
+        let cwd = std::env::current_dir().ok();
+        Self::spawn_in(rows, cols, &shell, cwd.as_deref())
+    }
+
+    /// The spawn seam proper (DC-025): spawn `shell` as an interactive login
+    /// shell inside a PTY of the given size, starting in `cwd`, and start the
+    /// reader thread.
+    ///
+    /// `cwd` is explicit because `portable-pty`'s `CommandBuilder` falls back
+    /// to `$HOME` for the child's working directory when none is set
+    /// (`CommandBuilder::as_command`). Leaving it unset made the embedded shell
+    /// always open in the user's home directory instead of the directory
+    /// Basher was launched from (task 064).
+    fn spawn_in(
+        rows: u16,
+        cols: u16,
+        shell: &str,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Self, AppError> {
         let pty_system = portable_pty::native_pty_system();
         let size = PtySize {
             rows,
@@ -86,9 +108,13 @@ impl Pty {
             .openpty(size)
             .map_err(|err| AppError::Pty(err.to_string()))?;
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| DEFAULT_SHELL.to_owned());
-        let mut cmd = CommandBuilder::new(&shell);
+        let mut cmd = CommandBuilder::new(shell);
         cmd.args(["-i", "-l"]);
+        // Start in the directory Basher was launched from. Without this
+        // portable-pty defaults the child to `$HOME`.
+        if let Some(cwd) = cwd {
+            cmd.cwd(cwd);
+        }
         // portable-pty clears the child's environment before applying the
         // explicitly set variables, so we re-add the full parent environment:
         // without HOME/PATH/USER the login shell is crippled (no `cd ~`, no
@@ -305,5 +331,47 @@ mod tests {
             assert!(Instant::now() < deadline, "cwd did not track `cd /tmp`");
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Task 064: the shell must start in the directory it is given, not in
+    /// `$HOME`. `portable-pty`'s `CommandBuilder` defaults the child's cwd to
+    /// the home directory when none is set, so `spawn` pins it explicitly.
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_starts_in_the_directory_it_is_given() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("basher-pty-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // A profile-free shell, so no login rc can `cd` away from the set cwd
+        // (that would make the assertion depend on the host's dotfiles).
+        let wrapper = dir.join("clean.sh");
+        std::fs::write(
+            &wrapper,
+            "#!/bin/bash\nexec /bin/bash --noprofile --norc -i\n",
+        )
+        .expect("write wrapper");
+        let mut perms = std::fs::metadata(&wrapper)
+            .expect("stat wrapper")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&wrapper, perms).expect("chmod wrapper");
+
+        let pty = Pty::spawn_in(24, 80, wrapper.to_str().expect("utf8 path"), Some(&dir))
+            .expect("spawn PTY in test");
+
+        // The shell may take a moment to settle; poll briefly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = pty.cwd();
+        while seen.as_deref() != Some(dir.as_path()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+            seen = pty.cwd();
+        }
+        assert_eq!(
+            seen.as_deref(),
+            Some(dir.as_path()),
+            "the shell must start in the given directory, not $HOME"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

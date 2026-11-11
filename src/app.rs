@@ -2476,6 +2476,12 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             app.dirty = true;
                         } else if let InputAction::Raw(bytes) = input::from_paste(&text) {
                             writer.write(&bytes)?;
+                            // A bracketed paste is text the shell's readline
+                            // inserts at the cursor: mirror it so the
+                            // pre-shell intent routing (DC-044) sees the
+                            // whole line on the next Enter, not just its
+                            // first word (task 064).
+                            app.watcher.observe_paste(&text);
                             // A paste reaches the shell (task 018): dismiss
                             // any suggestion and cancel an in-flight one.
                             app.ghost_input_changed();
