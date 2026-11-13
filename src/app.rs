@@ -55,13 +55,14 @@ use crate::ai::trust::{
     classify_approval_key, describe_messages, sanitize_description, ApprovalKey, TrustRules,
     DESCRIBE_MAX_TOKENS,
 };
-use crate::config::Config;
+use crate::config::{Config, LlmMode};
 use crate::error::AppError;
 use crate::hud::{self, TopbarAction};
 use crate::input::{self, builtins, editor::AiEditor, ghost, InputAction};
 use crate::journal;
 use crate::llm::{ChatMessage, LlmClient};
 use crate::settings;
+use crate::sidecar::llamacpp::{self, LlamaSidecar};
 use crate::sidecar::searxng::SearxngSidecar;
 use crate::sidecar::{Sidecar, SidecarInfo};
 use crate::terminal::liveness::{self, Wait as InputWait};
@@ -1639,6 +1640,9 @@ struct App {
     /// The managed web-search manager (DC-037): present only while
     /// `tools.searxng.managed` is on.
     searxng: Option<SearxngSidecar>,
+    /// The managed llama.cpp manager (card 041, DC-053): present when the
+    /// local-model mode is configured, so the server dies with Basher.
+    llama: Option<LlamaSidecar>,
     /// The UI side of the approval channel of the running turn; `None` when
     /// no turn is active (dropping it makes the gates default to Deny).
     gate_sender: Option<Sender<ApprovalDecision>>,
@@ -1882,6 +1886,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         sidecar: None,
         sidecar_info: None,
         searxng: None,
+        llama: None,
         gate_sender: None,
         read_only: false,
         afk: false,
@@ -1963,6 +1968,44 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // leaving it running for good. A connected instance has no state file
         // and is never touched.
         searxng.terminate();
+    }
+
+    // Pre-warm the managed local model (card 041, DC-053). The saved port is
+    // adopted immediately so ghost text, describe, and manual compaction can
+    // reach the endpoint while the weights are still loading; the agent turn
+    // re-probes and starts/reuses the server for real.
+    if app.config.llm.mode == LlmMode::Native {
+        let local_id = app.config.llm.local_model.clone();
+        if let Some(candidate) = local_id.as_deref().and_then(llamacpp::model) {
+            if let Some(llama) = LlamaSidecar::new() {
+                if let Some(info) = llama.recorded_instance() {
+                    app.config.llm.base_url = info.base_url();
+                }
+                app.config.llm.model = candidate.id.to_owned();
+                app.config.llm.api_key.clear();
+                let ctx = app.config.llm.effective_context_size();
+                let installed = llama.model_installed(candidate);
+                app.llama = Some(llama.clone());
+                if installed {
+                    std::thread::spawn(move || {
+                        let _ = llama.ensure_running(candidate, ctx);
+                    });
+                } else {
+                    app.notice = Some((
+                        format!(
+                            "local model not installed — open :settings to download {}",
+                            candidate.label
+                        ),
+                        Instant::now(),
+                    ));
+                }
+            }
+        } else {
+            app.notice = Some((
+                "local model mode is on but no model is selected — open :settings".to_owned(),
+                Instant::now(),
+            ));
+        }
     }
 
     loop {
@@ -3851,11 +3894,8 @@ impl App {
         self.ghost_pending_at = Some(Instant::now());
         let gen = self.ghost.generation();
         let tx = self.ghost_tx.clone();
-        let base_url = self.config.llm.base_url.clone();
-        let api_key = self.config.llm.api_key.clone();
-        let model = self.config.llm.model.clone();
+        let (base_url, key, model) = self.llm_target();
         std::thread::spawn(move || {
-            let key = (!api_key.trim().is_empty()).then_some(api_key);
             let result = LlmClient::new(base_url, key).with_model(model).chat(
                 &[
                     ChatMessage::system(ghost::GHOST_SYSTEM_PROMPT),
@@ -3867,6 +3907,35 @@ impl App {
             let _ = tx.send((gen, line, result.map(ghost::GhostPayload::Model)));
         });
         self.dirty = true;
+    }
+
+    /// The endpoint, key, and model a one-shot LLM job should use. Native
+    /// mode resolves the dynamic loopback port from the managed state file,
+    /// so ghost text, describe, and manual compaction follow the same client
+    /// path without special-casing (DC-053).
+    fn llm_target(&self) -> (String, Option<String>, String) {
+        if self.config.llm.mode == LlmMode::Native {
+            let model = self
+                .config
+                .llm
+                .local_model
+                .clone()
+                .unwrap_or_else(|| self.config.llm.model.clone());
+            let base_url = self
+                .llama
+                .clone()
+                .or_else(LlamaSidecar::new)
+                .and_then(|llama| llama.recorded_instance())
+                .map_or_else(|| self.config.llm.base_url.clone(), |info| info.base_url());
+            return (base_url, None, model);
+        }
+        let api_key =
+            (!self.config.llm.api_key.trim().is_empty()).then(|| self.config.llm.api_key.clone());
+        (
+            self.config.llm.base_url.clone(),
+            api_key,
+            self.config.llm.model.clone(),
+        )
     }
 
     /// Open the single-page settings panel on the app's terminal (the
@@ -3940,7 +4009,38 @@ impl App {
         // The conversation's context size was captured at creation; re-derive
         // it so compression and the ring total track the new config.
         if let Some(session) = self.ai.as_mut() {
-            session.state.context_size = self.config.llm.context_size;
+            session.state.context_size = self.config.llm.effective_context_size();
+        }
+        // Managed local model (DC-053): hot-apply a mode/model change from
+        // `:settings`. Leaving Native stops the server; entering it adopts the
+        // saved port and pre-warms when the model is installed.
+        if self.config.llm.mode == LlmMode::Native {
+            if let Some(candidate) = self
+                .config
+                .llm
+                .local_model
+                .as_deref()
+                .and_then(llamacpp::model)
+            {
+                if self.llama.is_none() {
+                    self.llama = LlamaSidecar::new();
+                }
+                if let Some(llama) = self.llama.clone() {
+                    if let Some(info) = llama.recorded_instance() {
+                        self.config.llm.base_url = info.base_url();
+                    }
+                    self.config.llm.model = candidate.id.to_owned();
+                    self.config.llm.api_key.clear();
+                    let ctx = self.config.llm.effective_context_size();
+                    if llama.model_installed(candidate) {
+                        std::thread::spawn(move || {
+                            let _ = llama.ensure_running(candidate, ctx);
+                        });
+                    }
+                }
+            }
+        } else if let Some(llama) = &self.llama {
+            llama.terminate();
         }
         self.context_usage = self.context_usage_of();
         self.notice = Some((
@@ -5627,7 +5727,7 @@ impl App {
             // The context size is captured at creation (it travels with the
             // state across turns); 0 = unset → no compression, no ring.
             let state = ConversationState::new(session_id, prompt)
-                .with_context_size(self.config.llm.context_size);
+                .with_context_size(self.config.llm.effective_context_size());
             self.ai = Some(AiSession {
                 state,
                 read_only: self.read_only,
@@ -5653,8 +5753,12 @@ impl App {
         if self.searxng.is_none() {
             self.searxng = SearxngSidecar::new();
         }
+        if self.llama.is_none() {
+            self.llama = LlamaSidecar::new();
+        }
         let sidecar = self.sidecar.clone();
         let searxng = self.searxng.clone();
+        let llama = self.llama.clone();
         let config = self.config.clone();
         let read_only = session.read_only;
         let policy = session.policy;
@@ -5695,6 +5799,65 @@ impl App {
             // The conversation state is always sent back (even on the early
             // error paths below) so a failed turn never loses the context.
             let mut state = session.state;
+            let mut config = config;
+
+            // A managed local model (DC-053) replaces the configured endpoint:
+            // ensure the sidecar before any client is built, then inject its
+            // dynamic loopback URL and model id into the same config the rest
+            // of the turn uses.
+            if config.llm.mode == LlmMode::Native {
+                let Some(candidate) = config.llm.local_model.as_deref().and_then(llamacpp::model)
+                else {
+                    let _ = outcome_sender.send(TurnOutcome {
+                        state,
+                        sidecar_info: None,
+                    });
+                    notify(AgentEvent::finished(FinishReason::Error(
+                        "local model mode is on but no model is selected (open :settings)"
+                            .to_owned(),
+                    )));
+                    return Ok(());
+                };
+                let ctx = config.llm.effective_context_size();
+                let notice_llama = !matches!(
+                    &llama,
+                    Some(manager) if manager.healthy_instance(candidate, ctx).is_some()
+                );
+                if notice_llama {
+                    notify(AgentEvent::notice("starting the local model…"));
+                }
+                match llama {
+                    Some(manager) => match manager.ensure_running(candidate, ctx) {
+                        Ok(info) => {
+                            config.llm.base_url = info.base_url();
+                            config.llm.model = info.model;
+                            config.llm.api_key.clear();
+                        }
+                        Err(err) => {
+                            let _ = outcome_sender.send(TurnOutcome {
+                                state,
+                                sidecar_info: None,
+                            });
+                            notify(AgentEvent::finished(FinishReason::Error(format!(
+                                "the local model failed to start: {err} — retry, pick another model, \
+                                 or switch to an endpoint in :settings"
+                            ))));
+                            return Ok(());
+                        }
+                    },
+                    None => {
+                        let _ = outcome_sender.send(TurnOutcome {
+                            state,
+                            sidecar_info: None,
+                        });
+                        notify(AgentEvent::finished(FinishReason::Error(
+                            "no home directory: the local model cannot be managed".to_owned(),
+                        )));
+                        return Ok(());
+                    }
+                }
+            }
+
             // Best-effort pre-check: skip the "starting…" notice when the
             // saved instance is already healthy (the onboarding install
             // makes that the common case; a turn then starts instantly). A
@@ -5772,7 +5935,6 @@ impl App {
             // The registry reads `base_url`: for a managed instance that is
             // the live port (dynamic), for a connected one the configured
             // URL. With neither, the tool is simply absent.
-            let mut config = config;
             if let Some(url) =
                 crate::sidecar::searxng::resolved_base_url(&config, searxng_info.as_ref())
             {
@@ -6064,26 +6226,23 @@ impl App {
     /// [`drain_turn_events`]) answering "what will this command do?". The
     /// approval prompt stays up; the description renders inline above it.
     fn request_description(&mut self, command: &str) {
+        if !self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.approval_pending.is_some())
+        {
+            return;
+        }
+        let (base_url, key, model) = self.llm_target();
+        let messages = describe_messages(command);
+        let tx = self.describe_tx.clone();
         let Some(turn) = &mut self.turn else {
             return;
         };
-        if turn.approval_pending.is_none() {
-            return;
-        }
-        let base_url = self.config.llm.base_url.clone();
-        let api_key = self.config.llm.api_key.clone();
-        let model = self.config.llm.model.clone();
-        let messages = describe_messages(command);
-        let tx = self.describe_tx.clone();
         let gen = turn.describe_gen + 1;
         turn.describe_gen = gen;
         turn.describe = DescribeState::Pending;
         std::thread::spawn(move || {
-            let key = if api_key.trim().is_empty() {
-                None
-            } else {
-                Some(api_key)
-            };
             let result = LlmClient::new(base_url, key)
                 .with_model(model)
                 .chat(&messages, DESCRIBE_MAX_TOKENS, 0.0)
@@ -6254,9 +6413,7 @@ impl App {
             self.dirty = true;
             return;
         };
-        let base_url = self.config.llm.base_url.clone();
-        let api_key = self.config.llm.api_key.clone();
-        let model = self.config.llm.model.clone();
+        let (base_url, key, model) = self.llm_target();
         let tx = self.compact_tx.clone();
         let gen = self.compact_gen + 1;
         self.compact_gen = gen;
@@ -6264,11 +6421,6 @@ impl App {
         // arrives); the thread gets its own copy for the summary call.
         self.compact_plan = Some(plan.clone());
         std::thread::spawn(move || {
-            let key = if api_key.trim().is_empty() {
-                None
-            } else {
-                Some(api_key)
-            };
             let result = crate::agent::compaction::summarize(
                 &LlmClient::new(base_url, key).with_model(model),
                 &plan,
@@ -7479,6 +7631,10 @@ impl App {
         // owner's rule is that both services are Basher's, not the user's.
         if let Some(searxng) = &self.searxng {
             searxng.terminate();
+        }
+        // The managed local model dies with Basher (DC-053).
+        if let Some(llama) = &self.llama {
+            llama.terminate();
         }
         if let Err(err) = self.pty.kill() {
             eprintln!("warning: failed to kill PTY child: {err}");

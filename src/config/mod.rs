@@ -49,6 +49,11 @@ pub enum SplashMode {
 #[serde(default, rename_all = "snake_case")]
 pub struct LlmConfig {
     pub mode: LlmMode,
+    /// Only meaningful for [`LlmMode::Native`]: the curated model Basher runs
+    /// itself (see `sidecar::llamacpp::CURATED_MODELS`). `base_url`, `api_key`
+    /// and `model` are resolved from the live sidecar at runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_model: Option<String>,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
@@ -60,10 +65,25 @@ impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             mode: LlmMode::default(),
+            local_model: None,
             base_url: "https://api.openai.com/v1".to_owned(),
             api_key: String::new(),
             model: "gpt-4o".to_owned(),
             context_size: 0,
+        }
+    }
+}
+
+impl LlmConfig {
+    /// The context window actually used. A managed local model has a sane
+    /// default (8k) even when the config still carries `0` from an endpoint
+    /// setup; an explicit value always wins.
+    #[must_use]
+    pub fn effective_context_size(&self) -> u64 {
+        if self.mode == LlmMode::Native && self.context_size == 0 {
+            crate::sidecar::llamacpp::DEFAULT_CONTEXT_SIZE
+        } else {
+            self.context_size
         }
     }
 }

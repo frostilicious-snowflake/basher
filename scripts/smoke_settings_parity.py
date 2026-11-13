@@ -263,6 +263,61 @@ def main():
             )
         )
 
+        # ---- A3: the overview and the new navigation surfaces (DC-054). ----
+        overview = session.wait_for(
+            lambda s: "AI off" in s.text()
+            and "Appearance" in s.text()
+            and "General" in s.text(),
+            timeout=8,
+        )
+        checks.append(
+            (
+                "A3: the section bar shows every section and its state",
+                overview,
+                session.text()[-200:],
+            )
+        )
+
+        # `?` opens the key legend; any key closes it.
+        session.send("?")
+        session.pump(0.4)
+        help_up = "any key closes" in session.text() and "search the rows" in session.text()
+        session.send("x")
+        session.pump(0.3)
+        checks.append(
+            (
+                "A4: ? opens the key legend and any key closes it",
+                help_up and "any key closes" not in session.text(),
+                session.text()[-200:],
+            )
+        )
+
+        # `/` filters the rows; Enter lands on the first match.
+        session.send("/")
+        session.pump(0.3)
+        session.send("theme")
+        filtered = session.wait_for(
+            lambda s: "filter: theme" in s.text(), timeout=5
+        )
+        session.send(ENTER)
+        landed = session.wait_for(
+            lambda s: focused_label(s).startswith("Theme"), timeout=5
+        )
+        checks.append(
+            (
+                "A5: / filters the rows and Enter lands on the match",
+                filtered and landed,
+                session.text()[-200:],
+            )
+        )
+        # Esc clears the applied filter before it would cancel the panel.
+        session.send("\x1b")
+        session.pump(0.4)
+        cleared = "filter: theme" not in session.text()
+        checks.append(
+            ("A6: Esc clears the applied filter", cleared, session.text()[-200:])
+        )
+
         # ---- B: the action row opens the shared sub-flow. ----
         reached = step_down_until(session, "Set up page fetching")
         session.send(ENTER)

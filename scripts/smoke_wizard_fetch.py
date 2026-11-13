@@ -180,10 +180,14 @@ def main():
     session = Session(root, make_clean_shell(root))
     checks = []
     try:
-        session.wait_for(lambda s: "takes about a minute" in s.text(), timeout=20)
+        session.wait_for(lambda s: "about a minute" in s.text(), timeout=20)
         session.send("\r")  # Welcome → LLM
         session.wait_for(lambda s: "OpenAI-compatible" in s.text(), timeout=10)
-        session.send("\x1b[D")  # No AI
+        # The modes cycle in one direction (endpoint → local → no AI), so two
+        # presses reach "No AI".
+        session.send("\x1b[D")  # → local model
+        session.pump(0.3)
+        session.send("\x1b[D")  # → No AI
         session.pump(0.3)
         session.send("\r")  # → Tools
         tools_up = session.wait_for(
@@ -315,9 +319,13 @@ def main():
             session.send("\x1b[B")
             session.pump(0.25)
         session.send("\r")  # Continue → Prefs
-        session.wait_for(lambda s: "Preferences" in s.text(), timeout=10)
+        # The Prefs title is "Appearance", but that word also appears in the
+        # step bar on wider screens, so match its body text instead.
+        session.wait_for(
+            lambda s: "Text width, the AI, and every tool" in s.text(), timeout=10
+        )
         session.send("\r")  # Prefs → Review
-        session.wait_for(lambda s: "Review" in s.text(), timeout=10)
+        session.wait_for(lambda s: "Save and launch" in s.text(), timeout=10)
         session.send("\r")  # → Done
         session.wait_for(lambda s: "You're all set" in s.text(), timeout=10)
         session.send("\r")  # finish

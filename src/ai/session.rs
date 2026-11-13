@@ -27,7 +27,7 @@ impl AiAvailability {
     /// `OpenAiCompatible` has an LLM in v1; `Native` and `Disabled` do not.
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
-        if config.llm.mode == LlmMode::OpenAiCompatible {
+        if matches!(config.llm.mode, LlmMode::OpenAiCompatible | LlmMode::Native) {
             Self::Enabled
         } else {
             Self::Disabled
@@ -210,7 +210,7 @@ mod tests {
         );
         assert_eq!(
             AiAvailability::from_config(&config_with(LlmMode::Native)),
-            AiAvailability::Disabled
+            AiAvailability::Enabled
         );
         assert_eq!(
             AiAvailability::from_config(&config_with(LlmMode::Disabled)),

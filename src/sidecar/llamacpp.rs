@@ -1,0 +1,1190 @@
+//! Basher's managed llama.cpp sidecar (card 041, DC-053).
+//!
+//! Basher runs its *own* pinned `llama-server` — built from the upstream source
+//! by `scripts/build-llama.sh`, never downloaded as a prebuilt release — and
+//! downloads one curated GGUF on demand. The server speaks the OpenAI API, so
+//! the rest of Basher keeps using the single OpenAI-compatible client path:
+//! `llm.mode = "native"` is resolved at runtime to
+//! `http://127.0.0.1:<port>/v1`.
+//!
+//! Lifecycle mirrors the Open Terminal and SearXNG sidecars (DC-014, DC-037):
+//! dynamic loopback port, state file, log file, reuse-if-healthy-and-same-model,
+//! process-wide lock, and SIGTERM teardown when Basher exits.
+//!
+//! Binary sources, in order (the seam that lets release packaging replace the
+//! development embed without touching this module):
+//! 1. `BASHER_LLAMA_SERVER` (explicit override, also used by tests),
+//! 2. a packaged `llama-server` next to the Basher executable (DMG/deb/MSI),
+//! 3. Basher's managed install (`~/.local/state/basher/llama/bin/`),
+//! 4. the binary embedded in Basher for development/testing.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex, MutexGuard,
+};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppError;
+use crate::sidecar::{free_port, open_log_file, pid_alive, terminate_pid};
+
+/// The pinned upstream commit (llama.cpp `b12345`). Bump together with
+/// `scripts/build-llama.sh` and [`LLAMACPP_BUILD`].
+pub const LLAMACPP_COMMIT: &str = "2a4daf0e08d6a9b6993ee0d4a9a3cfc35a6f405c";
+/// The upstream rolling build number that contains [`LLAMACPP_COMMIT`].
+pub const LLAMACPP_BUILD: &str = "b12345";
+
+/// Default context window for a managed local model. Editable in the wizard
+/// and `:settings`; the RAM estimate is based on this value.
+pub const DEFAULT_CONTEXT_SIZE: u64 = 8192;
+
+/// How long a fresh server may take to load weights and become healthy.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const REUSE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Process-wide lifecycle lock: the wizard's download/start thread and an
+/// agent turn must never race into two servers sharing one state file.
+static LLAMA_LOCK: Mutex<()> = Mutex::new(());
+
+fn llama_lock() -> MutexGuard<'static, ()> {
+    match LLAMA_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// The development/testing embed written by `build.rs`. An empty slice means
+/// Basher was built without `dist/llama/current`; the runtime then requires an
+/// external/package binary instead.
+static EMBEDDED_SERVER: &[u8] = include_bytes!(env!("BASHER_LLAMA_SERVER_BYTES"));
+
+/// One of the curated GGUF models Basher knows how to install and run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CuratedModel {
+    /// Stable id persisted in `llm.local_model`.
+    pub id: &'static str,
+    /// Human label for the wizard/settings.
+    pub label: &'static str,
+    /// Hugging Face repository.
+    pub repo: &'static str,
+    /// File inside the repository.
+    pub file: &'static str,
+    /// Exact byte size measured from Hugging Face (verified after download).
+    pub download_bytes: u64,
+    /// Conservative RAM estimate at [`DEFAULT_CONTEXT_SIZE`].
+    pub ram_bytes_8k: u64,
+    /// Whether the model reliably calls tools through llama.cpp's `--jinja`
+    /// chat template. All three curated models do (DC-015).
+    pub tool_calling: bool,
+    /// Whether the onboarding wizard offers it. The 9B model is intentionally
+    /// settings-only: it is a large first-run download.
+    pub in_wizard: bool,
+}
+
+/// The three curated models. Sizes are the live Hugging Face
+/// `Content-Length` values as of 2026-11-13; the download records and verifies
+/// them rather than trusting the card's older estimates.
+pub const CURATED_MODELS: [CuratedModel; 3] = [
+    CuratedModel {
+        id: "gemma-4-e2b",
+        label: "Gemma 4 E2B (QAT Q4)",
+        repo: "unsloth/gemma-4-E2B-it-qat-GGUF",
+        file: "gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf",
+        download_bytes: 2_620_370_976,
+        ram_bytes_8k: 4_294_967_296,
+        tool_calling: true,
+        in_wizard: true,
+    },
+    CuratedModel {
+        id: "gemma-4-e4b",
+        label: "Gemma 4 E4B (QAT Q4)",
+        repo: "unsloth/gemma-4-E4B-it-qat-GGUF",
+        file: "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+        download_bytes: 4_215_695_776,
+        ram_bytes_8k: 6_442_450_944,
+        tool_calling: true,
+        in_wizard: true,
+    },
+    CuratedModel {
+        id: "qwen3.5-9b-fable",
+        label: "Qwen 3.5 9B Fable (IQ4_NL)",
+        repo: "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF",
+        file: "Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-IQ4_NL.gguf",
+        download_bytes: 6_618_098_976,
+        ram_bytes_8k: 9_663_676_416,
+        tool_calling: true,
+        in_wizard: false,
+    },
+];
+
+/// Look up a curated model by its stable id.
+#[must_use]
+pub fn model(id: &str) -> Option<&'static CuratedModel> {
+    CURATED_MODELS.iter().find(|candidate| candidate.id == id)
+}
+
+/// The model selected when the user picks "local model" for the first time.
+#[must_use]
+pub fn default_model() -> &'static CuratedModel {
+    &CURATED_MODELS[1]
+}
+
+/// Models offered during onboarding (E2B and E4B only).
+pub fn wizard_models() -> impl Iterator<Item = &'static CuratedModel> {
+    CURATED_MODELS
+        .iter()
+        .filter(|candidate| candidate.in_wizard)
+}
+
+/// The Hugging Face download URL. `main` keeps the URL stable; the exact size
+/// is still verified after every download.
+#[must_use]
+pub fn download_url(candidate: &CuratedModel) -> String {
+    format!(
+        "https://huggingface.co/{}/resolve/main/{}",
+        candidate.repo, candidate.file
+    )
+}
+
+/// A compact decimal size for UI labels ("2.6 GB").
+#[must_use]
+pub fn display_size(bytes: u64) -> String {
+    const GB: f64 = 1_000_000_000.0;
+    const MB: f64 = 1_000_000.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else {
+        format!("{:.0} MB", value / MB)
+    }
+}
+
+/// The paths a managed llama.cpp installation uses.
+#[derive(Debug, Clone)]
+pub struct LlamaPaths {
+    /// Install root: models, the extracted server, and no user config.
+    pub root: PathBuf,
+    /// Runtime state (`~/.config/basher/llama.json`).
+    pub state_file: PathBuf,
+    /// Server stdout/stderr (`~/.local/state/basher/llama.log`).
+    pub log_file: PathBuf,
+}
+
+impl LlamaPaths {
+    /// Real paths, or `None` when no home/state directory is resolvable.
+    #[must_use]
+    pub fn default_dirs() -> Option<Self> {
+        let state = dirs::state_dir().or_else(dirs::data_local_dir)?;
+        let root = state.join("basher").join("llama");
+        let config = crate::config::config_dir()?;
+        Some(Self {
+            state_file: config.join("llama.json"),
+            log_file: state.join("basher").join("llama.log"),
+            root,
+        })
+    }
+
+    /// Explicit root for tests; state and log stay inside it.
+    #[cfg(test)]
+    #[must_use]
+    pub fn for_root(root: PathBuf) -> Self {
+        Self {
+            state_file: root.join("llama.json"),
+            log_file: root.join("llama.log"),
+            root,
+        }
+    }
+
+    #[must_use]
+    pub fn models_dir(&self) -> PathBuf {
+        self.root.join("models")
+    }
+
+    #[must_use]
+    pub fn bin_dir(&self) -> PathBuf {
+        self.root.join("bin")
+    }
+
+    #[must_use]
+    pub fn model_path(&self, candidate: &CuratedModel) -> PathBuf {
+        self.models_dir().join(candidate.file)
+    }
+
+    /// The generic path used by a packaged/installed server.
+    #[must_use]
+    pub fn installed_binary(&self) -> PathBuf {
+        self.bin_dir().join(server_exe_name())
+    }
+
+    /// The embed path is keyed by commit so an upgraded Basher never reuses an
+    /// older embedded build left in the managed directory.
+    #[must_use]
+    fn embedded_binary(&self) -> PathBuf {
+        let short = LLAMACPP_COMMIT.get(..8).unwrap_or(LLAMACPP_COMMIT);
+        self.bin_dir()
+            .join(format!("llama-server-{short}{}", exe_suffix()))
+    }
+}
+
+fn exe_suffix() -> &'static str {
+    if cfg!(windows) {
+        ".exe"
+    } else {
+        ""
+    }
+}
+
+fn server_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    }
+}
+
+/// A running instance, as handed to the app/agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlamaInfo {
+    pub pid: u32,
+    pub port: u16,
+    pub model: String,
+    pub ctx_size: u64,
+    /// `true` when this call started the process (vs. reusing a healthy one).
+    pub started: bool,
+}
+
+impl LlamaInfo {
+    /// The OpenAI-compatible base URL the existing `LlmClient` expects.
+    #[must_use]
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+}
+
+/// The runtime state persisted to `llama.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlamaState {
+    pub pid: u32,
+    pub port: u16,
+    /// Curated model id.
+    pub model: String,
+    pub ctx_size: u64,
+    /// Identity of the server binary (commit for embedded builds).
+    pub binary: String,
+    pub started_at: String,
+}
+
+/// A stage of a managed-model operation, for progress reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlamaStage {
+    /// A GGUF is downloading (resumable).
+    Downloading,
+    /// The server process is starting and loading weights.
+    Starting,
+    /// The server is healthy and usable.
+    Ready,
+    /// The operation failed; `detail` carries the reason.
+    Failed,
+}
+
+/// A progress report from download/start. Download stages fill `received` and
+/// `total`; other stages leave them at zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlamaProgress {
+    pub stage: LlamaStage,
+    pub detail: String,
+    pub received: u64,
+    pub total: u64,
+}
+
+impl LlamaProgress {
+    fn simple(stage: LlamaStage, detail: impl Into<String>) -> Self {
+        Self {
+            stage,
+            detail: detail.into(),
+            received: 0,
+            total: 0,
+        }
+    }
+}
+
+/// The result of a resumable model download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    /// The final GGUF exists and has the pinned size.
+    Installed(PathBuf),
+    /// The caller cancelled; the `.part` file is kept for the next attempt.
+    Cancelled,
+}
+
+/// Whether a model is fully installed. A partial `.part` never counts.
+#[must_use]
+pub fn model_installed(paths: &LlamaPaths, candidate: &CuratedModel) -> bool {
+    fs::metadata(paths.model_path(candidate))
+        .is_ok_and(|meta| meta.is_file() && meta.len() == candidate.download_bytes)
+}
+
+/// The pure reuse decision: a healthy saved instance is reused only when it
+/// runs the same model, context size, and binary.
+#[must_use]
+pub fn should_reuse(
+    healthy: bool,
+    saved: &LlamaState,
+    candidate: &CuratedModel,
+    ctx_size: u64,
+    binary: &str,
+) -> bool {
+    healthy && saved.model == candidate.id && saved.ctx_size == ctx_size && saved.binary == binary
+}
+
+/// The server arguments. Kept pure so tests can pin the contract: loopback
+/// only, explicit context, Jinja chat templates (required for tool calling),
+/// and no bundled web UI.
+#[must_use]
+pub fn server_args(model_path: &Path, port: u16, ctx_size: u64) -> Vec<String> {
+    vec![
+        "--model".to_owned(),
+        model_path.display().to_string(),
+        "--host".to_owned(),
+        "127.0.0.1".to_owned(),
+        "--port".to_owned(),
+        port.to_string(),
+        "--ctx-size".to_owned(),
+        ctx_size.to_string(),
+        "--jinja".to_owned(),
+        "--no-webui".to_owned(),
+    ]
+}
+
+/// Manages the managed llama.cpp installation and server lifecycle.
+#[derive(Debug, Clone)]
+pub struct LlamaSidecar {
+    paths: LlamaPaths,
+}
+
+impl LlamaSidecar {
+    /// A manager with the real paths; `None` without a home/state directory.
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        Some(Self {
+            paths: LlamaPaths::default_dirs()?,
+        })
+    }
+
+    #[must_use]
+    pub fn model_installed(&self, candidate: &CuratedModel) -> bool {
+        model_installed(&self.paths, candidate)
+    }
+
+    /// Ensure a managed server is running for `candidate` and `ctx_size`.
+    pub fn ensure_running(
+        &self,
+        candidate: &CuratedModel,
+        ctx_size: u64,
+    ) -> Result<LlamaInfo, AppError> {
+        let report = |_: LlamaProgress| {};
+        self.ensure_running_with_progress(candidate, ctx_size, &report)
+    }
+
+    /// Ensure a managed server is running, reporting download/start progress.
+    pub fn ensure_running_with_progress(
+        &self,
+        candidate: &CuratedModel,
+        ctx_size: u64,
+        report: &(dyn Fn(LlamaProgress) + Send + Sync),
+    ) -> Result<LlamaInfo, AppError> {
+        let result = self.ensure_running_inner(candidate, ctx_size, report);
+        if let Err(err) = &result {
+            report(LlamaProgress::simple(LlamaStage::Failed, err.to_string()));
+        }
+        result
+    }
+
+    fn ensure_running_inner(
+        &self,
+        candidate: &CuratedModel,
+        ctx_size: u64,
+        report: &(dyn Fn(LlamaProgress) + Send + Sync),
+    ) -> Result<LlamaInfo, AppError> {
+        let _guard = llama_lock();
+
+        let model_path = self.paths.model_path(candidate);
+        if !model_installed(&self.paths, candidate) {
+            return Err(AppError::Sidecar(format!(
+                "the local model \"{}\" is not installed (expected {} at {})",
+                candidate.label,
+                display_size(candidate.download_bytes),
+                model_path.display()
+            )));
+        }
+
+        let binary = resolve_binary(&self.paths)?;
+        let binary_id = binary_id(&binary);
+
+        if let Some(saved) = load_state(&self.paths.state_file) {
+            let healthy = pid_alive(saved.pid) && health_check(saved.port, REUSE_PROBE_TIMEOUT);
+            if should_reuse(healthy, &saved, candidate, ctx_size, &binary_id) {
+                report(LlamaProgress::simple(
+                    LlamaStage::Ready,
+                    format!("reusing the local model on port {}", saved.port),
+                ));
+                return Ok(LlamaInfo {
+                    pid: saved.pid,
+                    port: saved.port,
+                    model: saved.model,
+                    ctx_size: saved.ctx_size,
+                    started: false,
+                });
+            }
+            stop_saved(&self.paths, Some(saved));
+        }
+
+        report(LlamaProgress::simple(
+            LlamaStage::Starting,
+            "starting the local model…",
+        ));
+        let port = free_port()?;
+        let args = server_args(&model_path, port, ctx_size);
+
+        let (stdout, stderr) = match open_log_file(&self.paths.log_file) {
+            Some(file) => (
+                std::process::Stdio::from(file.try_clone()?),
+                std::process::Stdio::from(file),
+            ),
+            None => (std::process::Stdio::null(), std::process::Stdio::null()),
+        };
+        let mut command = std::process::Command::new(&binary);
+        command
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Its own process group so SIGTERM reaches any worker threads that
+            // llama.cpp starts as child processes.
+            command.process_group(0);
+        }
+        let child = command.spawn().map_err(|err| {
+            AppError::Sidecar(format!(
+                "failed to start {} (see {}): {err}",
+                binary.display(),
+                self.paths.log_file.display()
+            ))
+        })?;
+        let pid = child.id();
+        // Dropping `Child` intentionally detaches the server; Basher stops it
+        // via the state file on exit.
+
+        let state = LlamaState {
+            pid,
+            port,
+            model: candidate.id.to_owned(),
+            ctx_size,
+            binary: binary_id,
+            started_at: chrono::Utc::now().to_rfc3339(),
+        };
+        save_state(&self.paths.state_file, &state)?;
+
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            if health_check(port, HEALTH_PROBE_TIMEOUT) {
+                break;
+            }
+            if !pid_alive(pid) {
+                let _ = fs::remove_file(&self.paths.state_file);
+                return Err(AppError::Sidecar(format!(
+                    "the local model exited during startup (see {})",
+                    self.paths.log_file.display()
+                )));
+            }
+            if Instant::now() >= deadline {
+                stop_saved(&self.paths, Some(state));
+                return Err(AppError::Sidecar(format!(
+                    "the local model did not become healthy within {}s (see {})",
+                    STARTUP_TIMEOUT.as_secs(),
+                    self.paths.log_file.display()
+                )));
+            }
+            std::thread::sleep(HEALTH_POLL_INTERVAL);
+        }
+
+        report(LlamaProgress::simple(
+            LlamaStage::Ready,
+            format!("local model ready on port {port}"),
+        ));
+        Ok(LlamaInfo {
+            pid,
+            port,
+            model: candidate.id.to_owned(),
+            ctx_size,
+            started: true,
+        })
+    }
+
+    /// The saved instance without probing health (used to recover the port
+    /// after a relaunch before the server is warm).
+    #[must_use]
+    pub fn recorded_instance(&self) -> Option<LlamaInfo> {
+        load_state(&self.paths.state_file).map(|state| LlamaInfo {
+            pid: state.pid,
+            port: state.port,
+            model: state.model,
+            ctx_size: state.ctx_size,
+            started: false,
+        })
+    }
+
+    /// A saved instance that answers `/health` for the same model/context.
+    #[must_use]
+    pub fn healthy_instance(&self, candidate: &CuratedModel, ctx_size: u64) -> Option<LlamaInfo> {
+        let state = load_state(&self.paths.state_file)?;
+        if !pid_alive(state.pid)
+            || state.model != candidate.id
+            || state.ctx_size != ctx_size
+            || !health_check(state.port, REUSE_PROBE_TIMEOUT)
+        {
+            return None;
+        }
+        Some(LlamaInfo {
+            pid: state.pid,
+            port: state.port,
+            model: state.model,
+            ctx_size: state.ctx_size,
+            started: false,
+        })
+    }
+
+    /// Stop the saved instance (if any) and remove the state file.
+    pub fn terminate(&self) {
+        let _guard = llama_lock();
+        stop_saved(&self.paths, load_state(&self.paths.state_file));
+    }
+}
+
+/// Download (or resume) a curated model. See [`LlamaSidecar::download_model`].
+pub fn download_model(
+    paths: &LlamaPaths,
+    candidate: &CuratedModel,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(LlamaProgress),
+) -> Result<DownloadOutcome, AppError> {
+    let url = download_url(candidate);
+    download_from_url(&url, paths, candidate, cancel, report)
+}
+
+/// The URL-parameterised core, so tests can point it at a local stub.
+fn download_from_url(
+    url: &str,
+    paths: &LlamaPaths,
+    candidate: &CuratedModel,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(LlamaProgress),
+) -> Result<DownloadOutcome, AppError> {
+    let final_path = paths.model_path(candidate);
+    if model_installed(paths, candidate) {
+        report(LlamaProgress {
+            stage: LlamaStage::Downloading,
+            detail: format!("{} is already installed", candidate.label),
+            received: candidate.download_bytes,
+            total: candidate.download_bytes,
+        });
+        return Ok(DownloadOutcome::Installed(final_path));
+    }
+
+    fs::create_dir_all(paths.models_dir())?;
+    let part = part_path(&final_path);
+    let mut start = fs::metadata(&part).map_or(0, |meta| meta.len());
+    if start > candidate.download_bytes {
+        // A truncated or unrelated leftover cannot be resumed; start over.
+        let _ = fs::remove_file(&part);
+        start = 0;
+    }
+
+    if start == candidate.download_bytes {
+        // A complete `.part` left by an interrupted final rename: promote it.
+        fs::rename(&part, &final_path)?;
+        report(LlamaProgress {
+            stage: LlamaStage::Downloading,
+            detail: format!("{} is ready", candidate.label),
+            received: candidate.download_bytes,
+            total: candidate.download_bytes,
+        });
+        return Ok(DownloadOutcome::Installed(final_path));
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .user_agent(concat!("basher/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| AppError::Sidecar(format!("could not create the download client: {err}")))?;
+    let mut request = client.get(url);
+    if start > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={start}-"));
+    }
+    let mut response = request
+        .send()
+        .map_err(|err| AppError::Sidecar(format!("could not reach {url}: {err}")))?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        return Err(AppError::Sidecar(format!(
+            "the server rejected the resume range for {}; delete {} and retry",
+            candidate.label,
+            part.display()
+        )));
+    }
+    if !status.is_success() {
+        return Err(AppError::Sidecar(format!(
+            "the model download failed with HTTP {status} ({url})"
+        )));
+    }
+
+    let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT;
+    if start > 0 && !resumed && status.is_success() {
+        // The server ignored `Range` and is sending the whole file.
+        start = 0;
+    }
+    let remaining = response.content_length();
+    if let Some(remaining) = remaining {
+        let expected = candidate.download_bytes.saturating_sub(start);
+        if remaining != expected {
+            return Err(AppError::Sidecar(format!(
+                "{} has an unexpected size (expected {expected} bytes, server sent {remaining}); \
+                 delete {} and retry",
+                candidate.label,
+                part.display()
+            )));
+        }
+    }
+
+    let mut file = if resumed {
+        fs::OpenOptions::new().append(true).open(&part)?
+    } else {
+        fs::File::create(&part)?
+    };
+    let mut received = start;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut last_report = Instant::now();
+    report(LlamaProgress {
+        stage: LlamaStage::Downloading,
+        detail: format!("downloading {}…", candidate.label),
+        received,
+        total: candidate.download_bytes,
+    });
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            file.sync_all()?;
+            return Ok(DownloadOutcome::Cancelled);
+        }
+        let read = response.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])?;
+        received += read as u64;
+        if last_report.elapsed() >= Duration::from_millis(200) {
+            report(LlamaProgress {
+                stage: LlamaStage::Downloading,
+                detail: format!("downloading {}…", candidate.label),
+                received,
+                total: candidate.download_bytes,
+            });
+            last_report = Instant::now();
+        }
+    }
+    file.sync_all()?;
+    drop(file);
+
+    if received != candidate.download_bytes {
+        let _ = fs::remove_file(&part);
+        return Err(AppError::Sidecar(format!(
+            "{} downloaded {received} bytes, expected {}; the partial file was removed",
+            candidate.label, candidate.download_bytes
+        )));
+    }
+    fs::rename(&part, &final_path)?;
+    report(LlamaProgress {
+        stage: LlamaStage::Downloading,
+        detail: format!("{} is ready", candidate.label),
+        received: candidate.download_bytes,
+        total: candidate.download_bytes,
+    });
+    Ok(DownloadOutcome::Installed(final_path))
+}
+
+fn part_path(final_path: &Path) -> PathBuf {
+    let mut name = final_path.as_os_str().to_os_string();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+/// Resolve the server binary through the binary-source seam.
+pub fn resolve_binary(paths: &LlamaPaths) -> Result<PathBuf, AppError> {
+    if let Some(path) = std::env::var_os("BASHER_LLAMA_SERVER")
+        .map(PathBuf::from)
+        .filter(|path| usable_binary(path))
+    {
+        return Ok(path);
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidates = [
+                dir.join(server_exe_name()),
+                dir.join("llama").join(server_exe_name()),
+                dir.join("..")
+                    .join("lib")
+                    .join("basher")
+                    .join(server_exe_name()),
+                dir.join("..")
+                    .join("libexec")
+                    .join("basher")
+                    .join(server_exe_name()),
+            ];
+            for candidate in candidates {
+                if usable_binary(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    let installed = paths.installed_binary();
+    if usable_binary(&installed) {
+        return Ok(installed);
+    }
+
+    extract_embedded(paths)
+}
+
+fn usable_binary(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+fn extract_embedded(paths: &LlamaPaths) -> Result<PathBuf, AppError> {
+    let destination = paths.embedded_binary();
+    if usable_binary(&destination) {
+        return Ok(destination);
+    }
+    if EMBEDDED_SERVER.is_empty() {
+        return Err(AppError::Sidecar(
+            "Basher was built without an embedded llama.cpp server. Run \
+             `scripts/build-llama.sh`, or install the packaged llama-server \
+             next to the Basher executable."
+                .to_owned(),
+        ));
+    }
+    fs::create_dir_all(paths.bin_dir())?;
+    let staging = destination.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&staging, EMBEDDED_SERVER)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
+    }
+    fs::rename(&staging, &destination)?;
+    Ok(destination)
+}
+
+/// Identity used in the state file: the packaged `BUILD-INFO` when present,
+/// otherwise the embedded commit (the filename is commit-keyed).
+#[must_use]
+pub fn binary_id(binary: &Path) -> String {
+    if let Some(dir) = binary.parent() {
+        if let Ok(info) = fs::read_to_string(dir.join("BUILD-INFO")) {
+            let commit = info
+                .lines()
+                .find_map(|line| line.strip_prefix("llama.cpp commit:"))
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            if let Some(commit) = commit {
+                return commit.to_owned();
+            }
+        }
+    }
+    let name = binary
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("llama-server");
+    format!(
+        "{LLAMACPP_BUILD}/{name}:{}",
+        fs::metadata(binary).map_or(0, |meta| meta.len())
+    )
+}
+
+fn stop_saved(paths: &LlamaPaths, saved: Option<LlamaState>) {
+    if let Some(state) = saved {
+        if pid_alive(state.pid) {
+            let _ = terminate_pid(state.pid);
+            let deadline = Instant::now() + SHUTDOWN_GRACE;
+            while pid_alive(state.pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            #[cfg(unix)]
+            if pid_alive(state.pid) {
+                // SIGTERM was ignored; do not leave a multi-gigabyte process
+                // behind. The pid came from our own state file.
+                unsafe {
+                    libc::kill(state.pid as libc::c_int, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&paths.state_file);
+}
+
+fn health_check(port: u16, timeout: Duration) -> bool {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_millis(500))
+        .build()
+        .unwrap_or_default();
+    client
+        .get(format!("http://127.0.0.1:{port}/health"))
+        .send()
+        .is_ok_and(|response| response.status().is_success())
+}
+
+fn load_state(path: &Path) -> Option<LlamaState> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_state(path: &Path, state: &LlamaState) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|err| AppError::Sidecar(format!("failed to serialize llama state: {err}")))?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "basher-llama-test-{}-{nanos}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn fake_model(size: u64) -> CuratedModel {
+        CuratedModel {
+            id: "fake",
+            label: "Fake",
+            repo: "fake/repo",
+            file: "fake.gguf",
+            download_bytes: size,
+            ram_bytes_8k: 1,
+            tool_calling: true,
+            in_wizard: false,
+        }
+    }
+
+    #[test]
+    fn curated_models_are_unique_and_complete() {
+        assert!(LLAMACPP_BUILD.starts_with('b'));
+        assert_eq!(LLAMACPP_COMMIT.len(), 40);
+        let mut ids = std::collections::HashSet::new();
+        for candidate in &CURATED_MODELS {
+            assert!(ids.insert(candidate.id), "duplicate id {}", candidate.id);
+            assert!(candidate.download_bytes > 0);
+            assert!(candidate.ram_bytes_8k >= candidate.download_bytes);
+            assert!(candidate.tool_calling);
+            assert!(candidate.file.ends_with(".gguf"));
+            assert!(download_url(candidate).starts_with("https://huggingface.co/"));
+        }
+        assert_eq!(default_model().id, "gemma-4-e4b");
+    }
+
+    #[test]
+    fn only_small_gemmas_are_in_the_wizard() {
+        let ids: Vec<_> = wizard_models().map(|candidate| candidate.id).collect();
+        assert_eq!(ids, vec!["gemma-4-e2b", "gemma-4-e4b"]);
+    }
+
+    #[test]
+    fn model_lookup_by_id() {
+        assert_eq!(model("gemma-4-e2b").map(|m| m.id), Some("gemma-4-e2b"));
+        assert!(model("missing").is_none());
+    }
+
+    #[test]
+    fn download_url_pins_the_hugging_face_file() {
+        let candidate = model("gemma-4-e4b").expect("model");
+        assert_eq!(
+            download_url(candidate),
+            "https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF/resolve/main/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"
+        );
+    }
+
+    #[test]
+    fn server_args_are_loopback_only_and_enable_tool_calling() {
+        let args = server_args(Path::new("/tmp/model.gguf"), 41234, 8192);
+        assert_eq!(args[0], "--model");
+        assert_eq!(args[2], "--host");
+        assert_eq!(args[3], "127.0.0.1");
+        assert_eq!(args[4], "--port");
+        assert_eq!(args[5], "41234");
+        assert_eq!(args[6], "--ctx-size");
+        assert_eq!(args[7], "8192");
+        assert!(args.contains(&"--jinja".to_owned()));
+        assert!(args.contains(&"--no-webui".to_owned()));
+    }
+
+    #[test]
+    fn reuse_requires_model_context_and_binary_to_match() {
+        let saved = LlamaState {
+            pid: 1,
+            port: 2,
+            model: "gemma-4-e4b".to_owned(),
+            ctx_size: 8192,
+            binary: "abc".to_owned(),
+            started_at: "now".to_owned(),
+        };
+        let candidate = model("gemma-4-e4b").expect("model");
+        assert!(should_reuse(true, &saved, candidate, 8192, "abc"));
+        assert!(!should_reuse(false, &saved, candidate, 8192, "abc"));
+        assert!(!should_reuse(true, &saved, candidate, 4096, "abc"));
+        assert!(!should_reuse(true, &saved, candidate, 8192, "other"));
+        let other = model("gemma-4-e2b").expect("model");
+        assert!(!should_reuse(true, &saved, other, 8192, "abc"));
+    }
+
+    #[test]
+    fn state_round_trips_and_corruption_is_not_fatal() {
+        let dir = temp_dir("state");
+        let paths = LlamaPaths::for_root(dir.clone());
+        let state = LlamaState {
+            pid: 42,
+            port: 1234,
+            model: "gemma-4-e4b".to_owned(),
+            ctx_size: DEFAULT_CONTEXT_SIZE,
+            binary: "abc".to_owned(),
+            started_at: "now".to_owned(),
+        };
+        save_state(&paths.state_file, &state).expect("save");
+        assert_eq!(load_state(&paths.state_file), Some(state));
+        std::fs::write(&paths.state_file, "not json").expect("write");
+        assert!(load_state(&paths.state_file).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn model_installed_requires_the_exact_pinned_size() {
+        let dir = temp_dir("installed");
+        let paths = LlamaPaths::for_root(dir.clone());
+        let candidate = fake_model(5);
+        std::fs::create_dir_all(paths.models_dir()).expect("models");
+        std::fs::write(paths.model_path(&candidate), b"12345").expect("write");
+        assert!(model_installed(&paths, &candidate));
+        std::fs::write(paths.model_path(&candidate), b"1234").expect("write");
+        assert!(!model_installed(&paths, &candidate));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_partial_download_never_counts_as_installed() {
+        let dir = temp_dir("partial");
+        let paths = LlamaPaths::for_root(dir.clone());
+        let candidate = fake_model(5);
+        std::fs::create_dir_all(paths.models_dir()).expect("models");
+        std::fs::write(part_path(&paths.model_path(&candidate)), b"12").expect("write part");
+        assert!(!model_installed(&paths, &candidate));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A one-request HTTP stub that serves `body`, honouring `Range`.
+    fn range_stub(body: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let Ok(read) = stream.read(&mut chunk) else {
+                    return;
+                };
+                if read == 0 {
+                    return;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let text = String::from_utf8_lossy(&request);
+            let start = text
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("range: bytes=")
+                        .or_else(|| line.strip_prefix("Range: bytes="))
+                })
+                .and_then(|value| value.trim_end_matches('-').parse::<usize>().ok())
+                .unwrap_or(0);
+            let slice = &body[start.min(body.len())..];
+            let status = if start > 0 {
+                "206 Partial Content"
+            } else {
+                "200 OK"
+            };
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                slice.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(slice);
+        });
+        port
+    }
+
+    fn download_stub(
+        port: u16,
+        directory: &Path,
+        body_len: u64,
+        prefill: Option<&[u8]>,
+        cancel: &AtomicBool,
+    ) -> (Result<DownloadOutcome, AppError>, LlamaPaths, CuratedModel) {
+        let paths = LlamaPaths::for_root(directory.to_path_buf());
+        let candidate = fake_model(body_len);
+        std::fs::create_dir_all(paths.models_dir()).expect("models");
+        if let Some(prefill) = prefill {
+            std::fs::write(part_path(&paths.model_path(&candidate)), prefill).expect("part");
+        }
+        let mut reports = Vec::new();
+        let result = download_from_url(
+            &format!("http://127.0.0.1:{port}/model.gguf"),
+            &paths,
+            &candidate,
+            cancel,
+            &mut |progress| reports.push(progress),
+        );
+        (result, paths, candidate)
+    }
+
+    #[test]
+    fn download_resumes_from_a_part_file() {
+        let dir = temp_dir("resume");
+        let port = range_stub(b"0123456789");
+        let cancel = AtomicBool::new(false);
+        let (result, paths, candidate) = download_stub(port, &dir, 10, Some(b"0123"), &cancel);
+        assert_eq!(
+            result.expect("download"),
+            DownloadOutcome::Installed(paths.model_path(&candidate))
+        );
+        assert_eq!(
+            std::fs::read(paths.model_path(&candidate)).expect("read"),
+            b"0123456789"
+        );
+        assert!(!part_path(&paths.model_path(&candidate)).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn download_cancellation_keeps_the_part_file() {
+        let dir = temp_dir("cancel");
+        let port = range_stub(b"0123456789");
+        let cancel = AtomicBool::new(true);
+        let (result, paths, candidate) = download_stub(port, &dir, 10, None, &cancel);
+        assert_eq!(result.expect("cancel"), DownloadOutcome::Cancelled);
+        assert!(!paths.model_path(&candidate).exists());
+        assert!(part_path(&paths.model_path(&candidate)).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn download_rejects_a_size_mismatch() {
+        let dir = temp_dir("mismatch");
+        let port = range_stub(b"0123456789");
+        let cancel = AtomicBool::new(false);
+        let (result, paths, candidate) = download_stub(port, &dir, 9, None, &cancel);
+        assert!(result.is_err());
+        assert!(!paths.model_path(&candidate).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_timeout_is_300_seconds() {
+        assert_eq!(STARTUP_TIMEOUT, Duration::from_secs(300));
+    }
+
+    /// Opt-in real end-to-end: download (or stage) a curated GGUF, start the
+    /// managed server, and complete a chat request through the OpenAI API.
+    ///
+    /// `cargo test sidecar::llamacpp::tests::real_end_to_end -- --ignored`.
+    /// Set `BASHER_LLAMA_TEST_GGUF` to an existing GGUF to skip the download.
+    #[test]
+    #[ignore = "downloads a multi-gigabyte GGUF and starts a real server"]
+    fn real_end_to_end_with_a_curated_model() {
+        let paths = LlamaPaths::default_dirs().expect("real paths");
+        let candidate = model("gemma-4-e2b").expect("model");
+        if !model_installed(&paths, candidate) {
+            if let Some(source) = std::env::var_os("BASHER_LLAMA_TEST_GGUF") {
+                let source = PathBuf::from(source);
+                fs::create_dir_all(paths.models_dir()).expect("models dir");
+                let destination = paths.model_path(candidate);
+                let staged = fs::hard_link(&source, &destination)
+                    .or_else(|_| fs::copy(&source, &destination).map(|_| ()));
+                staged.expect("stage the GGUF");
+            } else {
+                let cancel = AtomicBool::new(false);
+                let mut report = |progress: LlamaProgress| {
+                    if let Some(percent) = progress
+                        .received
+                        .saturating_mul(100)
+                        .checked_div(progress.total)
+                    {
+                        eprintln!("{}: {percent}%", candidate.label);
+                    }
+                };
+                download_model(&paths, candidate, &cancel, &mut report).expect("download");
+            }
+        }
+        let sidecar = LlamaSidecar::new().expect("sidecar");
+        let info = sidecar
+            .ensure_running(candidate, DEFAULT_CONTEXT_SIZE)
+            .expect("start the server");
+        assert!(health_check(info.port, Duration::from_secs(2)));
+        // A loaded CPU host can take minutes for a prompt; never let the
+        // client's default budget decide the test.
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(600))
+            .build()
+            .expect("client");
+        let response = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                info.port
+            ))
+            .json(&serde_json::json!({
+                "model": "local",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 8
+            }))
+            .send()
+            .expect("chat request");
+        assert!(response.status().is_success());
+        sidecar.terminate();
+        assert!(!paths.state_file.exists());
+    }
+}

@@ -11,6 +11,7 @@
 
 pub mod client;
 pub mod fetch;
+pub mod llamacpp;
 pub mod searxng;
 pub mod uv;
 

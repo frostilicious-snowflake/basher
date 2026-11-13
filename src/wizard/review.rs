@@ -25,7 +25,7 @@ pub struct Review;
 
 impl Review {
     /// Translate a key press into a [`Flow`]: Enter → Save & launch (the
-    /// Done screen), Esc → back to Preferences.
+    /// Done screen), Esc → back to Appearance.
     pub fn handle_key(&mut self, key: KeyEvent, _shared: &mut WizardShared) -> Flow {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
@@ -74,6 +74,16 @@ impl Review {
             &format!("Web search     {}", searxng_state(shared)),
             plain_style(),
         );
+        if shared.config.llm.mode == LlmMode::Native {
+            row = row.saturating_add(1);
+            draw(
+                f,
+                6,
+                row,
+                &format!("Local model    {}", local_state(shared)),
+                plain_style(),
+            );
+        }
 
         continue_row(f, "Save and launch", true);
         draw_footer(f, REVIEW_HINTS, 0);
@@ -94,6 +104,28 @@ fn terminal_state(install: Option<&InstallState>) -> String {
             ),
             Some(_) => format!("{} {}", spinner(), state.detail),
         },
+    }
+}
+
+/// One line describing the managed local model's install state (card 041).
+#[must_use]
+fn local_state(shared: &WizardShared) -> String {
+    let Some(candidate) = shared
+        .config
+        .llm
+        .local_model
+        .as_deref()
+        .and_then(crate::sidecar::llamacpp::model)
+    else {
+        return "no model selected".to_owned();
+    };
+    if super::llm::local_model_installed(candidate) {
+        format!("✓ {} installed", candidate.label)
+    } else {
+        format!(
+            "not downloaded yet — open the AI step to download {}",
+            crate::sidecar::llamacpp::display_size(candidate.download_bytes)
+        )
     }
 }
 
@@ -121,9 +153,29 @@ pub fn summary_lines(shared: &WizardShared, saved_to: &str) -> Vec<String> {
     let llm = &shared.config.llm;
     let native = llm.mode == LlmMode::Native;
 
-    let model = if native { "—" } else { llm.model.as_str() };
-    let url = if native { "—" } else { llm.base_url.as_str() };
-    let key_set = !resolve_api_key(&llm.api_key, shared.env_api_key.as_deref()).is_empty();
+    let (model, url, key_set) = if native {
+        let label = llm
+            .local_model
+            .as_deref()
+            .and_then(crate::sidecar::llamacpp::model)
+            .map_or_else(
+                || "—".to_owned(),
+                |candidate| {
+                    format!(
+                        "{} ({})",
+                        candidate.label,
+                        crate::sidecar::llamacpp::display_size(candidate.download_bytes)
+                    )
+                },
+            );
+        (label, "managed by Basher".to_owned(), false)
+    } else {
+        (
+            llm.model.clone(),
+            llm.base_url.clone(),
+            !resolve_api_key(&llm.api_key, shared.env_api_key.as_deref()).is_empty(),
+        )
+    };
     let context = if context_text_to_u64(&shared.context_text) > 0 {
         let auto = if shared.context_auto {
             " (auto-detected)"
@@ -148,20 +200,32 @@ pub fn summary_lines(shared: &WizardShared, saved_to: &str) -> Vec<String> {
         "off".to_owned()
     };
 
-    vec![
+    // Grouped so the review reads as an overview, not one run-on line.
+    let ai_detail = if native {
         format!(
-            "LLM: {} · model: {model} · base_url: {url} · API key: {} · context: {context}",
-            mode_label(llm.mode),
+            "  mode: {} · model: {model} · {url} · context: {context}",
+            mode_label(llm.mode)
+        )
+    } else {
+        format!("  mode: {} · model: {model}", mode_label(llm.mode))
+    };
+    let mut lines = vec!["AI".to_owned(), ai_detail];
+    if !native {
+        lines.push(format!(
+            "  endpoint: {url} · API key: {} · context: {context}",
             if key_set { "yes" } else { "no" }
-        ),
-        format!("Tools: Open Terminal: on · SearXNG: {searxng_state}"),
-        format!(
-            "Theme: {} · splash: {}",
-            shared.config.ui.theme,
-            splash_label(shared.config.ui.splash)
-        ),
-        format!("Saved to: {saved_to}"),
-    ]
+        ));
+    }
+    lines.push("Tools".to_owned());
+    lines.push(format!("  Open Terminal: on · SearXNG: {searxng_state}"));
+    lines.push("Appearance".to_owned());
+    lines.push(format!(
+        "  Theme: {} · splash: {}",
+        shared.config.ui.theme,
+        splash_label(shared.config.ui.splash)
+    ));
+    lines.push(format!("Saved to: {saved_to}"));
+    lines
 }
 
 /// The LLM-mode label (the documented config spelling).

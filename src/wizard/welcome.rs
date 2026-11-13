@@ -66,13 +66,13 @@ impl Welcome {
         draw_centered(
             f,
             mid.saturating_sub(1),
-            "· AI fallback — unrecognized commands go to the AI",
+            "· AI fallback — anything the shell can't run goes to the AI",
             plain_style(),
         );
         draw_centered(
             f,
             mid.saturating_add(1),
-            "takes about a minute · fully changeable later via :settings",
+            "about a minute · you can change any of it later with :settings",
             dim_style(),
         );
 
