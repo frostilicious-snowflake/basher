@@ -148,12 +148,20 @@ mod tests {
         assert_eq!(lookup_in(&EN, "does-not-exist"), "does-not-exist");
     }
 
-    /// The English-fallback guarantee: until `sv` has its own catalogue (and
-    /// for any key a translation is missing), a Swedish lookup renders English
-    /// rather than the key.
     #[test]
-    fn a_language_without_the_key_falls_back_to_english() {
-        assert_eq!(lookup_in(&SV, "yes"), "Yes");
+    fn the_swedish_catalogue_resolves() {
+        assert_eq!(lookup_in(&SV, "yes"), "Ja");
+    }
+
+    /// The English-fallback guarantee: a language Basher does not ship (`de`)
+    /// finds no catalogue, so its lookup renders the English string rather than
+    /// the key. With `en`/`sv` at full key parity, an *unshipped* language is
+    /// what simulates a missing translation; catalogue drift is caught by
+    /// `scripts/i18n_check.py` and the parity test.
+    #[test]
+    fn a_language_without_the_catalogue_falls_back_to_english() {
+        let de = langid!("de");
+        assert_eq!(lookup_in(&de, "yes"), "Yes");
     }
 
     /// The default active language is English, and `name()` reports it.

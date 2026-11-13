@@ -597,4 +597,57 @@ mod tests {
             "value_x must stay right of the label start"
         );
     }
+
+    /// The Swedish row labels run longer than the English ones, and the value
+    /// column is derived from them (task 078, item 6). This reads the shipped
+    /// `sv` catalogue and checks the derived column clears its longest row label
+    /// at a roomy width — so it tracks the translation rather than a guess.
+    #[test]
+    fn value_x_clears_the_longest_swedish_row_label() {
+        const LABELS: &[&str] = &[
+            "settings-ai-mode",
+            "settings-local-model",
+            "settings-context-window",
+            "settings-endpoint-url",
+            "settings-api-key",
+            "settings-model",
+            "settings-web-search",
+            "settings-page-fetching",
+            "settings-journal",
+            "settings-notes",
+            "settings-memory-cwd",
+            "settings-theme",
+            "settings-splash",
+            "settings-startup-banner",
+            "settings-text-width",
+            "settings-read-only",
+            "settings-language",
+        ];
+        let ftl = include_str!("../../locales/sv/settings.ftl");
+        let mut longest = String::new();
+        for line in ftl.lines() {
+            if line.starts_with('#') || line.starts_with(' ') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if LABELS.contains(&key.trim()) {
+                let value = value.trim();
+                if value.chars().count() > longest.chars().count() {
+                    longest = value.to_owned();
+                }
+            }
+        }
+        assert!(
+            !longest.is_empty(),
+            "no Swedish row labels parsed from locales/sv/settings.ftl"
+        );
+        let lay = layout(140, 24, &model_with_label(&longest), 0);
+        assert!(
+            lay.value_x >= 4 + longest.chars().count() as u16 + 1,
+            "value column {} must clear the longest Swedish label {longest:?}",
+            lay.value_x
+        );
+    }
 }
