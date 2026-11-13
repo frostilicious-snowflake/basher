@@ -5256,7 +5256,11 @@ impl App {
             }
             return;
         }
-        self.state.feed(format!("{line}\r\n").as_bytes());
+        // DC-060: the turn's transcript carries the prompt as its first line,
+        // so the grid must not echo it too — that printed the user's words
+        // twice (`{line}` and then `> {line}`) in AI mode. The shell-
+        // interception path never echoes, and `commit_transcript` writes the
+        // transcript over the prompt row either way.
         self.start_turn(line);
     }
 

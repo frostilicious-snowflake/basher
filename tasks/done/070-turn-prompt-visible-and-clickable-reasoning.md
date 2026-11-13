@@ -116,3 +116,22 @@ Acceptance criteria:
   timing), no new failures.
 
 **Completed 2026-11-13.**
+
+## Review follow-up (2026-11-13, found while reviewing the implementation)
+
+- The AI-mode path echoed the submitted line into the grid *and* added it to
+  the transcript, so the committed scrollback showed the user's prompt twice
+  (`PROMPT> line`, then `> line`). The probe only covered the shell-prompt
+  path and only searched for the first occurrence, so it could not see this.
+  `submit_ai_line` no longer echoes; the commit replaces the prompt row exactly
+  like the shell-prompt path. Re-verified with a pyte probe in AI mode
+  (Ctrl+Space, Enter as `\r`): one occurrence, and the transcript lands on the
+  prompt row.
+- While a turn ran, the ungated mouse arm also forwarded clicks and motion into
+  a mouse-tracking app's PTY — a new way to interfere with the app the turn is
+  driving. Only the wheel is forwarded now (`forwards_to_a_running_turn`,
+  unit-tested); Basher's own surfaces stay live. Recorded as a DC-060
+  amendment.
+- `cargo test`: 1194 passed, 0 failed, 2 ignored (1 new test).
+  `cargo fmt --check` clean. `probe_turn_prompt_click.py` 4/4,
+  `smoke_ai_output.py` 5/5, `smoke_app_mode.py` 15/15.
