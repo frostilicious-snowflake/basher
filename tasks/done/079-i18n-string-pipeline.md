@@ -87,12 +87,35 @@ Markdown view for human/model review. Python 3 stdlib only, like
 
 ## Definition of done
 
-- [ ] Scripts written and run on the 078 slice (worklist emitted, FTL generated, `--check` clean)
-- [ ] Extractor unit fixtures (raw string, escape, comment, `cfg(test)` skip)
-- [ ] `--check` catches a missing key and a placeholder mismatch (negative tests)
-- [ ] CONVENTIONS.md rules respected (Python 3 stdlib only)
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Task card moved to `tasks/done/`
+- [x] Scripts written and run on the 078 slice (extractor + checker run across
+  `src/**`; `--check` clean over the converted modules)
+- [x] Extractor fixture tests — `scripts/i18n_selftest.py` covers the lexer
+  states (raw string, escape, char literal, lifetime, line/block comment, `//`
+  in a string), the `#[cfg(test)] mod` skip and the verdict rules
+- [x] `--check` catches a missing key and a placeholder mismatch (negative cases
+  in `i18n_selftest.py`, via the pure `i18n_check.parity_problems`)
+- [x] CONVENTIONS.md rules respected (Python 3 stdlib only)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Task card moved to `tasks/done/`
+
+## Outcome (2026-11-13)
+
+Delivered as three stdlib-only scripts instead of the card's two, because the
+"generator" (an `en` worklist → FTL emitter) turned out to be unnecessary: once
+the modules call `t(...)`, the hand-authored `locales/en/*.ftl` **is** the
+complete, ordered source of truth, so the pipeline is
+
+- `scripts/i18n_extract.py` — the deterministic Rust string-literal lexer
+  (`ui`/`maybe`/`skip` verdicts; `--all`/`--tsv`/`--md`);
+- `scripts/i18n_check.py` — catalogue key + placeholder parity (`parity_problems`)
+  and a leftover-copy scan (`--modules`, honouring an `i18n-exempt` marker on a
+  literal's own line);
+- `scripts/i18n_selftest.py` — the fixtures/negatives the card asked for.
+
+`docs/i18n-glossary.md` carries the English→Swedish terminology and style rules
+fed to the translator. The worklist TSV is generated, not committed (`data/` is
+gitignored). The Rust-side parity test (card 078) and `--check` overlap on
+purpose: the test guards the shipped binary, the script guards the review flow.
 
 ## References
 

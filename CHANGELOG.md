@@ -9,6 +9,24 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Basher speaks Swedish (tasks 078/079, DC-066).** A new **Language** row in
+  `:settings` → Appearance cycles **Auto (system)** / **English** / **Svenska`.
+  `ui.language` defaults to `auto`, so a Swedish machine shows the settings
+  panel, the onboarding wizard and the startup splash in Swedish with no setup,
+  and anyone else can switch on Save — the whole UI repaints with no restart,
+  and Cancel leaves it unchanged (no live preview). English is the complete
+  fallback: a string a locale lacks renders in English, never as a raw key. The
+  catalogues are Project Fluent (`.ftl`) files embedded in the binary at compile
+  time through `fluent-templates`, so there are no runtime asset files and the
+  self-contained artifact is unchanged; `sys-locale` supplies the `auto` choice.
+  Every user-facing string in the settings panel, the wizard and the shared
+  web-search/page-fetching setup flows now comes from the catalogue, and the
+  settings value column is sized from the longest label so a longer Swedish
+  label cannot collide with its value. Model-facing text (tool output, the
+  system prompt, logs) stays English by design. Companion tooling
+  (`scripts/i18n_extract.py`, `scripts/i18n_check.py`, `docs/i18n-glossary.md`)
+  keeps the `en`/`sv` catalogues in lock-step.
+
 - **The local model runs the *official* llama.cpp build for your GPU (tasks
   073/074, DC-062/DC-063).** `llm.mode: native` still needs no endpoint and no
   API key, but it no longer builds or embeds a server: Basher detects what the
@@ -2325,3 +2343,42 @@ Re-ran `smoke_memory` (12/12), `smoke_ai_output` (5/5), `smoke_app_mode`
 `smoke_interactive` (3/3), `smoke_terminal_loss` (2/2) — all green.
 `smoke_test.py` still fails on its pre-existing stderr-marker assertion
 (DC-013 redirects that log to `basher.log`); unrelated to this change.
+
+### Session — 2026-11-13 (tasks 078/079: Swedish localization)
+
+Basher now ships a **Swedish** interface alongside English, chosen by a new
+`ui.language` field (`auto`/`en`/`sv`, default `auto`) with a **Language** row in
+`:settings` → Appearance. The stack is Project Fluent (`.ftl`) embedded at compile
+time through `fluent-templates`, behind one seam `src/i18n.rs` modelled on
+`src/theme.rs`: the active locale is an `AtomicU8` index into a `const` table of
+`LanguageIdentifier`s, so any thread reads it lock-free, and `t()`/`ta()` fall
+back to English explicitly — a missing key renders English, never the raw key and
+never a panic. `i18n-embed` was rejected as a filesystem watcher a self-contained
+binary cannot use, `fluent-i18n` for its thread-local `set_locale`, `rust-i18n`
+for weaker linguistics, and gettext because a C `libintl` breaks the musl artifact
+(DC-034); `unic-langid` proved unnecessary (`fluent-templates` re-exports
+`langid!`). DC-066 records the decision.
+
+Every user-facing string in the settings panel, the onboarding wizard, the shared
+web-search/page-fetching setup flows and the splash tagline now comes from the
+catalogue (`locales/core.ftl` plus `locales/{en,sv}/{common,settings,setup,splash,
+wizard}.ftl`, 451 keys each, at full parity). Language applies on Save via
+`apply_config` (no live preview; Cancel leaves it) and there is deliberately no
+language row in the wizard. Model-facing text — tool output, the system prompt,
+`basher.log`, sidecar diagnostics — is intentionally **not** translated and is
+marked `// i18n-exempt` where a reader might expect otherwise. The settings label
+column is derived from the longest label (`settings::layout::value_column_x`) so a
+longer Swedish label cannot collide with its value, and a test reads the shipped
+`sv` catalogue to prove the clearance. `clap --help` and the `BASHER` wordmark
+stay English.
+
+Companion tooling (task 079): `scripts/i18n_extract.py` (a deterministic Rust
+string-literal lexer with `ui`/`maybe`/`skip` verdicts), `scripts/i18n_check.py`
+(catalogue key + placeholder parity, and a leftover-copy scan) and
+`docs/i18n-glossary.md`. The `en` catalogue is now the complete string list by
+construction, so the pipeline is a script, not an LLM scan; the `sv` catalogue was
+translated by `gemma4-31b` run serially. Verified: `cargo test` **1230 passed** /
+0 failed / 3 ignored, `cargo fmt --check` clean, `scripts/i18n_check.py` reports
+`2 locales, 451 keys, placeholders match`, and the static release build is
+unchanged (the catalogues are compile-time embedded — no runtime asset files). No
+test mutates the process locale, so existing English-string assertions stay valid.

@@ -191,6 +191,7 @@ Every setting below is also editable in `:settings` after setup — parity with 
   },
   "ui": {
     "theme": "tokyo-night",
+    "language": "auto",
     "splash": true,
     "banner": "always",
     "text_width": 100
@@ -207,6 +208,7 @@ Every setting below is also editable in `:settings` after setup — parity with 
 - `tools.searxng` — web search: `enabled`, `base_url` (a server you run), `managed` (Basher installs and runs its own).
 - `tools.fetch` — page fetching: `enabled`, `managed` (Basher's own trafilatura environment), `base_url` (a crawl4ai server, preferred when set and also used for JavaScript pages) and `api_key` (its bearer token, if it needs one).
 - `ui.theme` — `tokyo-night` (default), `gruvbox-dark`, `nord`, or `solarized-light`. Picked in `:settings` (live preview); `dark`/`light` are accepted as aliases for the first and last.
+- `ui.language` — `auto` (the default: the system locale via `sys-locale`, falling back to English when Basher does not ship that language), `en`, or `sv`. Picked as **Language** in `:settings` (Appearance); applies on Save — the whole UI repaints with no restart — and is *not* live-previewed, so Cancel leaves it unchanged. The interface, the onboarding wizard and the splash are translated; the wordmark and `--help` stay English.
 - `ui.text_width` — the maximum visible width of the AI's text (default `100` columns); `0` uses the whole terminal width. Long answers wrap here instead of running the full width of a wide terminal.
 - `ui.banner` — `always` (the default), `first_launch`, or `never`: the ASCII wordmark printed as a startup banner above the first prompt, on every launch and scrolling away with output (the splash's settle glides into the same spot, except when the onboarding wizard follows, DC-057). Editable as **Startup banner** in `:settings`. Takes effect on the next launch.
 - `ui.splash` — `true` (the default: the splash plays on **every** launch) or `false`; `--splash` always forces it. An older config's `first_launch`/`always`/`never` words still load (DC-058). The splash reveals a large, legible wordmark (ANSI Shadow `BASHER`) with a short diagonal-gradient wipe and a fading tagline, over a light starfield. It degrades everywhere: `NO_COLOR` or reduced motion (`BASHER_REDUCE_MOTION`/`NO_ANIMATIONS`) render it static, `tmux`/`screen` skip the shimmer, a non-UTF-8 terminal or a narrow one falls back to ASCII art, and a non-tty / `TERM=dumb` / `CI` run prints one plain `Basher v…` line and skips the alternate screen.

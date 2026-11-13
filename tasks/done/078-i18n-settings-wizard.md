@@ -113,14 +113,40 @@ Key files:
 
 ## Definition of done
 
-- [ ] Code written and run (smoke test verified: `:settings` → Svenska → Save)
-- [ ] All affected tests pass; key/placeholder parity + `sv` layout tests added
-- [ ] `cargo fmt --check` clean; static release build still succeeds
-- [ ] CONVENTIONS.md rules respected (no unwrap; configuration parity DC-050)
-- [ ] New config option reachable from `:settings`
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] ADR written (DC-066)
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run — the touched harnesses pass (`smoke_settings_parity`
+  15/15, `smoke_splash` 9/9, `smoke_wizard_searxng` 14/14, `smoke_wizard_fetch`
+  11/11); the **Language** row is `:settings` → Appearance, applied on Save
+- [x] All affected tests pass; key/placeholder parity + `sv` layout tests added
+  (`cargo test` 1230 passed / 0 failed / 3 ignored; `scripts/i18n_check.py`
+  reports `2 locales, 451 keys, placeholders match`)
+- [x] `cargo fmt --check` clean; static release build still succeeds
+- [x] CONVENTIONS.md rules respected (no unwrap; configuration parity DC-050)
+- [x] New config option reachable from `:settings`
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] ADR written (DC-066)
+- [x] Task card moved to `tasks/done/`
+
+## Outcome (2026-11-13)
+
+Shipped as planned, with four deltas worth recording:
+
+1. **`unic-langid` dropped** — `fluent-templates` re-exports `langid!` /
+   `LanguageIdentifier`, so only `fluent-templates` + `sys-locale` were added.
+2. **The shared setup flows and the splash tagline joined the slice** (the card
+   scoped 078 to the panel + wizard): `src/setup/{searxng,fetch}.rs`, the
+   searxng/fetch sidecar progress lines and `src/splash/mod.rs` all route
+   through `locales/{en,sv}/{setup,splash}.ftl`, because the panel's sub-flows
+   render that copy (DC-050).
+3. **`value_x` is derived, not fixed** (`settings::layout::value_column_x`); a
+   test parses the shipped `sv` catalogue and proves the longest Swedish label
+   ("Minnesomfång för cwd", 20 cells) clears its value column.
+4. **Model-facing text stays English by design** — the `web_search` fix hint,
+   `fetch_url` tool output, `AppError` diagnostics and `basher.log`, each marked
+   `// i18n-exempt` where a reader might expect otherwise. `clap --help` and the
+   wordmark remain English.
+
+`cargo fmt --check` clean; `scripts/i18n_check.py` reports the catalogues in
+parity; the static artifact is unchanged (compile-time-embedded catalogues).
 
 ## References
 
