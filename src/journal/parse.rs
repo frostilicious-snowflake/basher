@@ -1,23 +1,39 @@
-//! Heuristic command-line analysis for snapshot tracking (task card 013).
+//! Heuristic command-line analysis for snapshot tracking (task card 013;
+//! statement splitting and in-place editors: task card 076, DC-065).
 //!
 //! v1 is a *heuristic by command class*: a quote-aware tokenizer extracts
 //! the arguments of a small set of destructive command classes (rm, mv,
-//! cp, truncate, shred, `ln -sf`, nano/vim/vi/joe/micro/`emacs -nw`) plus
+//! cp, truncate, shred, `ln -sf`, nano/vim/vi/joe/micro/`emacs -nw`, the
+//! in-place editors `sed -i` / `perl -i` / `ex`, and `patch`) plus the
 //! `>` / `>>` redirect targets. Nothing is ever executed to figure out what
 //! a command does.
 //!
 //! Honesty rules (documented, not failures):
-//! - Pipes, `&&`, `;`, subshells, and command substitution *outside quotes*
-//!   make the whole line **untracked** (`tracked: []`) — the line is still
-//!   journaled.
+//! - The line is first cut into **statements** at every unquoted `;`, `&`,
+//!   `|`, `(`, `)`, backtick and newline; each statement is analyzed on its
+//!   own and the targets are unioned. A pipeline segment's redirect is a
+//!   real write, so `cat f | grep x > out.txt` tracks `out.txt` and
+//!   `rm a.txt && rm b.txt` tracks both.
+//! - A **heredoc body** (`<< 'EOF'` … `EOF`) is data, not commands, and is
+//!   skipped whole: `cat >> notes.txt << 'EOF'` tracks `notes.txt` even
+//!   when the body is a shell script full of `;` and `|`.
+//! - Leading shell **keywords** (`then`, `do`, `{`, `time`, …) are stepped
+//!   over, so `if x; then rm f; fi` still tracks `f`.
 //! - Unquoted glob characters (`* ? [`) in a path token make that token
 //!   untracked.
 //! - `$VARS` are expanded from the process environment only when *every*
 //!   reference resolves; anything exotic (`$?`, `$$`, `$(`, unset vars)
 //!   makes the token untracked.
 //! - `~` expands to `$HOME`; `~user` is untracked.
+//! - [`Plan::untracked`] means the line could not be cut into statements at
+//!   all — an unterminated quote, or a heredoc whose delimiter never
+//!   appears — not "the line used a pipe". Such a line is still journaled,
+//!   with nothing tracked.
+//!
+//! Known gaps (deliberately not guessed at): a destructive command behind a
+//! wrapper (`sudo rm f`, `sh -c 'rm f'`, `xargs rm`); `tee`/`dd of=` targets;
+//! and the files named *inside* a `patch` diff.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// A file a command may destroy or overwrite (path resolved against the
@@ -42,12 +58,215 @@ pub struct Plan {
 /// snapshot.
 #[must_use]
 pub fn plan(line: &str, cwd: Option<&Path>) -> Plan {
-    let (tokens, unsafe_line) = tokenize(line);
-    if unsafe_line || tokens.is_empty() {
-        return Plan {
-            tracked: Vec::new(),
-            untracked: unsafe_line,
-        };
+    let (statements, unparsable) = split_statements(line);
+    let mut tracked: Vec<Tracked> = Vec::new();
+    for statement in statements {
+        let (tokens, _) = tokenize(&statement);
+        for hit in analyze(&tokens, cwd) {
+            if !tracked.iter().any(|seen| seen.path == hit.path) {
+                tracked.push(hit);
+            }
+        }
+    }
+    Plan {
+        tracked,
+        untracked: unparsable,
+    }
+}
+
+/// Shell keywords that may open a statement without being the command.
+const SHELL_KEYWORDS: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "while", "until", "for", "do", "done", "case", "esac",
+    "in", "select", "function", "time", "!", "{", "}",
+];
+
+/// What a command's option tokens said.
+#[derive(Debug, Default, Clone, Copy)]
+struct Flags {
+    /// A flag containing `f` (`rm -f`, `ln -sf`).
+    force: bool,
+    /// `emacs -nw` (the plain form writes backup files around the target).
+    nw: bool,
+    /// `sed -i` / `perl -i`: the command edits its arguments in place.
+    in_place: bool,
+    /// The program text came through `-e` / `-f`, so no positional argument
+    /// is a program.
+    script_inline: bool,
+}
+
+/// Cut `line` into statements at every unquoted separator, dropping heredoc
+/// bodies. The second value is true when the line could not be cut at all
+/// (an unterminated quote, or a heredoc whose delimiter never appears).
+fn split_statements(line: &str) -> (Vec<String>, bool) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut unparsable = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            current.push(c);
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if c == '\\' {
+                current.push(c);
+                if let Some(&next) = chars.get(i + 1) {
+                    current.push(next);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if c == '"' {
+                in_double = false;
+            }
+            current.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                current.push(c);
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                current.push(c);
+                i += 1;
+            }
+            '\\' => {
+                current.push(c);
+                if let Some(&next) = chars.get(i + 1) {
+                    current.push(next);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            // Separators: a new statement starts here. `&&`, `||`, `;;` and
+            // `&` just leave empty statements behind (dropped on push).
+            ';' | '&' | '|' | '(' | ')' | '`' | '\n' => {
+                push_statement(&mut out, &mut current);
+                i += 1;
+            }
+            // A heredoc: `<<DELIM` / `<<-DELIM` / `<< 'DELIM'`. The body is
+            // data for the command, never statements — skip it whole.
+            '<' if chars.get(i + 1) == Some(&'<') => {
+                current.push('<');
+                current.push('<');
+                i += 2;
+                let strip_tabs = chars.get(i) == Some(&'-');
+                if strip_tabs {
+                    current.push('-');
+                    i += 1;
+                }
+                while matches!(chars.get(i), Some(' ' | '\t')) {
+                    i += 1;
+                }
+                let mut delimiter = String::new();
+                if matches!(chars.get(i), Some('\'' | '"')) {
+                    let quote = chars[i];
+                    i += 1;
+                    while i < chars.len() && chars[i] != quote {
+                        delimiter.push(chars[i]);
+                        i += 1;
+                    }
+                    if i < chars.len() {
+                        i += 1;
+                    }
+                } else {
+                    while i < chars.len() && !chars[i].is_whitespace() {
+                        delimiter.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                let word = delimiter
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                if !word {
+                    // `<<<` (a here-string) or `<<` with nothing usable: not
+                    // a heredoc, so nothing to skip.
+                    continue;
+                }
+                // Rest of the command line (a `; tail -1 …` may follow the
+                // delimiter) …
+                while i < chars.len() && chars[i] != '\n' {
+                    current.push(chars[i]);
+                    i += 1;
+                }
+                push_statement(&mut out, &mut current);
+                // … then the body, up to the delimiter line.
+                if i < chars.len() {
+                    i += 1;
+                }
+                let mut terminated = false;
+                while i < chars.len() {
+                    let start = i;
+                    let mut end = i;
+                    while end < chars.len() && chars[end] != '\n' {
+                        end += 1;
+                    }
+                    let body: String = if strip_tabs {
+                        chars[start..end]
+                            .iter()
+                            .skip_while(|c| **c == '\t')
+                            .collect()
+                    } else {
+                        chars[start..end].iter().collect()
+                    };
+                    i = if end < chars.len() { end + 1 } else { end };
+                    if body.trim_end() == delimiter {
+                        terminated = true;
+                        break;
+                    }
+                }
+                if !terminated {
+                    unparsable = true;
+                }
+            }
+            _ => {
+                current.push(c);
+                i += 1;
+            }
+        }
+    }
+    if in_single || in_double {
+        unparsable = true;
+    }
+    push_statement(&mut out, &mut current);
+    (out, unparsable)
+}
+
+fn push_statement(out: &mut Vec<String>, current: &mut String) {
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_owned());
+    }
+    current.clear();
+}
+
+/// One statement's redirect targets and command-class arguments.
+fn analyze(tokens: &[String], cwd: Option<&Path>) -> Vec<Tracked> {
+    // `then rm f`, `{ rm f`, `time rm f`: the keyword is not the command.
+    let mut first = 0;
+    while first < tokens.len() && SHELL_KEYWORDS.contains(&tokens[first].as_str()) {
+        first += 1;
+    }
+    let tokens = &tokens[first..];
+    if tokens.is_empty() {
+        return Vec::new();
     }
 
     let mut out: Vec<Tracked> = Vec::new();
@@ -72,8 +291,7 @@ pub fn plan(line: &str, cwd: Option<&Path>) -> Plan {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    let mut saw_force = false;
-    let mut saw_nw = false;
+    let mut flags = Flags::default();
     let mut args = Vec::new();
     let mut skip_next = false;
     for tok in &tokens[1..] {
@@ -81,20 +299,70 @@ pub fn plan(line: &str, cwd: Option<&Path>) -> Plan {
             skip_next = false;
             continue;
         }
-        if tok == ">" || tok == ">>" || tok == "<" {
+        if tok == ">" || tok == ">>" {
             continue; // redirects handled above
         }
-        if let Some(stripped) = tok.strip_prefix('-') {
-            if !stripped.is_empty() {
-                if stripped.contains('f') {
-                    saw_force = true;
+        if tok == "<" {
+            // An input redirect *reads* its target: skip it whole, or
+            // `patch f < d.diff` would track the diff as a write target.
+            skip_next = true;
+            continue;
+        }
+        if let Some(body) = tok.strip_prefix('-') {
+            if !body.is_empty() {
+                // `-f` and `--force` say the same thing; `--flag=value`
+                // carries its own value.
+                let name = body.trim_start_matches('-');
+                let name = name.split('=').next().unwrap_or(name);
+                match command {
+                    // `truncate -s SIZE file`: the size is not a path.
+                    "truncate" if name == "s" => skip_next = true,
+                    // `patch`'s value flags name inputs/outputs, not targets.
+                    "patch"
+                        if matches!(
+                            name,
+                            "i" | "input"
+                                | "o"
+                                | "output"
+                                | "d"
+                                | "directory"
+                                | "r"
+                                | "reject-file"
+                                | "p"
+                                | "strip"
+                        ) =>
+                    {
+                        skip_next = true;
+                    }
+                    // `sed -i` writes in place; `-e`/`-f` carry the program,
+                    // so the positional arguments are all files.
+                    "sed" => {
+                        if name.starts_with('i') {
+                            flags.in_place = true;
+                        }
+                        if matches!(name, "e" | "expression" | "f" | "file") {
+                            flags.script_inline = true;
+                            skip_next = true;
+                        }
+                    }
+                    // `perl -pi` is the in-place form; a cluster ending in
+                    // `e` means the *next* token is the program.
+                    "perl" => {
+                        if perl_in_place(body) {
+                            flags.in_place = true;
+                        }
+                        if body.ends_with('e') {
+                            flags.script_inline = true;
+                            skip_next = true;
+                        }
+                    }
+                    _ => {}
                 }
-                if stripped.contains("nw") {
-                    saw_nw = true;
+                if body.contains('f') {
+                    flags.force = true;
                 }
-                // `truncate -s SIZE file`: the size value is not a path.
-                if command == "truncate" && (stripped == "s" || stripped.starts_with('s')) {
-                    skip_next = true;
+                if body.contains("nw") {
+                    flags.nw = true;
                 }
             }
             continue;
@@ -107,30 +375,64 @@ pub fn plan(line: &str, cwd: Option<&Path>) -> Plan {
         "truncate" => true,
         // `ln` only when the link is forced (`ln -sf`); a plain `ln` that
         // refuses to overwrite destroys nothing.
-        "ln" => saw_force,
-        "nano" | "vim" | "vi" | "joe" | "micro" => true,
+        "ln" => flags.force,
+        "nano" | "vim" | "vi" | "joe" | "micro" | "ex" => true,
         // Plain `emacs` writes backup/autosave files around the target, so
         // only `emacs -nw` is tracked.
-        "emacs" => saw_nw,
+        "emacs" => flags.nw,
+        // The in-place editors (task 076, DC-065) write only when their
+        // in-place flag is present, and then the *file* arguments are the
+        // targets — the program text is not a path.
+        "sed" | "perl" => flags.in_place,
+        // `patch` writes the files it is given on the command line; the ones
+        // named inside the diff are unknowable from here.
+        "patch" => true,
         _ => false,
     };
 
-    if tracks_args {
-        for tok in args {
-            if let Some(expanded) = expand(&tok) {
-                out.push(resolve(expanded, cwd));
-            }
+    if !tracks_args {
+        return out;
+    }
+
+    let in_place_editor = matches!(command, "sed" | "perl");
+    if in_place_editor && !flags.script_inline && !args.is_empty() {
+        // The first positional argument is the program (`s/a/b/`).
+        args.remove(0);
+    }
+    for tok in args {
+        if in_place_editor && looks_like_a_program(&tok) {
+            // A program that leaked in anyway — the BSD form
+            // `sed -i SUFFIX 's/…/…/' file`, where the tokenizer cannot see
+            // that the suffix and the program were two tokens.
+            continue;
+        }
+        if let Some(expanded) = expand(&tok) {
+            out.push(resolve(expanded, cwd));
         }
     }
 
-    // Dedupe, keep first-seen order.
-    let mut seen = HashSet::new();
-    out.retain(|t| seen.insert(t.path.clone()));
+    out
+}
 
-    Plan {
-        tracked: out,
-        untracked: false,
-    }
+/// `perl`'s short option cluster: does it edit in place? `-Mstrict`,
+/// `-Ilib`, `-mfoo` and `-0…` attach a value, so the rest of the cluster is
+/// not a set of short flags.
+fn perl_in_place(body: &str) -> bool {
+    let value_attached = matches!(
+        body.chars().next(),
+        Some('M' | 'I' | 'W' | 'X' | 'V' | 'T' | 'U' | 'm' | 'x' | '0')
+    );
+    !value_attached && body.contains('i')
+}
+
+/// A `sed`/`perl` program text (`s|a|b|`, `y/a/b/`) that reached the
+/// positional list — it is not a file.
+fn looks_like_a_program(token: &str) -> bool {
+    let mut chars = token.chars();
+    matches!(chars.next(), Some('s' | 'y'))
+        && chars
+            .next()
+            .is_some_and(|delimiter| !delimiter.is_alphanumeric() && delimiter != '\\')
 }
 
 /// The absolute paths embedded in `line` (task 028's drift guard): the
@@ -473,20 +775,177 @@ mod tests {
             .is_empty());
     }
 
+    /// Task 076, DC-065: the line is cut into statements and each statement's
+    /// targets count — a pipeline segment that redirects a file really does
+    /// write that file, and a substitution's inner command still targets one.
     #[test]
-    fn pipes_and_subshells_make_the_line_untracked() {
+    fn compound_lines_track_every_statement() {
+        let p = plan("rm a.txt | tee b.txt", Some(cwd().as_path()));
+        assert!(!p.untracked);
+        assert_eq!(paths(&p), vec![cwd().join("a.txt").display().to_string()]);
+
+        let p = plan("rm a.txt && rm b.txt", Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![
+                cwd().join("a.txt").display().to_string(),
+                cwd().join("b.txt").display().to_string()
+            ]
+        );
+
+        let p = plan("rm a.txt; rm b.txt", Some(cwd().as_path()));
+        assert_eq!(paths(&p).len(), 2);
+
+        let p = plan("(rm a.txt)", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("a.txt").display().to_string()]);
+
+        let p = plan("cat f.txt | grep x > out.txt", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("out.txt").display().to_string()]);
+
+        let p = plan("echo $(sed -i 's/a/b/' f.txt)", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("f.txt").display().to_string()]);
+
+        // Nothing nameable: the substitution's result is unknowable.
+        let p = plan("rm $(cat list.txt)", Some(cwd().as_path()));
+        assert!(p.tracked.is_empty());
+        assert!(!p.untracked);
+    }
+
+    /// The owner's report (2026-11-13): an append to `~/.zshrc` through a
+    /// heredoc was journalled but not undoable, because the `;` inside the
+    /// heredoc *body* (script text, not commands) marked the whole line
+    /// untracked (task 076, DC-065).
+    #[test]
+    fn a_heredoc_body_is_data_not_commands() {
+        let line = "cat >> notes.txt << 'EOF'\n\n# Colored prompt\n\
+                    if [ \"$USER\" = root ]; then\n  PS1='red'\nfi\nEOF\ntail -8 notes.txt";
+        let p = plan(line, Some(cwd().as_path()));
+        assert!(!p.untracked, "a terminated heredoc is parseable");
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("notes.txt").display().to_string()]
+        );
+
+        // `<<-` strips leading tabs; a quoted delimiter is one word.
+        let line = "cat >> notes.txt <<-\"TSV\"\n\ta\tb\n\tTSV";
+        let p = plan(line, Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("notes.txt").display().to_string()]
+        );
+
+        // An unterminated heredoc: the shell would still be waiting for the
+        // body, so nothing is claimed.
+        let p = plan(
+            "cat >> notes.txt << 'EOF'\nrm f.txt\n",
+            Some(cwd().as_path()),
+        );
+        assert!(p.untracked);
+    }
+
+    /// The owner's second command: `sed -i '' 's|…|…|' ~/.zshrc` tracked
+    /// nothing because `sed` was not a command class at all — and the `|`
+    /// inside the program is data, not a pipeline (task 076, DC-065).
+    #[test]
+    fn in_place_editors_track_their_files_not_their_program() {
+        let notes = cwd().join("notes.txt").display().to_string();
         for line in [
-            "rm a.txt | tee b.txt",
-            "rm a.txt && rm b.txt",
-            "rm a.txt; rm b.txt",
-            "(rm a.txt)",
-            "rm `ls`",
-            "rm $(ls)",
+            // The owner's BSD form: the empty suffix disappears at tokenizing.
+            r"sed -i '' 's|a|b|' notes.txt",
+            // … and its program is a pipe-delimited expression.
+            r"sed -i '' 's|%F{blue}%~%f %~%# |%F{blue}%~%f %# |' notes.txt",
+            "sed -i 's/a/b/' notes.txt",
+            "sed -i.bak 's/a/b/' notes.txt",
+            "sed -i -e 's/a/b/' notes.txt",
+            "sed --in-place=.bak 's/a/b/' notes.txt",
+            // The BSD form with a *bare* suffix token: the suffix is skipped
+            // with the program, so only the file is left.
+            "sed -i .bak 's|a|b|' notes.txt",
         ] {
             let p = plan(line, Some(cwd().as_path()));
-            assert!(p.untracked, "line {line:?} should be untracked");
-            assert!(p.tracked.is_empty());
+            assert_eq!(paths(&p), vec![notes.clone()], "line {line:?}");
         }
+
+        // Without `-i` sed writes to stdout: nothing to undo.
+        assert!(plan("sed 's/a/b/' notes.txt", Some(cwd().as_path()))
+            .tracked
+            .is_empty());
+        // Several files are all targets.
+        let p = plan("sed -i 's/a/b/' a.txt b.txt", Some(cwd().as_path()));
+        assert_eq!(paths(&p).len(), 2);
+
+        // perl: `-pi` / `-i.bak` are in place, `-e` carries the program, and
+        // `-Mstrict`'s attached module is not an in-place flag.
+        for line in [
+            "perl -pi -e 's/a/b/' notes.txt",
+            "perl -i.bak -pe 's/a/b/' notes.txt",
+            "perl -pi 's/a/b/' notes.txt",
+        ] {
+            let p = plan(line, Some(cwd().as_path()));
+            assert_eq!(paths(&p), vec![notes.clone()], "line {line:?}");
+        }
+        assert!(plan("perl -e 'print 1' notes.txt", Some(cwd().as_path()))
+            .tracked
+            .is_empty());
+        assert!(plan(
+            "perl -Mstrict -e 'print 1' notes.txt",
+            Some(cwd().as_path())
+        )
+        .tracked
+        .is_empty());
+
+        // `ex` is an editor; `patch` writes the files it is given on its
+        // command line (the ones inside the diff are unknowable).
+        assert_eq!(
+            paths(&plan("ex notes.txt", Some(cwd().as_path()))),
+            vec![notes.clone()]
+        );
+        assert_eq!(
+            paths(&plan("patch notes.txt < d.diff", Some(cwd().as_path()))),
+            vec![notes.clone()]
+        );
+        assert_eq!(
+            paths(&plan("patch -i d.diff notes.txt", Some(cwd().as_path()))),
+            vec![notes.clone()]
+        );
+        assert!(plan("patch -p1 < d.diff", Some(cwd().as_path()))
+            .tracked
+            .is_empty());
+        assert!(plan("patch -d sub < d.diff", Some(cwd().as_path()))
+            .tracked
+            .is_empty());
+    }
+
+    /// A shell keyword opens a statement without being its command.
+    #[test]
+    fn leading_keywords_do_not_hide_the_command() {
+        for line in [
+            "if [ -f x ]; then rm f.txt; fi",
+            "while true; do rm f.txt; done",
+            "for f in a b; do rm f.txt; done",
+            "{ rm f.txt; }",
+            "! rm f.txt",
+            "time rm f.txt",
+        ] {
+            let p = plan(line, Some(cwd().as_path()));
+            assert!(
+                paths(&p).contains(&cwd().join("f.txt").display().to_string()),
+                "line {line:?} tracked {:?}",
+                paths(&p)
+            );
+        }
+    }
+
+    /// `untracked` is now only for a line that cannot be cut into statements
+    /// at all; a pipe (`rm a | tee b`) is not that any more.
+    #[test]
+    fn broken_lines_are_untracked() {
+        let p = plan("rm f.txt; echo 'oops", Some(cwd().as_path()));
+        assert!(p.untracked);
+        let p = plan("rm f.txt && rm g.txt", Some(cwd().as_path()));
+        assert!(!p.untracked);
+        let p = plan("echo hi | grep h", Some(cwd().as_path()));
+        assert!(!p.untracked);
     }
 
     #[test]

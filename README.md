@@ -73,7 +73,7 @@ The shell remains the default executor and the old `command not found` seam rema
 - **🛡️ Graduated approvals** — destructive commands ask `allow? [y/N/d/a]`: **d**escribe (a small model call explains what the command does), **a**lways-allow (session trust prefix, auto-runs future matching commands with an `⚙ auto-approved` tag). Dangerous tokens render red; the hard-deny list always re-prompts. `:trust` lists and clears session rules.
 - **😴 AFK mode** — `:afk` shows an explicit amber banner: read-only commands auto-run (`⚙ auto:`), writes still need `y`. An audited autonomy window — never opt-out magic.
 - **⊥ Read-only mode** — `:ro` blocks all mutating tool calls; an `RO` badge shows in the topbar.
-- **⎄ Terminal undo** — every destructive command (`rm`, `mv`, editors, redirects) is journaled with its pre-change content snapshotted under `~/.config/basher/journal/` + `snapshots/`. `:undo` lists, previews, and restores — restores of externally-modified files warn first (`⚠ edited outside basher`). Undo is itself undoable.
+- **⎄ Terminal undo** — every destructive command (`rm`, `mv`, editors and in-place edits like `sed -i`, redirects — every statement of a compound line is read) is journaled with its pre-change content snapshotted under `~/.config/basher/journal/` + `snapshots/`. `:undo` lists, previews, and restores — restores of externally-modified files warn first (`⚠ edited outside basher`). Undo is itself undoable.
 - **Context compaction** — at ~70% context usage the conversation folds older turns into a summary (auto, between turns; visible collapsible line; `Ctrl+K` to steer manually). Full history stays on disk. `:compress [focus]` does it on demand and keeps only the last exchange verbatim.
 
 ### AI-mode and conversations
