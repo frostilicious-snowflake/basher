@@ -55,6 +55,8 @@ pub enum RowAction {
     CycleTheme,
     /// Cycle the splash intro (first launch → always → never).
     CycleSplash,
+    /// Cycle the startup banner (always → first launch → never).
+    CycleBanner,
     /// Start editing the AI text width (`0` = full width).
     EditTextWidth,
     /// Flip the Read-only chip.
