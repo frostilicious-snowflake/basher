@@ -343,6 +343,9 @@ enum DescribeState {
 /// The visual role of a transcript line (drives the overlay's styling).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TKind {
+    /// The user's submitted prompt line, first in the transcript
+    /// (accent-styled so it can never be mistaken for the shell prompt).
+    Prompt,
     /// The `> Reasoning…` marker (dim).
     Reasoning,
     /// A tool step that succeeded (green `✓`).
@@ -376,6 +379,10 @@ struct Overlay {
     /// The visible lines (the tail, capped to the space below the cursor).
     /// Already styled — the model's answer lines carry their markdown spans.
     lines: Vec<Line<'static>>,
+    /// The index (within `lines`) of the `> Reasoning…` marker line, when a
+    /// turn's transcript is visible and the marker survived the tail cap.
+    /// Left-click target for toggling the streamed reasoning (DC-060).
+    reasoning_row: Option<usize>,
 }
 
 /// The most recent ops the undo list (`:undo`, DC-024) shows.
@@ -1021,13 +1028,25 @@ fn apply_event_to_turn(
     }
 }
 
-/// The transcript's head lines, in display order: the reasoning marker (if
-/// any), one line per tool step, one line per notice. The model's answer is
-/// rendered separately as markdown (see [`crate::ai::markdown`]) and the error
-/// line comes after it (see [`tail_line`]).
+/// The transcript's head lines, in display order: the user's prompt (if
+/// non-empty), the reasoning marker (if any), one line per tool step, one
+/// line per notice. The model's answer is rendered separately as markdown
+/// (see [`crate::ai::markdown`]) and the error line comes after it (see
+/// [`tail_line`]).
 #[must_use]
-fn head_lines(reasoning: bool, activity: &[ActivityEntry], notes: &[String]) -> Vec<TLine> {
+fn head_lines(
+    prompt: &str,
+    reasoning: bool,
+    activity: &[ActivityEntry],
+    notes: &[String],
+) -> Vec<TLine> {
     let mut lines = Vec::new();
+    if !prompt.is_empty() {
+        lines.push(TLine {
+            text: format!("> {prompt}"),
+            kind: TKind::Prompt,
+        });
+    }
     if reasoning {
         lines.push(TLine {
             text: "> Reasoning…".to_owned(),
@@ -1393,6 +1412,9 @@ fn approval_line(command: &str) -> Line<'static> {
 #[must_use]
 fn style_for(kind: TKind) -> Style {
     match kind {
+        // The prompt line shares the panel's prompt style, so the inline and
+        // panel transcripts render the user's words identically (DC-045).
+        TKind::Prompt => panel_prompt_style(),
         TKind::Reasoning => Style::default()
             .fg(theme::ansi(8))
             .add_modifier(Modifier::DIM),
@@ -1473,9 +1495,37 @@ fn overlay_anchor_clamped(anchor_row: usize, grid_height: u16) -> usize {
     anchor_row.min(grid_height.saturating_sub(1) as usize)
 }
 
+/// The absolute screen row of the overlay's `> Reasoning…` marker (DC-060):
+/// the grid's top row plus the anchor plus the marker's index within the
+/// visible lines. `None` when the marker is not on screen (no turn
+/// transcript, or it fell out of the tail cap) — the mouse handler only
+/// toggles on a hit.
+#[must_use]
+fn overlay_reasoning_screen_row(overlay: &Overlay, area_y: u16) -> Option<u16> {
+    overlay.reasoning_row.map(|row| {
+        area_y
+            .saturating_add(overlay.anchor_row as u16)
+            .saturating_add(row as u16)
+    })
+}
+
+/// The absolute screen row of the panel's `> Reasoning…` marker (DC-060):
+/// the panel's top row, plus the header row, plus the marker's row within
+/// the visible body window. `None` when the panel is closed or the marker is
+/// outside the window.
+#[must_use]
+fn panel_reasoning_screen_row(reasoning_row: Option<usize>, area_y: u16) -> Option<u16> {
+    reasoning_row.map(|row| area_y.saturating_add(1).saturating_add(row as u16))
+}
+
 /// A running agent turn: the thread, its stop flag, and everything the
 /// panel renders from the events received so far.
 struct ActiveTurn {
+    /// The line the user submitted, before shell-context injection
+    /// (DC-060): shown as the first transcript line so the user's own words
+    /// stay visible for the whole turn and in the committed scrollback.
+    /// For side-panel turns this equals the panel prompt.
+    prompt: String,
     /// The background thread running [`Agent::run`].
     thread: AgentThread,
     /// The stop flag the UI sets on Esc (the loop checks it between rounds
@@ -1538,10 +1588,6 @@ struct ActiveTurn {
     /// a finish with a known non-zero exit marks the remembered pair
     /// failed (`memory.record_failure`).
     running_commands: std::collections::HashMap<String, String>,
-    /// The panel prompt this turn was started from (task 058): `Some` only
-    /// for turns started from the side panel, whose transcript belongs to
-    /// the panel (never the app's PTY).
-    panel_prompt: Option<String>,
 }
 
 /// Which pane owns the keyboard while the side panel is open (task 058,
@@ -1586,6 +1632,10 @@ struct PanelView {
     input: Line<'static>,
     /// The caret's `(column, row)` relative to the panel area.
     cursor: (u16, u16),
+    /// The row (within `body`, 0-based) of the live turn's `> Reasoning…`
+    /// marker, when it is visible in the window — the left-click target for
+    /// toggling the streamed reasoning (DC-060).
+    reasoning_row: Option<usize>,
 }
 
 /// The running application state.
@@ -1704,6 +1754,14 @@ struct App {
     /// The topbar segment under the mouse (hover highlight); `None` when
     /// the pointer is not over a clickable segment.
     hovered: Option<TopbarAction>,
+    /// The absolute screen row of the inline transcript's `> Reasoning…`
+    /// marker from the last draw (the left-click target, DC-060); `None`
+    /// when no turn transcript (or its marker) is on screen.
+    overlay_reasoning_row: Option<u16>,
+    /// The absolute screen row of the side panel's `> Reasoning…` marker
+    /// from the last draw (the left-click target, DC-060); `None` when the
+    /// panel is closed or its marker is outside the visible window.
+    panel_reasoning_row: Option<u16>,
     /// The open undo list (`:undo`, DC-024); `None` = closed.
     undo_view: Option<UndoView>,
     /// The open fuzzy history picker (`Ctrl+R`, task 019); `None` = closed.
@@ -1939,6 +1997,8 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         editor: AiEditor::new(),
         shell_log: Vec::new(),
         hovered: None,
+        overlay_reasoning_row: None,
+        panel_reasoning_row: None,
         undo_view: None,
         history_view: None,
         resume_view: None,
@@ -2571,14 +2631,17 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         }
                     }
                 }
-                Event::Mouse(mouse) if app.turn.is_none() => {
+                Event::Mouse(mouse) => {
                     // Mouse routing (task 009): the topbar row always
                     // belongs to basher; over an app that tracks the
                     // mouse, grid events are encoded in the app's
                     // requested format and forwarded to the PTY (with
                     // Shift+wheel kept as the viewport escape hatch);
                     // without tracking, the wheel scrolls basher's own
-                    // viewport (today's behavior).
+                    // viewport (today's behavior). DC-060: routed while a
+                    // turn runs too — the topbar, the side panel, and the
+                    // transcript's `> Reasoning…` marker stay reachable,
+                    // and forwarding to a mouse-tracking app is unchanged.
                     let mode = app.state.mouse_mode();
                     let (width, height) = app
                         .terminal
@@ -2605,6 +2668,17 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                     if on_panel {
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
+                                // DC-060: a click on the panel's `>
+                                // Reasoning…` marker toggles the streamed
+                                // reasoning (Tab does the same).
+                                if app.turn.is_some()
+                                    && app.panel_reasoning_row.is_some_and(|row| row == mouse.row)
+                                {
+                                    if let Some(turn) = app.turn.as_mut() {
+                                        turn.reasoning_expanded = !turn.reasoning_expanded;
+                                    }
+                                    app.dirty = true;
+                                }
                                 if app.panel_focus != PaneFocus::Panel {
                                     app.panel_focus = PaneFocus::Panel;
                                     app.dirty = true;
@@ -2657,7 +2731,24 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                     writer.write(&bytes)?;
                                 }
                             }
-                            MouseRoute::Ignore => {}
+                            MouseRoute::Ignore => {
+                                // DC-060: while a turn runs, a left click on
+                                // the inline transcript's `> Reasoning…`
+                                // marker toggles the streamed reasoning (the
+                                // marker's row is composed and stored by
+                                // `draw`).
+                                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                                    && app.turn.is_some()
+                                    && app
+                                        .overlay_reasoning_row
+                                        .is_some_and(|row| row == mouse.row)
+                                {
+                                    if let Some(turn) = app.turn.as_mut() {
+                                        turn.reasoning_expanded = !turn.reasoning_expanded;
+                                    }
+                                    app.dirty = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -3609,7 +3700,7 @@ impl App {
             turn.answer.clone()
         };
         self.panel_history.push(PanelTurn {
-            input: turn.panel_prompt.clone().unwrap_or_default(),
+            input: turn.prompt.clone(),
             answer,
             reasoning: turn.reasoning,
             activity: turn.activity.clone(),
@@ -3650,15 +3741,20 @@ impl App {
             Span::styled(self.panel_context_label(), auto_tag_style()),
         ]);
 
-        let mut lines = self.panel_body_lines(width);
+        let (mut lines, marker_index) = self.panel_body_lines(width);
         let body_height = usize::from(area.height.saturating_sub(2));
+        // The marker's row within the visible body window (DC-060), tracked
+        // through the tail windowing below.
+        let mut reasoning_row = marker_index;
         if body_height == 0 {
             lines.clear();
+            reasoning_row = None;
         } else if lines.len() > body_height {
             let scroll = self.panel_scroll.min(lines.len() - body_height);
             let start = lines.len() - body_height - scroll;
             lines = lines.split_off(start);
             lines.truncate(body_height);
+            reasoning_row = reasoning_row.and_then(|i| i.checked_sub(start));
         }
 
         let (input, cursor_col) = panel_input_line(
@@ -3672,27 +3768,34 @@ impl App {
             body: lines,
             input,
             cursor: (cursor_col, area.height.saturating_sub(1)),
+            reasoning_row,
         }
     }
 
     /// The panel's transcript lines, oldest first: the committed panel turns
     /// and then the live turn, all rendered with the inline path's renderer
     /// (DC-045) so the conversation reads the same wherever it appears.
-    fn panel_body_lines(&self, width: usize) -> Vec<Line<'static>> {
+    /// Returns the lines and the index of the live turn's `> Reasoning…`
+    /// marker within them (the click target, DC-060), if any.
+    fn panel_body_lines(&self, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
         let mut lines: Vec<Line<'static>> = Vec::new();
         for turn in &self.panel_history {
             push_panel_turn(&mut lines, turn, width);
         }
+        let mut marker_index: Option<usize> = None;
         if let Some(turn) = &self.turn {
-            if let Some(prompt) = &turn.panel_prompt {
-                lines.push(Line::styled(format!("> {prompt}"), panel_prompt_style()));
-            }
             let error = error_of(turn.reason.as_ref());
-            let mut head = head_lines(turn.reasoning, &turn.activity, &turn.notes);
-            if let Some(marker) = head.first_mut() {
+            let head_start = lines.len();
+            let mut head = head_lines(&turn.prompt, turn.reasoning, &turn.activity, &turn.notes);
+            // The marker's position within the head: it is no longer index 0
+            // now that the prompt line comes first (DC-060).
+            let marker_pos = head.iter().position(|l| l.kind == TKind::Reasoning);
+            if let Some(marker) = head.iter_mut().find(|l| l.kind == TKind::Reasoning) {
                 if turn_spinner_pending(turn) {
                     *marker = reasoning_head_line(turn.spinner_frame);
                 }
+            }
+            if let Some(pos) = marker_pos {
                 if turn.reasoning_expanded && !turn.reasoning_text.is_empty() {
                     let wrapped =
                         wrapped_reasoning_lines(last_raw_lines(&turn.reasoning_text, 60), width)
@@ -3701,10 +3804,17 @@ impl App {
                                 text,
                                 kind: TKind::Reasoning,
                             });
-                    head.splice(1..1, wrapped);
+                    head.splice(pos + 1..pos + 1, wrapped);
                 }
             }
             lines.extend(head.iter().map(head_line_to_line));
+            let note_count = turn.compaction.as_ref().map(|note| {
+                let mut count = 1;
+                if note.expanded {
+                    count += wrapped_reasoning_lines(&note.summary, width).len();
+                }
+                count
+            });
             if let Some(note) = &turn.compaction {
                 let mut note_lines = vec![Line::styled(note.line(), auto_tag_style())];
                 if note.expanded {
@@ -3714,6 +3824,7 @@ impl App {
                 }
                 lines.splice(0..0, note_lines);
             }
+            marker_index = marker_pos.map(|pos| head_start + pos + note_count.unwrap_or(0));
             // Only the tail of a streaming answer is ever visible; parse a
             // bounded suffix (the same streaming-cost rule as the overlay).
             let answer_tail = crate::ai::markdown::overlay_tail(&turn.answer, 80);
@@ -3745,7 +3856,7 @@ impl App {
                 auto_tag_style(),
             ));
         }
-        lines
+        (lines, marker_index)
     }
 
     /// The ghost-text key action (task 018), if the key is consumed by the
@@ -5553,11 +5664,7 @@ fn panel_prompt_style() -> Style {
 /// prompt, the head (reasoning marker, tool steps, notices), the answer as
 /// Markdown (the inline path's renderer), the error line, and a blank spacer.
 fn push_panel_turn(lines: &mut Vec<Line<'static>>, turn: &PanelTurn, width: usize) {
-    lines.push(Line::styled(
-        format!("> {}", turn.input),
-        panel_prompt_style(),
-    ));
-    let head = head_lines(turn.reasoning, &turn.activity, &turn.notes);
+    let head = head_lines(&turn.input, turn.reasoning, &turn.activity, &turn.notes);
     lines.extend(head.iter().map(head_line_to_line));
     push_panel_answer(lines, &turn.answer, width);
     if let Some(tail) = tail_line(turn.error.as_deref()) {
@@ -5773,6 +5880,11 @@ impl App {
         // input byte-identical. A panel turn skips the injection (task 058):
         // its context is the app's screen, and "the shell commands you ran"
         // would be noise about the shell hidden behind the app.
+        // DC-060: the prompt as the user typed it, kept for the transcript
+        // (before the context injection rewrites the input), so the user's
+        // own words stay visible for the whole turn and in the committed
+        // scrollback.
+        let prompt = panel_prompt.clone().unwrap_or_else(|| input.clone());
         let input = if panel_prompt.is_some() {
             input
         } else {
@@ -6182,6 +6294,7 @@ impl App {
         });
 
         self.turn = Some(ActiveTurn {
+            prompt,
             thread,
             stop,
             state_rx: outcome_receiver,
@@ -6205,7 +6318,6 @@ impl App {
             afk,
             afk_windows,
             running_commands: std::collections::HashMap::new(),
-            panel_prompt,
         });
         self.gate_sender = Some(gate_sender);
         self.dirty = true;
@@ -6698,19 +6810,20 @@ impl App {
     fn commit_transcript(&mut self, turn: &ActiveTurn, reason: Option<&FinishReason>) {
         let error = error_of(reason);
 
-        // The committed transcript: the plain head (reasoning marker, tool
-        // steps, notices), the model's answer rendered as markdown (ANSI/SGR
-        // bytes the grid themes automatically), and — on a failed turn — the
-        // final error line.
+        // The committed transcript: the plain head (the user's prompt, the
+        // reasoning marker, tool steps, notices — DC-060), the model's answer
+        // rendered as markdown (ANSI/SGR bytes the grid themes automatically),
+        // and — on a failed turn — the final error line.
         let width = usize::from(
             self.config
                 .ui
                 .content_width(self.terminal.size().map(|s| s.width).unwrap_or(80)),
         );
-        let mut body: Vec<String> = head_lines(turn.reasoning, &turn.activity, &turn.notes)
-            .into_iter()
-            .map(|line| line.text)
-            .collect();
+        let mut body: Vec<String> =
+            head_lines(&turn.prompt, turn.reasoning, &turn.activity, &turn.notes)
+                .into_iter()
+                .map(|line| line.text)
+                .collect();
         // The compaction that ran before this turn (task 022): committed
         // as a plain line at the top of the transcript.
         if let Some(note) = &turn.compaction {
@@ -7119,6 +7232,21 @@ impl App {
         // *before* the draw call (as above).
         let overlay = self.compose_overlay(main_area, editor_extra_rows);
 
+        // The `> Reasoning…` markers' absolute screen rows (DC-060): stored
+        // here, between the compose and the draw, so the mouse handler can
+        // hit-test them without recomposing the overlay (the same pattern as
+        // the topbar's `hovered`).
+        self.overlay_reasoning_row = overlay
+            .as_ref()
+            .map(|o| overlay_reasoning_screen_row(o, main_area.y))
+            .flatten();
+        self.panel_reasoning_row = panel_view
+            .as_ref()
+            .map(|v| {
+                panel_reasoning_screen_row(v.reasoning_row, panel_area.map(|a| a.y).unwrap_or(0))
+            })
+            .flatten();
+
         // The topbar's state and hover highlight, composed *before* the
         // draw call so the closure never borrows `self` (as above). The
         // hover only applies when the pointer may interact (no turn, no
@@ -7429,24 +7557,40 @@ impl App {
         // information, so it wins over everything else.
         if let Some(palette) = &self.palette {
             let lines = palette_view_lines(palette, term_area.width as usize, capacity);
-            return Some(Overlay { anchor_row, lines });
+            return Some(Overlay {
+                anchor_row,
+                lines,
+                reasoning_row: None,
+            });
         }
 
         if let Some(view) = &self.undo_view {
             let lines = undo_view_lines(view, capacity);
-            return Some(Overlay { anchor_row, lines });
+            return Some(Overlay {
+                anchor_row,
+                lines,
+                reasoning_row: None,
+            });
         }
 
         // The history picker (task 019): the same anchor pattern.
         if let Some(view) = &self.history_view {
             let lines = history_view_lines(view, term_area.width as usize, capacity);
-            return Some(Overlay { anchor_row, lines });
+            return Some(Overlay {
+                anchor_row,
+                lines,
+                reasoning_row: None,
+            });
         }
 
         // The session picker (task 020): the same anchor pattern.
         if let Some(view) = &self.resume_view {
             let lines = resume_view_lines(view, term_area.width as usize, capacity);
-            return Some(Overlay { anchor_row, lines });
+            return Some(Overlay {
+                anchor_row,
+                lines,
+                reasoning_row: None,
+            });
         }
 
         // The compaction steering prompt (task 022): one dim line below
@@ -7457,6 +7601,7 @@ impl App {
             return Some(Overlay {
                 anchor_row,
                 lines: vec![Line::styled(line, auto_tag_style())],
+                reasoning_row: None,
             });
         }
 
@@ -7470,7 +7615,11 @@ impl App {
                     lines.push(Line::styled(piece, auto_tag_style()));
                 }
             }
-            return Some(Overlay { anchor_row, lines });
+            return Some(Overlay {
+                anchor_row,
+                lines,
+                reasoning_row: None,
+            });
         }
 
         // Task 058: while the side panel is open it renders the running turn.
@@ -7490,7 +7639,11 @@ impl App {
                 .into_iter()
                 .map(|text| Line::styled(text, style_for(TKind::Approval)))
                 .collect();
-            return Some(Overlay { anchor_row, lines });
+            return Some(Overlay {
+                anchor_row,
+                lines,
+                reasoning_row: None,
+            });
         };
 
         // The transcript as ratatui lines: the styled head (reasoning marker,
@@ -7498,13 +7651,20 @@ impl App {
         // on a failed turn — the final error line.
         let width = usize::from(self.config.ui.content_width(term_area.width)).max(1);
         let error = error_of(turn.reason.as_ref());
-        let mut head = head_lines(turn.reasoning, &turn.activity, &turn.notes);
-        if let Some(marker) = head.first_mut() {
+        // DC-060: the user's prompt is the transcript's first line, so the
+        // user's own words stay visible for the whole turn.
+        let mut head = head_lines(&turn.prompt, turn.reasoning, &turn.activity, &turn.notes);
+        // The marker's position within the head: it is no longer index 0
+        // now that the prompt line comes first (DC-060).
+        let marker_pos = head.iter().position(|l| l.kind == TKind::Reasoning);
+        if let Some(marker) = head.iter_mut().find(|l| l.kind == TKind::Reasoning) {
             // While the turn has produced nothing visible yet, the reasoning
             // marker animates a spinner so feedback is immediate.
             if turn_spinner_pending(turn) {
                 *marker = reasoning_head_line(turn.spinner_frame);
             }
+        }
+        if let Some(pos) = marker_pos {
             // Uncollapsed reasoning (Tab): the streamed reasoning text
             // (wrapped, dim) inserted right after the marker. Only the last
             // few raw lines can ever be visible (the overlay shows a tail),
@@ -7517,10 +7677,13 @@ impl App {
                         text,
                         kind: TKind::Reasoning,
                     });
-                head.splice(1..1, wrapped);
+                head.splice(pos + 1..pos + 1, wrapped);
             }
         }
         let mut lines: Vec<Line<'static>> = head.iter().map(head_line_to_line).collect();
+        // The marker's index within the transcript lines, tracked through the
+        // compaction splice and the tail cap below (the click target, DC-060).
+        let mut reasoning_row = marker_pos;
         // The compaction that ran before this turn (task 022): the one
         // line at the top of the transcript, the full summary when
         // expanded (Tab).
@@ -7531,6 +7694,7 @@ impl App {
                     note_lines.push(Line::styled(piece, auto_tag_style()));
                 }
             }
+            reasoning_row = reasoning_row.map(|i| i + note_lines.len());
             lines.splice(0..0, note_lines);
         }
         // Only the visible tail of the answer is ever shown, so parse a
@@ -7605,8 +7769,13 @@ impl App {
         if lines.len() > capacity {
             let skip = lines.len() - capacity;
             lines = lines.split_off(skip);
+            reasoning_row = reasoning_row.and_then(|i| i.checked_sub(skip));
         }
-        Some(Overlay { anchor_row, lines })
+        Some(Overlay {
+            anchor_row,
+            lines,
+            reasoning_row,
+        })
     }
 
     /// Render the "shell exited" screen and wait for a key to quit.
@@ -8630,12 +8799,13 @@ mod tests {
         answer: &str,
         error: Option<&str>,
     ) -> Vec<String> {
-        commit_body_at(reasoning, activity, notes, answer, error, 80)
+        commit_body_at("", reasoning, activity, notes, answer, error, 80)
     }
 
     /// The width-parameterized mirror of `commit_transcript`'s body assembly
     /// (wrap included), for the 44/80-column tests.
     fn commit_body_at(
+        prompt: &str,
         reasoning: bool,
         activity: &[ActivityEntry],
         notes: &[String],
@@ -8643,7 +8813,7 @@ mod tests {
         error: Option<&str>,
         width: usize,
     ) -> Vec<String> {
-        let mut body: Vec<String> = head_lines(reasoning, activity, notes)
+        let mut body: Vec<String> = head_lines(prompt, reasoning, activity, notes)
             .into_iter()
             .map(|line| line.text)
             .collect();
@@ -8768,6 +8938,91 @@ mod tests {
                 "> error: boom".to_owned(),
             ]
         );
+    }
+
+    /// DC-060: the user's prompt is the transcript's first line, in its own
+    /// (accent) style, followed by the reasoning marker — so it can never be
+    /// mistaken for the shell prompt. An empty prompt adds no line.
+    #[test]
+    fn head_lines_puts_the_prompt_first() {
+        let lines = head_lines(
+            "why is the build slow?",
+            true,
+            &activity(&[("ran: ls", Some(true))]),
+            &[],
+        );
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "> why is the build slow?");
+        assert_eq!(lines[0].kind, TKind::Prompt);
+        assert_eq!(lines[1].text, "> Reasoning…");
+        assert_eq!(lines[1].kind, TKind::Reasoning);
+        assert_eq!(lines[2].text, "> ran: ls ✓");
+        // The prompt line renders in the panel's prompt style (DC-045).
+        let line = head_line_to_line(&lines[0]);
+        assert_eq!(line.style, panel_prompt_style());
+        // An empty prompt adds no line (the old layout).
+        let lines = head_lines("", true, &[], &[]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "> Reasoning…");
+    }
+
+    /// DC-060: the committed scrollback transcript starts with the user's
+    /// prompt, then the head, then the answer.
+    #[test]
+    fn the_committed_transcript_starts_with_the_prompt() {
+        let body = commit_body_at(
+            "summarize this file",
+            true,
+            &activity(&[("read f", Some(true))]),
+            &[],
+            "the answer",
+            None,
+            80,
+        );
+        assert_eq!(
+            body,
+            vec![
+                "> summarize this file".to_owned(),
+                "> Reasoning…".to_owned(),
+                "> read f ✓".to_owned(),
+                "  the answer".to_owned(),
+            ]
+        );
+        // An empty prompt keeps the old shape.
+        assert_eq!(
+            commit_body_at("", true, &[], &[], "", None, 80),
+            vec!["> Reasoning…".to_owned()]
+        );
+    }
+
+    /// DC-060: the click target's screen row — the grid's top plus the
+    /// anchor plus the marker's index; `None` when the marker is not on
+    /// screen.
+    #[test]
+    fn overlay_reasoning_screen_row_maps_anchor_plus_index() {
+        let overlay = Overlay {
+            anchor_row: 5,
+            lines: vec![
+                Line::from("> the prompt"),
+                Line::from("> Reasoning…"),
+                Line::from("> ran: ls ✓"),
+            ],
+            reasoning_row: Some(1),
+        };
+        assert_eq!(overlay_reasoning_screen_row(&overlay, 2), Some(8));
+        let no_marker = Overlay {
+            reasoning_row: None,
+            ..overlay
+        };
+        assert_eq!(overlay_reasoning_screen_row(&no_marker, 2), None);
+    }
+
+    /// DC-060: the panel's marker row — the panel's top plus the header row
+    /// plus the marker's row within the visible body.
+    #[test]
+    fn panel_reasoning_screen_row_maps_the_body_row() {
+        assert_eq!(panel_reasoning_screen_row(Some(3), 4), Some(8));
+        assert_eq!(panel_reasoning_screen_row(None, 4), None);
     }
 
     #[test]
@@ -8924,7 +9179,7 @@ mod tests {
         let answer =
             "Your home directory is /home/user and it contains your configuration files.";
         for width in [44usize, 80] {
-            let body = commit_body_at(false, &[], &[], answer, None, width);
+            let body = commit_body_at("", false, &[], &[], answer, None, width);
             for line in &body {
                 assert!(
                     display_len(line) <= width,
@@ -9215,6 +9470,7 @@ mod tests {
             lines: vec![Line::from(
                 "unterminated quote: it's — talk to the assistant? [y/N]",
             )],
+            reasoning_row: None,
         };
         let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
         Paragraph::new(&overlay.lines[..area.height as usize]).render(area, &mut buf);
@@ -9487,6 +9743,7 @@ mod tests {
         let overlay = Overlay {
             anchor_row: 5,
             lines: (0..20).map(|i| Line::from(format!("line {i}"))).collect(),
+            reasoning_row: None,
         };
         let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
         assert_eq!(area.y, 6); // grid_area.y + anchor
@@ -9500,6 +9757,7 @@ mod tests {
             let overlay = Overlay {
                 anchor_row: anchor,
                 lines: vec![Line::from("x")],
+                reasoning_row: None,
             };
             assert!(
                 overlay_area(&overlay, grid_area_60x10()).is_none(),
@@ -9572,7 +9830,7 @@ mod tests {
             &mut compaction,
             AgentEvent::ContentDelta("a sequence from 1 to 5".into()),
         );
-        let head = head_lines(reasoning, &activity, &notes);
+        let head = head_lines("", reasoning, &activity, &notes);
         assert_eq!(head.first().map(|l| l.text.as_str()), Some("> Reasoning…"));
         assert_eq!(answer, "a sequence from 1 to 5");
 
@@ -9582,6 +9840,7 @@ mod tests {
             lines: (0..30)
                 .map(|i| Line::from(format!("transcript {i}")))
                 .collect(),
+            reasoning_row: None,
         };
         let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
         assert_eq!(area.y + area.height, 10, "never past the grid's bottom");
@@ -10008,6 +10267,7 @@ mod tests {
         let overlay = Overlay {
             anchor_row: 5,
             lines: (0..20).map(|i| Line::from(format!("answer {i}"))).collect(),
+            reasoning_row: None,
         };
         let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
         // `compose_overlay` tail-caps to the capacity before drawing:
@@ -10190,6 +10450,7 @@ mod tests {
         let (_outcome_tx, outcome_rx) = channel();
         (
             ActiveTurn {
+                prompt: String::new(),
                 thread,
                 stop: Arc::new(AtomicBool::new(false)),
                 state_rx: outcome_rx,
@@ -10213,7 +10474,6 @@ mod tests {
                 afk: false,
                 afk_windows: Vec::new(),
                 running_commands: std::collections::HashMap::new(),
-                panel_prompt: None,
             },
             ready_rx,
         )
@@ -10402,7 +10662,7 @@ mod tests {
         assert!(turn.approval_pending.is_none());
         assert_eq!(turn.activity.len(), 1);
         assert!(turn.activity[0].afk_auto, "the step is tagged");
-        let line = head_lines(false, &turn.activity, &[]);
+        let line = head_lines("", false, &turn.activity, &[]);
         assert!(line[0].text.ends_with(AFK_TAG), "{}", line[0].text);
     }
 
@@ -10552,7 +10812,7 @@ mod tests {
             auto: false,
             afk_auto: true,
         };
-        let lines = head_lines(false, std::slice::from_ref(&entry), &[]);
+        let lines = head_lines("", false, std::slice::from_ref(&entry), &[]);
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.spans.len(), 2, "{line:?}");
         assert!(line.spans[1].style.add_modifier.contains(Modifier::DIM));
@@ -10563,7 +10823,7 @@ mod tests {
             afk_auto: true,
             ..entry
         };
-        let lines = head_lines(false, std::slice::from_ref(&entry), &[]);
+        let lines = head_lines("", false, std::slice::from_ref(&entry), &[]);
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.spans[1].content.as_ref(), AUTO_TAG);
     }
@@ -10735,7 +10995,7 @@ mod tests {
             auto: true,
             afk_auto: false,
         }];
-        let lines = head_lines(false, &entries, &[]);
+        let lines = head_lines("", false, &entries, &[]);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].text.starts_with("> ran: git status ✓"));
         assert!(lines[0].text.ends_with(AUTO_TAG));
@@ -10755,7 +11015,7 @@ mod tests {
             auto: false,
             afk_auto: false,
         }];
-        let lines = head_lines(false, &entries, &[]);
+        let lines = head_lines("", false, &entries, &[]);
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.spans.len(), 1);
     }

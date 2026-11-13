@@ -124,6 +124,25 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Your prompt stays visible while the AI thinks, and the `> Reasoning…`
+  marker is clickable (task 070, DC-060).** Two owner-reported gaps in the
+  inline transcript. (1) *"my prompt disappears while the AI reasons"*: on the
+  shell-prompt path the typed line was erased (Ctrl+U) before the turn
+  started, and the committed scrollback rebuilt the transcript from the head +
+  answer only, so the user's own words were on screen for none of the turn.
+  The turn now keeps the submitted line (`ActiveTurn.prompt`, captured before
+  the shell-context injection) and renders it as the transcript's first line —
+  `> {prompt}` in the same accent style the side panel has always used — in
+  the live overlay **and** the committed scrollback, so the two transcript
+  surfaces agree (DC-045). (2) *"I can't click Reasoning"*: every mouse event
+  was dropped while a turn ran, so the streamed reasoning could only be
+  revealed with Tab. Mouse events are now routed during a turn too — the
+  topbar, the side panel, and the forwarding to a mouse-tracking full-screen
+  app (DC-022/DC-047) keep their documented behaviour — and a left click on
+  the `> Reasoning…` line (inline transcript **or** panel) toggles the
+  streamed reasoning exactly like Tab, which keeps working. New
+  `scripts/probe_turn_prompt_click.py` proves both with a stub LLM.
+
 - **Action rows in `:settings` show their value again (DC-058).** The panel's
   `RowKind::Action` rows drew only their hint, never their value, so **Splash
   intro** showed the static hint "first launch → always → never" where its
