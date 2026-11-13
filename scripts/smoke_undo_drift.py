@@ -32,6 +32,7 @@ Protocol notes (learned the hard way): the splash plays out with NO keys
 followed by a master read (an undrained PTY drops input); ratatui only
 diff-renders the final screen state.
 """
+import codecs
 import json
 import os
 import pty
@@ -42,6 +43,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import pyte
 
 BIN = os.path.join(os.path.dirname(__file__), "..", "target", "release", "basher")
 
@@ -73,6 +76,19 @@ def reap_children():
 
 all_data = bytearray()
 
+# The master carries ratatui's *diff* output, not the shell's stream (the app
+# reads its own inner PTY and re-renders). Glyphs are therefore split by
+# cursor moves, so assertions run against an emulated screen, exactly like
+# the other PTY smokes.
+SCREEN = pyte.Screen(160, 40)
+STREAM = pyte.Stream(SCREEN)
+DECODER = codecs.getincrementaldecoder("utf-8")("replace")
+
+
+def screen_text():
+    """The current screen as plain text, one display row per line."""
+    return "\n".join(SCREEN.display)
+
 
 def read_available(fd, duration):
     """Read whatever is available on fd for up to `duration` seconds."""
@@ -83,12 +99,18 @@ def read_available(fd, duration):
         if r:
             try:
                 chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                # macOS's select can report a pty master readable and then a
+                # blocking read waits for data; the master is non-blocking so
+                # the loop's deadline (not the kernel) bounds the wait.
+                continue
             except OSError:
                 break
             if not chunk:
                 break
             data += chunk
             all_data.extend(chunk)
+            STREAM.feed(DECODER.decode(chunk))
     return data
 
 
@@ -112,13 +134,30 @@ def type_slow(fd, text, settle=0.08):
     return typed
 
 
-def wait_for(fd, marker, total=12.0, interval=0.5):
-    """Read until `marker` appears in the accumulated (ANSI-stripped) text."""
+def prompt_ready():
+    """True when the shell cursor sits on a fresh, empty `PROMPT> ` line."""
+    line = SCREEN.display[SCREEN.cursor.y]
+    return line.startswith("PROMPT>") and not line[len("PROMPT> "):].strip()
+
+
+def wait_prompt(fd, total=10.0, interval=0.4):
+    """Read until the shell shows its next empty prompt."""
     buf = b""
     start = time.time()
     while time.time() - start < total:
         buf += read_available(fd, interval)
-        if marker in strip_ansi(buf.decode("utf-8", errors="replace")):
+        if prompt_ready():
+            break
+    return buf
+
+
+def wait_for(fd, marker, total=12.0, interval=0.5):
+    """Read until `marker` appears on the emulated screen."""
+    buf = b""
+    start = time.time()
+    while time.time() - start < total:
+        buf += read_available(fd, interval)
+        if marker in screen_text():
             break
     return buf
 
@@ -148,6 +187,9 @@ class Session:
     """One isolated Basher PTY session in its own HOME/config/work dir."""
 
     def __init__(self, name):
+        # One screen model per session: scenarios must not see each other.
+        SCREEN.reset()
+        DECODER.reset()
         self.config_home = tempfile.mkdtemp(prefix=f"basher-smoke-undo-{name}-")
         self.home = os.path.join(self.config_home, "home")
         self.work = os.path.join(self.config_home, "work")
@@ -162,6 +204,7 @@ class Session:
         env["HOME"] = self.home
 
         self.master, slave = pty.openpty()
+        os.set_blocking(self.master, False)
         import fcntl
         import struct
         import termios
@@ -182,12 +225,12 @@ class Session:
         seen = read_available(self.master, 4.5)
         for _ in range(15):
             seen += read_available(self.master, 0.8)
-            if b"PROMPT> " in seen:
+            if prompt_ready():
                 break
         # Pin the shell's cwd explicitly (the test must never touch the
         # real home, whatever cwd the PTY started in).
         type_slow(self.master, f"cd {self.work}\r")
-        wait_for(self.master, "PROMPT> ")
+        wait_prompt(self.master)
 
     def file(self, name="f.txt"):
         return os.path.join(self.work, name)
@@ -206,9 +249,9 @@ class Session:
         with open(self.file(), "w") as f:
             f.write(content)
 
-    def run_line(self, text, marker="PROMPT> ", total=10.0):
+    def run_line(self, text, total=10.0):
         typed = type_slow(self.master, text + "\r")
-        return typed + wait_for(self.master, marker, total=total)
+        return typed + wait_prompt(self.master, total=total)
 
     def open_undo(self):
         typed = type_slow(self.master, ":undo\r")
@@ -229,8 +272,9 @@ class Session:
         return self.proc.returncode
 
 
-def phase_text(raw):
-    return strip_ansi(raw.decode("utf-8", errors="replace"))
+def phase_text(_raw):
+    """The emulated screen at this point (the raw diff is not greppable)."""
+    return screen_text()
 
 
 def main():

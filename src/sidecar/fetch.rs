@@ -50,9 +50,9 @@ impl FetchPaths {
     #[must_use]
     pub fn default_dirs() -> Option<Self> {
         Some(Self {
-            uv_dir: dirs::data_dir()?.join("basher").join("uv"),
-            install_root: dirs::state_dir()?.join("basher").join("fetch"),
-            log_file: dirs::state_dir()?.join("basher").join("fetch.log"),
+            uv_dir: crate::config::data_dir()?.join("uv"),
+            install_root: crate::config::state_dir()?.join("fetch"),
+            log_file: crate::config::state_dir()?.join("fetch.log"),
         })
     }
 

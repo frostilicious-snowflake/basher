@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""PTY smoke test for zsh as Basher's shell (task 061, DC-056).
+
+macOS defaults to zsh, so the PTY seam is exercised with a real zsh:
+`$SHELL` is honored, `-i -l` starts, the prompt is rendered, `cwd()` tracks
+`cd` through libproc, a full-screen app (vim) enters and leaves the
+alternate screen, a resize keeps the session alive, and the shell's
+`zsh: command not found: x` line is detected and filtered when a turn starts.
+
+No network: the LLM endpoint is dead (http://127.0.0.1:9). The turn the
+seam starts may fail or stop at the sidecar-consent screen; the assertion
+is that the *line was detected*, not that a model answered.
+
+Assertions run against an emulated screen (pyte): the app re-renders its
+inner PTY, so the master carries ratatui diffs whose glyphs cursor moves can
+split.
+
+Run with the smoke venv:
+    <venv>/bin/python scripts/smoke_zsh.py
+"""
+import codecs
+import fcntl
+import os
+import pty
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+import pyte
+
+BIN = os.path.join(os.path.dirname(__file__), "..", "target", "release", "basher")
+SCREEN = pyte.Screen(160, 40)
+STREAM = pyte.Stream(SCREEN)
+DECODER = codecs.getincrementaldecoder("utf-8")("replace")
+
+
+def screen_text():
+    return "\n".join(SCREEN.display)
+
+
+def read_available(fd, duration):
+    data = b""
+    deadline = time.time() + duration
+    while time.time() < deadline:
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                # macOS select can report a pty master readable and then a
+                # blocking read waits for data; non-blocking keeps the
+                # deadline authoritative.
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            data += chunk
+            STREAM.feed(DECODER.decode(chunk))
+    return data
+
+
+def send(fd, text):
+    os.write(fd, text.encode())
+
+
+def type_slow(fd, text, settle=0.06):
+    for ch in text:
+        send(fd, ch)
+        read_available(fd, settle)
+
+
+def wait_for(fd, predicate, total=15.0, interval=0.4):
+    start = time.time()
+    while time.time() - start < total:
+        read_available(fd, interval)
+        if predicate():
+            return True
+    return False
+
+
+def seed_config(config_home):
+    basher = os.path.join(config_home, "basher")
+    os.makedirs(basher, exist_ok=True)
+    with open(os.path.join(basher, "config.json"), "w") as f:
+        f.write(
+            '{"llm": {"base_url": "http://127.0.0.1:9", "api_key": "sk-dead"}}'
+        )
+
+
+def make_zsh_rc(config_home):
+    zdotdir = os.path.join(config_home, "zdotdir")
+    os.makedirs(zdotdir)
+    with open(os.path.join(zdotdir, ".zshrc"), "w") as f:
+        f.write("PROMPT='PROMPT> '\n")
+        f.write("setopt NO_BEEP\n")
+    with open(os.path.join(zdotdir, ".zprofile"), "w") as f:
+        f.write("# empty: keep the login shell out of the user's dotfiles\n")
+    return zdotdir
+
+
+def set_size(fd, rows, cols):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def prompt_ready():
+    line = SCREEN.display[SCREEN.cursor.y]
+    return line.startswith("PROMPT>") and not line[len("PROMPT> "):].strip()
+
+
+def main():
+    config_home = tempfile.mkdtemp(prefix="basher-smoke-zsh-")
+    zdotdir = make_zsh_rc(config_home)
+    seed_config(config_home)
+
+    env = dict(os.environ)
+    env["SHELL"] = "/bin/zsh"
+    env["ZDOTDIR"] = zdotdir
+    env["XDG_CONFIG_HOME"] = config_home
+
+    master, slave = pty.openpty()
+    os.set_blocking(master, False)
+    set_size(slave, 40, 160)
+    proc = subprocess.Popen(
+        [BIN, "--splash"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave)
+
+    checks = {}
+    try:
+        # Splash plays with no keys; a key would be forwarded as type-ahead.
+        read_available(master, 4.5)
+        checks["zsh starts and the prompt renders"] = wait_for(
+            master, prompt_ready, total=15.0
+        )
+
+        # cwd seam: a real `cd`, then `pwd` proves the shell moved, and the
+        # status strip (the `ai:` line) shows the new directory.
+        type_slow(master, "cd /tmp\r")
+        wait_for(master, prompt_ready, total=10.0)
+        type_slow(master, "pwd\r")
+        wait_for(master, prompt_ready, total=10.0)
+        screen = screen_text()
+        checks["cd + pwd land in /tmp"] = "PROMPT> pwd" in screen and "/tmp" in screen
+        hud_lines = [ln for ln in screen.splitlines() if "ai:" in ln]
+        checks["status strip shows the shell cwd"] = any("/tmp" in ln for ln in hud_lines)
+
+        # A full-screen app enters and leaves the alternate screen.
+        type_slow(master, "vim -c 'q!'\r")
+        read_available(master, 2.5)
+        type_slow(master, "echo AFTER_VIM\r")
+        checks["vim enters and exits cleanly"] = wait_for(
+            master, lambda: "AFTER_VIM" in screen_text(), total=10.0
+        )
+
+        # Resize in the middle of a session: the app must survive.
+        set_size(master, 50, 120)
+        read_available(master, 0.8)
+        set_size(master, 40, 160)
+        read_available(master, 0.8)
+        type_slow(master, "echo AFTER_RESIZE\r")
+        checks["resize keeps the session alive"] = wait_for(
+            master, lambda: "AFTER_RESIZE" in screen_text(), total=10.0
+        )
+
+        # command-not-found seam (DC-016/DC-032): zsh's line is detected and
+        # filtered, and a turn starts. Run last: with a dead endpoint the
+        # turn may end in a consent/error overlay that owns the keyboard.
+        type_slow(master, "definitelynotacommand\r")
+        time.sleep(3)
+        read_available(master, 1.0)
+        seam = screen_text()
+        checks["zsh command-not-found line is filtered"] = "command not found" not in seam
+        checks["a turn starts on command not found"] = any(
+            marker in seam
+            for marker in ("Reasoning", "thinking", "install", "error", "Error", "failed")
+        )
+    finally:
+        send(master, "exit 0\r")
+        read_available(master, 0.8)
+        send(master, "\x11")
+        time.sleep(0.4)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        os.close(master)
+        shutil.rmtree(config_home, ignore_errors=True)
+
+    print()
+    for name, ok in checks.items():
+        print(("[PASS] " if ok else "[FAIL] ") + name)
+    passed = all(checks.values())
+    print(f"\n{len(checks)} checks, " + ("ALL PASSED" if passed else "FAILURES"))
+    if not passed:
+        print("\n=== last screen ===\n" + screen_text()[-1500:])
+        return 1
+    print("\nZSH SMOKE TEST PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -181,12 +181,16 @@ impl LlamaPaths {
     /// Real paths, or `None` when no home/state directory is resolvable.
     #[must_use]
     pub fn default_dirs() -> Option<Self> {
-        let state = dirs::state_dir().or_else(dirs::data_local_dir)?;
-        let root = state.join("basher").join("llama");
+        // The shared path seam (DC-025): `config::state_dir()` already falls
+        // back to the data directory on platforms without an XDG state root,
+        // and honoring the `XDG_*` overrides keeps the sidecar inside the PTY
+        // smokes' temp root on macOS, where `dirs` would ignore them (DC-056).
+        let state = crate::config::state_dir()?;
+        let root = state.join("llama");
         let config = crate::config::config_dir()?;
         Some(Self {
             state_file: config.join("llama.json"),
-            log_file: state.join("basher").join("llama.log"),
+            log_file: state.join("llama.log"),
             root,
         })
     }

@@ -93,7 +93,7 @@ pub struct SessionListItem {
 /// directory is resolvable.
 #[must_use]
 pub fn sessions_dir() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("basher").join("sessions"))
+    crate::config::config_dir().map(|dir| dir.join("sessions"))
 }
 
 /// Save `record` as `<id>.json` (pretty JSON) in `dir`, creating `dir` (and

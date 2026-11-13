@@ -15,6 +15,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
+# Homebrew's rustup keeps the toolchain outside ~/.cargo/bin (only rustup
+# itself is linked). Ask rustup where cargo lives so a fresh machine works
+# without a manual PATH edit.
+if ! command -v cargo >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1; then
+    if _cargo_bin="$(rustup which cargo 2>/dev/null)"; then
+        export PATH="$(dirname -- "$_cargo_bin"):$PATH"
+    fi
+fi
 
 BIN="$SCRIPT_DIR/target/release/basher"
 

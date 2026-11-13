@@ -45,3 +45,9 @@ libc = "0.2"
 
 [profile.release]
 opt-level = 3
+# Cargo defaults release builds to `strip = "debuginfo"`, which shells out to
+# the toolchain's `rust-objcopy`. Some rustup installs ship that binary with a
+# broken `libLLVM.dylib` rpath (seen on macOS), turning an otherwise clean
+# build into a warning. Debug info is already off (`debug = 0`), so skip the
+# redundant external strip step.
+strip = "none"

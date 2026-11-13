@@ -80,7 +80,8 @@ def main():
             session.send("n")
             session.pump(1.5)
             shell_ran = (
-                "ls: cannot access" in session.text() or "cannot access" in session.text()
+                "ls: cannot access" in session.text()
+                or "No such file or directory" in session.text()
             )
             checks.append(
                 (

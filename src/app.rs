@@ -458,6 +458,26 @@ fn truncate_line(text: &str, width: usize) -> String {
     text.chars().take(width).collect()
 }
 
+/// Truncate to `width` chars keeping the *tail*, prefixed with an ellipsis.
+///
+/// Used for the undo warning's file lines: a long path (the macOS temp dirs
+/// are routinely over 100 columns) must not push the file name and the reason
+/// off the end, so the head is what gets cut.
+fn truncate_keep_tail(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let len = text.chars().count();
+    if len <= width {
+        return text.to_owned();
+    }
+    let keep = width.saturating_sub(1);
+    let mut out = String::with_capacity(width);
+    out.push('…');
+    out.extend(text.chars().skip(len - keep));
+    out
+}
+
 /// The restore-guard warning lines (task 029): the hard warning, one
 /// dim line naming each drifted/deleted file, the confirm hint, and the
 /// before-vs-current diff (task 014's preview — the visibility floor).
@@ -473,7 +493,7 @@ fn undo_warning_lines(
     )];
     for detail in crate::journal::restore::drift_details(drift) {
         lines.push(Line::styled(
-            truncate_line(&detail, width),
+            truncate_keep_tail(&detail, width),
             Style::default().add_modifier(Modifier::DIM),
         ));
     }

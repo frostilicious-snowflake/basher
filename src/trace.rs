@@ -32,7 +32,7 @@ fn state() -> &'static Option<Trace> {
         if flag != "1" && !flag.eq_ignore_ascii_case("true") {
             return None;
         }
-        let dir = dirs::state_dir().or_else(dirs::data_dir)?.join("basher");
+        let dir = crate::config::state_dir().or_else(crate::config::data_dir)?;
         std::fs::create_dir_all(&dir).ok()?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         let path = dir.join(format!("trace-{stamp}.log"));

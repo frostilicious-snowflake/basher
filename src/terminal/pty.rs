@@ -214,15 +214,16 @@ impl Pty {
 
     /// The shell process's current working directory, if retrievable.
     ///
-    /// Read from the kernel via `/proc/<pid>/cwd` (Linux); also works after
-    /// the shell (or a foreground program) has `cd`-ed, which beats tracking
-    /// OSC 7 sequences that many programs never emit. Returns `None` when the
-    /// process id is unavailable, the shell has exited, or the platform has
-    /// no procfs.
+    /// On Linux it is read from the kernel via `/proc/<pid>/cwd`; on macOS
+    /// the direct analogue is `proc_pidinfo(PROC_PIDVNODEPATHINFO)`. Both
+    /// also work after the shell (or a foreground program) has `cd`-ed,
+    /// which beats tracking OSC 7 sequences that many programs never emit.
+    /// Returns `None` when the process id is unavailable, the shell has
+    /// exited, or the platform cannot answer.
     #[must_use]
     pub fn cwd(&self) -> Option<PathBuf> {
         let pid = self.child.process_id()?;
-        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+        cwd_of(pid)
     }
 
     /// Kill the shell child process.
@@ -231,6 +232,59 @@ impl Pty {
             .kill()
             .map_err(|err| AppError::Spawn(format!("failed to kill PTY child: {err}")))
     }
+}
+
+/// Resolve a process's current working directory from the kernel.
+///
+/// This is the single cwd seam (DC-025): `/proc` is Linux-only, macOS has no
+/// procfs, and anything else degrades to "unknown" rather than inventing path
+/// conventions.
+#[cfg(target_os = "linux")]
+fn cwd_of(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+/// Resolve a process's current working directory from the kernel via
+/// `libproc` (the macOS analogue of `/proc/<pid>/cwd`).
+#[cfg(target_os = "macos")]
+fn cwd_of(pid: u32) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `info` is a writable, correctly-sized `proc_vnodepathinfo`.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: the kernel filled the whole struct on success.
+    let info = unsafe { info.assume_init() };
+    // `vip_path` is `[[c_char; 32]; 32]` (MAXPATHLEN bytes, contiguous); read
+    // it as one NUL-terminated byte buffer.
+    let raw = info.pvi_cdir.vip_path.as_ptr().cast::<u8>();
+    // SAFETY: the array is 32 * 32 = 1024 bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(raw, 1024) };
+    let end = bytes.iter().position(|&b| b == 0)?;
+    let bytes = &bytes[..end];
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+/// Platforms without a kernel cwd query (Windows is not supported yet).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn cwd_of(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 /// Start a background thread that reads the PTY master until EOF, forwards
@@ -303,8 +357,9 @@ mod tests {
         assert!(collected > 0, "expected shell output, got none");
     }
 
-    /// `cwd()` resolves the live shell's working directory through procfs,
-    /// and it *tracks* the shell: after a `cd` the resolution follows.
+    /// `cwd()` resolves the live shell's working directory through the kernel
+    /// (`/proc` on Linux, `libproc` on macOS), and it *tracks* the shell:
+    /// after a `cd` the resolution follows.
     #[test]
     fn cwd_resolves_and_tracks_the_shell_directory() {
         let pty = Pty::spawn(24, 80).expect("spawn PTY in test");
@@ -323,11 +378,14 @@ mod tests {
             "cwd {first:?} must be a directory"
         );
 
-        // The resolution tracks the live shell: after `cd /tmp`, /proc
-        // follows (this is what the cwd-sync fix relies on).
+        // The resolution tracks the live shell: after `cd /tmp`, the kernel
+        // follows (this is what the cwd-sync fix relies on). The kernel
+        // reports the *physical* path, so on macOS `/tmp` resolves to
+        // `/private/tmp`.
+        let expected = std::fs::canonicalize("/tmp").expect("canonical /tmp");
         pty.writer().write(b"cd /tmp\n").expect("write `cd /tmp`");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while pty.cwd().as_deref() != Some(std::path::Path::new("/tmp")) {
+        while pty.cwd().as_deref() != Some(expected.as_path()) {
             assert!(Instant::now() < deadline, "cwd did not track `cd /tmp`");
             thread::sleep(Duration::from_millis(50));
         }
@@ -360,16 +418,19 @@ mod tests {
         let pty = Pty::spawn_in(24, 80, wrapper.to_str().expect("utf8 path"), Some(&dir))
             .expect("spawn PTY in test");
 
+        // The kernel reports the physical path (`/private/var/...` on macOS
+        // for a temp dir), so compare against the resolved directory.
+        let expected = std::fs::canonicalize(&dir).expect("canonical temp dir");
         // The shell may take a moment to settle; poll briefly.
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut seen = pty.cwd();
-        while seen.as_deref() != Some(dir.as_path()) && Instant::now() < deadline {
+        while seen.as_deref() != Some(expected.as_path()) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
             seen = pty.cwd();
         }
         assert_eq!(
             seen.as_deref(),
-            Some(dir.as_path()),
+            Some(expected.as_path()),
             "the shell must start in the given directory, not $HOME"
         );
         std::fs::remove_dir_all(&dir).ok();
