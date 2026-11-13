@@ -22,7 +22,7 @@ use ratatui::style::Style;
 use ratatui::Frame;
 
 use crate::setup::searxng::{
-    self, ConnectField, ProbeOutcome, SearxngSetup, SetupIntent, SetupPhase, SetupProgress,
+    self, ProbeOutcome, SearxngSetup, SetupIntent, SetupPhase, SetupProgress,
 };
 use crate::sidecar::searxng::{SearxngSidecar, SearxngStage};
 use crate::sidecar::SidecarStage;
@@ -370,7 +370,7 @@ impl Tools {
                 _ if skip => SetupIntent::Skip,
                 _ => SetupIntent::Noop,
             },
-            Some(SetupPhase::Connect { focus, .. }) => {
+            Some(SetupPhase::Connect { .. }) => {
                 if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
                     return SetupIntent::Test;
                 }
@@ -378,16 +378,11 @@ impl Tools {
                     return SetupIntent::Skip;
                 }
                 match key.code {
-                    KeyCode::Up | KeyCode::Down | KeyCode::Tab => SetupIntent::MoveFocus(1),
                     KeyCode::Enter => SetupIntent::Activate,
                     KeyCode::Backspace => SetupIntent::Backspace,
                     KeyCode::Esc => SetupIntent::Back,
-                    // Only the port field is digits-only; the address takes
-                    // anything.
-                    KeyCode::Char(c) => match focus {
-                        ConnectField::Port if !c.is_ascii_digit() => SetupIntent::Noop,
-                        _ => SetupIntent::Input(c),
-                    },
+                    // One address field: every character belongs to it.
+                    KeyCode::Char(c) => SetupIntent::Input(c),
                     _ => SetupIntent::Noop,
                 }
             }
@@ -618,7 +613,6 @@ impl Tools {
             }
             Phase::Connect {
                 address,
-                port,
                 focus,
                 state,
             } => {
@@ -628,22 +622,14 @@ impl Tools {
                     "Address",
                     address,
                     *focus == Field::Address,
-                    (*focus == Field::Address).then_some("type to edit"),
-                );
-                text_field_row(
-                    f,
-                    6,
-                    "Port",
-                    port,
-                    *focus == Field::Port,
-                    (*focus == Field::Port).then_some("digits only"),
+                    (*focus == Field::Address).then_some("the full address, e.g. http://box:11235"),
                 );
                 // A crawl4ai deployment usually wants a token; without this
                 // field a token-protected server could never be configured
                 // from the wizard (the owner's bridge needs one).
                 text_field_row(
                     f,
-                    7,
+                    6,
                     "API key",
                     &"*".repeat(setup.token.len()),
                     *focus == Field::Token,
@@ -653,15 +639,15 @@ impl Tools {
                         None
                     },
                 );
-                let url = crate::setup::fetch::compose_url(address, port);
-                draw_truncated(f, 2, 9, &format!("Base URL: {url}"), dim_style());
+                let url = crate::setup::fetch::base_url(address);
+                draw_truncated(f, 2, 8, &format!("Base URL: {url}"), dim_style());
                 match state {
                     ConnectState::Untested => {
                         draw_truncated(
                             f,
                             2,
-                            11,
-                            "Connection: — not tested yet  (Ctrl+T tests /md)",
+                            10,
+                            "Connection: — not tested yet  (Ctrl+T tests it)",
                             dim_style(),
                         );
                     }
@@ -669,8 +655,8 @@ impl Tools {
                         draw_truncated(
                             f,
                             2,
-                            11,
-                            &format!("Connection: {}  testing {url}/md …", spinner()),
+                            10,
+                            &format!("Connection: {}  testing {url} …", spinner()),
                             plain_style(),
                         );
                     }
@@ -678,7 +664,7 @@ impl Tools {
                         draw_truncated(
                             f,
                             2,
-                            11,
+                            10,
                             &format!("Connection: ✓ {message}"),
                             Style::default().fg(theme::ansi(2)),
                         );
@@ -687,7 +673,7 @@ impl Tools {
                         draw_truncated(
                             f,
                             2,
-                            11,
+                            10,
                             &format!("Connection: ✗ {message}"),
                             error_style(),
                         );
@@ -881,20 +867,19 @@ impl Tools {
             }
             SetupPhase::Connect {
                 address,
-                port,
-                focus,
                 test,
                 testing,
                 ..
             } => {
                 draw(f, 2, 3, "Connect to a SearXNG instance", plain_style());
-                field_row(f, 5, "Address", address, *focus == ConnectField::Address);
-                field_row(f, 6, "Port", port, *focus == ConnectField::Port);
-                // The composed URL, so there is no doubt what will be tested.
-                let composed = searxng::compose_url(address, port)
-                    .unwrap_or_else(|| "(type an address)".to_owned());
-                draw_truncated(f, 4, 8, &format!("URL: {composed}"), dim_style());
-                let mut y: u16 = 10;
+                // One address field: the whole URL (scheme, port and path
+                // prefix) lives here.
+                field_row(f, 5, "Address", address, true);
+                // The base URL, so there is no doubt what will be tested.
+                let composed =
+                    searxng::base_url(address).unwrap_or_else(|| "(type an address)".to_owned());
+                draw_truncated(f, 4, 7, &format!("URL: {composed}"), dim_style());
+                let mut y: u16 = 9;
                 if *testing {
                     draw(
                         f,
@@ -949,7 +934,6 @@ impl Tools {
                 draw_footer(
                     f,
                     &[
-                        ("↑/↓", "field"),
                         ("Ctrl+T", "test"),
                         ("⏎", "continue (no web search unless tested)"),
                         ("Esc", "back"),
@@ -1460,9 +1444,7 @@ mod tests {
         screen.setup = Some(SearxngSetup::with_paths(
             SetupPhase::Connect {
                 found: None,
-                address: "http://localhost".to_owned(),
-                port: "8888".to_owned(),
-                focus: ConnectField::Address,
+                address: "http://localhost:8888".to_owned(),
                 test: None,
                 testing: false,
             },
@@ -1473,7 +1455,7 @@ mod tests {
         let text = rendered_text(&screen, &shared);
         assert!(text.contains("Connect to a SearXNG instance"), "{text}");
         assert!(text.contains("Address"), "{text}");
-        assert!(text.contains("Port"), "{text}");
+        assert!(!text.contains("Port"), "one field, no port row: {text}");
         assert!(text.contains("URL: http://localhost:8888"), "{text}");
         assert!(text.contains("not tested yet"), "{text}");
         assert!(text.contains("Ctrl+T"), "{text}");
@@ -1487,8 +1469,6 @@ mod tests {
             SetupPhase::Connect {
                 found: None,
                 address: "http://localhost".to_owned(),
-                port: String::new(),
-                focus: ConnectField::Port,
                 test: None,
                 testing: false,
             },
@@ -1496,18 +1476,15 @@ mod tests {
             false,
         ));
         let mut shared = shared_searxng(false);
-        // Digits type into the port field...
-        for c in "8888".chars() {
+        // Everything types into the one address field — a URL's characters
+        // included (no digits-only field left).
+        for c in ":8888".chars() {
             screen.handle_key(press(KeyCode::Char(c)), &mut shared);
         }
         match screen.setup.as_ref().map(|s| &s.phase) {
-            Some(SetupPhase::Connect { port, .. }) => assert_eq!(port, "8888"),
-            other => panic!("expected Connect, got {other:?}"),
-        }
-        // ...and letters do not (a bad port can never be typed).
-        screen.handle_key(press(KeyCode::Char('x')), &mut shared);
-        match screen.setup.as_ref().map(|s| &s.phase) {
-            Some(SetupPhase::Connect { port, .. }) => assert_eq!(port, "8888"),
+            Some(SetupPhase::Connect { address, .. }) => {
+                assert_eq!(address, "http://localhost:8888");
+            }
             other => panic!("expected Connect, got {other:?}"),
         }
         // Ctrl+T starts the test (and marks the phase in flight).
@@ -1522,9 +1499,7 @@ mod tests {
         screen.setup = Some(SearxngSetup::with_paths(
             SetupPhase::Connect {
                 found: None,
-                address: "http://localhost".to_owned(),
-                port: "8888".to_owned(),
-                focus: ConnectField::Address,
+                address: "http://localhost:8888".to_owned(),
                 test: None,
                 testing: false,
             },

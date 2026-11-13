@@ -2,7 +2,7 @@
 //!
 //! Three ways forward, mirroring the web-search setup's shape: install
 //! Basher's own fetcher (a private uv environment running trafilatura), point
-//! Basher at a crawl4ai server you already run (address + port, tested), or
+//! Basher at a crawl4ai server you already run (one address, tested), or
 //! leave page fetching off. `s` leaves it off from every phase.
 //!
 //! The machine is pure apart from the two host actions it asks for
@@ -106,7 +106,7 @@ pub fn probe(base_url: &str, token: &str) -> Result<String, String> {
                 })
                 .unwrap_or(false);
             if answered {
-                Ok("fetched example.com through /md".to_owned())
+                Ok("fetched example.com".to_owned())
             } else {
                 Err(format!(
                     "{base_url}/md answered but not like crawl4ai (expected a `markdown` answer)"
@@ -156,7 +156,7 @@ pub fn mode_line(mode: Mode) -> (&'static str, &'static str) {
         ),
         Mode::Connect => (
             "Connect to a crawl4ai server…",
-            "type an address and port, then test it · renders JavaScript",
+            "type an address, then test it · renders JavaScript",
         ),
         Mode::Off => (
             "Don't fetch pages",
@@ -168,10 +168,8 @@ pub fn mode_line(mode: Mode) -> (&'static str, &'static str) {
 /// The editable fields of the connect screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
-    /// The host (or a full base URL).
+    /// The server's address (a full base URL, scheme optional).
     Address,
-    /// The port.
-    Port,
     /// The API key/token, when the service wants one.
     Token,
 }
@@ -181,8 +179,7 @@ impl Field {
     #[must_use]
     pub fn next(self) -> Self {
         match self {
-            Field::Address => Field::Port,
-            Field::Port => Field::Token,
+            Field::Address => Field::Token,
             Field::Token => Field::Address,
         }
     }
@@ -192,8 +189,7 @@ impl Field {
     pub fn previous(self) -> Self {
         match self {
             Field::Address => Field::Token,
-            Field::Port => Field::Address,
-            Field::Token => Field::Port,
+            Field::Token => Field::Address,
         }
     }
 }
@@ -220,12 +216,10 @@ pub enum Phase {
         /// The focused option (an index into [`MODES`]).
         focus: usize,
     },
-    /// Type an address and port for a crawl4ai server.
+    /// Type an address (and optionally a token) for a crawl4ai server.
     Connect {
-        /// The host or base URL as typed.
+        /// The address as typed (a full base URL, scheme optional).
         address: String,
-        /// The port as typed.
-        port: String,
         /// The focused field.
         focus: Field,
         /// The test's state.
@@ -337,42 +331,60 @@ impl FetchSetup {
     }
 }
 
-/// Compose the base URL from the typed address and port: a scheme is added
-/// when missing, an empty port leaves the address's own port alone, and a
-/// typed port wins over one inside the address (so a URL never has two).
+/// The one address field's value as a base URL.
+///
+/// The user types or pastes a single address — `http://192.0.2.1:3000`,
+/// `https://crawl.example.com`, or the browser URL of a rendered page
+/// (`http://box:11235/md`). A missing scheme becomes `http://`, trailing `/`
+/// characters go, and a pasted `/md` suffix goes too: the endpoint is
+/// appended by the probe itself and is never stored or shown. An explicit
+/// port, an `https` scheme, and a path prefix survive. Empty when there is
+/// nothing to test (empty, or nothing but a scheme).
 #[must_use]
-pub fn compose_url(address: &str, port: &str) -> String {
-    let address = address.trim();
-    if address.is_empty() {
+pub fn base_url(address: &str) -> String {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
         return String::new();
     }
-    let with_scheme = if address.contains("://") {
-        address.to_owned()
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_owned()
     } else {
-        format!("http://{address}")
+        format!("http://{trimmed}")
     };
-    let port = port.trim();
-    if port.is_empty() {
-        return with_scheme.trim_end_matches('/').to_owned();
-    }
-    // Strip a port already inside the address before appending the typed one.
-    let (scheme, rest) = with_scheme
+    // Only a scheme (`http://`) is nothing to test.
+    let after_scheme = with_scheme
         .split_once("://")
-        .map(|(scheme, rest)| (scheme.to_owned(), rest.to_owned()))
-        .unwrap_or_else(|| ("http".to_owned(), with_scheme.clone()));
-    let host = rest.split('/').next().unwrap_or_default();
-    let host = match host.rsplit_once(':') {
-        Some((host, existing)) if existing.chars().all(|c| c.is_ascii_digit()) => host.to_owned(),
-        _ => host.to_owned(),
-    };
-    format!("{scheme}://{host}:{port}")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&with_scheme);
+    if after_scheme.is_empty() || after_scheme.chars().all(|c| c == '/') {
+        return String::new();
+    }
+    strip_endpoint_suffix(&with_scheme, "/md")
 }
 
-/// The default address and port for the connect screen (crawl4ai's own
-/// convention is port 11235).
+/// Drop trailing `/` characters and a pasted internal endpoint suffix from a
+/// URL. The suffix is only stripped while an authority remains, so a host
+/// literally named like the suffix (`http://md`) is never mangled.
+fn strip_endpoint_suffix(url: &str, suffix: &str) -> String {
+    let mut current = url.to_owned();
+    loop {
+        let trimmed = current.trim_end_matches('/');
+        let stripped = trimmed
+            .strip_suffix(suffix)
+            .filter(|rest| rest.contains("://"))
+            .map_or_else(|| trimmed.to_owned(), str::to_owned);
+        if stripped == current {
+            return stripped;
+        }
+        current = stripped;
+    }
+}
+
+/// The default address for the connect screen (crawl4ai's own convention is
+/// port 11235).
 #[must_use]
-pub fn default_connect() -> (String, String) {
-    ("http://localhost".to_owned(), "11235".to_owned())
+pub fn default_connect() -> String {
+    "http://localhost:11235".to_owned()
 }
 
 /// Apply an intent. `config` is the live draft the wizard will save.
@@ -408,10 +420,8 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                     }
                 }
                 Mode::Connect => {
-                    let (address, port) = default_connect();
                     setup.phase = Phase::Connect {
-                        address,
-                        port,
+                        address: default_connect(),
                         focus: Field::Address,
                         state: ConnectState::Untested,
                     };
@@ -427,16 +437,12 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
         },
         Phase::Connect {
             mut address,
-            mut port,
             focus,
             state,
         } => match intent {
             Intent::Input(c) => {
                 match focus {
                     Field::Address => address.push(c),
-                    // Digits only: a port is a number.
-                    Field::Port if c.is_ascii_digit() => port.push(c),
-                    Field::Port => {}
                     // A token can be any printable character (no spaces: they
                     // cannot survive a URL-form or a CLI flag anyway).
                     Field::Token if !c.is_whitespace() => setup.token.push(c),
@@ -444,7 +450,6 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                 }
                 setup.phase = Phase::Connect {
                     address,
-                    port,
                     focus,
                     state: ConnectState::Untested,
                 };
@@ -455,16 +460,12 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                     Field::Address => {
                         address.pop();
                     }
-                    Field::Port => {
-                        port.pop();
-                    }
                     Field::Token => {
                         setup.token.pop();
                     }
                 }
                 setup.phase = Phase::Connect {
                     address,
-                    port,
                     focus,
                     state: ConnectState::Untested,
                 };
@@ -473,7 +474,6 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
             Intent::MoveFocus(delta) => {
                 setup.phase = Phase::Connect {
                     address,
-                    port,
                     focus: if delta < 0 {
                         focus.previous()
                     } else {
@@ -483,11 +483,10 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                 };
                 HostAction::None
             }
-            Intent::Test => match compose_url(&address, &port) {
+            Intent::Test => match base_url(&address) {
                 url if url.is_empty() => {
                     setup.phase = Phase::Connect {
                         address,
-                        port,
                         focus,
                         state: ConnectState::Failed("type an address first".to_owned()),
                     };
@@ -496,7 +495,6 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                 url => {
                     setup.phase = Phase::Connect {
                         address,
-                        port,
                         focus,
                         state: ConnectState::Testing,
                     };
@@ -507,11 +505,11 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                 }
             },
             Intent::Activate => match state {
-                // Enter: the address field moves on, the port field confirms
+                // Enter: the address field moves on, the token field confirms
                 // once a test passed — otherwise it tests (never a silent
                 // save of an untested address).
                 ConnectState::Ok(message) => {
-                    let url = compose_url(&address, &port);
+                    let url = base_url(&address);
                     wire_connected(config, &url, &setup.token);
                     setup.phase = Phase::Success {
                         detail: format!("connected to {url} — {message}"),
@@ -522,20 +520,18 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                 _ => {
                     // Enter walks the fields; the last one (the token) tests
                     // the connection instead of advancing.
-                    if focus == Field::Address || focus == Field::Port {
+                    if focus == Field::Address {
                         setup.phase = Phase::Connect {
                             address,
-                            port,
                             focus: focus.next(),
                             state,
                         };
                         HostAction::None
                     } else {
-                        match compose_url(&address, &port) {
+                        match base_url(&address) {
                             url if url.is_empty() => {
                                 setup.phase = Phase::Connect {
                                     address,
-                                    port,
                                     focus,
                                     state: ConnectState::Failed("type an address first".to_owned()),
                                 };
@@ -544,7 +540,6 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                             url => {
                                 setup.phase = Phase::Connect {
                                     address,
-                                    port,
                                     focus,
                                     state: ConnectState::Testing,
                                 };
@@ -589,10 +584,8 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                 HostAction::StartInstall
             }
             Intent::ConnectInstead => {
-                let (address, port) = default_connect();
                 setup.phase = Phase::Connect {
-                    address,
-                    port,
+                    address: default_connect(),
                     focus: Field::Address,
                     state: ConnectState::Untested,
                 };
@@ -605,17 +598,11 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
 
 /// Apply a connect test's result (called by the host when its thread lands).
 pub fn apply_test(setup: &mut FetchSetup, url: &str, result: Result<String, String>) {
-    let Phase::Connect {
-        address,
-        port,
-        focus,
-        ..
-    } = setup.phase.clone()
-    else {
+    let Phase::Connect { address, focus, .. } = setup.phase.clone() else {
         return;
     };
     // A stale result (the address changed while the test ran) is dropped.
-    if compose_url(&address, &port) != url {
+    if base_url(&address) != url {
         return;
     }
     let state = match result {
@@ -624,7 +611,6 @@ pub fn apply_test(setup: &mut FetchSetup, url: &str, result: Result<String, Stri
     };
     setup.phase = Phase::Connect {
         address,
-        port,
         focus,
         state,
     };
@@ -728,16 +714,41 @@ mod tests {
     }
 
     #[test]
-    fn the_url_is_composed_without_double_ports() {
-        assert_eq!(compose_url("localhost", "11235"), "http://localhost:11235");
-        assert_eq!(compose_url("http://box:9999", "11235"), "http://box:11235");
-        assert_eq!(compose_url("http://box:9999", ""), "http://box:9999");
+    fn the_address_becomes_a_base_url_with_scheme_port_and_path() {
+        // A missing scheme becomes http://.
+        assert_eq!(base_url("localhost:11235"), "http://localhost:11235");
+        assert_eq!(base_url("box"), "http://box");
+        // An explicit port survives.
+        assert_eq!(base_url("http://box:9999"), "http://box:9999");
+        // https and a path prefix survive.
+        assert_eq!(base_url("https://crawl.example"), "https://crawl.example");
         assert_eq!(
-            compose_url("https://crawl.example", ""),
-            "https://crawl.example"
+            base_url("https://crawl.example.com/crawl4ai"),
+            "https://crawl.example.com/crawl4ai"
         );
-        assert_eq!(compose_url("", "11235"), "");
-        assert_eq!(compose_url("box", "11235"), "http://box:11235");
+        // Surrounding whitespace is trimmed.
+        assert_eq!(base_url("  http://box:11235  "), "http://box:11235");
+    }
+
+    #[test]
+    fn the_address_accepts_a_trailing_slash_and_strips_the_md_suffix() {
+        assert_eq!(
+            base_url("http://localhost:11235/"),
+            "http://localhost:11235"
+        );
+        // The user pastes a browser URL; the /md endpoint is ours.
+        assert_eq!(base_url("http://box:11235/md"), "http://box:11235");
+        assert_eq!(base_url("http://box:11235/md/"), "http://box:11235");
+        // A host literally named like the suffix is never mangled.
+        assert_eq!(base_url("http://md"), "http://md");
+    }
+
+    #[test]
+    fn the_address_is_empty_when_there_is_nothing_to_test() {
+        assert_eq!(base_url(""), "");
+        assert_eq!(base_url("   "), "");
+        assert_eq!(base_url("http://"), "");
+        assert_eq!(base_url("http:///"), "");
     }
 
     #[test]
@@ -800,26 +811,14 @@ mod tests {
         let mut setup = FetchSetup {
             token: String::new(),
             phase: Phase::Connect {
-                address: "localhost".to_owned(),
-                port: "11235".to_owned(),
+                address: "http://localhost:11235".to_owned(),
                 focus: Field::Address,
                 state: ConnectState::Untested,
             },
             installed: false,
             progress: None,
         };
-        // Enter walks the fields: address → port → token…
-        assert_eq!(
-            handle(&mut setup, &mut config, Intent::Activate),
-            HostAction::None
-        );
-        assert!(matches!(
-            setup.phase,
-            Phase::Connect {
-                focus: Field::Port,
-                ..
-            }
-        ));
+        // Enter walks the fields: address → token.
         assert_eq!(
             handle(&mut setup, &mut config, Intent::Activate),
             HostAction::None
@@ -876,7 +875,6 @@ mod tests {
             token: "   ".to_owned(),
             phase: Phase::Connect {
                 address: "box".to_owned(),
-                port: String::new(),
                 focus: Field::Token,
                 state: ConnectState::Ok("fetched example.com".to_owned()),
             },
@@ -897,32 +895,39 @@ mod tests {
     }
 
     #[test]
-    fn the_field_walk_visits_all_three_and_wraps() {
-        assert_eq!(Field::Address.next(), Field::Port);
-        assert_eq!(Field::Port.next(), Field::Token);
+    fn the_field_walk_visits_both_fields_and_wraps() {
+        assert_eq!(Field::Address.next(), Field::Token);
         assert_eq!(Field::Token.next(), Field::Address);
         assert_eq!(Field::Address.previous(), Field::Token);
+        assert_eq!(Field::Token.previous(), Field::Address);
     }
 
     #[test]
-    fn typing_a_port_keeps_digits_only() {
+    fn typing_takes_any_character_in_the_address() {
         let mut config = Config::default();
         let mut setup = FetchSetup {
             token: String::new(),
             phase: Phase::Connect {
                 address: String::new(),
-                port: String::new(),
-                focus: Field::Port,
+                focus: Field::Address,
                 state: ConnectState::Untested,
             },
             installed: false,
             progress: None,
         };
-        handle(&mut setup, &mut config, Intent::Input('1'));
-        handle(&mut setup, &mut config, Intent::Input('a'));
-        handle(&mut setup, &mut config, Intent::Input('2'));
-        if let Phase::Connect { port, .. } = &setup.phase {
-            assert_eq!(port, "12");
+        for c in "http://box:11235".chars() {
+            handle(&mut setup, &mut config, Intent::Input(c));
+        }
+        if let Phase::Connect { address, .. } = &setup.phase {
+            assert_eq!(address, "http://box:11235");
+        } else {
+            panic!("still connecting");
+        }
+        // The address accepts letters, digits, dots and colons alike — there
+        // is no digits-only field left.
+        handle(&mut setup, &mut config, Intent::Input('/'));
+        if let Phase::Connect { address, .. } = &setup.phase {
+            assert_eq!(address, "http://box:11235/");
         } else {
             panic!("still connecting");
         }
@@ -933,8 +938,7 @@ mod tests {
         let mut setup = FetchSetup {
             token: String::new(),
             phase: Phase::Connect {
-                address: "localhost".to_owned(),
-                port: "11235".to_owned(),
+                address: "http://localhost:11235".to_owned(),
                 focus: Field::Address,
                 state: ConnectState::Testing,
             },
@@ -957,7 +961,6 @@ mod tests {
             Phase::Choosing { focus: 0 },
             Phase::Connect {
                 address: "x".to_owned(),
-                port: "1".to_owned(),
                 focus: Field::Address,
                 state: ConnectState::Untested,
             },

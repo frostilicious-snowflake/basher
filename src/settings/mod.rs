@@ -42,8 +42,7 @@ use crate::llm::Model;
 use crate::setup::fetch::{self, FetchSetup};
 use crate::setup::llm as llm_probe;
 use crate::setup::searxng::{
-    self, ConnectField, ProbeOutcome, SearxngSetup, SetupHostAction, SetupIntent, SetupPhase,
-    SetupProgress,
+    self, ProbeOutcome, SearxngSetup, SetupHostAction, SetupIntent, SetupPhase, SetupProgress,
 };
 use crate::sidecar::llamacpp;
 use crate::sidecar::searxng::SearxngSidecar;
@@ -1370,20 +1369,17 @@ impl SettingsPanel {
                 _ if skip => SetupIntent::Skip,
                 _ => SetupIntent::Noop,
             },
-            Some(SetupPhase::Connect { focus, .. }) => {
+            Some(SetupPhase::Connect { .. }) => {
                 if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
                     SetupIntent::Test
                 } else if ctrl && skip {
                     SetupIntent::Skip
                 } else {
                     match key.code {
-                        KeyCode::Up | KeyCode::Down | KeyCode::Tab => SetupIntent::MoveFocus(1),
                         KeyCode::Enter => SetupIntent::Activate,
                         KeyCode::Backspace => SetupIntent::Backspace,
-                        KeyCode::Char(c) => match focus {
-                            ConnectField::Port if !c.is_ascii_digit() => SetupIntent::Noop,
-                            _ => SetupIntent::Input(c),
-                        },
+                        // One address field: every character belongs to it.
+                        KeyCode::Char(c) => SetupIntent::Input(c),
                         _ => SetupIntent::Noop,
                     }
                 }
@@ -1567,30 +1563,14 @@ impl SettingsPanel {
         }
     }
 
-    /// The focused field of the web-search connect screen (0 = address,
-    /// 1 = port).
-    fn focused_searxng_field(&self) -> Option<usize> {
-        match &self.subflow {
-            Some(Subflow::Searxng(setup)) => match &setup.phase {
-                SetupPhase::Connect { focus, .. } => Some(match focus {
-                    ConnectField::Address => 0,
-                    ConnectField::Port => 1,
-                }),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     /// The focused field of the page-fetching connect screen (0 = address,
-    /// 1 = port, 2 = API key).
+    /// 1 = API key).
     fn focused_fetch_field(&self) -> Option<usize> {
         match &self.subflow {
             Some(Subflow::Fetch(setup)) => match &setup.phase {
                 fetch::Phase::Connect { focus, .. } => Some(match focus {
                     fetch::Field::Address => 0,
-                    fetch::Field::Port => 1,
-                    fetch::Field::Token => 2,
+                    fetch::Field::Token => 1,
                 }),
                 _ => None,
             },
@@ -1601,13 +1581,11 @@ impl SettingsPanel {
     /// Click on a sub-flow connect field: focus it.
     fn subflow_click_field(&mut self, index: usize) {
         match &self.subflow {
-            Some(Subflow::Searxng(_)) => {
-                if self.focused_searxng_field() != Some(index) {
-                    self.apply_subflow_intent(SetupIntent::MoveFocus(1));
-                }
-            }
+            // The web-search connect screen has one field, which always has
+            // the focus.
+            Some(Subflow::Searxng(_)) => {}
             Some(Subflow::Fetch(_)) => {
-                for _ in 0..3 {
+                for _ in 0..2 {
                     if self.focused_fetch_field() == Some(index) {
                         break;
                     }
@@ -3108,9 +3086,7 @@ mod tests {
             SearxngSetup::with_paths(
                 SetupPhase::Connect {
                     found: None,
-                    address: "http://localhost".to_owned(),
-                    port: String::new(),
-                    focus: ConnectField::Port,
+                    address: String::new(),
                     test: None,
                     testing: false,
                 },
@@ -3118,18 +3094,23 @@ mod tests {
                 false,
             ),
         );
-        // Digits type into the port field.
-        for c in "8888".chars() {
+        // Everything types into the one address field — a URL's characters
+        // included (no digits-only field left).
+        for c in "http://localhost:8888".chars() {
             press(&mut p, KeyCode::Char(c));
         }
         match p.searxng_setup().map(|setup| &setup.phase) {
-            Some(SetupPhase::Connect { port, .. }) => assert_eq!(port, "8888"),
+            Some(SetupPhase::Connect { address, .. }) => {
+                assert_eq!(address, "http://localhost:8888");
+            }
             other => panic!("expected Connect, got {other:?}"),
         }
-        // Letters do not.
-        press(&mut p, KeyCode::Char('x'));
+        // Backspace edits the same field.
+        press(&mut p, KeyCode::Backspace);
         match p.searxng_setup().map(|setup| &setup.phase) {
-            Some(SetupPhase::Connect { port, .. }) => assert_eq!(port, "8888"),
+            Some(SetupPhase::Connect { address, .. }) => {
+                assert_eq!(address, "http://localhost:888");
+            }
             other => panic!("expected Connect, got {other:?}"),
         }
         // Enter without a passing test disables web search and closes.
