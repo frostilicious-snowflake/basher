@@ -159,7 +159,7 @@ def main():
     try:
         # ---- 1. The wizard starts (after the first-launch splash). ----
         welcome = session.wait_for(
-            lambda s: "takes about a minute" in s.text(), timeout=20
+            lambda s: "about a minute" in s.text(), timeout=20
         )
         checks.append(
             ("wizard: the Welcome screen is up (the splash auto-dismissed)",
@@ -174,6 +174,10 @@ def main():
         )
         checks.append(("llm: the LLM screen is up (Mode row visible)", llm_up,
                        session.text()[-400:]))
+        # The three honest modes cycle in one direction: endpoint → local →
+        # no AI, so reaching "No AI" takes two presses.
+        session.send("\x1b[D")  # Left → local model
+        session.pump(0.3)
         session.send("\x1b[D")  # Left → No AI
         session.pump(0.3)
         session.send("\r")  # No AI advances without fields → Tools
@@ -243,9 +247,15 @@ def main():
         session.send("\x1b[A")  # Up: → Open Terminal row
         session.pump(0.2)
         session.send("\r")  # Enter on the required row → Prefs
-        prefs = session.wait_for(lambda s: "Preferences" in s.text(), timeout=8)
+        # "Appearance" and "Review" also appear in the step bar, so match each
+        # screen's own body text: the Prefs note, then the Review action.
+        prefs = session.wait_for(
+            lambda s: "Text width, the AI, and every tool" in s.text(), timeout=8
+        )
         session.send("\r")  # → Review
-        review = session.wait_for(lambda s: "Review" in s.text(), timeout=8)
+        review = session.wait_for(
+            lambda s: "Save and launch" in s.text(), timeout=8
+        )
         checks.append(("flow: Prefs and Review are reached", prefs and review,
                        session.text()[-400:]))
         checks.append(

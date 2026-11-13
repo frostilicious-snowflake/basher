@@ -1,4 +1,4 @@
-//! The Preferences screen: theme and splash mode, both cycled with
+//! The Appearance screen: theme and splash mode, both cycled with
 //! left/right arrows.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -141,7 +141,13 @@ impl Prefs {
             self.focus == 1,
         );
 
-        draw(f, 2, 5, "(more options coming soon)", dim_style());
+        draw(
+            f,
+            2,
+            5,
+            "Text width, the AI, and every tool are in  :settings  once you're in.",
+            dim_style(),
+        );
 
         continue_row(f, "Continue", self.focus == CONTINUE_ROW);
         draw_footer(f, PREFS_HINTS, PRIMARY_PREFS);

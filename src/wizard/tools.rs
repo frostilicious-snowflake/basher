@@ -1,4 +1,4 @@
-//! The Tools screen: Open Terminal (required, always on), the web-search row,
+//! The Tools screen: Open Terminal (required for the AI's shell tools), the web-search row,
 //! and the guided web-search setup (task 015 → task 039).
 //!
 //! On first entry the screen starts a background sidecar install (for LLM
@@ -468,7 +468,7 @@ impl Tools {
             return;
         }
 
-        // Open Terminal: required, always on (not toggleable).
+        // Open Terminal: required for the AI's shell tools (not toggleable).
         let marker = if self.focus == 0 { ">" } else { " " };
         let style = if self.focus == 0 {
             focused_style()
@@ -482,7 +482,7 @@ impl Tools {
             &format!("{marker} ✓ Open Terminal — let the AI run shell commands"),
             style,
         );
-        let base = "required · always on";
+        let base = "required for the AI's shell tools · always on";
         draw(f, 4, 3, base, dim_style());
         // The live install status, drawn right after the base text.
         if let Some(state) = install {
@@ -568,6 +568,16 @@ impl Tools {
             self.focus == Self::fetch_row(),
         );
 
+        let note_y = f.area().height.saturating_sub(7);
+        if note_y > 14 {
+            draw(
+                f,
+                2,
+                note_y,
+                "Every option here can be changed later with  :settings",
+                dim_style(),
+            );
+        }
         continue_row(f, "Continue", self.focus == Self::continue_row());
         draw_footer(f, TOOLS_HINTS, PRIMARY_TOOLS);
     }
@@ -1270,7 +1280,10 @@ mod tests {
             error: None,
         };
         let row = rendered_row(&screen, &shared, Some(&install), 3);
-        assert!(row.starts_with("required · always on"), "row was: {row}");
+        assert!(
+            row.starts_with("required for the AI's shell tools"),
+            "row was: {row}"
+        );
         assert!(row.contains("installing uv…"), "row was: {row}");
     }
 

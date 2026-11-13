@@ -107,7 +107,7 @@ pub(crate) const TOTAL_STEPS: u16 = 5;
 
 /// The short step labels of the five wizard steps, shown in the header's step
 /// bar (task 044).
-pub(crate) const STEP_LABELS: [&str; 5] = ["Welcome", "AI", "Tools", "Look", "Review"];
+pub(crate) const STEP_LABELS: [&str; 5] = ["Welcome", "AI", "Tools", "Appearance", "Review"];
 
 impl Screen {
     /// The next screen in the flow (`None` after [`Screen::Done`]).
@@ -143,7 +143,7 @@ impl Screen {
             Screen::Welcome => "Welcome",
             Screen::Llm => "LLM",
             Screen::Tools => "Tools",
-            Screen::Prefs => "Preferences",
+            Screen::Prefs => "Appearance",
             Screen::Review => "Review",
             Screen::Done => "Done",
         }
@@ -218,13 +218,25 @@ impl WizardShared {
     /// Build a draft from a prefilled config. Pure: no environment access.
     #[must_use]
     pub fn from_prefill(config: &Config, first_launch: bool) -> Self {
+        let mut config = config.clone();
+        // A local-model setup always carries a model and a context size; the
+        // wizard must never open on an empty local screen (card 041).
+        if config.llm.mode == LlmMode::Native {
+            if config.llm.local_model.is_none() {
+                config.llm.local_model =
+                    Some(crate::sidecar::llamacpp::default_model().id.to_owned());
+            }
+            if config.llm.context_size == 0 {
+                config.llm.context_size = crate::sidecar::llamacpp::DEFAULT_CONTEXT_SIZE;
+            }
+        }
         let context_text = if config.llm.context_size == 0 {
             String::new()
         } else {
             config.llm.context_size.to_string()
         };
         Self {
-            config: config.clone(),
+            config,
             first_launch,
             env_api_key: None,
             context_text,
@@ -309,6 +321,16 @@ impl Wizard {
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
             return Some(WizardOutcome::Aborted);
         }
+        // Ctrl+← / Ctrl+→ step back / forward from any screen (the draft is
+        // kept), so the wizard can be walked freely instead of only linearly.
+        // The synthetic keys reuse the screen's own Back/Next (and its
+        // validation) rather than bypassing it.
+        if ctrl && key.code == KeyCode::Right {
+            return self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        if ctrl && key.code == KeyCode::Left {
+            return self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
 
         let flow = match self.screen {
             Screen::Welcome => self.welcome.handle_key(key, &mut self.shared),
@@ -384,8 +406,18 @@ impl Wizard {
         if config.llm.mode == LlmMode::Disabled {
             return config;
         }
-        config.llm.api_key =
-            resolve_api_key(&config.llm.api_key, self.shared.env_api_key.as_deref());
+        if config.llm.mode == LlmMode::OpenAiCompatible {
+            config.llm.api_key =
+                resolve_api_key(&config.llm.api_key, self.shared.env_api_key.as_deref());
+        } else {
+            // A managed local model needs no key and no endpoint: the runtime
+            // injects the live loopback URL and the curated model id.
+            config.llm.api_key.clear();
+            config.llm.base_url.clear();
+            if let Some(local) = config.llm.local_model.clone() {
+                config.llm.model = local;
+            }
+        }
         config.llm.context_size = context_text_to_u64(&self.shared.context_text);
         config
     }
@@ -395,7 +427,7 @@ impl Wizard {
     /// runs without a sidecar).
     #[must_use]
     fn should_start_sidecar_install(config: &Config) -> bool {
-        config.llm.mode == LlmMode::OpenAiCompatible && config.tools.open_terminal.enabled
+        config.llm.mode != LlmMode::Disabled && config.tools.open_terminal.enabled
     }
 
     /// Start the background sidecar install for the Tools screen (first
@@ -445,6 +477,7 @@ impl Wizard {
         self.install_in_flight()
             || self.shared.llm_test.running().is_some()
             || self.shared.model_fetch.running().is_some()
+            || self.llm.downloading()
     }
 
     /// Whether the background sidecar install is still running.
@@ -896,7 +929,7 @@ mod tests {
         assert_eq!(Screen::Review.step(), TOTAL_STEPS);
         assert_eq!(Screen::Done.step(), TOTAL_STEPS);
         assert_eq!(Screen::Llm.title(), "LLM");
-        assert_eq!(Screen::Prefs.title(), "Preferences");
+        assert_eq!(Screen::Prefs.title(), "Appearance");
     }
 
     /// Card 037: every screen's footer renders one legend line of
@@ -989,6 +1022,25 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_arrows_walk_the_steps_and_keep_the_draft() {
+        let mut wizard = wizard(true);
+        // Welcome → AI (Ctrl+→ is the screen's own Enter).
+        assert!(wizard.handle_key(ctrl(KeyCode::Right)).is_none());
+        assert_eq!(wizard.screen, Screen::Llm);
+        // Choose "no AI" so walking into Tools starts no sidecar install.
+        wizard.shared.config.llm.mode = LlmMode::Disabled;
+        wizard.shared.config.ui.theme = "kept-theme".to_owned();
+        for expected in [Screen::Tools, Screen::Prefs, Screen::Review] {
+            assert!(wizard.handle_key(ctrl(KeyCode::Right)).is_none());
+            assert_eq!(wizard.screen, expected);
+        }
+        // Ctrl+← steps back and the draft is untouched.
+        assert!(wizard.handle_key(ctrl(KeyCode::Left)).is_none());
+        assert_eq!(wizard.screen, Screen::Prefs);
+        assert_eq!(wizard.shared.config.ui.theme, "kept-theme");
+    }
+
+    #[test]
     fn ctrl_c_aborts_anywhere() {
         let mut wizard = wizard(true);
         assert!(wizard.handle_key(press(KeyCode::Enter)).is_none());
@@ -1055,8 +1107,10 @@ mod tests {
         let mut config = Config::default();
         assert!(Wizard::should_start_sidecar_install(&config));
 
+        // A managed local model is a real AI mode: the Open Terminal sidecar
+        // still installs when the tool is enabled (DC-053).
         config.llm.mode = LlmMode::Native;
-        assert!(!Wizard::should_start_sidecar_install(&config));
+        assert!(Wizard::should_start_sidecar_install(&config));
 
         config.llm.mode = LlmMode::Disabled;
         assert!(!Wizard::should_start_sidecar_install(&config));

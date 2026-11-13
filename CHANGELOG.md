@@ -7,6 +7,43 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Basher runs its own llama.cpp: `llm.mode: native` is real (task 041,
+  DC-053).** The reserved `native` mode now installs and runs a curated local
+  model with no endpoint and no API key. Basher builds the server itself from a
+  pinned upstream commit (`b12345`) via `scripts/build-llama.sh` (Linux/macOS)
+  and `scripts/build-llama.ps1` (Windows) — server only, no toolkit, no
+  OpenSSL/OpenMP, a portable CPU baseline — instead of shipping ggml-org's
+  prebuilt bundle; `build.rs` embeds that binary for development/testing, and
+  the runtime resolves a packaged `llama-server` first, so the DMG/deb/MSI can
+  replace the embed. The server speaks the OpenAI API, so streaming, native
+  tool calling, ghost text, describe, and compaction keep using the single
+  client path. The wizard now offers three honest modes (endpoint, local model,
+  no AI); the local list shows each model's size, RAM estimate, and
+  tool-calling support (Gemma 4 E2B ~2.6 GB and E4B ~4.2 GB, E4B
+  pre-selected; a Qwen 3.5 9B is `:settings`-only). Downloads are resumable and
+  cancellable, verified against the pinned size, and a partial file never
+  counts as installed; the context defaults to 8k and is editable in both the
+  wizard and `:settings`. The server starts with Basher (pre-warmed when a
+  model is selected) and is stopped on exit, reusing a healthy instance only
+  when the model, context, and binary match.
+
+### Changed
+
+- **Settings and the wizard are easier to navigate (task 065, DC-054).** The
+  settings panel gains a **section bar** that doubles as an overview (every
+  section with a one-word state — `AI endpoint`, `Tools 4 on`, … — the active
+  one highlighted), a **`● unsaved`** marker, **`1..4`** section jumps, **`/`**
+  quick search over the rows, a **`?`** key legend, and **`Ctrl+S`** to save.
+  Its sections are now **AI / Tools / Appearance / General**, and the copy is
+  plainer (the AI-mode row explains itself; hints no longer carry `DC-xxx` or
+  config-key names). The wizard can be walked freely with **`Ctrl+←`/`Ctrl+→`**
+  (each step keeps its own validation and the draft), the `Look` step is
+  renamed **Appearance**, and the Review is grouped into AI / Tools /
+  Appearance / Saved-to blocks. Parity is unchanged: everything the wizard sets
+  is still editable in `:settings` (DC-050). See `docs/ux-overview.md`.
+
 ### Fixed
 
 - **A pasted line is routed like typed input, and the shell opens where

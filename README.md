@@ -88,7 +88,7 @@ The shell remains the default executor and the old `command not found` seam rema
 
 ### Configuration and services
 
-- **⚙️ Settings panel** — `:settings` (or click **Settings** in the topbar) opens a single-page panel (AI / Tools / Behavior) with mouse + keyboard parity and explicit Save (hot-reload) / Cancel. First launch keeps the step-by-step wizard. The panel is the permanent control surface and covers **everything the wizard can set**: the AI **Endpoint** (`llm.base_url`) with a `Ctrl+T` connection test and a `d` model picker, **Page fetching** (a toggle, a `[Test]`, and the full set-up sub-flow), **Notes**, **Memory cwd scoping**, the **Splash intro**, and the **Text width**. A config option is not "done" until it is configurable here — parity is a hard rule (DC-050; the journal caps and `open_terminal.base_url` are deliberately file-only).
+- **⚙️ Settings panel** — `:settings` (or click **Settings** in the topbar) opens a single-page panel (AI / Tools / Appearance / General) with mouse + keyboard parity and explicit Save (hot-reload) / Cancel. A section bar at the top is the overview (every section and its state, the active one highlighted), `Tab`/`Shift+Tab` or `1..4` jump between sections, `/` searches the rows, `?` lists every key, `Ctrl+S` saves, and `● unsaved` shows when the draft differs from what is on disk. First launch keeps the step-by-step wizard. The panel is the permanent control surface and covers **everything the wizard can set**: the AI **Endpoint** (`llm.base_url`) with a `Ctrl+T` connection test and a `d` model picker, **Page fetching** (a toggle, a `[Test]`, and the full set-up sub-flow), **Notes**, **Memory cwd scoping**, the **Splash intro**, and the **Text width**. A config option is not "done" until it is configurable here — parity is a hard rule (DC-050; the journal caps and `open_terminal.base_url` are deliberately file-only).
 - **🧭 Command palette** — `F1`, `:help`, `:commands`, or clicking **Commands(F1)** in the topbar opens every command and key binding in one filterable overlay: type to narrow, Enter to run.
 - **🖱️ Interactive topbar** — `Commands(F1)  Settings(S)  AI(A)  RO(R)` clickable segments with hover feedback, plus `Alt+S`/`Alt+A`/`Alt+R` hotkeys. In app mode a leading `Panel(Ctrl+Alt+B)` segment appears. Uniform full-width bar; on a narrow terminal the segments drop from the right, leaving the most important entry points last. The bar always belongs to Basher, so it stays clickable (the mouse way into the palette or panel) while `nano`/`vim`/`htop` own the grid.
 - **🎨 Themes** — `tokyo-night` (default), `gruvbox-dark`, `nord`, and `solarized-light`, selected live in the wizard's appearance step or in `:settings`. The top and bottom bars are a distinct chrome surface separated from the terminal by a row of terminal background (DC-042/DC-046).
@@ -155,6 +155,7 @@ Every setting below is also editable in `:settings` after setup — parity with 
 {
   "llm": {
     "mode": "openai_compatible",
+    "local_model": null,
     "base_url": "https://api.openai.com/v1",
     "api_key": "",
     "model": "gpt-4o",
@@ -182,8 +183,9 @@ Every setting below is also editable in `:settings` after setup — parity with 
 }
 ```
 
-- `llm.mode` — `openai_compatible` (any OpenAI-compatible endpoint), `native` (reserved local-model mode; not implemented yet), or `disabled` (no AI).
-- `llm.context_size` — token budget for the context ring; `0` = unset (no ring, no compaction).
+- `llm.mode` — `openai_compatible` (any OpenAI-compatible endpoint), `native` (Basher runs its own curated llama.cpp model — see `llm.local_model`), or `disabled` (no AI).
+- `llm.local_model` — with `native`, the curated model Basher downloads and runs: `gemma-4-e2b` (Gemma 4 E2B QAT, ~2.6 GB), `gemma-4-e4b` (Gemma 4 E4B QAT, ~4.2 GB, the wizard default), or `qwen3.5-9b-fable` (Qwen 3.5 9B Fable, ~6.6 GB, `:settings` only). The wizard and `:settings` show each model's size, RAM estimate, and tool-calling support; `base_url`/`api_key`/`model` are resolved from the live instance.
+- `llm.context_size` — token budget for the context ring; `0` = unset (no ring, no compaction). A managed local model defaults to `8192`.
 - `tools.journal` — the terminal-undo journal (see Safety above). `retention_bytes` and `max_snapshot_bytes` are byte caps.
 - `tools.memory` — `same_cwd_only` keeps ghost-memory hits scoped to the directory where the pair was learned.
 - `tools.notes` — the AI's durable notes: `enabled` (default `true`) turns the `remember`/`recall`/`forget` tools and the notes index on. The store is `notes.jsonl`, next to this file; `:notes` inspects it, `:notes rm <id>` removes one, `:note <text>` adds one by hand.
@@ -293,7 +295,7 @@ Reproduce the slowness for a minute or two, quit, and send that file (plus `unam
 - [x] Full-screen app keyboard ownership + the AI side panel (DC-047/DC-048)
 - [x] AI notes (`remember` / `recall` / `forget`, `:notes` / `:note`)
 - [x] Single self-contained binary distribution (`scripts/dist.sh`)
-- [ ] Native local model mode (`llm.mode: native` is still a placeholder)
+- [x] Native local model mode (`llm.mode: native` runs Basher's own llama.cpp; DC-053)
 - [ ] MCP tool server protocol support
 - [ ] Shell integration for human exit codes (journal + explain)
 - [ ] macOS and Windows support (portable core in place; see DC-025)

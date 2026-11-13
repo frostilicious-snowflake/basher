@@ -24,8 +24,10 @@ pub enum RowKind {
 /// What activating a row does (Enter on it, or a click on it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowAction {
-    /// Flip the AI mode chip (ON ⇄ OFF).
+    /// Cycle the AI mode chip (endpoint → local model → no AI).
     ToggleAi,
+    /// Cycle the managed local model (card 041, DC-053).
+    CycleLocalModel,
     /// Start editing the endpoint base URL.
     EditEndpoint,
     /// Start editing the model id.

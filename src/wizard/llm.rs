@@ -1,22 +1,30 @@
 //! The LLM screen: how Basher should talk to a model, the endpoint fields, the
-//! model picker, the context size, and an asynchronous connection test.
+//! model picker, the managed local model (card 041, DC-053), the context size,
+//! and an asynchronous connection test.
 //!
-//! `Enter` continues (card 037: it never has a side effect). `Ctrl+T` runs the
-//! connection test and `d` opens the model picker; both run in the background
-//! and report through a spinner line, so the event loop never blocks. The model
-//! list is fetched the same way and degrades to a free-text field on failure.
+//! `Enter` continues (card 037: it never has a side effect, except that a local
+//! model must be downloaded before the wizard can finish). `Ctrl+T` runs the
+//! connection test and `d` opens the model picker (endpoint) or starts/cancels
+//! the model download (local); both run in the background and report through a
+//! spinner/progress line, so the event loop never blocks.
 //!
-//! The mode row offers two honest choices: an OpenAI-compatible endpoint, or no
-//! AI at all (`LlmMode::Disabled`). A prefilled `native` config (card 041 turns
-//! it into a managed llama.cpp) is shown as such but is not offered.
+//! The mode row offers three honest choices: an OpenAI-compatible endpoint, a
+//! local model Basher runs itself (`LlmMode::Native`), or no AI at all
+//! (`LlmMode::Disabled`).
+
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::Frame;
 
-use crate::config::{Config, LlmMode};
+use crate::config::LlmMode;
 use crate::llm::Model;
+use crate::sidecar::llamacpp::{self, CuratedModel};
 use crate::theme;
 use crate::widgets::combobox::Combobox;
 
@@ -26,27 +34,46 @@ use super::{
     WizardShared,
 };
 
-/// The LLM screen's fields, in focus order.
+/// The LLM screen's fields. Which ones are reachable depends on the mode
+/// (see [`focused_fields`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Mode,
     BaseUrl,
     ApiKey,
     Model,
+    /// The managed local-model radio list (card 041).
+    LocalModel,
     ContextSize,
+    /// The local-model download action (card 041).
+    Download,
     /// The screen's continue action (task 044).
     Continue,
 }
 
-/// Focus order (Down/Tab walks forward, Up/Shift+Tab backward, wrapping).
-const FOCUS_ORDER: [Field; 6] = [
-    Field::Mode,
-    Field::BaseUrl,
-    Field::ApiKey,
-    Field::Model,
-    Field::ContextSize,
-    Field::Continue,
-];
+/// Focus order for a mode (Down/Tab walks forward, Up/Shift+Tab backward,
+/// wrapping). The endpoint-only and local-only rows never share a screen.
+#[must_use]
+pub fn focused_fields(mode: LlmMode) -> Vec<Field> {
+    match mode {
+        LlmMode::OpenAiCompatible => vec![
+            Field::Mode,
+            Field::BaseUrl,
+            Field::ApiKey,
+            Field::Model,
+            Field::ContextSize,
+            Field::Continue,
+        ],
+        LlmMode::Native => vec![
+            Field::Mode,
+            Field::LocalModel,
+            Field::ContextSize,
+            Field::Download,
+            Field::Continue,
+        ],
+        LlmMode::Disabled => vec![Field::Mode, Field::Continue],
+    }
+}
 
 /// The footer legend; the entry at [`PRIMARY_CONTINUE`] is rendered bright.
 const LLM_HINTS: &[(&str, &str)] = &[
@@ -76,7 +103,77 @@ pub enum FetchState {
     Failed,
 }
 
-/// The LLM screen: one focus position, a model combobox, and an inline error.
+/// A running or finished managed-model download (card 041). The thread owns
+/// the transfer; the screen polls this snapshot for the progress line.
+struct LlamaDownload {
+    state: Arc<Mutex<DownloadState>>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone)]
+struct DownloadState {
+    model: String,
+    received: u64,
+    total: u64,
+    done: bool,
+    /// A cancel or a failure, rendered as the progress line's message.
+    error: Option<String>,
+}
+
+impl LlamaDownload {
+    fn start(candidate: &'static CuratedModel, paths: llamacpp::LlamaPaths) -> Self {
+        let state = Arc::new(Mutex::new(DownloadState {
+            model: candidate.id.to_owned(),
+            received: 0,
+            total: candidate.download_bytes,
+            done: false,
+            error: None,
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_state = state.clone();
+        let thread_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            let mut report = |progress: llamacpp::LlamaProgress| {
+                if let Ok(mut current) = thread_state.lock() {
+                    current.received = progress.received;
+                    current.total = progress.total;
+                }
+            };
+            let outcome = llamacpp::download_model(&paths, candidate, &thread_cancel, &mut report);
+            if let Ok(mut current) = thread_state.lock() {
+                match outcome {
+                    Ok(llamacpp::DownloadOutcome::Installed(_)) => {
+                        current.done = true;
+                        current.received = current.total;
+                    }
+                    Ok(llamacpp::DownloadOutcome::Cancelled) => {
+                        current.error = Some("download paused — press d to resume".to_owned());
+                    }
+                    Err(err) => current.error = Some(err.to_string()),
+                }
+            }
+        });
+        Self { state, cancel }
+    }
+
+    fn snapshot(&self) -> Option<DownloadState> {
+        self.state.lock().ok().map(|state| state.clone())
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the transfer is still in flight (cancelled/failed/completed all
+    /// count as finished).
+    fn running(&self) -> bool {
+        self.snapshot()
+            .is_some_and(|state| !state.done && state.error.is_none())
+    }
+}
+
+/// The LLM screen: one focus position, a model combobox, an inline error, and
+/// the managed-model download state.
 pub struct LlmScreen {
     focus: Field,
     model_box: Combobox,
@@ -85,6 +182,8 @@ pub struct LlmScreen {
     /// Open the model dropdown as soon as the in-flight fetch lands (`d`, or
     /// entering the Model row).
     open_on_fetch: bool,
+    /// The in-flight/finished local-model download (card 041).
+    download: Option<LlamaDownload>,
 }
 
 impl LlmScreen {
@@ -98,7 +197,15 @@ impl LlmScreen {
             model_box,
             error: None,
             open_on_fetch: false,
+            download: None,
         }
+    }
+
+    /// Whether the managed-model download is in flight (the wizard loop keeps
+    /// repainting while it is).
+    #[must_use]
+    pub fn downloading(&self) -> bool {
+        self.download.as_ref().is_some_and(LlamaDownload::running)
     }
 
     /// Translate a key press (dropdown closed) into a [`Flow`].
@@ -138,13 +245,26 @@ impl LlmScreen {
                 Flow::Stay
             }
             KeyCode::Left | KeyCode::Right if self.focus == Field::Mode => {
-                toggle_mode(&mut shared.config);
+                cycle_mode(shared);
                 self.error = None;
                 Flow::Stay
             }
-            // `d` on the model row opens the picker (fetching if needed).
+            KeyCode::Left | KeyCode::Right if self.focus == Field::LocalModel => {
+                cycle_local_model(shared);
+                self.error = None;
+                Flow::Stay
+            }
+            // `d` on the endpoint's model row opens the picker (fetching if
+            // needed); on the local model/download rows it starts or cancels
+            // the managed download (card 041).
             KeyCode::Char('d') | KeyCode::Char('D') if self.focus == Field::Model => {
                 self.open_model_picker(shared);
+                Flow::Stay
+            }
+            KeyCode::Char('d') | KeyCode::Char('D')
+                if shared.config.llm.mode == LlmMode::Native =>
+            {
+                self.toggle_download(shared);
                 Flow::Stay
             }
             KeyCode::Enter => self.on_enter(shared),
@@ -205,12 +325,10 @@ impl LlmScreen {
     /// Move the focus one field (wrapping); entering the Model field fetches
     /// the model list when needed.
     fn move_focus(&mut self, delta: isize, shared: &mut WizardShared) {
-        let index = FOCUS_ORDER
-            .iter()
-            .position(|f| *f == self.focus)
-            .unwrap_or(0);
-        let next = (index as isize + delta).rem_euclid(FOCUS_ORDER.len() as isize) as usize;
-        self.focus = FOCUS_ORDER[next];
+        let order = focused_fields(shared.config.llm.mode);
+        let index = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        let next = (index as isize + delta).rem_euclid(order.len() as isize) as usize;
+        self.focus = order[next];
         if self.focus == Field::Model {
             self.on_model_focus(shared);
         } else {
@@ -252,16 +370,63 @@ impl LlmScreen {
     /// side effect — the connection test moved to `Ctrl+T`, the model picker
     /// to `d`.
     fn on_enter(&mut self, shared: &mut WizardShared) -> Flow {
-        match validate(shared) {
-            Some(message) => {
-                self.error = Some(message);
-                Flow::Stay
-            }
-            None => {
-                self.error = None;
-                Flow::Next
+        // Enter on the download row is the install action.
+        if self.focus == Field::Download {
+            self.toggle_download(shared);
+            return Flow::Stay;
+        }
+        if let Some(message) = validate(shared) {
+            self.error = Some(message);
+            return Flow::Stay;
+        }
+        // A local model must exist on disk before the wizard can finish; the
+        // download is explicit and resumable (card 041), never silent.
+        if shared.config.llm.mode == LlmMode::Native {
+            let Some(candidate) = selected_local_model(shared) else {
+                self.error = Some("pick a model".to_owned());
+                return Flow::Stay;
+            };
+            if !local_model_installed(candidate) {
+                if self.downloading() {
+                    self.error = Some("the model is still downloading…".to_owned());
+                } else {
+                    self.toggle_download(shared);
+                    self.error = Some(format!(
+                        "downloading {} — press Enter again when it finishes",
+                        candidate.label
+                    ));
+                }
+                return Flow::Stay;
             }
         }
+        self.error = None;
+        Flow::Next
+    }
+
+    /// `d`/Enter on the local rows: start the managed download, or cancel a
+    /// running one (the partial file is kept for a resume).
+    fn toggle_download(&mut self, shared: &mut WizardShared) {
+        if self.downloading() {
+            if let Some(download) = &self.download {
+                download.cancel();
+            }
+            self.error = Some("pausing the download…".to_owned());
+            return;
+        }
+        let Some(candidate) = selected_local_model(shared) else {
+            self.error = Some("pick a model first".to_owned());
+            return;
+        };
+        if local_model_installed(candidate) {
+            self.error = Some(format!("{} is already installed", candidate.label));
+            return;
+        }
+        let Some(paths) = llamacpp::LlamaPaths::default_dirs() else {
+            self.error = Some("no home directory: the model cannot be stored".to_owned());
+            return;
+        };
+        self.download = Some(LlamaDownload::start(candidate, paths));
+        self.error = None;
     }
 
     fn on_char(&mut self, c: char, shared: &mut WizardShared) {
@@ -291,7 +456,7 @@ impl LlmScreen {
                     shared.context_auto = false;
                 }
             }
-            Field::Continue => {}
+            Field::LocalModel | Field::Download | Field::Continue => {}
         }
     }
 
@@ -316,7 +481,7 @@ impl LlmScreen {
                     shared.context_auto = false;
                 }
             }
-            Field::Mode | Field::Continue => {}
+            Field::Mode | Field::LocalModel | Field::Download | Field::Continue => {}
         }
     }
 
@@ -328,6 +493,12 @@ impl LlmScreen {
             shared
                 .llm_test
                 .set(TestLine::failed("no AI is configured — nothing to test"));
+            return;
+        }
+        if shared.config.llm.mode == LlmMode::Native {
+            shared.llm_test.set(TestLine::failed(
+                "the local model is managed by Basher — nothing to test here",
+            ));
             return;
         }
         let url = shared.config.llm.base_url.trim().to_owned();
@@ -405,57 +576,22 @@ impl LlmScreen {
         }
     }
 
-    /// Paint the screen: the mode choice, the endpoint fields (or the no-AI
+    /// Paint the screen: the mode choice, the mode's fields (or the no-AI
     /// note), the connection line, and the footer.
     pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
         draw_header(f, Screen::Llm);
         draw(f, 2, 2, "How should Basher talk to a model?", plain_style());
-        self.render_mode_row(f, shared, 3);
+        self.render_mode_row(f, shared);
         match shared.config.llm.mode {
             LlmMode::OpenAiCompatible => self.render_endpoint(f, shared),
-            LlmMode::Native => {
-                draw(
-                    f,
-                    4,
-                    5,
-                    "Local model (Basher runs it) — not wired up yet.",
-                    plain_style(),
-                );
-                draw(
-                    f,
-                    4,
-                    6,
-                    "Pick an endpoint for now; :settings will offer it later.",
-                    dim_style(),
-                );
-                self.render_continue(f);
-                self.render_error(f);
-                draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
-            }
-            LlmMode::Disabled => {
-                draw(
-                    f,
-                    4,
-                    5,
-                    "Basher runs as a plain terminal — no model, no network calls.",
-                    plain_style(),
-                );
-                draw(
-                    f,
-                    4,
-                    6,
-                    "You can add one later with  :settings  or  basher --wizard.",
-                    dim_style(),
-                );
-                self.render_continue(f);
-                self.render_error(f);
-                draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
-            }
+            LlmMode::Native => self.render_native(f, shared),
+            LlmMode::Disabled => self.render_disabled(f),
         }
     }
 
-    /// The mode row: the two honest choices (card 037), the active one bright.
-    fn render_mode_row(&self, f: &mut Frame, shared: &WizardShared, y: u16) {
+    /// The mode rows: three honest choices (cards 037 and 041), the active one
+    /// bright. They stack so every label reads in full.
+    fn render_mode_row(&self, f: &mut Frame, shared: &WizardShared) {
         let focused = self.focus == Field::Mode;
         let label_style = if focused {
             focused_style()
@@ -463,7 +599,7 @@ impl LlmScreen {
             plain_style()
         };
         let marker = if focused { ">" } else { " " };
-        draw(f, 2, y, &format!("{marker} Mode:"), label_style);
+        draw(f, 2, 3, &format!("{marker} AI mode:"), label_style);
         let active = Style::default().fg(theme::ansi(15)).bold();
         let option_style = |selected: bool| {
             if selected {
@@ -477,24 +613,244 @@ impl LlmScreen {
             }
         };
         let endpoint = shared.config.llm.mode == LlmMode::OpenAiCompatible;
+        let local = shared.config.llm.mode == LlmMode::Native;
         let no_ai = shared.config.llm.mode == LlmMode::Disabled;
         draw(
             f,
             12,
-            y,
+            3,
             &format!(
-                "{} An OpenAI-compatible endpoint",
+                "{} An OpenAI-compatible endpoint (your own server)",
                 if endpoint { "(•)" } else { "( )" }
             ),
             option_style(endpoint),
         );
         draw(
             f,
-            46,
-            y,
-            &format!("{} No AI", if no_ai { "(•)" } else { "( )" }),
+            12,
+            4,
+            &format!(
+                "{} A local model (Basher downloads and runs it)",
+                if local { "(•)" } else { "( )" }
+            ),
+            option_style(local),
+        );
+        draw(
+            f,
+            12,
+            5,
+            &format!("{} No AI (shell only)", if no_ai { "(•)" } else { "( )" }),
             option_style(no_ai),
         );
+    }
+
+    /// The managed local-model list, its size/RAM/tool-calling facts, the
+    /// context size, and the download progress/action (card 041).
+    fn render_native(&self, f: &mut Frame, shared: &WizardShared) {
+        let selected = selected_local_model(shared);
+        let focused = self.focus == Field::LocalModel;
+        let label_style = if focused {
+            focused_style()
+        } else {
+            plain_style()
+        };
+        let marker = if focused { ">" } else { " " };
+        draw(f, 4, 6, &format!("{marker} Model:"), label_style);
+        let active = Style::default().fg(theme::ansi(15)).bold();
+        let mut y = 6;
+        for candidate in wizard_model_list(shared) {
+            let is_active = selected.is_some_and(|model| model.id == candidate.id);
+            let style = if is_active {
+                if focused {
+                    focused_style()
+                } else {
+                    active
+                }
+            } else {
+                dim_style()
+            };
+            draw(
+                f,
+                12,
+                y,
+                &format!(
+                    "{} {}",
+                    if is_active { "(•)" } else { "( )" },
+                    candidate.label
+                ),
+                style,
+            );
+            let detail = format!(
+                "{} · ~{} RAM · {}",
+                llamacpp::display_size(candidate.download_bytes),
+                llamacpp::display_size(candidate.ram_bytes_8k),
+                if candidate.tool_calling {
+                    "tools"
+                } else {
+                    "no tools"
+                }
+            );
+            draw(f, 44, y, &detail, dim_style());
+            y += 1;
+        }
+        y += 1;
+
+        let context = if shared.context_auto {
+            format!("{} (auto)", shared.context_text)
+        } else {
+            shared.context_text.clone()
+        };
+        text_field_row(
+            f,
+            y,
+            "Context size",
+            &context,
+            self.focus == Field::ContextSize,
+            (self.focus == Field::ContextSize).then_some("tokens · type to edit"),
+        );
+        if let Some(candidate) = selected {
+            draw(
+                f,
+                6,
+                y + 1,
+                &format!(
+                    "≈ {} RAM needed at 8k context",
+                    llamacpp::display_size(candidate.ram_bytes_8k)
+                ),
+                dim_style(),
+            );
+        } else if context_text_to_u64(&shared.context_text) == 0 {
+            draw(
+                f,
+                6,
+                y + 1,
+                "required — the compressor needs an accurate value",
+                dim_style(),
+            );
+        }
+        y = y.saturating_add(2);
+
+        let (status, style) = self.native_status(shared);
+        draw_truncated(f, 2, y, &status, style);
+        y += 1;
+        let action = match self.download.as_ref().and_then(LlamaDownload::snapshot) {
+            Some(state) if state.done => "✓ installed".to_owned(),
+            Some(state) if state.error.is_some() => "resume download".to_owned(),
+            Some(_) => "cancel download".to_owned(),
+            None if selected.is_some_and(local_model_installed) => "✓ installed".to_owned(),
+            None => format!(
+                "download {}",
+                selected.map_or_else(String::new, |model| llamacpp::display_size(
+                    model.download_bytes
+                ))
+            ),
+        };
+        let download_focused = self.focus == Field::Download;
+        let download_style = if download_focused {
+            focused_style()
+        } else {
+            plain_style()
+        };
+        draw(
+            f,
+            2,
+            y,
+            &format!("{} Download", if download_focused { ">" } else { " " }),
+            download_style,
+        );
+        draw(
+            f,
+            12,
+            y,
+            &action,
+            if download_focused {
+                download_style
+            } else {
+                dim_style()
+            },
+        );
+
+        self.render_continue(f);
+        self.render_error(f);
+        draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
+    }
+
+    /// The local model's install/progress line and its color.
+    fn native_status(&self, shared: &WizardShared) -> (String, Style) {
+        let selected = selected_local_model(shared);
+        if let Some(state) = self.download.as_ref().and_then(LlamaDownload::snapshot) {
+            if let Some(candidate) = llamacpp::model(&state.model) {
+                if state.done {
+                    return (
+                        format!(
+                            "✓ {} installed ({})",
+                            candidate.label,
+                            llamacpp::display_size(candidate.download_bytes)
+                        ),
+                        Style::default().fg(theme::ansi(2)),
+                    );
+                }
+                if let Some(error) = state.error {
+                    return (format!("✗ {error}"), error_style());
+                }
+                let percent = state
+                    .received
+                    .saturating_mul(100)
+                    .checked_div(state.total)
+                    .unwrap_or(0)
+                    .min(100);
+                return (
+                    format!(
+                        "{} downloading {} — {}% ({} / {})",
+                        spinner(),
+                        candidate.label,
+                        percent,
+                        llamacpp::display_size(state.received),
+                        llamacpp::display_size(state.total)
+                    ),
+                    plain_style(),
+                );
+            }
+        }
+        match selected {
+            Some(candidate) if local_model_installed(candidate) => (
+                format!(
+                    "✓ {} installed ({})",
+                    candidate.label,
+                    llamacpp::display_size(candidate.download_bytes)
+                ),
+                Style::default().fg(theme::ansi(2)),
+            ),
+            Some(candidate) => (
+                format!(
+                    "not downloaded yet — {} to download",
+                    llamacpp::display_size(candidate.download_bytes)
+                ),
+                dim_style(),
+            ),
+            None => ("pick a model to run locally".to_owned(), dim_style()),
+        }
+    }
+
+    /// The no-AI note.
+    fn render_disabled(&self, f: &mut Frame) {
+        draw(
+            f,
+            4,
+            6,
+            "Basher runs as a plain terminal — no model, no network calls.",
+            plain_style(),
+        );
+        draw(
+            f,
+            4,
+            7,
+            "You can add one later with  :settings  or  basher --wizard.",
+            dim_style(),
+        );
+        self.render_continue(f);
+        self.render_error(f);
+        draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
     }
 
     /// The endpoint fields, the fetch state and the connection line.
@@ -502,7 +858,7 @@ impl LlmScreen {
         let area = f.area();
         text_field_row(
             f,
-            4,
+            6,
             "Base URL",
             &shared.config.llm.base_url,
             self.focus == Field::BaseUrl,
@@ -511,25 +867,25 @@ impl LlmScreen {
         let masked = "*".repeat(shared.config.llm.api_key.len());
         text_field_row(
             f,
-            5,
+            7,
             "API key",
             &masked,
             self.focus == Field::ApiKey,
             (self.focus == Field::ApiKey).then_some("type to edit"),
         );
 
-        let mut y: u16 = 7;
+        let mut y: u16 = 9;
         if self.model_box.is_open() {
             let visible = shared.models.len().min(8) as u16;
             self.model_box.render(
                 f,
-                Rect::new(4, 6, area.width.saturating_sub(4), 1 + visible),
+                Rect::new(4, 8, area.width.saturating_sub(4), 1 + visible),
             );
-            y = 6 + 1 + visible;
+            y = 8 + 1 + visible;
         } else {
             text_field_row(
                 f,
-                6,
+                8,
                 "Model",
                 &shared.config.llm.model,
                 self.focus == Field::Model,
@@ -540,7 +896,7 @@ impl LlmScreen {
                 draw(
                     f,
                     area.width.saturating_sub(info.chars().count() as u16 + 2),
-                    6,
+                    8,
                     &info,
                     dim_style(),
                 );
@@ -549,14 +905,14 @@ impl LlmScreen {
                 draw(
                     f,
                     area.width.saturating_sub(info.chars().count() as u16 + 2),
-                    6,
+                    8,
                     &info,
                     dim_style(),
                 );
             }
             if let Some(err) = &shared.fetch_error {
-                draw_truncated(f, 6, 7, err, error_style());
-                y = 8;
+                draw_truncated(f, 8, 9, err, error_style());
+                y = 10;
             }
         }
 
@@ -635,15 +991,72 @@ impl LlmScreen {
     }
 }
 
-/// Toggle between an OpenAI-compatible endpoint and no AI at all (card 037:
-/// the wizard offers honest modes only). `Native` (card 041's managed
-/// llama.cpp) is never reached from here, and a prefilled `native` config
-/// switches to the endpoint form.
-pub fn toggle_mode(config: &mut Config) {
-    config.llm.mode = match config.llm.mode {
-        LlmMode::OpenAiCompatible => LlmMode::Disabled,
-        _ => LlmMode::OpenAiCompatible,
+/// Cycle the mode: endpoint → local model → no AI → endpoint. Entering the
+/// local mode seeds the recommended model and an 8k context so the screen is
+/// never empty (card 041).
+pub fn cycle_mode(shared: &mut WizardShared) {
+    let next = match shared.config.llm.mode {
+        LlmMode::OpenAiCompatible => LlmMode::Native,
+        LlmMode::Native => LlmMode::Disabled,
+        LlmMode::Disabled => LlmMode::OpenAiCompatible,
     };
+    shared.config.llm.mode = next;
+    if next == LlmMode::Native {
+        if shared.config.llm.local_model.is_none() {
+            shared.config.llm.local_model = Some(llamacpp::default_model().id.to_owned());
+        }
+        if context_text_to_u64(&shared.context_text) == 0 {
+            shared.context_text = llamacpp::DEFAULT_CONTEXT_SIZE.to_string();
+            shared.context_auto = false;
+        }
+    }
+}
+
+/// Cycle the selected curated model (wizard models only; a settings-only
+/// model such as the 9B stays selected until the user changes it).
+pub fn cycle_local_model(shared: &mut WizardShared) {
+    let models: Vec<&'static CuratedModel> = llamacpp::wizard_models().collect();
+    if models.is_empty() {
+        return;
+    }
+    let current = selected_local_model(shared).map(|model| model.id);
+    let index = models
+        .iter()
+        .position(|model| Some(model.id) == current)
+        .unwrap_or(0);
+    let next = (index + 1) % models.len();
+    shared.config.llm.local_model = Some(models[next].id.to_owned());
+}
+
+/// The curated model named by the draft, if any.
+#[must_use]
+pub fn selected_local_model(shared: &WizardShared) -> Option<&'static CuratedModel> {
+    shared
+        .config
+        .llm
+        .local_model
+        .as_deref()
+        .and_then(llamacpp::model)
+}
+
+/// The models the local screen lists: the onboarding set plus the selected
+/// model when it is settings-only (so it stays visible and selectable).
+#[must_use]
+pub fn wizard_model_list(shared: &WizardShared) -> Vec<&'static CuratedModel> {
+    let mut list: Vec<&'static CuratedModel> = llamacpp::wizard_models().collect();
+    if let Some(selected) = selected_local_model(shared) {
+        if !list.iter().any(|model| model.id == selected.id) {
+            list.push(selected);
+        }
+    }
+    list
+}
+
+/// Whether the curated model's GGUF is fully on disk.
+#[must_use]
+pub fn local_model_installed(candidate: &CuratedModel) -> bool {
+    llamacpp::LlamaPaths::default_dirs()
+        .is_some_and(|paths| llamacpp::model_installed(&paths, candidate))
 }
 
 /// The inline error when the user tries to advance with an incomplete
@@ -651,8 +1064,18 @@ pub fn toggle_mode(config: &mut Config) {
 /// than an endpoint always advances (nothing to validate, card 037).
 #[must_use]
 pub fn validate(shared: &WizardShared) -> Option<String> {
-    if shared.config.llm.mode != LlmMode::OpenAiCompatible {
+    if shared.config.llm.mode == LlmMode::Disabled {
         return None;
+    }
+    if shared.config.llm.mode == LlmMode::Native {
+        let mut missing: Vec<&str> = Vec::new();
+        if shared.config.llm.local_model.is_none() {
+            missing.push("a model is required");
+        }
+        if context_text_to_u64(&shared.context_text) == 0 {
+            missing.push("context size is required — the compressor needs an accurate value");
+        }
+        return (!missing.is_empty()).then(|| missing.join(" · "));
     }
     let mut missing: Vec<&str> = Vec::new();
     if shared.config.llm.base_url.trim().is_empty() {
@@ -799,10 +1222,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_native_always_passes() {
+    fn validate_native_needs_a_model_and_context() {
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         shared.config.llm.mode = LlmMode::Native;
+        // No model and no context yet: both are named.
+        assert!(validate(&shared).is_some());
+        shared.config.llm.local_model = Some("gemma-4-e4b".to_owned());
+        shared.context_text = "8192".to_owned();
         assert_eq!(validate(&shared), None);
+        shared.config.llm.local_model = None;
+        assert!(validate(&shared).is_some());
     }
 
     #[test]
@@ -922,33 +1351,53 @@ mod tests {
     }
 
     #[test]
-    fn mode_toggle_alternates() {
-        let mut config = Config::default();
-        assert_eq!(config.llm.mode, LlmMode::OpenAiCompatible);
-        toggle_mode(&mut config);
-        assert_eq!(config.llm.mode, LlmMode::Disabled);
-        toggle_mode(&mut config);
-        assert_eq!(config.llm.mode, LlmMode::OpenAiCompatible);
+    fn mode_cycle_visits_all_three_honest_modes() {
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
+        cycle_mode(&mut shared);
+        assert_eq!(shared.config.llm.mode, LlmMode::Native);
+        // Entering the local mode seeds the recommended model and 8k context.
+        assert_eq!(
+            shared.config.llm.local_model.as_deref(),
+            Some("gemma-4-e4b")
+        );
+        assert_eq!(shared.context_text, "8192");
+        cycle_mode(&mut shared);
+        assert_eq!(shared.config.llm.mode, LlmMode::Disabled);
+        cycle_mode(&mut shared);
+        assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
     }
 
     #[test]
-    fn mode_toggle_from_a_prefilled_native_config_reaches_the_endpoint() {
-        // Card 041 owns `native`; the wizard must still be able to leave it.
-        let mut config = Config::default();
-        config.llm.mode = LlmMode::Native;
-        toggle_mode(&mut config);
-        assert_eq!(config.llm.mode, LlmMode::OpenAiCompatible);
-    }
-
-    #[test]
-    fn left_right_toggle_mode_on_focus() {
+    fn left_right_cycle_the_mode_on_focus() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         assert_eq!(screen.focus, Field::Mode);
         screen.handle_key(press(KeyCode::Left), &mut shared);
+        assert_eq!(shared.config.llm.mode, LlmMode::Native);
+        screen.handle_key(press(KeyCode::Left), &mut shared);
         assert_eq!(shared.config.llm.mode, LlmMode::Disabled);
         screen.handle_key(press(KeyCode::Right), &mut shared);
         assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
+    }
+
+    #[test]
+    fn left_right_cycle_the_local_model() {
+        let mut screen = LlmScreen::new();
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        cycle_mode(&mut shared);
+        screen.focus = Field::LocalModel;
+        screen.handle_key(press(KeyCode::Right), &mut shared);
+        // E4B → E2B (wizard order), then wraps.
+        assert_eq!(
+            shared.config.llm.local_model.as_deref(),
+            Some("gemma-4-e2b")
+        );
+        screen.handle_key(press(KeyCode::Right), &mut shared);
+        assert_eq!(
+            shared.config.llm.local_model.as_deref(),
+            Some("gemma-4-e4b")
+        );
     }
 
     /// Card 037: `Enter` continues and never has a side effect — the Test row
@@ -1102,13 +1551,35 @@ mod tests {
     }
 
     #[test]
-    fn native_mode_advances_without_validation() {
+    fn native_mode_requires_a_selected_model_to_advance() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         shared.config.llm.mode = LlmMode::Native;
+        shared.context_text = "8192".to_owned();
+        // No model chosen: Enter stays and names the problem (never starts a
+        // download for an unknown model).
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
-            Flow::Next
+            Flow::Stay
+        );
+        assert!(screen.error.as_deref().unwrap_or("").contains("model"));
+    }
+
+    #[test]
+    fn native_mode_focus_order_has_the_local_rows() {
+        assert_eq!(
+            focused_fields(LlmMode::Native),
+            vec![
+                Field::Mode,
+                Field::LocalModel,
+                Field::ContextSize,
+                Field::Download,
+                Field::Continue
+            ]
+        );
+        assert_eq!(
+            focused_fields(LlmMode::Disabled),
+            vec![Field::Mode, Field::Continue]
         );
     }
 
