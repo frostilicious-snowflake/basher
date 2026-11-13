@@ -212,6 +212,11 @@ pub struct WizardShared {
     /// is `(base_url, outcome)` so a result that lands after the user edited
     /// the URL is still self-describing.
     pub model_fetch: AsyncJob<(String, Result<Vec<Model>, String>)>,
+    /// What GPU detection found (card 073/074, DC-062/DC-063): the wizard
+    /// preselects the model and the context from it instead of asking which
+    /// backend to use. `None` in the pure constructors (the tests), where the
+    /// defaults stay as they were.
+    pub detection: Option<&'static crate::sidecar::gpu::Detection>,
 }
 
 impl WizardShared {
@@ -239,6 +244,7 @@ impl WizardShared {
             config,
             first_launch,
             env_api_key: None,
+            detection: None,
             context_text,
             fetched_for: None,
             models: Vec::new(),
@@ -298,7 +304,11 @@ impl Wizard {
     #[must_use]
     pub fn new(prefill: &Config, first_launch: bool) -> Self {
         Self {
-            shared: WizardShared::from_prefill(prefill, first_launch),
+            shared: {
+                let mut shared = WizardShared::from_prefill(prefill, first_launch);
+                shared.detection = Some(crate::sidecar::gpu::detection());
+                shared
+            },
             screen: Screen::Welcome,
             tools_visited: false,
             install: None,

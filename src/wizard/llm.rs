@@ -24,7 +24,9 @@ use ratatui::Frame;
 
 use crate::config::LlmMode;
 use crate::llm::Model;
+use crate::sidecar::gpu::{self, Flavor};
 use crate::sidecar::llamacpp::{self, CuratedModel};
+use crate::sidecar::{policy, release};
 use crate::theme;
 use crate::widgets::combobox::Combobox;
 
@@ -172,6 +174,78 @@ impl LlamaDownload {
     }
 }
 
+/// A running or finished *runtime* install (card 073, DC-062): the official
+/// llama.cpp archive for the detected backend. It is the model download's
+/// prerequisite, so the screen chains them.
+struct RuntimeDownload {
+    state: Arc<Mutex<RuntimeState>>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone)]
+struct RuntimeState {
+    flavor: String,
+    received: u64,
+    total: u64,
+    done: bool,
+    /// A cancel or a failure, rendered as the progress line's message.
+    error: Option<String>,
+}
+
+impl RuntimeDownload {
+    fn start(flavor: Flavor, paths: llamacpp::LlamaPaths) -> Self {
+        let pinned = release::asset(flavor);
+        let state = Arc::new(Mutex::new(RuntimeState {
+            flavor: flavor.key().to_owned(),
+            received: 0,
+            total: pinned.bytes,
+            done: false,
+            error: None,
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_state = state.clone();
+        let thread_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            let mut report = |progress: llamacpp::LlamaProgress| {
+                if let Ok(mut current) = thread_state.lock() {
+                    current.received = progress.received;
+                    current.total = progress.total;
+                }
+            };
+            let outcome = release::install(&paths, flavor, &thread_cancel, &mut report);
+            if let Ok(mut current) = thread_state.lock() {
+                match outcome {
+                    Ok(_) => {
+                        current.done = true;
+                        current.received = current.total;
+                    }
+                    Err(err) => {
+                        current.error = Some(if thread_cancel.load(Ordering::Relaxed) {
+                            "download paused — press d to resume".to_owned()
+                        } else {
+                            err.to_string()
+                        });
+                    }
+                }
+            }
+        });
+        Self { state, cancel }
+    }
+
+    fn snapshot(&self) -> Option<RuntimeState> {
+        self.state.lock().ok().map(|state| state.clone())
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn running(&self) -> bool {
+        self.snapshot()
+            .is_some_and(|state| !state.done && state.error.is_none())
+    }
+}
+
 /// The LLM screen: one focus position, a model combobox, an inline error, and
 /// the managed-model download state.
 pub struct LlmScreen {
@@ -184,6 +258,8 @@ pub struct LlmScreen {
     open_on_fetch: bool,
     /// The in-flight/finished local-model download (card 041).
     download: Option<LlamaDownload>,
+    /// The runtime install (card 073, DC-062), when one is running.
+    runtime: Option<RuntimeDownload>,
 }
 
 impl LlmScreen {
@@ -198,6 +274,7 @@ impl LlmScreen {
             error: None,
             open_on_fetch: false,
             download: None,
+            runtime: None,
         }
     }
 
@@ -206,6 +283,7 @@ impl LlmScreen {
     #[must_use]
     pub fn downloading(&self) -> bool {
         self.download.as_ref().is_some_and(LlamaDownload::running)
+            || self.runtime.as_ref().is_some_and(RuntimeDownload::running)
     }
 
     /// Translate a key press (dropdown closed) into a [`Flow`].
@@ -410,8 +488,21 @@ impl LlmScreen {
             if let Some(download) = &self.download {
                 download.cancel();
             }
+            if let Some(runtime) = &self.runtime {
+                runtime.cancel();
+            }
             self.error = Some("pausing the download…".to_owned());
             return;
+        }
+        // DC-062: the official runtime comes first — the curated model cannot
+        // run without it, and the flavor is not the user's choice.
+        if let Some(paths) = llamacpp::LlamaPaths::default_dirs() {
+            let flavor = gpu::detection().flavor;
+            if release::installed(&paths, flavor).is_none() {
+                self.runtime = Some(RuntimeDownload::start(flavor, paths));
+                self.error = None;
+                return;
+            }
         }
         let Some(candidate) = selected_local_model(shared) else {
             self.error = Some("pick a model first".to_owned());
@@ -560,6 +651,20 @@ impl LlmScreen {
     /// gets the fetched items and opens when the user asked for it; a failure
     /// degrades the field to free text with the error inline.
     pub fn tick(&mut self, shared: &mut WizardShared) {
+        // DC-062: when the runtime install lands, the model download starts on
+        // its own — one key press takes an empty machine to a running model.
+        if let Some(state) = self.runtime.as_ref().and_then(RuntimeDownload::snapshot) {
+            if state.done {
+                self.runtime = None;
+                if let Some(candidate) = selected_local_model(shared) {
+                    if !local_model_installed(candidate) && self.download.is_none() {
+                        if let Some(paths) = llamacpp::LlamaPaths::default_dirs() {
+                            self.download = Some(LlamaDownload::start(candidate, paths));
+                        }
+                    }
+                }
+            }
+        }
         while let Some((url, outcome)) = shared.model_fetch.take() {
             let ok = outcome.is_ok();
             apply_fetch_result(shared, &url, outcome);
@@ -709,13 +814,21 @@ impl LlmScreen {
             (self.focus == Field::ContextSize).then_some("tokens · type to edit"),
         );
         if let Some(candidate) = selected {
+            // Card 074: the detected backend and the context the policy
+            // requests from it, next to the model's own footprint.
+            let models: Vec<CuratedModel> =
+                wizard_model_list(shared).into_iter().copied().collect();
+            let detection = gpu::detection();
+            let choice = policy::choose(detection.vram_bytes(), &models);
             draw(
                 f,
                 6,
                 y + 1,
                 &format!(
-                    "≈ {} RAM needed at 8k context",
-                    llamacpp::display_size(candidate.ram_bytes_8k)
+                    "≈ {} RAM at 8k · {} · {} requested",
+                    llamacpp::display_size(candidate.ram_bytes_8k),
+                    detection.summary(),
+                    llamacpp::display_size(choice.ctx)
                 ),
                 dim_style(),
             );
@@ -733,17 +846,32 @@ impl LlmScreen {
         let (status, style) = self.native_status(shared);
         draw_truncated(f, 2, y, &status, style);
         y += 1;
-        let action = match self.download.as_ref().and_then(LlamaDownload::snapshot) {
-            Some(state) if state.done => "✓ installed".to_owned(),
+        let runtime_installed = runtime_clause_is_ready();
+        let action = match self.runtime.as_ref().and_then(RuntimeDownload::snapshot) {
             Some(state) if state.error.is_some() => "resume download".to_owned(),
             Some(_) => "cancel download".to_owned(),
-            None if selected.is_some_and(local_model_installed) => "✓ installed".to_owned(),
-            None => format!(
-                "download {}",
-                selected.map_or_else(String::new, |model| llamacpp::display_size(
-                    model.download_bytes
-                ))
-            ),
+            None => match self.download.as_ref().and_then(LlamaDownload::snapshot) {
+                Some(state) if state.done => "✓ installed".to_owned(),
+                Some(state) if state.error.is_some() => "resume download".to_owned(),
+                Some(_) => "cancel download".to_owned(),
+                None if selected.is_some_and(local_model_installed) => {
+                    if runtime_installed {
+                        "✓ installed".to_owned()
+                    } else {
+                        format!("get the {} build first", backend_name())
+                    }
+                }
+                None => format!(
+                    "download {}",
+                    if runtime_installed {
+                        selected.map_or_else(String::new, |model| {
+                            llamacpp::display_size(model.download_bytes)
+                        })
+                    } else {
+                        release::asset(gpu::detection().flavor).bytes.to_string()
+                    }
+                ),
+            },
         };
         let download_focused = self.focus == Field::Download;
         let download_style = if download_focused {
@@ -775,9 +903,46 @@ impl LlmScreen {
         draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
     }
 
+    /// The runtime's install/progress line, when it has something to say.
+    fn runtime_status(&self) -> Option<(String, Style)> {
+        let state = self.runtime.as_ref().and_then(RuntimeDownload::snapshot)?;
+        if let Some(error) = &state.error {
+            return Some((format!("✗ {error}"), error_style()));
+        }
+        let backend = Flavor::from_key(&state.flavor).map_or("llama.cpp", Flavor::backend);
+        if state.done {
+            return Some((
+                format!("✓ the {backend} build is installed"),
+                Style::default().fg(theme::ansi(2)),
+            ));
+        }
+        let percent = state
+            .received
+            .saturating_mul(100)
+            .checked_div(state.total)
+            .unwrap_or(0)
+            .min(100);
+        Some((
+            format!(
+                "{} downloading the {} llama.cpp build — {}% ({} / {})",
+                spinner(),
+                backend,
+                percent,
+                llamacpp::display_size(state.received),
+                llamacpp::display_size(state.total)
+            ),
+            plain_style(),
+        ))
+    }
+
     /// The local model's install/progress line and its color.
     fn native_status(&self, shared: &WizardShared) -> (String, Style) {
+        if let Some((text, style)) = self.runtime_status() {
+            return (text, style);
+        }
         let selected = selected_local_model(shared);
+        // The runtime is a prerequisite: name its state before the model's.
+        let runtime_clause = runtime_clause();
         if let Some(state) = self.download.as_ref().and_then(LlamaDownload::snapshot) {
             if let Some(candidate) = llamacpp::model(&state.model) {
                 if state.done {
@@ -815,7 +980,7 @@ impl LlmScreen {
         match selected {
             Some(candidate) if local_model_installed(candidate) => (
                 format!(
-                    "✓ {} installed ({})",
+                    "✓ {} installed ({}) · {runtime_clause}",
                     candidate.label,
                     llamacpp::display_size(candidate.download_bytes)
                 ),
@@ -823,7 +988,7 @@ impl LlmScreen {
             ),
             Some(candidate) => (
                 format!(
-                    "not downloaded yet — {} to download",
+                    "not downloaded yet — {} to download · {runtime_clause}",
                     llamacpp::display_size(candidate.download_bytes)
                 ),
                 dim_style(),
@@ -1002,14 +1167,53 @@ pub fn cycle_mode(shared: &mut WizardShared) {
     };
     shared.config.llm.mode = next;
     if next == LlmMode::Native {
+        // Card 074: the model AND the context come from what the machine has,
+        // never from a backend/model picker. A stored choice is respected.
+        let models: Vec<CuratedModel> = wizard_model_list(shared).into_iter().copied().collect();
+        let (model_id, ctx) = match shared
+            .detection
+            .map(|detection| policy::choose(detection.vram_bytes(), &models))
+        {
+            Some(choice) => (choice.model_id.to_owned(), choice.ctx),
+            None => (
+                llamacpp::default_model().id.to_owned(),
+                llamacpp::DEFAULT_CONTEXT_SIZE,
+            ),
+        };
         if shared.config.llm.local_model.is_none() {
-            shared.config.llm.local_model = Some(llamacpp::default_model().id.to_owned());
+            shared.config.llm.local_model = Some(model_id);
         }
         if context_text_to_u64(&shared.context_text) == 0 {
-            shared.context_text = llamacpp::DEFAULT_CONTEXT_SIZE.to_string();
+            shared.context_text = ctx.to_string();
             shared.context_auto = false;
         }
     }
+}
+
+/// The detected backend's name ("Metal", "Vulkan", "CPU").
+fn backend_name() -> &'static str {
+    gpu::detection().flavor.backend()
+}
+
+/// Whether the official runtime for the detected backend is installed (and
+/// therefore the curated model can run).
+fn runtime_clause_is_ready() -> bool {
+    let flavor = gpu::detection().flavor;
+    llamacpp::LlamaPaths::default_dirs()
+        .is_some_and(|paths| release::installed(&paths, flavor).is_some())
+}
+
+/// The runtime's state as a clause for the model line.
+fn runtime_clause() -> String {
+    let flavor = gpu::detection().flavor;
+    if runtime_clause_is_ready() {
+        return format!("{} runtime ready", backend_name());
+    }
+    format!(
+        "the {} build ({}) is not installed",
+        backend_name(),
+        llamacpp::display_size(release::asset(flavor).bytes)
+    )
 }
 
 /// Cycle the selected curated model (wizard models only; a settings-only
