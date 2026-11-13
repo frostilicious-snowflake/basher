@@ -11,7 +11,10 @@
 
 pub mod client;
 pub mod fetch;
+pub mod gpu;
 pub mod llamacpp;
+pub mod policy;
+pub mod release;
 pub mod searxng;
 pub mod uv;
 
@@ -423,6 +426,37 @@ pub fn free_port() -> Result<u16, AppError> {
     let port = listener.local_addr()?.port();
     drop(listener);
     Ok(port)
+}
+
+/// Run a probe command and capture its stdout. `None` when the program is
+/// missing, cannot be started, or exits without output — a machine without
+/// `nvidia-smi` is a normal machine, not an error.
+///
+/// This is the one place Basher shells out to a *query* tool (GPU detection,
+/// `llama-server --list-devices`); the portability seam for it is here rather
+/// than inlined in the callers (DC-025).
+#[must_use]
+pub fn run_capture(program: &str, args: &[&str]) -> Option<String> {
+    run_capture_command(std::process::Command::new(program), args)
+}
+
+/// [`run_capture`] with an explicit binary path (the managed server).
+#[must_use]
+pub fn run_capture_path(path: &Path, args: &[&str]) -> Option<String> {
+    run_capture_command(std::process::Command::new(path), args)
+}
+
+fn run_capture_command(mut command: std::process::Command, args: &[&str]) -> Option<String> {
+    let output = command.args(args).output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    // Some tools (notably `llama-server --list-devices`) print to stderr.
+    let text = if stdout.trim().is_empty() {
+        stderr
+    } else {
+        stdout
+    };
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// Generate a hex-encoded API key from 32 random bytes read from `reader`.
