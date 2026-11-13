@@ -20,7 +20,7 @@ below is reachable from the keyboard; most is also clickable.
 | 4 | **AI mode** | `Ctrl+Space` | Basher owns the prompt; lines go to the agent; results stream as transcript steps. |
 | 5 | **Ghost text** | typing at the prompt | Dim command suggestion; `Tab`/`→` accepts. |
 | 6 | **Approval prompt** | a destructive command | `allow? [y/N/d/a]` — yes / no / describe / always. |
-| 7 | **Turn transcript** | during a turn | Streaming answer + tool steps, Markdown-rendered, collapsible reasoning (`Tab`). |
+| 7 | **Turn transcript** | during a turn | Your prompt first (`> …`), then the streaming answer + tool steps, Markdown-rendered, collapsible reasoning (`Tab` or a click on the `> Reasoning…` line). |
 | 8 | **Command palette** | `F1` / `:help` / `:commands` | Filterable list of every command and key binding. |
 | 9 | **History picker** | `Ctrl+R` | Fuzzy picker over journaled commands; scope cycles with `Tab`. |
 | 10 | **Resume picker** | `:resume` | Past conversations (time, cwd, title, turns) → restore. |
