@@ -7,8 +7,9 @@ One session: open `:settings`, enter the page-fetching sub-flow. Checks:
      the next option starts two rows further down — no note lands on the
      next line's row (the old garble).
   2. No `URL: …` meta line and no internal endpoint (`/md`) in the copy.
-  3. The connect screen keeps its three fields and the plain "not tested
-     yet (Ctrl+T)" status.
+  3. The connect screen keeps its two fields (Address, API key — the port
+     row is gone, the address is one full URL field) and the plain "not
+     tested yet (Ctrl+T)" status.
 """
 import fcntl
 import json
@@ -190,15 +191,14 @@ def main():
              chooser_text[:500])
         )
 
-        # 3. The connect screen: three fields + plain untested status.
+        # 3. The connect screen: the two fields (address + API key, no port)
+        #    and the plain untested status.
         session.send("\x1b[B")  # down to "Connect to a crawl4ai server…"
         session.pump(0.15)
         session.send("\r")
         connect = session.wait_for(lambda s: "connect to a crawl4ai server" in s.text(), timeout=10)
         screen = session.text()
-        has_fields = all(
-            lab in screen for lab in ("Address:", "Port:", "API key:")
-        )
+        has_fields = all(lab in screen for lab in ("Address:", "API key:")) and "Port:" not in screen
         untested_plain = (
             "not tested yet (Ctrl+T)" in screen and "/md" not in screen and "URL:" not in screen
         )
