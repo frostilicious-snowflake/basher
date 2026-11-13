@@ -122,6 +122,20 @@ and this project adheres to semantic versioning.
   build). The script also prints the binary's platform (`file -b`) on every
   host, not just for the static musl build.
 
+- **The SearXNG and page-fetching connect screens take one address (task
+  072, DC-061).** The owner reported that some settings split the target
+  into an address field and a port field, and asked for a single field —
+  "either something like `http://192.0.2.1:3000/v1` or
+  `https://openrouter.ai/api/v1`". The OpenAI-compatible endpoint and the
+  `:settings` rows already worked that way and are untouched; the two setup
+  sub-flows now match them. One **Address** field holds the whole URL — a
+  missing `http://` is added, trailing slashes go, an explicit port, an
+  `https` scheme and a path prefix survive, and a pasted browser URL's
+  `/search`/`/md` suffix is stripped because Basher appends that endpoint
+  itself. The stored config shape is unchanged (`tools.searxng.base_url` /
+  `tools.fetch.base_url` were already full URLs), and the page-fetching
+  screen keeps its **API key** field.
+
 ### Fixed
 
 - **A turn's prompt is never printed twice, and a running turn keeps owning
