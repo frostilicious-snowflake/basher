@@ -140,15 +140,50 @@ the dependency is unwanted. Keep the Linux `/proc` path byte-identical.
 
 ## Definition of done
 
-- [ ] `cargo build --release` + `cargo test` green on macOS (both arches)
-- [ ] zsh runs end-to-end (prompt, seam, full-screen app, `:settings`)
-- [ ] `cwd()` and the RAM badge resolve on macOS (or documented absence)
-- [ ] Sidecar (`uv`) bootstraps on macOS
-- [ ] Distribution command produces a checksummed `basher` artifact
-- [ ] CONVENTIONS.md rules respected (no `unwrap` in prod paths, seam routing)
-- [ ] README + CHANGELOG `[Unreleased]` updated
-- [ ] ADR recorded if the cwd/signing decision is new (else reference DC-025/S6)
-- [ ] Task card moved to `tasks/done/`
+- [x] `cargo build --release` + `cargo test` green on macOS (both arches)
+  — arm64 host build + 1184 tests; `x86_64-apple-darwin` release build.
+- [x] zsh runs end-to-end (prompt, seam, full-screen app, `:settings`)
+  — `scripts/smoke_zsh.py` (real `/bin/zsh`: prompt, `cd`/cwd, vim,
+  resize, `command not found`); settings parity covered by
+  `scripts/smoke_settings_parity.py`.
+- [x] `cwd()` and the RAM badge resolve on macOS (or documented absence)
+  — libproc `PROC_PIDVNODEPATHINFO` / `PROC_PIDTASKINFO` /
+  `proc_listchildpids`; macOS-gated unit test asserts a live RSS.
+- [x] Sidecar (`uv`) bootstraps on macOS
+  — the official POSIX installer completed in a temp dir on arm64
+  (`uv 0.13.7`); the wizard/consent E2E (`smoke_wizard_searxng`,
+  `smoke_wizard_fetch`) passes with the new path seam.
+- [x] Distribution command produces a checksummed `basher` artifact
+  — `./scripts/dist.sh --macos` → `dist/basher` (arm64, 8.9 MB, sha256).
+- [x] CONVENTIONS.md rules respected (no `unwrap` in prod paths, seam routing)
+- [x] README + CHANGELOG `[Unreleased]` updated
+- [x] ADR recorded if the cwd/signing decision is new (else reference DC-025/S6)
+  — DC-056.
+- [x] Task card moved to `tasks/done/`
+
+## Completion notes (2026-11-12)
+
+- Seams landed: `config::{config_dir,data_dir,state_dir}` (XDG-first; state
+  falls back to data), `pty::cwd_of` (libproc on macOS, `/proc` unchanged on
+  Linux), `hud::ram` (libproc), keep-the-tail truncation for undo drift
+  details, `strip = "none"` for release, rustup resolution in `basher.sh`,
+  and the host-platform `dist.sh`.
+- E2E harness portability found four latent macOS assumptions: GNU `ls`
+  wording, `TMPDIR` vs `/tmp`, raw ratatui diffs instead of an emulated
+  screen, and blocking reads after a readable `select` on a PTY master.
+  All are fixed in the smokes (`smoke_zsh` added; undo-drift/memory/
+  intent-routing adjusted).
+- Signing/notarization stays deferred (S6, no owner identity); the README
+  documents the quarantine `xattr` step. Universal `lipo` binary is
+  optional and not shipped; per-arch host builds are the supported path.
+- Integration note (2026-11-13): the card was rebased onto the managed
+  llama.cpp work (DC-053–055) and renumbered to DC-056. That work added a
+  third sidecar whose paths bypassed the seam (`dirs::state_dir()` +
+  `data_local_dir()`); `sidecar::llamacpp::default_dirs` now derives from
+  `config::{state_dir,config_dir}` like its siblings, so the local model
+  lands in the same place on macOS and honors the `XDG_*` isolation the
+  PTY smokes rely on.
+
 
 ## References
 

@@ -149,7 +149,7 @@ Exit the app and every Basher key returns immediately. `Ctrl+Q` resumes meaning 
 
 ## Configuration
 
-Basher uses a JSON configuration file stored in `~/.config/basher/config.json`. On first launch the file does not exist, Basher starts with built-in defaults, and the onboarding wizard writes the file when you finish (or skip).
+Basher uses a JSON configuration file stored in `~/.config/basher/config.json` (on macOS: `~/Library/Application Support/basher/config.json`). On first launch the file does not exist, Basher starts with built-in defaults, and the onboarding wizard writes the file when you finish (or skip).
 
 Every setting below is also editable in `:settings` after setup — parity with the wizard is a hard rule (DC-050). Two are deliberate exceptions that stay file-only: the `tools.journal` byte/time caps and `tools.open_terminal.base_url`.
 
@@ -199,7 +199,8 @@ Every setting below is also editable in `:settings` after setup — parity with 
 - `ui.banner` — `always` (the default), `first_launch`, or `never`: the ASCII wordmark printed as a startup banner above the first prompt, on every launch and scrolling away with output (the splash's settle glides into the same spot). Editable as **Startup banner** in `:settings`. Takes effect on the next launch.
 - `ui.splash` — `first_launch`, `always`, or `never`; `--splash` always forces it. The splash reveals a large, legible wordmark (ANSI Shadow `BASHER`) with a short diagonal-gradient wipe and a fading tagline, over a light starfield. It degrades everywhere: `NO_COLOR` or reduced motion (`BASHER_REDUCE_MOTION`/`NO_ANIMATIONS`) render it static, `tmux`/`screen` skip the shimmer, a non-UTF-8 terminal or a narrow one falls back to ASCII art, and a non-tty / `TERM=dumb` / `CI` run prints one plain `Basher v…` line and skips the alternate screen.
 
-Data layout under `~/.config/basher/`:
+Data layout under the config directory (`~/.config/basher/`, or
+`~/Library/Application Support/basher/` on macOS):
 
 ```
 config.json            settings
@@ -217,8 +218,10 @@ llama.json             managed local-model state (pid · port · model · ctx)
 
 ### Prerequisites
 
-- Rust toolchain (latest stable)
-- A working shell (`bash`, `zsh`, etc.)
+- Rust toolchain (latest stable) — on macOS a rustup install (Homebrew or
+  rustup.rs) is enough; `./basher.sh` resolves the toolchain even when it is
+  not on `PATH`
+- A working shell (`bash`, `zsh`, etc.) — macOS uses `/bin/zsh` by default
 - An OpenAI API key (or compatible endpoint) — optional: you can also run a **local model** with no key (see Building), or disable AI entirely
 - CMake + a C++ toolchain — only to build the bundled local model (`scripts/build-llama.sh`)
 
@@ -238,6 +241,12 @@ cargo build --release
 ```
 
 A plain `cargo build --release` still works without it (an empty stub is embedded), so every other mode is unaffected — only `native` reports the server as unavailable. Release packaging (DMG/deb/MSI) bundles a `llama-server` next to the executable instead of embedding it, so the embed can be replaced without touching the sidecar.
+
+The same command builds on macOS too (Apple Silicon and Intel), and `cargo
+test` is the gate it runs against. The terminal core uses your `$SHELL` as an
+interactive login shell, so on macOS it runs zsh in a PTY, and the cwd,
+journal, HUD and sidecar seams resolve through `libc`/`libproc` rather than
+procfs (DC-056).
 
 ### Running
 
@@ -270,11 +279,20 @@ You can reopen the wizard any time with `./basher.sh --wizard`, or — after set
 Basher ships as a **single self-contained binary** — no Rust toolchain, no system packages, no build step on the target (DC-034):
 
 ```bash
-./scripts/dist.sh            # dist/basher (glibc build — recent distros)
-./scripts/dist.sh --static   # dist/basher (static musl build — any x86_64 Linux)
+./scripts/dist.sh            # host build: macOS (arm64/x86_64) or Linux x86_64 glibc
+./scripts/dist.sh --static   # Linux only: static musl build (any x86_64 Linux)
+./scripts/dist.sh --macos    # explicit macOS host build
 ```
 
-Copy `dist/basher` to the other machine (check the printed sha256), `chmod +x` it, and run it. On first launch the onboarding wizard runs locally (API key, tools, theme). The Open Terminal sidecar installs its pinned `uv` under `~/.local/share/basher/` on first use — that one step needs network + curl; without it Basher runs fully, the Open Terminal tool is simply unavailable. All state (config, sessions, journal, notes, skills) lives per-machine in `~/.config/basher/`.
+Copy `dist/basher` to the other machine (check the printed sha256), `chmod +x` it, and run it. On first launch the onboarding wizard runs locally (API key, tools, theme). The Open Terminal sidecar installs its pinned `uv` under the data directory on first use — that one step needs network + curl; without it Basher runs fully, the Open Terminal tool is simply unavailable. All state (config, sessions, journal, notes, skills) lives per-machine under `~/.config/basher/` on Linux and `~/Library/Application Support/basher/` on macOS.
+
+On macOS an unsigned binary that arrived through a browser or a chat app is quarantined by Gatekeeper; clear that one attribute after copying it:
+
+```bash
+xattr -d com.apple.quarantine ./basher
+```
+
+Building locally and copying the file yourself does not set the quarantine flag. Signing and notarization need an Apple Developer identity and are a separate packaging step (DC-056).
 
 ## When the interface feels slow
 
@@ -315,7 +333,8 @@ Reproduce the slowness for a minute or two, quit, and send that file (plus `unam
 - [x] Gradient splash wordmark that settles into a startup banner above the prompt (DC-055)
 - [ ] MCP tool server protocol support
 - [ ] Shell integration for human exit codes (journal + explain)
-- [ ] macOS and Windows support (portable core in place; see DC-025)
+- [x] macOS support: build, run, zsh, the cwd/RAM seams, and packaging (`scripts/dist.sh`, DC-056)
+- [ ] Windows support (portable core in place; see DC-025)
 - [ ] Multi-provider LLM support
 
 ## License

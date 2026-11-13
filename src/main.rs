@@ -68,7 +68,7 @@ impl StderrLog {
     fn start() -> Option<Self> {
         use std::os::unix::io::AsRawFd;
 
-        let dir = dirs::state_dir()?.join("basher");
+        let dir = crate::config::state_dir()?;
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("basher.log");
         let file = std::fs::OpenOptions::new()

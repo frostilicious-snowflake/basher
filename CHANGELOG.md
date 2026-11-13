@@ -29,6 +29,42 @@ and this project adheres to semantic versioning.
   model is selected) and is stopped on exit, reusing a healthy instance only
   when the model, context, and binary match.
 
+- **macOS support: build, run and package (task 061, DC-056).** Basher now
+  builds and runs natively on macOS (Apple Silicon and Intel) with the same
+  `cargo build --release` / `cargo test` workflow as Linux. The first arm64
+  build exposed four Linux-shaped seams, each fixed at its named boundary.
+  (1) *Sidecars were silently disabled*: `dirs::state_dir()` has no macOS
+  equivalent (`None`), and Open Terminal, page fetching, the managed SearXNG,
+  the stderr log and the trace file all derived their paths from it. A new
+  `config::state_dir()` falls back to the data directory
+  (`~/Library/Application Support/basher`), and `config::{data_dir,state_dir}`
+  are now the only path helpers (the splash marker and session store went
+  through `config_dir()` too). (2) *The cwd was unknowable*: `Pty::cwd()` read
+  `/proc/<pid>/cwd`; macOS uses `proc_pidinfo(PROC_PIDVNODEPATHINFO)` through
+  the existing `libc` crate (no new dependency), while the Linux `/proc` path
+  stays byte-identical. The kernel reports the physical path, so the status
+  strip may show `/private/var/…` for a `/var/…` cwd. (3) *The RAM badge was
+  blind*: `hud::ram` reads `PROC_PIDTASKINFO` and walks the tree with
+  `proc_listchildpids` on macOS instead of `/proc`. (4) *Packaging*:
+  `scripts/dist.sh` builds the host platform (macOS `arm64`/`x86_64`, Linux
+  x86_64; `--static` stays Linux-only), checksums with `shasum` when
+  `sha256sum` is absent, and prints the Gatekeeper
+  `xattr -d com.apple.quarantine` step. `basher.sh` resolves a Homebrew rustup
+  toolchain that is not on `PATH`. Release builds set `strip = "none"` (no
+  debug info exists; this avoids a broken `rust-objcopy` in some rustup
+  installs). Verified on macOS 26.6 arm64: release build clean, 1184 tests
+  pass (0 failed), `cargo fmt --check` clean, and both
+  `aarch64-apple-darwin` and `x86_64-apple-darwin` release artifacts build.
+  End-to-end, a new `scripts/smoke_zsh.py` drives a real `/bin/zsh` (prompt,
+  `cd`/cwd in the status strip, vim in the alternate screen, resize, and the
+  zsh `command not found` seam), while the undo-drift, memory,
+  intent-routing, settings-parity and both wizard smokes pass on the host.
+  Those harnesses were made platform-neutral on the way: screen assertions
+  through pyte instead of grepping ratatui's diff bytes, a non-blocking PTY
+  master (a macOS `select` may report readable before `read` can proceed),
+  BSD `ls` wording, and a `/tmp` temp root for the memory smoke's one-line
+  listing.
+
 ### Changed
 
 - **The splash and Welcome use one legible wordmark with a first-launch reveal

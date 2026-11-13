@@ -109,11 +109,11 @@ impl SearxngPaths {
     /// `~/.local/state/basher/searxng.log`.
     #[must_use]
     pub fn default_dirs() -> Option<Self> {
-        let state_root = dirs::state_dir()?.join("basher");
+        let state_root = crate::config::state_dir()?;
         Some(Self {
-            uv_dir: dirs::data_dir()?.join("basher").join("uv"),
+            uv_dir: crate::config::data_dir()?.join("uv"),
             install_root: state_root.join("searxng"),
-            state_file: dirs::config_dir()?.join("basher").join("searxng.json"),
+            state_file: crate::config::config_dir()?.join("searxng.json"),
             log_file: state_root.join("searxng.log"),
         })
     }

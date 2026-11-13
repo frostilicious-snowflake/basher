@@ -112,7 +112,7 @@ struct Capabilities {
 /// Path to the directory holding Basher's config (and the splash marker).
 #[must_use]
 fn config_dir() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("basher"))
+    crate::config::config_dir()
 }
 
 /// Path of a marker file under the config dir.

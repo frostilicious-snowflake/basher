@@ -6,6 +6,9 @@
 /// Parse the `VmRSS` value (in kB) from the contents of a `/proc/*/status` file.
 ///
 /// Returns `None` when the field is absent.
+// The pure /proc parsers are exercised by the unit tests on every platform;
+// only the Linux build calls them in production.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[must_use]
 pub fn parse_vm_rss_kb(status: &str) -> Option<usize> {
     for line in status.lines() {
@@ -25,10 +28,25 @@ pub fn parse_vm_rss_kb(status: &str) -> Option<usize> {
 }
 
 /// Read the current process's `VmRSS` in kB from `/proc/self/status`.
+#[cfg(target_os = "linux")]
 #[must_use]
 pub fn current_rss_kb() -> Option<usize> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     parse_vm_rss_kb(&status)
+}
+
+/// Read the current process's resident set size on macOS.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn current_rss_kb() -> Option<usize> {
+    macos_task_rss_bytes(std::process::id() as libc::pid_t).map(|bytes| (bytes / 1024) as usize)
+}
+
+/// Platforms without a kernel RSS query.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[must_use]
+pub fn current_rss_kb() -> Option<usize> {
+    None
 }
 
 /// Format a kilobyte count as a human-readable string (`kB`, `MB`, `GB`).
@@ -44,6 +62,7 @@ pub fn format_kib(kb: usize) -> String {
 }
 
 /// Parse `PPid` (the parent pid) from a `/proc/<pid>/status` file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[must_use]
 pub fn parse_ppid(status: &str) -> Option<u32> {
     for line in status.lines() {
@@ -56,6 +75,7 @@ pub fn parse_ppid(status: &str) -> Option<u32> {
 }
 
 /// One process's `/proc` facts, reduced to what the badge needs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcEntry {
     /// The process id.
@@ -72,6 +92,7 @@ pub struct ProcEntry {
 /// every service it started (the Open Terminal sidecar, a managed SearXNG)
 /// are its children, and reporting only the Rust process's own RSS hides
 /// them.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[must_use]
 pub fn sum_tree(entries: &[ProcEntry], root: u32) -> usize {
     let mut total = 0usize;
@@ -90,6 +111,7 @@ pub fn sum_tree(entries: &[ProcEntry], root: u32) -> usize {
 
 /// Read every process's `(pid, ppid, rss)` from `/proc` (best-effort: any
 /// process that vanishes mid-walk is skipped).
+#[cfg(target_os = "linux")]
 fn read_proc_table() -> Vec<ProcEntry> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -111,6 +133,7 @@ fn read_proc_table() -> Vec<ProcEntry> {
 }
 
 /// The process tree's RSS in kB (this process and everything it owns).
+#[cfg(target_os = "linux")]
 #[must_use]
 pub fn tree_rss_kb() -> Option<usize> {
     let root = std::process::id();
@@ -119,6 +142,72 @@ pub fn tree_rss_kb() -> Option<usize> {
         .iter()
         .any(|entry| entry.pid == root)
         .then(|| sum_tree(&table, root))
+}
+
+/// One process's resident memory in bytes on macOS.
+#[cfg(target_os = "macos")]
+fn macos_task_rss_bytes(pid: libc::pid_t) -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: `info` is a writable, correctly-sized `proc_taskinfo`.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: the kernel filled the whole struct on success.
+    let info = unsafe { info.assume_init() };
+    Some(info.pti_resident_size)
+}
+
+/// The process tree's RSS in kB on macOS: walk the children with
+/// `proc_listchildpids` and sum each process's resident size.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn tree_rss_kb() -> Option<usize> {
+    let root = std::process::id() as libc::pid_t;
+    let mut total: u64 = 0;
+    let mut found = false;
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        if let Some(bytes) = macos_task_rss_bytes(pid) {
+            total += bytes;
+            found = true;
+        }
+        let mut children = [0 as libc::pid_t; 64];
+        // SAFETY: `children` is a 64-element pid array; the kernel writes at
+        // most `size_of_val` bytes and returns how many.
+        let written = unsafe {
+            libc::proc_listchildpids(
+                pid,
+                children.as_mut_ptr().cast(),
+                std::mem::size_of_val(&children) as libc::c_int,
+            )
+        };
+        if written > 0 {
+            let count = written as usize / std::mem::size_of::<libc::pid_t>();
+            for &child in &children[..count] {
+                if child > 0 {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    found.then_some((total / 1024) as usize)
+}
+
+/// Platforms without a process-tree query.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[must_use]
+pub fn tree_rss_kb() -> Option<usize> {
+    None
 }
 
 /// How long a computed badge is reused: the walk reads every `/proc` entry, so
@@ -225,5 +314,15 @@ mod tests {
         assert_eq!(format_kib(500), "500 kB");
         assert_eq!(format_kib(2048), "2.0 MB");
         assert_eq!(format_kib(3 * 1024 * 1024), "3.0 GB");
+    }
+
+    /// The macOS libproc seam: this process's own RSS is always readable,
+    /// so the badge has a value (DC-056). The Linux path is covered by the
+    /// pure parsers above.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tree_rss_is_readable() {
+        let kb = tree_rss_kb().expect("libproc reports this process's RSS");
+        assert!(kb > 0, "RSS must be positive, got {kb}");
     }
 }

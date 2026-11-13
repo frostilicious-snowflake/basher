@@ -79,17 +79,15 @@ pub struct SidecarPaths {
 }
 
 impl SidecarPaths {
-    /// The real paths: `uv` in `~/.local/share/basher/uv/`, state in
-    /// `~/.config/basher/open-terminal.json`, logs in
-    /// `~/.local/state/basher/open-terminal.log`.
+    /// The real paths: `uv` in the data dir, state in
+    /// `~/.config/basher/open-terminal.json`, logs in the state dir
+    /// (`~/Library/Application Support/basher` on macOS).
     #[must_use]
     pub fn default_dirs() -> Option<Self> {
         Some(Self {
-            uv_dir: dirs::data_dir()?.join("basher").join("uv"),
-            state_file: dirs::config_dir()?
-                .join("basher")
-                .join("open-terminal.json"),
-            log_file: dirs::state_dir()?.join("basher").join("open-terminal.log"),
+            uv_dir: crate::config::data_dir()?.join("uv"),
+            state_file: crate::config::config_dir()?.join("open-terminal.json"),
+            log_file: crate::config::state_dir()?.join("open-terminal.log"),
         })
     }
 

@@ -14,7 +14,7 @@ cross-cwd seed would never fire):
    driver creates and then deletes. Typing its phrase must NOT produce an
    instant remembered ghost (all embedded paths missing → miss → the
    model path is tried and dies on the dead endpoint).
-2. A HEALTHY pair: `ls -d /tmp/basher-smoke-*` (a glob over the run's
+2. A HEALTHY pair: `ls -d <tempdir>/basher-smoke-*` (a glob over the run's
    own temp dir — nothing to probe, cwd-only validation → `Fresh`).
    Typing its phrase must produce the remembered command as ghost text
    instantly, tagged `· remembered`, with no spinner (no model call).
@@ -78,7 +78,8 @@ PHRASE_HEALTHY = "list the tmp files"
 # scroll past the 40-row screen, and ratatui only diff-renders the final
 # screen state). The glob is unexpandable for the tokenizer, so the pair
 # carries no embedded absolute path to probe (cwd probe only) — still
-# `Fresh`.
+# `Fresh`. The temp root is created under /tmp (not TMPDIR, which on macOS
+# is the long /var/folders/... path) so the `:memory` line fits.
 CMD_HEALTHY = "ls -d /tmp/basher-smoke-*"
 
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -223,7 +224,9 @@ def seed_memory(config_home, afolder, home):
 
 
 def main():
-    config_home = tempfile.mkdtemp(prefix="basher-smoke-memory-")
+    # Keep the temp root short (/tmp, not macOS's long /var/folders TMPDIR):
+    # the seeded command embeds it and the `:memory` listing is one line.
+    config_home = tempfile.mkdtemp(prefix="basher-smoke-memory-", dir="/tmp")
     # The shell starts in the directory Basher is launched from: this
     # process's cwd (Popen inherits it), which is what the seeded pairs must
     # carry for the same-cwd memory scope to match.

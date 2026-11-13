@@ -300,14 +300,56 @@ pub struct Config {
     pub ui: UiConfig,
 }
 
-/// The Basher config directory (`~/.config/basher`), if resolvable.
+/// An XDG override from the environment, when set and non-empty.
+///
+/// `dirs` honors XDG on Linux only; implementing the override here keeps the
+/// same explicit isolation on every platform (the PTY smoke harnesses point
+/// `XDG_CONFIG_HOME`/`XDG_STATE_HOME`/`XDG_DATA_HOME` at a temp root, and on
+/// macOS `dirs` would otherwise ignore them and touch the real home).
+fn xdg_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The Basher config directory (`~/.config/basher`, or
+/// `~/Library/Application Support/basher` on macOS), if resolvable.
 ///
 /// The single path seam (DC-025): every per-feature folder (skills/,
 /// plugins/, sessions/, …) derives from this — never inline `~/.config`
 /// (or any other path convention) elsewhere.
 #[must_use]
 pub fn config_dir() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("basher"))
+    xdg_dir("XDG_CONFIG_HOME")
+        .or_else(dirs::config_dir)
+        .map(|dir| dir.join("basher"))
+}
+
+/// The Basher data directory (`~/.local/share/basher`, or
+/// `~/Library/Application Support/basher` on macOS), if resolvable.
+///
+/// Used for large per-user installs (the shared `uv` environment and the
+/// managed sidecar trees), not for settings.
+#[must_use]
+pub fn data_dir() -> Option<PathBuf> {
+    xdg_dir("XDG_DATA_HOME")
+        .or_else(dirs::data_dir)
+        .map(|dir| dir.join("basher"))
+}
+
+/// The Basher state directory (`~/.local/state/basher`), if resolvable.
+///
+/// `dirs::state_dir()` is Linux-only — it returns `None` on macOS, where
+/// there is no XDG state root. Falling back to [`data_dir`] keeps logs and
+/// service installs under `~/Library/Application Support/basher` on macOS
+/// instead of silently disabling every stateful feature (the sidecars,
+/// tracing and the stderr log all hang off this path).
+#[must_use]
+pub fn state_dir() -> Option<PathBuf> {
+    xdg_dir("XDG_STATE_HOME")
+        .or_else(dirs::state_dir)
+        .map(|dir| dir.join("basher"))
+        .or_else(data_dir)
 }
 
 /// Path of the config file (`~/.config/basher/config.json`), if resolvable.
