@@ -50,6 +50,12 @@ pub static COMPACT_WORDMARK: [&str; 6] = [
 /// Columns of margin the art needs on each side of the terminal.
 pub const WORDMARK_MARGIN: u16 = 4;
 
+/// The screen row where the terminal grid starts: the topbar row plus the
+/// DC-046 gap row. The splash's settle ends here so the moved wordmark lands
+/// exactly where the app draws the startup banner (a `grid_rect` test pins
+/// them together).
+pub const CHROME_TOP_ROWS: u16 = 2;
+
 /// The width of an art in columns (its first row is authoritative).
 #[must_use]
 pub fn art_width(art: &[&str]) -> u16 {
@@ -97,6 +103,42 @@ pub fn unicode_ok() -> bool {
 #[must_use]
 pub fn color_ok() -> bool {
     !std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+}
+
+/// Encode an art as the startup banner ("MOTD"): each row on its own line,
+/// left-aligned at column 0, with a diagonal gradient per non-space cell when
+/// `color` is on. Ends with a reset and a carriage-return/newline, so the
+/// shell's first prompt lands on the next row and the banner scrolls away with
+/// output.
+#[must_use]
+pub fn banner_bytes(art: &[&str], stops: [Rgb; 3], color: bool) -> Vec<u8> {
+    let width = art_width(art);
+    let height = art.len() as u16;
+    let mut out = String::new();
+    for (row_i, row) in art.iter().enumerate() {
+        for (col_i, ch) in row.chars().enumerate() {
+            if ch == ' ' {
+                out.push(' ');
+                continue;
+            }
+            if color {
+                let rgb = lerp3(
+                    stops[0],
+                    stops[1],
+                    stops[2],
+                    diagonal(col_i as u16, row_i as u16, width, height),
+                );
+                out.push_str(&format!("\x1b[38;2;{};{};{}m{ch}", rgb.0, rgb.1, rgb.2));
+            } else {
+                out.push(ch);
+            }
+        }
+        if color {
+            out.push_str("\x1b[0m");
+        }
+        out.push_str("\r\n");
+    }
+    out.into_bytes()
 }
 
 /// An RGB triple.

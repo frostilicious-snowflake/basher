@@ -13,6 +13,7 @@
 Stub-free: only the shell runs; the splash does not touch the network.
 """
 import fcntl
+import json
 import os
 import pty
 import select
@@ -59,7 +60,7 @@ def make_clean_shell(config_home):
 class Session:
     """One Basher `--splash` instance at a fixed PTY size, scraped with pyte."""
 
-    def __init__(self, width, height, config_home):
+    def __init__(self, width, height, config_home, config=None):
         self.width = width
         self.height = height
         self.screen = pyte.Screen(width, height)
@@ -67,8 +68,10 @@ class Session:
         # A minimal existing config keeps the first-run *wizard* out of the way,
         # so the splash is followed by the shell prompt (the thing we assert).
         os.makedirs(os.path.join(config_home, "basher"), exist_ok=True)
+        if config is None:
+            config = {"llm": {"mode": "disabled"}}
         with open(os.path.join(config_home, "basher", "config.json"), "w") as f:
-            f.write('{"llm": {"mode": "disabled"}}')
+            f.write(json.dumps(config))
         env = dict(os.environ)
         env["SHELL"] = make_clean_shell(config_home)
         env["XDG_CONFIG_HOME"] = config_home
@@ -161,6 +164,48 @@ def main():
         check(checks, "animated: the tagline fades in", tagline, session.text()[-200:])
         prompt = session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=10)
         check(checks, "animated: the shell starts after the splash", prompt, session.text()[-200:])
+        # The startup banner: the wordmark stays above the prompt (the splash
+        # settles into it rather than vanishing).
+        session.pump(0.4)
+        rows = session.rows()
+        prompt_ys = [i for i, r in enumerate(rows) if "PROMPT>" in r]
+        art_ys = [i for i, r in enumerate(rows) if "██████╗" in r]
+        check(
+            checks,
+            "banner: the wordmark sits above the prompt after the splash",
+            bool(prompt_ys) and bool(art_ys) and min(art_ys) < min(prompt_ys),
+            "\n".join(rows),
+        )
+        session.quit()
+
+        # ---- 6. A second start shows the banner again (every launch). ----
+        session = Session(100, 30, root)
+        session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=10)
+        session.pump(0.4)
+        check(
+            checks,
+            "banner: shows again on a second start (every launch)",
+            "██████╗" in session.text(),
+            session.text()[-200:],
+        )
+        session.quit()
+
+        # ---- 7. ui.banner = never suppresses it. ----
+        root = tempfile.mkdtemp(prefix="basher-smoke-splash-never-")
+        session = Session(
+            100,
+            30,
+            root,
+            config={"llm": {"mode": "disabled"}, "ui": {"banner": "never"}},
+        )
+        session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=10)
+        session.pump(0.4)
+        check(
+            checks,
+            "banner: ui.banner=never suppresses the wordmark",
+            "██████╗" not in session.text(),
+            session.text()[-200:],
+        )
         session.quit()
 
         # ---- 2. Narrow terminal: the compact ASCII art, no Unicode blocks. ----

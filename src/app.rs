@@ -55,7 +55,8 @@ use crate::ai::trust::{
     classify_approval_key, describe_messages, sanitize_description, ApprovalKey, TrustRules,
     DESCRIBE_MAX_TOKENS,
 };
-use crate::config::{Config, LlmMode};
+use crate::brand;
+use crate::config::{BannerMode, Config, LlmMode};
 use crate::error::AppError;
 use crate::hud::{self, TopbarAction};
 use crate::input::{self, builtins, editor::AiEditor, ghost, InputAction};
@@ -65,6 +66,7 @@ use crate::settings;
 use crate::sidecar::llamacpp::{self, LlamaSidecar};
 use crate::sidecar::searxng::SearxngSidecar;
 use crate::sidecar::{Sidecar, SidecarInfo};
+use crate::splash;
 use crate::terminal::liveness::{self, Wait as InputWait};
 use crate::terminal::pty::Pty;
 use crate::terminal::render;
@@ -1837,7 +1839,25 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     // The status strip's cwd (task 016), read once at spawn and refreshed
     // on the HUD tick.
     let strip_cwd = pty.cwd();
-    let state = TerminalState::new(rows as usize, cols as usize);
+    let mut state = TerminalState::new(rows as usize, cols as usize);
+    // The startup banner (card 040/066): the wordmark above the first prompt,
+    // injected as grid content so it scrolls away with output like a MOTD. The
+    // splash's settle ends at the same top-left origin ([`brand::CHROME_TOP_ROWS`]),
+    // so the two surfaces hand off without the wordmark ever vanishing.
+    if banner_enabled(config.ui.banner) {
+        if let Some(art) = brand::wordmark_for(cols, brand::unicode_ok()) {
+            if usize::from(rows) > art.len() + 1 {
+                state.feed(&brand::banner_bytes(
+                    art,
+                    theme::gradient(),
+                    brand::color_ok(),
+                ));
+            }
+        }
+        if config.ui.banner == BannerMode::FirstLaunch {
+            splash::mark_banner_seen();
+        }
+    }
     let seam = CommandNotFoundDetector::new();
     // The 127-line filter is enabled iff AI is enabled (DC-019); a disabled
     // filter is a byte pass-through (pure terminal, errors visible).
@@ -2695,6 +2715,17 @@ pub enum ChoiceDecision {
     Decline,
     /// Anything else: the choice stays open (modal).
     Keep,
+}
+
+/// Whether the startup banner (the wordmark above the first prompt) shows this
+/// launch (card 040/066).
+#[must_use]
+fn banner_enabled(mode: BannerMode) -> bool {
+    match mode {
+        BannerMode::Always => true,
+        BannerMode::Never => false,
+        BannerMode::FirstLaunch => !splash::banner_seen(),
+    }
 }
 
 /// Compute the terminal-grid area from the full terminal size (minus the
@@ -8893,6 +8924,23 @@ mod tests {
     /// the 9-row grid below it.
     fn grid_area_60x10() -> Rect {
         Rect::new(0, 1, 60, 9)
+    }
+
+    /// The splash settles the wordmark at the same top-left origin the app's
+    /// startup banner paints (card 040/066): keep `brand::CHROME_TOP_ROWS` in
+    /// step with the chrome layout.
+    #[test]
+    fn the_banner_origin_matches_the_grid_top() {
+        let grid = grid_rect(80, 24);
+        assert_eq!(grid.x, 0);
+        assert_eq!(grid.y, brand::CHROME_TOP_ROWS);
+    }
+
+    #[test]
+    fn banner_mode_gates_the_startup_banner() {
+        assert!(banner_enabled(BannerMode::Always));
+        assert!(!banner_enabled(BannerMode::Never));
+        // `FirstLaunch` depends on a marker file; only assert the pure cases.
     }
 
     /// Task 010 regression: the resize race left a 20-row grid (stale state)

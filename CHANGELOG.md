@@ -44,6 +44,14 @@ and this project adheres to semantic versioning.
   alternate screen. New `src/brand.rs` (the shared wordmark + gradient helpers);
   `scripts/smoke_splash.py`.
 
+- **The wordmark settles into a startup banner above the first prompt (card
+  066).** Instead of vanishing, the splash's last ~0.8 s glides `BASHER` to the
+  top-left and hands off to the app, which paints the same art (same
+  coordinates, same theme gradient) as a MOTD above the first prompt: it shows
+  on **every** launch and scrolls away with output. New `ui.banner`
+  (`always` — the default — / `first_launch` / `never`) with a `:settings`
+  "Startup banner" row in Appearance; the splash grows to ~3.3 s.
+
 - **Settings and the wizard are easier to navigate (task 065, DC-054).** The
   settings panel gains a **section bar** that doubles as an overview (every
   section with a one-word state — `AI endpoint`, `Tools 4 on`, … — the active

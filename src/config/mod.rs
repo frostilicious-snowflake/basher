@@ -44,6 +44,21 @@ pub enum SplashMode {
     Never,
 }
 
+/// When the startup banner — the ASCII wordmark printed above the first prompt
+/// (card 040/066) — is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BannerMode {
+    /// Every launch. The default: the wordmark sits above the prompt on every
+    /// start and scrolls away with output.
+    #[default]
+    Always,
+    /// Only the very first launch (marker-file based, like [`SplashMode`]).
+    FirstLaunch,
+    /// Never.
+    Never,
+}
+
 /// LLM connection settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
@@ -239,6 +254,8 @@ impl Default for ToolsConfig {
 pub struct UiConfig {
     pub theme: String,
     pub splash: SplashMode,
+    /// The startup banner above the first prompt (card 040/066).
+    pub banner: BannerMode,
     /// The maximum visible width of the AI's text (task 043): long answers
     /// wrap here instead of running the full width of a wide terminal. `0`
     /// means "use the whole terminal width" (the pre-043 behaviour).
@@ -253,6 +270,7 @@ impl Default for UiConfig {
         Self {
             theme: "dark".to_owned(),
             splash: SplashMode::default(),
+            banner: BannerMode::default(),
             text_width: DEFAULT_TEXT_WIDTH,
         }
     }

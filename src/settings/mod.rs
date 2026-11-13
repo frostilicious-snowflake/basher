@@ -36,7 +36,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 use ratatui::Terminal;
 
-use crate::config::{Config, LlmMode, SplashMode};
+use crate::config::{BannerMode, Config, LlmMode, SplashMode};
 use crate::error::AppError;
 use crate::llm::Model;
 use crate::setup::fetch::{self, FetchSetup};
@@ -532,6 +532,14 @@ impl SettingsPanel {
                             Some(RowAction::CycleSplash),
                             splash_label(self.draft.ui.splash),
                             Some("first launch → always → never".to_owned()),
+                            false,
+                        ),
+                        SettingsRow::new(
+                            "Startup banner",
+                            RowKind::Action,
+                            Some(RowAction::CycleBanner),
+                            banner_label(self.draft.ui.banner),
+                            Some("the wordmark above the first prompt".to_owned()),
                             false,
                         ),
                         SettingsRow::new(
@@ -1094,6 +1102,14 @@ impl SettingsPanel {
                     SplashMode::FirstLaunch => SplashMode::Always,
                     SplashMode::Always => SplashMode::Never,
                     SplashMode::Never => SplashMode::FirstLaunch,
+                };
+                None
+            }
+            Some(RowAction::CycleBanner) => {
+                self.draft.ui.banner = match self.draft.ui.banner {
+                    BannerMode::Always => BannerMode::FirstLaunch,
+                    BannerMode::FirstLaunch => BannerMode::Never,
+                    BannerMode::Never => BannerMode::Always,
                 };
                 None
             }
@@ -2352,6 +2368,15 @@ fn dim_style() -> Style {
     Style::default().fg(theme::ansi(8))
 }
 
+/// The label of a startup-banner mode (the Appearance row's value).
+fn banner_label(mode: BannerMode) -> String {
+    match mode {
+        BannerMode::Always => "always".to_owned(),
+        BannerMode::FirstLaunch => "first launch".to_owned(),
+        BannerMode::Never => "never".to_owned(),
+    }
+}
+
 /// The label of a splash-intro mode (the Behavior row's value).
 fn splash_label(mode: SplashMode) -> String {
     match mode {
@@ -2561,6 +2586,23 @@ mod tests {
         assert_eq!(p.draft.ui.splash, SplashMode::Never);
         enter_on_action(&mut p, RowAction::CycleSplash);
         assert_eq!(p.draft.ui.splash, SplashMode::FirstLaunch);
+    }
+
+    #[test]
+    fn the_startup_banner_cycles_always_first_launch_never() {
+        // Card 040/066: every launch by default, with the row on the panel.
+        let mut p = panel();
+        let rows = p.model().flat_rows();
+        let row = &rows[row_of(&p, RowAction::CycleBanner)];
+        assert_eq!(row.label, "Startup banner");
+        assert_eq!(row.value, "always");
+        assert_eq!(p.draft.ui.banner, BannerMode::Always);
+        enter_on_action(&mut p, RowAction::CycleBanner);
+        assert_eq!(p.draft.ui.banner, BannerMode::FirstLaunch);
+        enter_on_action(&mut p, RowAction::CycleBanner);
+        assert_eq!(p.draft.ui.banner, BannerMode::Never);
+        enter_on_action(&mut p, RowAction::CycleBanner);
+        assert_eq!(p.draft.ui.banner, BannerMode::Always);
     }
 
     #[test]

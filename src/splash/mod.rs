@@ -32,7 +32,7 @@ use crate::terminal::liveness;
 use crate::theme;
 
 /// How long the animated reveal plays at most (skippable earlier by any key).
-const SPLASH_DURATION: Duration = Duration::from_millis(2800);
+const SPLASH_DURATION: Duration = Duration::from_millis(3300);
 /// How long the *static* fallback (no colour / reduced motion) holds.
 const STATIC_HOLD: Duration = Duration::from_millis(1400);
 /// For this long after launch, key presses do not skip the splash. This guards
@@ -51,8 +51,11 @@ const SHIMMER_END_MS: u64 = 1600;
 /// The tagline fades in between here and [`TAGLINE_END_MS`].
 const TAGLINE_START_MS: u64 = 1200;
 const TAGLINE_END_MS: u64 = 2000;
-/// From here the gradient settles onto the theme accent.
-const SETTLE_MS: u64 = 2000;
+/// The wordmark glides to the top-left between here and [`MOVE_END_MS`], landing
+/// where the app draws the startup banner ([`brand::CHROME_TOP_ROWS`]) so the
+/// handoff is seamless — the wordmark never disappears.
+const MOVE_START_MS: u64 = 2500;
+const MOVE_END_MS: u64 = 3300;
 /// The line under the wordmark.
 const TAGLINE: &str = "your terminal, with an AI in your corner.";
 
@@ -112,10 +115,26 @@ fn config_dir() -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|dir| dir.join("basher"))
 }
 
+/// Path of a marker file under the config dir.
+#[must_use]
+fn marker_path_named(name: &str) -> Option<std::path::PathBuf> {
+    config_dir().map(|dir| dir.join(name))
+}
+
 /// Path of the splash-seen marker file.
 #[must_use]
 fn marker_path() -> Option<std::path::PathBuf> {
-    config_dir().map(|dir| dir.join(".seen-splash"))
+    marker_path_named(".seen-splash")
+}
+
+/// Write a marker file (silently; a failed write just means the surface may
+/// replay next launch, which is harmless).
+fn write_marker(name: &str) {
+    if let Some(dir) = config_dir() {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::write(dir.join(name), "basher seen\n");
+        }
+    }
 }
 
 /// Whether the splash has been seen before (marker file exists).
@@ -124,15 +143,20 @@ pub fn has_been_seen() -> bool {
     marker_path().is_some_and(|path| path.is_file())
 }
 
-/// Write the marker file so the splash is not shown again. Failures are silent:
-/// the splash may simply replay on the next launch, which is harmless.
+/// Write the marker file so the splash is not shown again.
 pub fn mark_seen() {
-    if let Some(dir) = config_dir() {
-        if std::fs::create_dir_all(&dir).is_ok() {
-            let path = dir.join(".seen-splash");
-            let _ = std::fs::write(&path, "basher splash seen\n");
-        }
-    }
+    write_marker(".seen-splash");
+}
+
+/// Whether the startup banner has been seen before (`BannerMode::FirstLaunch`).
+#[must_use]
+pub fn banner_seen() -> bool {
+    marker_path_named(".seen-banner").is_some_and(|path| path.is_file())
+}
+
+/// Write the banner's marker (its own `FirstLaunch` gate).
+pub fn mark_banner_seen() {
+    write_marker(".seen-banner");
 }
 
 /// Whether an environment flag is set to a non-empty value.
@@ -396,29 +420,42 @@ fn render_frame(
     let w = width.max(1) as f64;
     let h = height.max(1) as f64;
 
-    // The starfield: dim particles drifting behind everything.
-    let particle_style = if caps.color {
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM)
+    // The move progress: 0 while centred, 1 at the grid origin where the app
+    // draws the startup banner. Eased so the glide reads as a settle, not a
+    // jump, and the wordmark never disappears between the two surfaces.
+    let move_t = if elapsed_ms < MOVE_START_MS {
+        0.0
     } else {
-        Style::default().add_modifier(Modifier::DIM)
+        ((elapsed_ms - MOVE_START_MS) as f64 / (MOVE_END_MS - MOVE_START_MS) as f64).clamp(0.0, 1.0)
     };
-    for p in particles.iter_mut() {
-        p.x += p.vx;
-        p.y += p.vy;
-        if p.x < 0.0 || p.x >= w || p.y < 0.0 || p.y >= h {
-            *p = Particle {
-                x: rng.unit() * w,
-                y: rng.unit() * h,
-                vx: (rng.unit() - 0.5) * 2.0,
-                vy: (rng.unit() - 0.5) * 2.0,
-                glyph: p.glyph,
-            };
+    let eased = ease_in_out(move_t);
+
+    // The starfield drifts behind everything, then fades out once the move is
+    // half done (the handoff frame must match the app's banner, which has none).
+    if move_t < 0.5 {
+        let particle_style = if caps.color {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM)
+        } else {
+            Style::default().add_modifier(Modifier::DIM)
+        };
+        for p in particles.iter_mut() {
+            p.x += p.vx;
+            p.y += p.vy;
+            if p.x < 0.0 || p.x >= w || p.y < 0.0 || p.y >= h {
+                *p = Particle {
+                    x: rng.unit() * w,
+                    y: rng.unit() * h,
+                    vx: (rng.unit() - 0.5) * 2.0,
+                    vy: (rng.unit() - 0.5) * 2.0,
+                    glyph: p.glyph,
+                };
+            }
+            let x = (p.x as u16).min(width.saturating_sub(1));
+            let y = (p.y as u16).min(height.saturating_sub(1));
+            f.buffer_mut()[(x, y)]
+                .set_char(p.glyph)
+                .set_style(particle_style);
         }
-        let x = (p.x as u16).min(width.saturating_sub(1));
-        let y = (p.y as u16).min(height.saturating_sub(1));
-        f.buffer_mut()[(x, y)]
-            .set_char(p.glyph)
-            .set_style(particle_style);
     }
 
     let Some(art) = brand::wordmark_for(width, caps.unicode) else {
@@ -432,11 +469,15 @@ fn render_frame(
         draw_plain(f, width, height, elapsed_ms, caps);
         return;
     }
-    let art_x = (width - art_w) / 2;
-    // Centre the art a little above the middle, leaving room for the tagline.
-    let art_y = (height.saturating_sub(art_h) / 2).saturating_sub(1);
+    // Centre a little above the middle (room for the tagline), then glide to the
+    // top-left grid origin.
+    let centered_x = f64::from((width - art_w) / 2);
+    let centered_y = f64::from((height.saturating_sub(art_h) / 2).saturating_sub(1));
+    let home_x = 0.0_f64;
+    let home_y = f64::from(brand::CHROME_TOP_ROWS);
+    let art_x = (centered_x + (home_x - centered_x) * eased).round() as u16;
+    let art_y = (centered_y + (home_y - centered_y) * eased).round() as u16;
     let stops = theme::gradient();
-    let accent = theme::ansi_rgb(6);
 
     // The wipe progress in columns (all columns once animated is off or done).
     let revealed = if caps.animated && elapsed_ms < WIPE_MS {
@@ -459,22 +500,20 @@ fn render_frame(
             if x >= width || y >= height {
                 continue;
             }
+            // The pure diagonal gradient is exactly what the app's startup
+            // banner paints, so the settle frame hands off with no flash.
             let mut rgb = brand::lerp3(
                 stops[0],
                 stops[1],
                 stops[2],
                 brand::diagonal(col, row_i as u16, art_w, art_h),
             );
-            // Shimmer: a travelling brightness wave along the letters.
+            // Shimmer: a travelling brightness wave along the letters (gone by
+            // the handoff frame).
             if caps.animated && (WIPE_MS..SHIMMER_END_MS).contains(&elapsed_ms) {
                 let phase = ((elapsed_ms - WIPE_MS) as f64 / 1200.0) * std::f64::consts::TAU;
                 let wave = (phase - f64::from(col) / 6.0).sin();
                 rgb = scale(rgb, 1.0 + 0.15 * wave);
-            }
-            // Settle: fade the gradient onto the theme accent.
-            if elapsed_ms >= SETTLE_MS {
-                let t = ((elapsed_ms - SETTLE_MS) as f64 / 800.0).clamp(0.0, 1.0);
-                rgb = brand::lerp(rgb, accent, t);
             }
             // The wipe's leading edge is a bright "comet".
             if caps.animated && elapsed_ms < WIPE_MS && col + 2 >= revealed {
@@ -485,7 +524,13 @@ fn render_frame(
         }
     }
 
-    draw_tagline(f, width, art_y + art_h + 1, elapsed_ms, caps);
+    draw_tagline(f, width, art_y + art_h + 1, elapsed_ms, caps, eased);
+}
+
+/// A smooth S-curve (`3t² − 2t³`) easing for the settle.
+fn ease_in_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// The plain fallback: a bold `basher` (wiped in the same way) and the tagline.
@@ -522,22 +567,34 @@ fn draw_plain(
         let style = color_style(rgb, caps, x, y).add_modifier(Modifier::BOLD);
         f.buffer_mut()[(x, y)].set_char(*ch).set_style(style);
     }
-    draw_tagline(f, width, y + 2, elapsed_ms, caps);
+    draw_tagline(f, width, y + 2, elapsed_ms, caps, 0.0);
 }
 
-/// Draw the fading tagline under the wordmark.
-fn draw_tagline(f: &mut ratatui::Frame, width: u16, y: u16, elapsed_ms: u64, caps: Capabilities) {
-    if y >= f.area().height {
+/// Draw the fading tagline under the wordmark. It fades in, then out with the
+/// move (`eased` = the move progress).
+fn draw_tagline(
+    f: &mut ratatui::Frame,
+    width: u16,
+    y: u16,
+    elapsed_ms: u64,
+    caps: Capabilities,
+    eased: f64,
+) {
+    if y >= f.area().height || eased >= 1.0 {
         return;
     }
-    let alpha = if !caps.animated {
+    let base = if !caps.animated {
         1.0
     } else if elapsed_ms < TAGLINE_START_MS {
-        return;
+        0.0
     } else {
         ((elapsed_ms - TAGLINE_START_MS) as f64 / (TAGLINE_END_MS - TAGLINE_START_MS) as f64)
             .clamp(0.0, 1.0)
     };
+    let alpha = base * (1.0 - eased);
+    if alpha <= 0.0 {
+        return;
+    }
     let len = TAGLINE.chars().count() as u16;
     if len + 2 > width {
         return;
