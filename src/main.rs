@@ -8,6 +8,8 @@
 mod agent;
 mod ai;
 mod app;
+// `brand` is the shared wordmark for the splash and the wizard's Welcome (040).
+mod brand;
 mod cli;
 mod config;
 // `export` renders the session transcript for `:export` (task 024).

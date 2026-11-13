@@ -31,6 +31,19 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **The splash and Welcome use one legible wordmark with a first-launch reveal
+  (card 040).** `BASHER` in ANSI Shadow — the previous attempt transcribed the
+  `B` with `R`'s lower half and read *"RASHER"* (now pinned by a test). The
+  splash reveals it in ≤ 2.8 s with a diagonal theme gradient, a left-to-right
+  wipe with a bright leading edge, a brightness shimmer, and a fading tagline
+  over a light starfield; the wizard's Welcome shows the same art, tinted. It
+  degrades everywhere: `NO_COLOR` / reduced motion (`BASHER_REDUCE_MOTION` /
+  `NO_ANIMATIONS`) render it static, `tmux`/`screen` skip the shimmer, a
+  non-UTF-8 or narrow terminal falls back to ASCII art, and a non-tty /
+  `TERM=dumb` / `CI` run prints one plain `Basher v…` line and never enters the
+  alternate screen. New `src/brand.rs` (the shared wordmark + gradient helpers);
+  `scripts/smoke_splash.py`.
+
 - **Settings and the wizard are easier to navigate (task 065, DC-054).** The
   settings panel gains a **section bar** that doubles as an overview (every
   section with a one-word state — `AI endpoint`, `Tools 4 on`, … — the active

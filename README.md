@@ -193,7 +193,7 @@ Every setting below is also editable in `:settings` after setup — parity with 
 - `tools.fetch` — page fetching: `enabled`, `managed` (Basher's own trafilatura environment), `base_url` (a crawl4ai server, preferred when set and also used for JavaScript pages) and `api_key` (its bearer token, if it needs one).
 - `ui.theme` — `tokyo-night` (default), `gruvbox-dark`, `nord`, or `solarized-light`. Picked in the wizard's appearance step (live preview) or in `:settings`; `dark`/`light` are accepted as aliases for the first and last.
 - `ui.text_width` — the maximum visible width of the AI's text (default `100` columns); `0` uses the whole terminal width. Long answers wrap here instead of running the full width of a wide terminal.
-- `ui.splash` — `first_launch`, `always`, or `never`; `--splash` always forces it.
+- `ui.splash` — `first_launch`, `always`, or `never`; `--splash` always forces it. The splash reveals a large, legible wordmark (ANSI Shadow `BASHER`) with a short diagonal-gradient wipe and a fading tagline, over a light starfield. It degrades everywhere: `NO_COLOR` or reduced motion (`BASHER_REDUCE_MOTION`/`NO_ANIMATIONS`) render it static, `tmux`/`screen` skip the shimmer, a non-UTF-8 terminal or a narrow one falls back to ASCII art, and a non-tty / `TERM=dumb` / `CI` run prints one plain `Basher v…` line and skips the alternate screen.
 
 Data layout under `~/.config/basher/`:
 
@@ -241,7 +241,7 @@ On first launch (no config file yet), Basher runs an onboarding wizard with five
 1. Welcome
 2. LLM — mode, endpoint, API key, model, context size
 3. Tools — Open Terminal (installed and started here automatically, live progress shown), web search (connect, install a private one, or skip), and page fetching
-4. Preferences — theme and splash behaviour
+4. Appearance — theme and splash behaviour
 5. Review — confirm, which saves `~/.config/basher/config.json`
 
 Every screen works the same way: **Enter continues** (it commits the field you are on), `←`/`→` change a value, `↑`/`↓` move between rows, and `Esc` goes back one step. Each screen ends with an explicit `▸ Continue` row, and text fields are drawn in brackets — type into them directly.

@@ -224,6 +224,40 @@ pub fn ansi_ramp() -> [UiColor; 16] {
     current().ansi
 }
 
+/// The RGB triple of one ANSI ramp entry (`index` wraps, like [`ansi`]).
+#[must_use]
+pub fn ansi_rgb(index: usize) -> (u8, u8, u8) {
+    match ansi(index) {
+        UiColor::Rgb(r, g, b) => (r, g, b),
+        _ => (130, 170, 255),
+    }
+}
+
+/// The RGB triple of the default text color.
+#[must_use]
+pub fn fg_rgb() -> (u8, u8, u8) {
+    match fg() {
+        UiColor::Rgb(r, g, b) => (r, g, b),
+        _ => (192, 202, 245),
+    }
+}
+
+/// The RGB triple of the base background.
+#[must_use]
+pub fn bg_rgb() -> (u8, u8, u8) {
+    match bg() {
+        UiColor::Rgb(r, g, b) => (r, g, b),
+        _ => (26, 27, 38),
+    }
+}
+
+/// Three truecolor stops for the splash wordmark gradient, taken from the
+/// active palette (blue → purple → cyan on tokyo-night).
+#[must_use]
+pub fn gradient() -> [(u8, u8, u8); 3] {
+    [ansi_rgb(4), ansi_rgb(5), ansi_rgb(6)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
