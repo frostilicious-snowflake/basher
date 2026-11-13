@@ -8,7 +8,9 @@
 //!
 //! The reveal is a short timeline (≤ 2.8 s at 30 fps): a left-to-right wipe with
 //! a bright leading edge, a diagonal theme gradient, a brightness shimmer, a
-//! fading tagline, then a settle. Every layer degrades: `NO_COLOR` and
+//! fading tagline, then a settle into the app's startup banner — or no settle at
+//! all when nothing paints that banner next ([`Ending`], DC-057). Every layer
+//! degrades: `NO_COLOR` and
 //! reduced-motion render a static art, `tmux`/`screen` skip the shimmer, a
 //! non-UTF-8 locale or a narrow terminal falls back to ASCII art (see
 //! [`crate::brand`]), and a non-tty/`TERM=dumb`/`CI` run prints one plain line.
@@ -60,6 +62,18 @@ const MOVE_END_MS: u64 = 3300;
 const TAGLINE: &str = "your terminal, with an AI in your corner.";
 
 const ASCII_GLYPHS: &[u8] = b"*+xo=~-\\|/.#%@";
+
+/// What the splash does with the wordmark when it ends (DC-057).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// Glide the wordmark to the top-left origin the app's startup banner
+    /// paints, so the handoff has no flash (DC-055).
+    Settle,
+    /// End on the centred wordmark. Nothing continues it — the onboarding
+    /// wizard takes the screen, or the banner is off — so a glide would only be
+    /// erased by the next draw.
+    Stay,
+}
 
 /// A single flying particle.
 #[derive(Clone, Copy)]
@@ -203,7 +217,11 @@ fn plain_mode() -> bool {
 /// Keystrokes typed while the splash is up are **buffered and returned** so they
 /// can be handed to the PTY shell that starts next: they are not eaten and they
 /// cannot leak into the parent shell that launched Basher.
-pub fn run() -> Result<Vec<u8>, AppError> {
+///
+/// `ending` decides the last frame: the app's banner continues the wordmark
+/// only when it will actually paint, so a run whose next screen is the wizard
+/// ends on the centred art instead ([`Ending`], DC-057).
+pub fn run(ending: Ending) -> Result<Vec<u8>, AppError> {
     if plain_mode() {
         // No tty / dumb terminal / CI: one honest plain line, no escape codes,
         // no alternate screen.
@@ -216,7 +234,7 @@ pub fn run() -> Result<Vec<u8>, AppError> {
     execute!(stdout, EnterAlternateScreen, Hide).map_err(AppError::Io)?;
 
     let caps = capabilities();
-    let animation_result = animation_loop(caps);
+    let animation_result = animation_loop(caps, ending);
 
     // Collect anything still queued when the animation stopped: key bytes join
     // the type-ahead buffer, other events are consumed and ignored.
@@ -266,17 +284,21 @@ fn collect_event(evt: Event, out: &mut Vec<u8>) {
 
 /// The frame-by-frame animation. Returns the shell type-ahead collected from
 /// input typed while the splash was up.
-fn animation_loop(caps: Capabilities) -> Result<Vec<u8>, AppError> {
+fn animation_loop(caps: Capabilities, ending: Ending) -> Result<Vec<u8>, AppError> {
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend).map_err(|err| AppError::Term(err.to_string()))?;
 
     let mut rng = Rng::new(0x9e3779b97f4a7c15);
     let mut particles = init_particles(&mut rng);
 
-    let duration = if caps.animated {
-        SPLASH_DURATION
-    } else {
+    let duration = if !caps.animated {
         STATIC_HOLD
+    } else if ending == Ending::Stay {
+        // No handoff to make: the timeline ends where the glide would have
+        // started, instead of holding a frozen centred wordmark for 0.8 s.
+        Duration::from_millis(MOVE_START_MS)
+    } else {
+        SPLASH_DURATION
     };
     let start = Instant::now();
     let mut typeahead: Vec<u8> = Vec::new();
@@ -300,7 +322,16 @@ fn animation_loop(caps: Capabilities) -> Result<Vec<u8>, AppError> {
                 let area = f.area();
                 f.buffer_mut()
                     .set_style(area, Style::default().bg(theme::bg()));
-                render_frame(f, &mut particles, &mut rng, width, height, elapsed_ms, caps);
+                render_frame(
+                    f,
+                    &mut particles,
+                    &mut rng,
+                    width,
+                    height,
+                    elapsed_ms,
+                    caps,
+                    ending,
+                );
             })
             .map_err(AppError::Io)?;
 
@@ -416,14 +447,16 @@ fn render_frame(
     height: u16,
     elapsed_ms: u64,
     caps: Capabilities,
+    ending: Ending,
 ) {
     let w = width.max(1) as f64;
     let h = height.max(1) as f64;
 
     // The move progress: 0 while centred, 1 at the grid origin where the app
     // draws the startup banner. Eased so the glide reads as a settle, not a
-    // jump, and the wordmark never disappears between the two surfaces.
-    let move_t = if elapsed_ms < MOVE_START_MS {
+    // jump, and the wordmark never disappears between the two surfaces. With
+    // `Ending::Stay` the art never leaves the centre (DC-057).
+    let move_t = if ending == Ending::Stay || elapsed_ms < MOVE_START_MS {
         0.0
     } else {
         ((elapsed_ms - MOVE_START_MS) as f64 / (MOVE_END_MS - MOVE_START_MS) as f64).clamp(0.0, 1.0)

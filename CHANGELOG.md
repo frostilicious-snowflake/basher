@@ -103,6 +103,17 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **The splash no longer glides into a banner that never appears (DC-057).**
+  On a first launch the splash's last 0.8 s glides `BASHER` to the top-left so
+  the app's startup banner can continue it — but the onboarding wizard takes
+  the screen immediately after, so the glide was erased by the wizard's first
+  draw. The owner saw exactly that: the wordmark moved and the screen was
+  cleared right after. The splash now **ends on the centred wordmark** (and at
+  the glide's start instead of its end, so nothing is wasted) whenever nothing
+  will paint that banner next: the wizard runs (first launch or `--wizard`), or
+  `ui.banner` is `never`. `app::splash_ending` is the single predicate, and the
+  splash takes `splash::Ending::{Settle,Stay}`.
+
 - **A pasted line is routed like typed input, and the shell opens where
   Basher was launched (task 064).** Two owner-reported defects. (1) *"All I
   see is 'can'"*: asking Basher a **pasted** question reached the assistant as
