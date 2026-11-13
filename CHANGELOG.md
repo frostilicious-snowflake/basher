@@ -124,6 +124,24 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **The web-search and page-fetching sub-flows stop garbling the screen
+  (task 071).** The owner reported, several times over: "Settingen för page
+  fetcher är garbled och svårt att navigera i". The layout gave every line
+  exactly one row, but a mode option's note is drawn on the row *below* its
+  label — so the note landed on the row belonging to the next line (the last
+  option's note covered the `Skip` row), and the note rows were dead to the
+  mouse. A line now consumes the rows it renders (`line_rows`: an option with
+  a note takes two), and the layout, the hit-test (both of an option's rows
+  select it), the scroll clamp, and the renderer (a note at the viewport's
+  bottom edge is clipped) all agree on that accounting. The copy follows
+  DC-054: the `URL: …` meta line is gone from both connect screens, and no
+  internal endpoint leaks into the UI (`not tested yet (Ctrl+T tests /md)` →
+  `not tested yet (Ctrl+T)`, `testing <url>/md …` → `testing <url> …`, `the
+  JSON search API answered` → `it answered a test search`); the two setup
+  rows in the panel get plainer hints (`use a running one, connect, or
+  install` / `Basher's own fetcher or a running server`). New
+  `scripts/probe_subflow_layout.py` checks the on-screen layout end to end.
+
 - **Your prompt stays visible while the AI thinks, and the `> Reasoning…`
   marker is clickable (task 070, DC-060).** Two owner-reported gaps in the
   inline transcript. (1) *"my prompt disappears while the AI reasons"*: on the
