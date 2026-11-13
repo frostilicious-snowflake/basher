@@ -2713,22 +2713,32 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 _ => {}
                             },
                             MouseRoute::Forward => {
-                                // Translate the pointer into the app pane's
-                                // coordinates (the panel's origin and the
-                                // chrome rows are subtracted) and clamp to
-                                // the pane's size.
-                                let x = mouse
-                                    .column
-                                    .saturating_sub(main.x)
-                                    .min(main.width.saturating_sub(1));
-                                let y = mouse
-                                    .row
-                                    .saturating_sub(main.y)
-                                    .min(main.height.saturating_sub(1));
-                                let sgr = mode.contains(TermMode::SGR_MOUSE);
-                                if let Some(bytes) = input::encode_mouse_report(mouse, sgr, (x, y))
-                                {
-                                    writer.write(&bytes)?;
+                                // DC-060: while a turn runs the wheel is
+                                // still forwarded (scrolling an app the AI
+                                // drives is harmless and useful), but a click
+                                // or motion is not — it would be a new way to
+                                // interfere with the very app the turn is
+                                // driving (DC-019: the turn owns the input).
+                                let wheel = forwards_to_a_running_turn(mouse.kind);
+                                if app.turn.is_none() || wheel {
+                                    // Translate the pointer into the app
+                                    // pane's coordinates (the panel's origin
+                                    // and the chrome rows are subtracted) and
+                                    // clamp to the pane's size.
+                                    let x = mouse
+                                        .column
+                                        .saturating_sub(main.x)
+                                        .min(main.width.saturating_sub(1));
+                                    let y = mouse
+                                        .row
+                                        .saturating_sub(main.y)
+                                        .min(main.height.saturating_sub(1));
+                                    let sgr = mode.contains(TermMode::SGR_MOUSE);
+                                    if let Some(bytes) =
+                                        input::encode_mouse_report(mouse, sgr, (x, y))
+                                    {
+                                        writer.write(&bytes)?;
+                                    }
                                 }
                             }
                             MouseRoute::Ignore => {
@@ -3017,6 +3027,16 @@ fn route_mouse(mode: TermMode, event: &MouseEvent, height: u16) -> MouseRoute {
     } else {
         MouseRoute::Ignore
     }
+}
+
+/// Whether this pointer event may still reach the shell app's PTY while a
+/// turn runs (DC-060): only the wheel. A click or a motion event would be a
+/// new way to interfere with the very app the turn is driving, while
+/// scrolling an app is harmless and useful (DC-019: the turn owns the input;
+/// the wheel was already the viewport's escape hatch).
+#[must_use]
+fn forwards_to_a_running_turn(kind: MouseEventKind) -> bool {
+    matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
 }
 
 /// Apply one agent event to the running turn; returns `true` when the view
@@ -8064,6 +8084,22 @@ mod tests {
             ),
             MouseRoute::Viewport
         );
+    }
+
+    /// DC-060: while a turn runs, only the wheel reaches the app's PTY.
+    #[test]
+    fn only_the_wheel_forwards_while_a_turn_runs() {
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+            assert!(forwards_to_a_running_turn(kind), "{kind:?}");
+        }
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Moved,
+            MouseEventKind::Drag(MouseButton::Left),
+        ] {
+            assert!(!forwards_to_a_running_turn(kind), "{kind:?}");
+        }
     }
 
     #[test]
