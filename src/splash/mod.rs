@@ -1,10 +1,8 @@
 //! Animated splash screen (card 040): a starfield behind the Basher wordmark,
 //! revealed by a diagonal-gradient wipe.
 //!
-//! Shown on first launch (no marker file) or when forced with `--splash`.
-//! Skippable by any key after a short grace window. The marker file
-//! `~/.config/basher/.seen-splash` is written only when the splash actually ran,
-//! so a botched launch retries it.
+//! Shown on every launch by default (`ui.splash`, DC-058) or when forced with
+//! `--splash`. Skippable by any key after a short grace window.
 //!
 //! The reveal is a short timeline (≤ 2.8 s at 30 fps): a left-to-right wipe with
 //! a bright leading edge, a diagonal theme gradient, a brightness shimmer, a
@@ -135,12 +133,6 @@ fn marker_path_named(name: &str) -> Option<std::path::PathBuf> {
     config_dir().map(|dir| dir.join(name))
 }
 
-/// Path of the splash-seen marker file.
-#[must_use]
-fn marker_path() -> Option<std::path::PathBuf> {
-    marker_path_named(".seen-splash")
-}
-
 /// Write a marker file (silently; a failed write just means the surface may
 /// replay next launch, which is harmless).
 fn write_marker(name: &str) {
@@ -149,17 +141,6 @@ fn write_marker(name: &str) {
             let _ = std::fs::write(dir.join(name), "basher seen\n");
         }
     }
-}
-
-/// Whether the splash has been seen before (marker file exists).
-#[must_use]
-pub fn has_been_seen() -> bool {
-    marker_path().is_some_and(|path| path.is_file())
-}
-
-/// Write the marker file so the splash is not shown again.
-pub fn mark_seen() {
-    write_marker(".seen-splash");
 }
 
 /// Whether the startup banner has been seen before (`BannerMode::FirstLaunch`).

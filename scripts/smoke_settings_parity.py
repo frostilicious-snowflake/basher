@@ -231,7 +231,7 @@ def main():
             {
                 "llm": {"mode": "disabled"},
                 "tools": {"fetch": {"enabled": False}},
-                "ui": {"splash": "never"},
+                "ui": {"splash": False},
             },
         )
 

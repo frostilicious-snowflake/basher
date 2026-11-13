@@ -179,7 +179,7 @@ Every setting below is also editable in `:settings` after setup — parity with 
   },
   "ui": {
     "theme": "tokyo-night",
-    "splash": "first_launch",
+    "splash": true,
     "banner": "always",
     "text_width": 100
   }
@@ -197,7 +197,7 @@ Every setting below is also editable in `:settings` after setup — parity with 
 - `ui.theme` — `tokyo-night` (default), `gruvbox-dark`, `nord`, or `solarized-light`. Picked in the wizard's appearance step (live preview) or in `:settings`; `dark`/`light` are accepted as aliases for the first and last.
 - `ui.text_width` — the maximum visible width of the AI's text (default `100` columns); `0` uses the whole terminal width. Long answers wrap here instead of running the full width of a wide terminal.
 - `ui.banner` — `always` (the default), `first_launch`, or `never`: the ASCII wordmark printed as a startup banner above the first prompt, on every launch and scrolling away with output (the splash's settle glides into the same spot, except when the onboarding wizard follows, DC-057). Editable as **Startup banner** in `:settings`. Takes effect on the next launch.
-- `ui.splash` — `first_launch`, `always`, or `never`; `--splash` always forces it. The splash reveals a large, legible wordmark (ANSI Shadow `BASHER`) with a short diagonal-gradient wipe and a fading tagline, over a light starfield. It degrades everywhere: `NO_COLOR` or reduced motion (`BASHER_REDUCE_MOTION`/`NO_ANIMATIONS`) render it static, `tmux`/`screen` skip the shimmer, a non-UTF-8 terminal or a narrow one falls back to ASCII art, and a non-tty / `TERM=dumb` / `CI` run prints one plain `Basher v…` line and skips the alternate screen.
+- `ui.splash` — `true` (the default: the splash plays on **every** launch) or `false`; `--splash` always forces it. An older config's `first_launch`/`always`/`never` words still load (DC-058). The splash reveals a large, legible wordmark (ANSI Shadow `BASHER`) with a short diagonal-gradient wipe and a fading tagline, over a light starfield. It degrades everywhere: `NO_COLOR` or reduced motion (`BASHER_REDUCE_MOTION`/`NO_ANIMATIONS`) render it static, `tmux`/`screen` skip the shimmer, a non-UTF-8 terminal or a narrow one falls back to ASCII art, and a non-tty / `TERM=dumb` / `CI` run prints one plain `Basher v…` line and skips the alternate screen.
 
 Data layout under the config directory (`~/.config/basher/`, or
 `~/Library/Application Support/basher/` on macOS):

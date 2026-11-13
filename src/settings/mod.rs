@@ -36,7 +36,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 use ratatui::Terminal;
 
-use crate::config::{BannerMode, Config, LlmMode, SplashMode};
+use crate::config::{BannerMode, Config, LlmMode};
 use crate::error::AppError;
 use crate::llm::Model;
 use crate::setup::fetch::{self, FetchSetup};
@@ -528,11 +528,11 @@ impl SettingsPanel {
                         ),
                         SettingsRow::new(
                             "Splash intro",
-                            RowKind::Action,
-                            Some(RowAction::CycleSplash),
-                            splash_label(self.draft.ui.splash),
-                            Some("first launch → always → never".to_owned()),
-                            false,
+                            RowKind::Toggle,
+                            Some(RowAction::ToggleSplash),
+                            "",
+                            Some("the wordmark reveal at startup".to_owned()),
+                            self.draft.ui.splash,
                         ),
                         SettingsRow::new(
                             "Startup banner",
@@ -1097,12 +1097,8 @@ impl SettingsPanel {
                 crate::theme::set_by_name(&self.draft.ui.theme);
                 None
             }
-            Some(RowAction::CycleSplash) => {
-                self.draft.ui.splash = match self.draft.ui.splash {
-                    SplashMode::FirstLaunch => SplashMode::Always,
-                    SplashMode::Always => SplashMode::Never,
-                    SplashMode::Never => SplashMode::FirstLaunch,
-                };
+            Some(RowAction::ToggleSplash) => {
+                self.draft.ui.splash = !self.draft.ui.splash;
                 None
             }
             Some(RowAction::CycleBanner) => {
@@ -2194,8 +2190,15 @@ impl SettingsPanel {
                 }
             }
             RowKind::Action => {
+                // The value first, then the hint: an Action row's current value
+                // must be visible, or pressing Enter looks like a no-op (the
+                // splash row showed only its static hint, DC-058).
+                if !row.value.is_empty() {
+                    draw(f, lay.value_x, y, &row.value, base);
+                }
+                let value_end = lay.value_x + row.value.chars().count() as u16;
                 if let Some(hint) = &row.hint {
-                    draw(f, lay.value_x, y, hint, dim_style());
+                    draw(f, value_end.saturating_add(2), y, hint, dim_style());
                 }
             }
             RowKind::Info => {
@@ -2374,15 +2377,6 @@ fn banner_label(mode: BannerMode) -> String {
         BannerMode::Always => "always".to_owned(),
         BannerMode::FirstLaunch => "first launch".to_owned(),
         BannerMode::Never => "never".to_owned(),
-    }
-}
-
-/// The label of a splash-intro mode (the Behavior row's value).
-fn splash_label(mode: SplashMode) -> String {
-    match mode {
-        SplashMode::FirstLaunch => "first launch".to_owned(),
-        SplashMode::Always => "always".to_owned(),
-        SplashMode::Never => "never".to_owned(),
     }
 }
 
@@ -2576,16 +2570,23 @@ mod tests {
         assert_eq!(p.draft.llm.mode, LlmMode::Disabled);
     }
 
+    /// DC-058: the splash intro is a plain on/off row, on by default.
     #[test]
-    fn the_splash_cycles_first_launch_always_never() {
+    fn the_splash_intro_is_a_plain_toggle() {
         let mut p = panel();
-        assert_eq!(p.draft.ui.splash, SplashMode::FirstLaunch);
-        enter_on_action(&mut p, RowAction::CycleSplash);
-        assert_eq!(p.draft.ui.splash, SplashMode::Always);
-        enter_on_action(&mut p, RowAction::CycleSplash);
-        assert_eq!(p.draft.ui.splash, SplashMode::Never);
-        enter_on_action(&mut p, RowAction::CycleSplash);
-        assert_eq!(p.draft.ui.splash, SplashMode::FirstLaunch);
+        {
+            let rows = p.model().flat_rows();
+            let row = &rows[row_of(&p, RowAction::ToggleSplash)];
+            assert_eq!(row.label, "Splash intro");
+            assert!(row.on, "the splash is on by default");
+            assert_eq!(row.value, "");
+        }
+        assert!(p.draft.ui.splash);
+        enter_on_action(&mut p, RowAction::ToggleSplash);
+        assert!(!p.draft.ui.splash);
+        assert!(!p.model().flat_rows()[row_of(&p, RowAction::ToggleSplash)].on);
+        enter_on_action(&mut p, RowAction::ToggleSplash);
+        assert!(p.draft.ui.splash);
     }
 
     #[test]
@@ -2687,7 +2688,8 @@ mod tests {
         assert!(row(RowAction::ToggleNotes).on, "notes default on");
         assert_eq!(row(RowAction::ToggleMemory).label, "Memory cwd scoping");
         assert!(row(RowAction::ToggleMemory).on, "cwd scoping default on");
-        assert_eq!(row(RowAction::CycleSplash).value, "first launch");
+        assert!(row(RowAction::ToggleSplash).on, "splash default on");
+        assert_eq!(row(RowAction::ToggleSplash).value, "");
         assert_eq!(row(RowAction::EditTextWidth).label, "Text width");
         assert_eq!(row(RowAction::EditTextWidth).value, "100");
         assert_eq!(row(RowAction::ToggleFetch).label, "Page fetching");
@@ -2719,7 +2721,7 @@ mod tests {
             ("tools.notes.enabled", RowAction::ToggleNotes),
             ("tools.memory.same_cwd_only", RowAction::ToggleMemory),
             ("ui.theme", RowAction::CycleTheme),
-            ("ui.splash", RowAction::CycleSplash),
+            ("ui.splash", RowAction::ToggleSplash),
             ("ui.text_width", RowAction::EditTextWidth),
         ] {
             assert!(
@@ -2811,7 +2813,7 @@ mod tests {
             RowAction::ToggleJournal,
             RowAction::ToggleNotes,
             RowAction::ToggleMemory,
-            RowAction::CycleSplash,
+            RowAction::ToggleSplash,
             RowAction::EditTextWidth,
             RowAction::ToggleReadOnly,
             RowAction::Save,

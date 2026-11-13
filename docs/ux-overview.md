@@ -29,7 +29,7 @@ below is reachable from the keyboard; most is also clickable.
 | 13 | **AI side panel** | `Ctrl+Alt+B` (app mode) | Splits the screen beside a full-screen app; snapshot-based questions. |
 | 14 | **Setup wizard** | first launch / `basher --wizard` | 5 steps: Welcome → AI → Tools → Appearance → Review (+ Done). |
 | 15 | **Settings panel** | `:settings` / topbar `Settings` / `Alt+S` | The permanent control surface; must cover everything the wizard sets (DC-050). |
-| 16 | **Splash** | first launch (configurable) | Wordmark + wipe. |
+| 16 | **Splash** | every launch by default (`ui.splash`) | Wordmark + wipe. |
 | 17 | **Service sub-flows** | wizard Tools step / `:settings` rows | SearXNG and page-fetching detect · connect · install machines. |
 
 The **wizard** is onboarding (shown once); the **settings panel** is the
@@ -171,7 +171,7 @@ basher — settings
     Memory cwd scoping [ ON ] recall memory only in the current directory
   Behavior
     Theme              tokyo-night
-    Splash intro       first launch
+    Splash intro       [ ON ]
     Text width         100
     Read-only          [ OFF ]
                                           [ Save ]  [ Cancel ]
@@ -205,7 +205,7 @@ AI endpoint   Tools 4 on   Appearance tokyo-night   General read-write
     Memory cwd scoping [ ON ] recall memory only in the current directory
   Appearance
     Theme              tokyo-night
-    Splash intro       first launch
+    Splash intro       [ ON ]
     Text width         100
   General
     Read-only          [ OFF ] the AI answers, but never runs a command
@@ -276,7 +276,7 @@ AI
 Tools
   Open Terminal: on · SearXNG: on (http://localhost:8888)
 Appearance
-  Theme: tokyo-night · splash: first launch
+  Theme: tokyo-night · splash: plays on every start
 Saved to: /home/you/.config/basher/config.json
 
 Running now
