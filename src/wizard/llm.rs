@@ -25,6 +25,7 @@ use ratatui::style::Style;
 use ratatui::Frame;
 
 use crate::config::LlmMode;
+use crate::i18n::{t, ta};
 use crate::llm::Model;
 use crate::sidecar::gpu::{self, Flavor};
 use crate::sidecar::llamacpp::{self, CuratedModel};
@@ -109,13 +110,15 @@ pub fn focused_fields(mode: LlmMode) -> Vec<Field> {
 }
 
 /// The footer legend; the entry at [`PRIMARY_CONTINUE`] is rendered bright.
-const LLM_HINTS: &[(&str, &str)] = &[
-    ("↑/↓", "field"),
-    ("←/→", "change"),
-    ("Ctrl+T", "test"),
-    ("⏎", "select · continue"),
-    ("Esc", "back"),
-];
+fn llm_hints() -> Vec<(&'static str, String)> {
+    vec![
+        ("↑/↓", t("wizard-hint-field")),
+        ("←/→", t("wizard-hint-change")),
+        ("Ctrl+T", t("wizard-hint-test")),
+        ("⏎", t("wizard-hint-select-continue")),
+        ("Esc", t("wizard-hint-back")),
+    ]
+}
 
 /// Index of the footer hint that continues the flow.
 const PRIMARY_CONTINUE: usize = 3;
@@ -180,7 +183,7 @@ impl LlamaDownload {
                         current.received = current.total;
                     }
                     Ok(llamacpp::DownloadOutcome::Cancelled) => {
-                        current.error = Some("download paused — press d to resume".to_owned());
+                        current.error = Some(t("wizard-llm-download-paused"));
                     }
                     Err(err) => current.error = Some(err.to_string()),
                 }
@@ -252,7 +255,7 @@ impl RuntimeDownload {
                     }
                     Err(err) => {
                         current.error = Some(if thread_cancel.load(Ordering::Relaxed) {
-                            "download paused — press d to resume".to_owned()
+                            t("wizard-llm-download-paused")
                         } else {
                             err.to_string()
                         });
@@ -485,7 +488,7 @@ impl LlmScreen {
         if shared.config.llm.base_url.trim().is_empty() {
             self.model_box.close();
             self.model_box.set_items(Vec::new());
-            shared.fetch_error = Some("set the base URL first".to_owned());
+            shared.fetch_error = Some(t("wizard-llm-need-base-url"));
             return;
         }
         match shared.fetch_state() {
@@ -530,17 +533,17 @@ impl LlmScreen {
         // download is explicit and resumable (card 041), never silent.
         if shared.config.llm.mode == LlmMode::Native {
             let Some(candidate) = selected_local_model(shared) else {
-                self.error = Some("pick a model".to_owned());
+                self.error = Some(t("wizard-llm-pick-model"));
                 return Flow::Stay;
             };
             if !local_model_installed(candidate) {
                 if self.downloading() {
-                    self.error = Some("the model is still downloading…".to_owned());
+                    self.error = Some(t("wizard-llm-still-downloading"));
                 } else {
                     self.toggle_download(shared);
-                    self.error = Some(format!(
-                        "downloading {} — press Enter again when it finishes",
-                        candidate.label
+                    self.error = Some(ta(
+                        "wizard-llm-downloading-enter",
+                        &[("model", candidate.label.to_string())],
                     ));
                 }
                 return Flow::Stay;
@@ -560,7 +563,7 @@ impl LlmScreen {
             if let Some(runtime) = &self.runtime {
                 runtime.cancel();
             }
-            self.error = Some("pausing the download…".to_owned());
+            self.error = Some(t("wizard-llm-pausing"));
             return;
         }
         // DC-062: the official runtime comes first — the curated model cannot
@@ -574,15 +577,18 @@ impl LlmScreen {
             }
         }
         let Some(candidate) = selected_local_model(shared) else {
-            self.error = Some("pick a model first".to_owned());
+            self.error = Some(t("wizard-llm-pick-model-first"));
             return;
         };
         if local_model_installed(candidate) {
-            self.error = Some(format!("{} is already installed", candidate.label));
+            self.error = Some(ta(
+                "wizard-llm-already-installed",
+                &[("model", candidate.label.to_string())],
+            ));
             return;
         }
         let Some(paths) = llamacpp::LlamaPaths::default_dirs() else {
-            self.error = Some("no home directory: the model cannot be stored".to_owned());
+            self.error = Some(t("wizard-llm-no-home"));
             return;
         };
         self.download = Some(LlamaDownload::start(candidate, paths));
@@ -657,20 +663,20 @@ impl LlmScreen {
         if shared.config.llm.mode == LlmMode::Disabled {
             shared
                 .llm_test
-                .set(TestLine::failed("no AI is configured — nothing to test"));
+                .set(TestLine::failed(&t("wizard-llm-test-no-ai")));
             return;
         }
         if shared.config.llm.mode == LlmMode::Native {
-            shared.llm_test.set(TestLine::failed(
-                "the local model is managed by Basher — nothing to test here",
-            ));
+            shared
+                .llm_test
+                .set(TestLine::failed(&t("wizard-llm-test-managed")));
             return;
         }
         let url = shared.config.llm.base_url.trim().to_owned();
         if url.is_empty() {
             shared
                 .llm_test
-                .set(TestLine::failed("set the base URL first"));
+                .set(TestLine::failed(&t("wizard-llm-need-base-url")));
             return;
         }
         let key = api_key_for_request(shared);
@@ -700,7 +706,7 @@ impl LlmScreen {
                     shared
                         .fetch_error
                         .clone()
-                        .unwrap_or_else(|| "the endpoint listed no models".to_owned()),
+                        .unwrap_or_else(|| t("wizard-llm-no-models")),
                 );
             }
         }
@@ -711,7 +717,7 @@ impl LlmScreen {
     fn start_model_fetch(&mut self, shared: &mut WizardShared) {
         let url = shared.config.llm.base_url.trim().to_owned();
         if url.is_empty() {
-            shared.fetch_error = Some("set the base URL first".to_owned());
+            shared.fetch_error = Some(t("wizard-llm-need-base-url"));
             return;
         }
         let key = api_key_for_request(shared);
@@ -759,7 +765,7 @@ impl LlmScreen {
     /// note), the connection line, and the footer.
     pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
         draw_header(f, Screen::Llm);
-        draw(f, 2, 2, "How should Basher talk to a model?", plain_style());
+        draw(f, 2, 2, &t("wizard-llm-mode-question"), plain_style());
         self.render_mode_row(f, shared);
         match shared.config.llm.mode {
             LlmMode::OpenAiCompatible => self.render_endpoint(f, shared),
@@ -775,20 +781,25 @@ impl LlmScreen {
     fn render_mode_row(&self, f: &mut Frame, shared: &WizardShared) {
         let active = Style::default().fg(theme::ansi(15)).bold();
         let width = f.area().width;
-        let options: [(Field, LlmMode, &str, &str); 3] = [
+        let options: [(Field, LlmMode, String, String); 3] = [
             (
                 Field::ModeEndpoint,
                 LlmMode::OpenAiCompatible,
-                "An OpenAI-compatible endpoint",
-                "your own server",
+                t("wizard-llm-mode-endpoint"),
+                t("wizard-llm-mode-endpoint-tag"),
             ),
             (
                 Field::ModeLocal,
                 LlmMode::Native,
-                "A local model",
-                "Basher runs it for you",
+                t("wizard-llm-mode-local"),
+                t("wizard-llm-mode-local-tag"),
             ),
-            (Field::ModeOff, LlmMode::Disabled, "No AI", "shell only"),
+            (
+                Field::ModeOff,
+                LlmMode::Disabled,
+                t("wizard-llm-mode-off"),
+                t("wizard-llm-mode-off-tag"),
+            ),
         ];
         for (i, (field, mode, label, tag)) in options.iter().enumerate() {
             let focused = self.focus == *field;
@@ -831,7 +842,13 @@ impl LlmScreen {
             plain_style()
         };
         let marker = if focused { ">" } else { " " };
-        draw(f, 4, 6, &format!("{marker} Model:"), label_style);
+        draw(
+            f,
+            4,
+            6,
+            &format!("{marker} {}", t("wizard-llm-model-label")),
+            label_style,
+        );
         let active = Style::default().fg(theme::ansi(15)).bold();
         let mut y = 6;
         for candidate in wizard_model_list(shared) {
@@ -856,15 +873,20 @@ impl LlmScreen {
                 ),
                 style,
             );
-            let detail = format!(
-                "{} · ~{} RAM · {}",
-                llamacpp::display_size(candidate.download_bytes),
-                llamacpp::display_size(candidate.ram_bytes_8k),
-                if candidate.tool_calling {
-                    "tools"
-                } else {
-                    "no tools"
-                }
+            let detail = ta(
+                "wizard-llm-model-detail",
+                &[
+                    ("size", llamacpp::display_size(candidate.download_bytes)),
+                    ("ram", llamacpp::display_size(candidate.ram_bytes_8k)),
+                    (
+                        "tools",
+                        if candidate.tool_calling {
+                            t("wizard-llm-tools")
+                        } else {
+                            t("wizard-llm-no-tools")
+                        },
+                    ),
+                ],
             );
             draw(f, 44, y, &detail, dim_style());
             y += 1;
@@ -872,17 +894,20 @@ impl LlmScreen {
         y += 1;
 
         let context = if shared.context_auto {
-            format!("{} (auto)", shared.context_text)
+            ta(
+                "wizard-llm-context-auto",
+                &[("value", shared.context_text.clone())],
+            )
         } else {
             shared.context_text.clone()
         };
         text_field_row(
             f,
             y,
-            "Context size",
+            &t("wizard-llm-context-size"),
             &context,
             self.focus == Field::ContextSize,
-            (self.focus == Field::ContextSize).then_some("tokens · type to edit"),
+            (self.focus == Field::ContextSize).then_some(t("wizard-llm-context-hint").as_str()),
         );
         if let Some(candidate) = selected {
             // Card 074: the detected backend and the context the policy
@@ -895,22 +920,18 @@ impl LlmScreen {
                 f,
                 6,
                 y + 1,
-                &format!(
-                    "≈ {} RAM at 8k · {} · {} requested",
-                    llamacpp::display_size(candidate.ram_bytes_8k),
-                    detection.summary(),
-                    llamacpp::display_size(choice.ctx)
+                &ta(
+                    "wizard-llm-ram-clause",
+                    &[
+                        ("ram", llamacpp::display_size(candidate.ram_bytes_8k)),
+                        ("detect", detection.summary()),
+                        ("requested", llamacpp::display_size(choice.ctx)),
+                    ],
                 ),
                 dim_style(),
             );
         } else if context_text_to_u64(&shared.context_text) == 0 {
-            draw(
-                f,
-                6,
-                y + 1,
-                "required — the compressor needs an accurate value",
-                dim_style(),
-            );
+            draw(f, 6, y + 1, &t("wizard-llm-context-required"), dim_style());
         }
         y = y.saturating_add(2);
 
@@ -918,30 +939,31 @@ impl LlmScreen {
         draw_truncated(f, 2, y, &status, style);
         y += 1;
         let runtime_installed = runtime_clause_is_ready();
+        let download_size = if runtime_installed {
+            selected.map_or_else(String::new, |model| {
+                llamacpp::display_size(model.download_bytes)
+            })
+        } else {
+            release::asset(gpu::detection().flavor).bytes.to_string()
+        };
         let action = match self.runtime.as_ref().and_then(RuntimeDownload::snapshot) {
-            Some(state) if state.error.is_some() => "resume download".to_owned(),
-            Some(_) => "cancel download".to_owned(),
+            Some(state) if state.error.is_some() => t("wizard-llm-resume"),
+            Some(_) => t("wizard-llm-cancel"),
             None => match self.download.as_ref().and_then(LlamaDownload::snapshot) {
-                Some(state) if state.done => "✓ installed".to_owned(),
-                Some(state) if state.error.is_some() => "resume download".to_owned(),
-                Some(_) => "cancel download".to_owned(),
+                Some(state) if state.done => t("wizard-llm-installed"),
+                Some(state) if state.error.is_some() => t("wizard-llm-resume"),
+                Some(_) => t("wizard-llm-cancel"),
                 None if selected.is_some_and(local_model_installed) => {
                     if runtime_installed {
-                        "✓ installed".to_owned()
+                        t("wizard-llm-installed")
                     } else {
-                        format!("get the {} build first", backend_name())
+                        ta(
+                            "wizard-llm-get-build",
+                            &[("backend", backend_name().to_string())],
+                        )
                     }
                 }
-                None => format!(
-                    "download {}",
-                    if runtime_installed {
-                        selected.map_or_else(String::new, |model| {
-                            llamacpp::display_size(model.download_bytes)
-                        })
-                    } else {
-                        release::asset(gpu::detection().flavor).bytes.to_string()
-                    }
-                ),
+                None => ta("wizard-llm-download", &[("size", download_size)]),
             },
         };
         let download_focused = self.focus == Field::Download;
@@ -954,7 +976,11 @@ impl LlmScreen {
             f,
             2,
             y,
-            &format!("{} Download", if download_focused { ">" } else { " " }),
+            &format!(
+                "{} {}",
+                if download_focused { ">" } else { " " },
+                t("wizard-llm-download-row")
+            ),
             download_style,
         );
         draw(
@@ -971,7 +997,7 @@ impl LlmScreen {
 
         self.render_continue(f);
         self.render_error(f);
-        draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
+        draw_footer(f, &llm_hints(), PRIMARY_CONTINUE);
     }
 
     /// The runtime's install/progress line, when it has something to say.
@@ -986,7 +1012,10 @@ impl LlmScreen {
                 .map(|line| format!(" ({line})"))
                 .unwrap_or_default();
             return Some((
-                format!("✓ the {backend} build is installed{version}"),
+                ta(
+                    "wizard-llm-build-installed",
+                    &[("backend", backend.to_string()), ("version", version)],
+                ),
                 Style::default().fg(theme::ansi(2)),
             ));
         }
@@ -997,13 +1026,15 @@ impl LlmScreen {
             .unwrap_or(0)
             .min(100);
         Some((
-            format!(
-                "{} downloading the {} llama.cpp build — {}% ({} / {})",
-                spinner(),
-                backend,
-                percent,
-                llamacpp::display_size(state.received),
-                llamacpp::display_size(state.total)
+            ta(
+                "wizard-llm-build-downloading",
+                &[
+                    ("spin", spinner().to_string()),
+                    ("backend", backend.to_string()),
+                    ("percent", percent.to_string()),
+                    ("done", llamacpp::display_size(state.received)),
+                    ("total", llamacpp::display_size(state.total)),
+                ],
             ),
             plain_style(),
         ))
@@ -1021,10 +1052,12 @@ impl LlmScreen {
             if let Some(candidate) = llamacpp::model(&state.model) {
                 if state.done {
                     return (
-                        format!(
-                            "✓ {} installed ({})",
-                            candidate.label,
-                            llamacpp::display_size(candidate.download_bytes)
+                        ta(
+                            "wizard-llm-model-installed",
+                            &[
+                                ("model", candidate.label.to_string()),
+                                ("size", llamacpp::display_size(candidate.download_bytes)),
+                            ],
                         ),
                         Style::default().fg(theme::ansi(2)),
                     );
@@ -1039,13 +1072,15 @@ impl LlmScreen {
                     .unwrap_or(0)
                     .min(100);
                 return (
-                    format!(
-                        "{} downloading {} — {}% ({} / {})",
-                        spinner(),
-                        candidate.label,
-                        percent,
-                        llamacpp::display_size(state.received),
-                        llamacpp::display_size(state.total)
+                    ta(
+                        "wizard-llm-model-downloading",
+                        &[
+                            ("spin", spinner().to_string()),
+                            ("model", candidate.label.to_string()),
+                            ("percent", percent.to_string()),
+                            ("done", llamacpp::display_size(state.received)),
+                            ("total", llamacpp::display_size(state.total)),
+                        ],
                     ),
                     plain_style(),
                 );
@@ -1053,43 +1088,37 @@ impl LlmScreen {
         }
         match selected {
             Some(candidate) if local_model_installed(candidate) => (
-                format!(
-                    "✓ {} installed ({}) · {runtime_clause}",
-                    candidate.label,
-                    llamacpp::display_size(candidate.download_bytes)
+                ta(
+                    "wizard-llm-installed-clause",
+                    &[
+                        ("model", candidate.label.to_string()),
+                        ("size", llamacpp::display_size(candidate.download_bytes)),
+                        ("clause", runtime_clause),
+                    ],
                 ),
                 Style::default().fg(theme::ansi(2)),
             ),
             Some(candidate) => (
-                format!(
-                    "not downloaded yet — {} to download · {runtime_clause}",
-                    llamacpp::display_size(candidate.download_bytes)
+                ta(
+                    "wizard-llm-not-downloaded",
+                    &[
+                        ("size", llamacpp::display_size(candidate.download_bytes)),
+                        ("clause", runtime_clause),
+                    ],
                 ),
                 dim_style(),
             ),
-            None => ("pick a model to run locally".to_owned(), dim_style()),
+            None => (t("wizard-llm-pick-local"), dim_style()),
         }
     }
 
     /// The no-AI note.
     fn render_disabled(&self, f: &mut Frame) {
-        draw(
-            f,
-            4,
-            6,
-            "Basher runs as a plain terminal — no model, no network calls.",
-            plain_style(),
-        );
-        draw(
-            f,
-            4,
-            7,
-            "You can add one later with  :settings  or  basher --wizard.",
-            dim_style(),
-        );
+        draw(f, 4, 6, &t("wizard-llm-disabled-line1"), plain_style());
+        draw(f, 4, 7, &t("wizard-llm-disabled-line2"), dim_style());
         self.render_continue(f);
         self.render_error(f);
-        draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
+        draw_footer(f, &llm_hints(), PRIMARY_CONTINUE);
     }
 
     /// The endpoint fields, the fetch state and the connection line.
@@ -1098,19 +1127,19 @@ impl LlmScreen {
         text_field_row(
             f,
             6,
-            "Base URL",
+            &t("wizard-llm-base-url"),
             &shared.config.llm.base_url,
             self.focus == Field::BaseUrl,
-            (self.focus == Field::BaseUrl).then_some("type to edit"),
+            (self.focus == Field::BaseUrl).then_some(t("wizard-llm-type-to-edit").as_str()),
         );
         let masked = "*".repeat(shared.config.llm.api_key.len());
         text_field_row(
             f,
             7,
-            "API key",
+            &t("wizard-llm-api-key"),
             &masked,
             self.focus == Field::ApiKey,
-            (self.focus == Field::ApiKey).then_some("type to edit"),
+            (self.focus == Field::ApiKey).then_some(t("wizard-llm-type-to-edit").as_str()),
         );
 
         let mut y: u16 = 9;
@@ -1125,13 +1154,16 @@ impl LlmScreen {
             text_field_row(
                 f,
                 8,
-                "Model",
+                &t("wizard-llm-model-field"),
                 &shared.config.llm.model,
                 self.focus == Field::Model,
-                (self.focus == Field::Model).then_some("type to edit · d pick"),
+                (self.focus == Field::Model).then_some(t("wizard-llm-model-hint").as_str()),
             );
             if shared.model_fetch.running().is_some() {
-                let info = format!("{} listing models…", spinner());
+                let info = ta(
+                    "wizard-llm-listing-models",
+                    &[("spin", spinner().to_string())],
+                );
                 draw(
                     f,
                     area.width.saturating_sub(info.chars().count() as u16 + 2),
@@ -1140,7 +1172,10 @@ impl LlmScreen {
                     dim_style(),
                 );
             } else if shared.fetch_state() == FetchState::Ready {
-                let info = format!("d  pick from {} found", shared.models.len());
+                let info = ta(
+                    "wizard-llm-pick-found",
+                    &[("count", shared.models.len().to_string())],
+                );
                 draw(
                     f,
                     area.width.saturating_sub(info.chars().count() as u16 + 2),
@@ -1156,26 +1191,23 @@ impl LlmScreen {
         }
 
         let context = if shared.context_auto {
-            format!("{} (auto)", shared.context_text)
+            ta(
+                "wizard-llm-context-auto",
+                &[("value", shared.context_text.clone())],
+            )
         } else {
             shared.context_text.clone()
         };
         text_field_row(
             f,
             y,
-            "Context size",
+            &t("wizard-llm-context-size"),
             &context,
             self.focus == Field::ContextSize,
-            (self.focus == Field::ContextSize).then_some("tokens · type to edit"),
+            (self.focus == Field::ContextSize).then_some(t("wizard-llm-context-hint").as_str()),
         );
         if context_text_to_u64(&shared.context_text) == 0 {
-            draw(
-                f,
-                6,
-                y + 1,
-                "required — the compressor needs an accurate value",
-                dim_style(),
-            );
+            draw(f, 6, y + 1, &t("wizard-llm-context-required"), dim_style());
         }
         y = y.saturating_add(2);
 
@@ -1183,21 +1215,23 @@ impl LlmScreen {
         // result afterwards — never a frozen screen.
         match shared.llm_test.running() {
             Some(in_flight) => {
-                let text = format!(
-                    "Connection: {}  testing {} … {}s",
-                    spinner(),
-                    in_flight.target,
-                    in_flight.elapsed().as_secs()
+                let text = ta(
+                    "wizard-llm-test-line",
+                    &[
+                        ("spin", spinner().to_string()),
+                        ("target", in_flight.target.to_string()),
+                        ("secs", in_flight.elapsed().as_secs().to_string()),
+                    ],
                 );
                 draw_truncated(f, 2, y, &text, plain_style());
             }
             None => match shared.llm_test.last() {
                 Some(line) if line.ok => {
-                    let text = format!("Connection: ✓ {}", line.message);
+                    let text = ta("wizard-llm-test-ok", &[("message", line.message.clone())]);
                     draw_truncated(f, 2, y, &text, Style::default().fg(theme::ansi(2)));
                 }
                 Some(line) => {
-                    draw_truncated(f, 2, y, "Connection: ✗ failed", error_style());
+                    draw_truncated(f, 2, y, &t("wizard-llm-test-failed"), error_style());
                     let width = area.width.saturating_sub(6).max(1);
                     draw_wrapped(f, 6, y + 1, width, &line.message, error_style());
                 }
@@ -1205,7 +1239,7 @@ impl LlmScreen {
                     f,
                     2,
                     y,
-                    &format!("Connection: — not tested yet  ({TEST_KEY} tests it)"),
+                    &ta("wizard-llm-test-untested", &[("key", TEST_KEY.to_string())]),
                     dim_style(),
                 ),
             },
@@ -1213,12 +1247,12 @@ impl LlmScreen {
 
         self.render_continue(f);
         self.render_error(f);
-        draw_footer(f, LLM_HINTS, PRIMARY_CONTINUE);
+        draw_footer(f, &llm_hints(), PRIMARY_CONTINUE);
     }
 
     /// The screen's continue action row (task 044).
     fn render_continue(&self, f: &mut Frame) {
-        continue_row(f, "Continue", self.focus == Field::Continue);
+        continue_row(f, &t("wizard-llm-continue"), self.focus == Field::Continue);
     }
 
     /// The inline validation error, just above the footer rule.
@@ -1289,12 +1323,17 @@ fn runtime_clause_is_ready() -> bool {
 fn runtime_clause() -> String {
     let flavor = gpu::detection().flavor;
     if runtime_clause_is_ready() {
-        return format!("{} runtime ready", backend_name());
+        return ta(
+            "wizard-llm-runtime-ready",
+            &[("backend", backend_name().to_string())],
+        );
     }
-    format!(
-        "the {} build ({}) is not installed",
-        backend_name(),
-        llamacpp::display_size(release::asset(flavor).bytes)
+    ta(
+        "wizard-llm-build-missing",
+        &[
+            ("backend", backend_name().to_string()),
+            ("size", llamacpp::display_size(release::asset(flavor).bytes)),
+        ],
     )
 }
 
@@ -1354,24 +1393,24 @@ pub fn validate(shared: &WizardShared) -> Option<String> {
         return None;
     }
     if shared.config.llm.mode == LlmMode::Native {
-        let mut missing: Vec<&str> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
         if shared.config.llm.local_model.is_none() {
-            missing.push("a model is required");
+            missing.push(t("wizard-llm-req-model"));
         }
         if context_text_to_u64(&shared.context_text) == 0 {
-            missing.push("context size is required — the compressor needs an accurate value");
+            missing.push(t("wizard-llm-req-context"));
         }
         return (!missing.is_empty()).then(|| missing.join(" · "));
     }
-    let mut missing: Vec<&str> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
     if shared.config.llm.base_url.trim().is_empty() {
-        missing.push("the base URL is required");
+        missing.push(t("wizard-llm-req-base-url"));
     }
     if shared.config.llm.model.trim().is_empty() {
-        missing.push("a model is required");
+        missing.push(t("wizard-llm-req-model"));
     }
     if context_text_to_u64(&shared.context_text) == 0 {
-        missing.push("context size is required — the compressor needs an accurate value");
+        missing.push(t("wizard-llm-req-context"));
     }
     (!missing.is_empty()).then(|| missing.join(" · "))
 }

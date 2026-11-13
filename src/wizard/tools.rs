@@ -19,6 +19,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 
+use crate::i18n::{t, ta};
 use crate::setup::searxng::{
     self, ProbeOutcome, SearxngSetup, SetupIntent, SetupPhase, SetupProgress,
 };
@@ -33,12 +34,14 @@ use super::{
 };
 
 /// The footer legend of the plain Tools rows.
-const TOOLS_HINTS: &[(&str, &str)] = &[
-    ("↑/↓", "row"),
-    ("←/→", "on/off"),
-    ("⏎", "set up / continue"),
-    ("Esc", "back"),
-];
+fn tools_hints() -> Vec<(&'static str, String)> {
+    vec![
+        ("↑/↓", t("wizard-hint-row")),
+        ("←/→", t("wizard-hint-on-off")),
+        ("⏎", t("wizard-hint-setup-continue")),
+        ("Esc", t("wizard-hint-back")),
+    ]
+}
 /// The index of the primary hint in [`TOOLS_HINTS`].
 const PRIMARY_TOOLS: usize = 2;
 
@@ -65,14 +68,14 @@ fn tool_row(f: &mut Frame, y: u16, label: &str, on: bool, state: &str, focused: 
     let marker = if focused { ">" } else { " " };
     draw(f, 2, y, &format!("{marker} {label}"), style);
     let (chip, mut chip_style) = if on {
-        ("[ ON ]", Style::default().fg(theme::ansi(2)))
+        (t("wizard-tools-on"), Style::default().fg(theme::ansi(2)))
     } else {
-        ("[ OFF ]", dim_style())
+        (t("wizard-tools-off"), dim_style())
     };
     if focused {
         chip_style = chip_style.add_modifier(Modifier::REVERSED);
     }
-    draw(f, VALUE_COLUMN, y, chip, chip_style);
+    draw(f, VALUE_COLUMN, y, &chip, chip_style);
     draw(f, VALUE_COLUMN + 8, y, state, style);
 }
 
@@ -346,9 +349,7 @@ impl Tools {
                     None => {
                         if let Some(setup) = self.setup.as_mut() {
                             setup.phase = SetupPhase::Failed {
-                                message: "no home directory: the private instance cannot be \
-                                          installed"
-                                    .to_owned(),
+                                message: t("wizard-tools-no-home"),
                                 dir: dir.display().to_string(),
                             };
                         }
@@ -482,81 +483,73 @@ impl Tools {
         // DC-064). The address is edited in the sub-flow, where it is tested.
         let searxng = &shared.config.tools.searxng;
         let search_state = if !searxng.enabled {
-            "not searching the web".to_owned()
+            t("wizard-tools-search-off")
         } else if searxng.managed {
-            "Basher's own instance".to_owned()
+            t("wizard-tools-search-managed")
         } else {
             searxng
                 .base_url
                 .clone()
-                .unwrap_or_else(|| "(no address)".to_owned())
+                .unwrap_or_else(|| t("wizard-tools-no-address"))
         };
         tool_row(
             f,
             2,
-            "Web search",
+            &t("wizard-tools-web-search"),
             searxng.enabled,
             &search_state,
             self.focus == Self::search_row(),
         );
         let search_detail = if !searxng.enabled {
-            "the AI answers from its own knowledge only".to_owned()
+            t("wizard-tools-search-detail-off")
         } else if searxng.managed {
-            "starts and stops with Basher · Enter changes it".to_owned()
+            t("wizard-tools-search-detail-managed")
         } else {
-            "a running instance you connected".to_owned()
+            t("wizard-tools-search-detail-external")
         };
         draw_truncated(f, 4, 3, &search_detail, dim_style());
 
         // Page fetching: the same shape.
         let fetch = &shared.config.tools.fetch;
         let fetch_state = if !fetch.enabled {
-            "working from search snippets".to_owned()
+            t("wizard-tools-fetch-off")
         } else if fetch.managed {
-            "Basher's own fetcher".to_owned()
+            t("wizard-tools-fetch-managed")
         } else {
             fetch
                 .base_url
                 .clone()
-                .unwrap_or_else(|| "(no address)".to_owned())
+                .unwrap_or_else(|| t("wizard-tools-no-address"))
         };
         tool_row(
             f,
             5,
-            "Page fetching",
+            &t("wizard-tools-page-fetching"),
             fetch.enabled,
             &fetch_state,
             self.focus == Self::fetch_row(),
         );
         let fetch_detail = if !fetch.enabled {
-            "reads the pages the search finds".to_owned()
+            t("wizard-tools-fetch-detail-off")
         } else if fetch.managed {
-            "trafilatura in a private environment · ready on the first page".to_owned()
+            t("wizard-tools-fetch-detail-managed")
         } else {
-            "crawl4ai · Enter changes it".to_owned()
+            t("wizard-tools-fetch-detail-external")
         };
         draw_truncated(f, 4, 6, &fetch_detail, dim_style());
 
-        draw(
-            f,
-            4,
-            8,
-            "↑/↓ picks a row · ←/→ turns it on or off · Enter opens its setup",
-            dim_style(),
-        );
+        draw(f, 4, 8, &t("wizard-tools-move-hint"), dim_style());
 
         let note_y = f.area().height.saturating_sub(7);
         if note_y > 11 {
-            draw(
-                f,
-                2,
-                note_y,
-                "Every option here can be changed later with  :settings",
-                dim_style(),
-            );
+            draw(f, 2, note_y, &t("wizard-tools-settings-note"), dim_style());
         }
-        continue_row(f, "Continue", self.focus == Self::continue_row());
-        draw_footer(f, TOOLS_HINTS, PRIMARY_TOOLS);
+        continue_row(
+            f,
+            &t("wizard-tools-continue"),
+            self.focus == Self::continue_row(),
+        );
+        draw_footer(f, &tools_hints(), PRIMARY_TOOLS);
     }
 
     /// Paint the open page-fetching sub-flow (task 050).
@@ -564,13 +557,7 @@ impl Tools {
         use crate::setup::fetch::{ConnectState, Field, Phase, MODES};
 
         let area = f.area();
-        draw(
-            f,
-            2,
-            3,
-            "Page fetching: read a web page as Markdown",
-            plain_style(),
-        );
+        draw(f, 2, 3, &t("wizard-tools-fetch-title"), plain_style());
 
         match &setup.phase {
             Phase::Choosing { focus } => {
@@ -585,10 +572,10 @@ impl Tools {
                 draw_footer(
                     f,
                     &[
-                        ("↑/↓", "option"),
-                        ("⏎", "choose"),
-                        ("s", "no page fetching"),
-                        ("Esc", "back"),
+                        ("↑/↓", t("wizard-tools-hint-option")),
+                        ("⏎", t("wizard-tools-hint-choose")),
+                        ("s", t("wizard-tools-hint-no-fetch")),
+                        ("Esc", t("wizard-hint-back")),
                     ],
                     1,
                 );
@@ -601,7 +588,7 @@ impl Tools {
                 text_field_row(
                     f,
                     5,
-                    "Address",
+                    &t("wizard-tools-address"),
                     address,
                     *focus == Field::Address,
                     (*focus == Field::Address).then_some("the full address, e.g. http://box:11235"),
@@ -612,33 +599,32 @@ impl Tools {
                 text_field_row(
                     f,
                     6,
-                    "API key",
+                    &t("wizard-tools-api-key"),
                     &"*".repeat(setup.token.len()),
                     *focus == Field::Token,
-                    if *focus == Field::Token {
-                        Some("type to edit · only if the server asks for one")
-                    } else {
-                        None
-                    },
+                    (*focus == Field::Token).then_some(t("wizard-tools-token-hint").as_str()),
                 );
                 let url = crate::setup::fetch::base_url(address);
-                draw_truncated(f, 2, 8, &format!("Base URL: {url}"), dim_style());
+                draw_truncated(
+                    f,
+                    2,
+                    8,
+                    &ta("wizard-tools-base-url-line", &[("url", url.clone())]),
+                    dim_style(),
+                );
                 match state {
                     ConnectState::Untested => {
-                        draw_truncated(
-                            f,
-                            2,
-                            10,
-                            "Connection: — not tested yet  (Ctrl+T tests it)",
-                            dim_style(),
-                        );
+                        draw_truncated(f, 2, 10, &t("wizard-tools-conn-untested"), dim_style());
                     }
                     ConnectState::Testing => {
                         draw_truncated(
                             f,
                             2,
                             10,
-                            &format!("Connection: {}  testing {url} …", spinner()),
+                            &ta(
+                                "wizard-tools-conn-testing",
+                                &[("spin", spinner().to_string()), ("url", url.clone())],
+                            ),
                             plain_style(),
                         );
                     }
@@ -647,7 +633,7 @@ impl Tools {
                             f,
                             2,
                             10,
-                            &format!("Connection: ✓ {message}"),
+                            &ta("wizard-tools-conn-ok", &[("message", message.to_string())]),
                             Style::default().fg(theme::ansi(2)),
                         );
                     }
@@ -656,7 +642,10 @@ impl Tools {
                             f,
                             2,
                             10,
-                            &format!("Connection: ✗ {message}"),
+                            &ta(
+                                "wizard-tools-conn-fail",
+                                &[("message", message.to_string())],
+                            ),
                             error_style(),
                         );
                     }
@@ -665,54 +654,58 @@ impl Tools {
                 action_row(
                     f,
                     y,
-                    "Use this server",
+                    &t("wizard-tools-use-server"),
                     matches!(state, ConnectState::Ok(_)),
                 );
                 // A dim hint, not an action row: while the fields own the
                 // keyboard `s` types (it cannot skip from here), and `Esc`
                 // goes back to the chooser where it does.
-                draw_truncated(
-                    f,
-                    4,
-                    y + 1,
-                    "Esc goes back — `s` there turns page fetching off",
-                    dim_style(),
-                );
+                draw_truncated(f, 4, y + 1, &t("wizard-tools-fetch-back-hint"), dim_style());
                 draw_footer(
                     f,
                     &[
-                        ("↑/↓", "field"),
-                        ("Ctrl+T", "test"),
-                        ("⏎", "next / use"),
-                        ("Esc", "back"),
+                        ("↑/↓", t("wizard-hint-field")),
+                        ("Ctrl+T", t("wizard-hint-test")),
+                        ("⏎", t("wizard-tools-hint-next-use")),
+                        ("Esc", t("wizard-hint-back")),
                     ],
                     2,
                 );
             }
             Phase::Consent { dir } => {
-                draw(f, 2, 5, "Install Basher's page fetcher", plain_style());
-                draw_truncated(f, 4, 6, &format!("install dir: {dir}"), dim_style());
+                draw(
+                    f,
+                    2,
+                    5,
+                    &t("wizard-tools-install-fetch-title"),
+                    plain_style(),
+                );
                 draw_truncated(
                     f,
                     4,
-                    7,
-                    "uv + a private Python environment running trafilatura",
+                    6,
+                    &ta("wizard-tools-install-dir", &[("dir", dir.to_string())]),
                     dim_style(),
                 );
-                draw_truncated(f, 4, 8, "≈20 MB on disk · no browser", dim_style());
+                draw_truncated(f, 4, 7, &t("wizard-tools-fetch-install-what"), dim_style());
+                draw_truncated(f, 4, 8, &t("wizard-tools-fetch-install-size"), dim_style());
                 draw_truncated(
                     f,
                     4,
                     9,
-                    "reads articles and documentation · for JavaScript pages, connect a crawl4ai server",
+                    &t("wizard-tools-fetch-install-detail"),
                     dim_style(),
                 );
                 let y = area.height.saturating_sub(7);
-                action_row(f, y, "Install and continue", true);
-                action_row(f, y + 1, "Continue without page fetching        (s)", false);
+                action_row(f, y, &t("wizard-tools-install-continue"), true);
+                action_row(f, y + 1, &t("wizard-tools-continue-no-fetch"), false);
                 draw_footer(
                     f,
-                    &[("⏎", "install"), ("s", "no page fetching"), ("Esc", "back")],
+                    &[
+                        ("⏎", t("wizard-tools-hint-install")),
+                        ("s", t("wizard-tools-hint-no-fetch")),
+                        ("Esc", t("wizard-hint-back")),
+                    ],
                     0,
                 );
             }
@@ -721,18 +714,22 @@ impl Tools {
                     f,
                     2,
                     5,
-                    &format!("{}  installing the page fetcher…", spinner()),
+                    &ta(
+                        "wizard-tools-installing-fetch",
+                        &[("spin", spinner().to_string())],
+                    ),
                     plain_style(),
                 );
                 draw_truncated(f, 4, 6, detail, dim_style());
-                draw_truncated(
+                draw_truncated(f, 4, 8, &t("wizard-tools-fetch-install-note"), dim_style());
+                draw_footer(
                     f,
-                    4,
-                    8,
-                    "a few MB, once — later pages start instantly",
-                    dim_style(),
+                    &[
+                        ("s", t("wizard-tools-hint-no-fetch")),
+                        ("Esc", t("wizard-hint-back")),
+                    ],
+                    0,
                 );
-                draw_footer(f, &[("s", "no page fetching"), ("Esc", "back")], 0);
             }
             Phase::Success { detail } => {
                 draw(
@@ -746,35 +743,36 @@ impl Tools {
                     f,
                     4,
                     7,
-                    "the AI can now read a page with fetch_url",
+                    &t("wizard-tools-fetch-success-detail"),
                     dim_style(),
                 );
-                draw_footer(f, &[("⏎", "continue"), ("Esc", "back")], 0);
+                draw_footer(
+                    f,
+                    &[
+                        ("⏎", t("wizard-tools-hint-continue")),
+                        ("Esc", t("wizard-hint-back")),
+                    ],
+                    0,
+                );
             }
             Phase::Failed { message } => {
-                draw(
-                    f,
-                    2,
-                    5,
-                    "✗ Page fetching could not be set up",
-                    error_style(),
-                );
+                draw(f, 2, 5, &t("wizard-tools-fetch-failed"), error_style());
                 let width = area.width.saturating_sub(4).max(1);
                 let mut row: u16 = 6;
                 for line in searxng::wrap_detail(message) {
                     row = draw_wrapped(f, 4, row, width, &line, error_style());
                 }
                 let y = area.height.saturating_sub(7);
-                action_row(f, y, "Retry the install", true);
-                action_row(f, y + 1, "Connect to a crawl4ai server        (c)", false);
-                action_row(f, y + 2, "Continue without page fetching        (s)", false);
+                action_row(f, y, &t("wizard-tools-retry"), true);
+                action_row(f, y + 1, &t("wizard-tools-connect-crawl4ai"), false);
+                action_row(f, y + 2, &t("wizard-tools-continue-no-fetch"), false);
                 draw_footer(
                     f,
                     &[
-                        ("⏎", "retry"),
-                        ("c", "connect instead"),
-                        ("s", "no page fetching"),
-                        ("Esc", "back"),
+                        ("⏎", t("wizard-tools-hint-retry")),
+                        ("c", t("wizard-tools-hint-connect")),
+                        ("s", t("wizard-tools-hint-no-fetch")),
+                        ("Esc", t("wizard-hint-back")),
                     ],
                     0,
                 );
@@ -792,24 +790,34 @@ impl Tools {
                     f,
                     2,
                     3,
-                    &format!("{} checking for a running SearXNG…", spinner()),
+                    &ta(
+                        "wizard-tools-checking-searxng",
+                        &[("spin", spinner().to_string())],
+                    ),
                     plain_style(),
                 );
-                draw(
+                draw(f, 2, 5, &t("wizard-tools-search-scan-detail"), dim_style());
+                draw_footer(
                     f,
-                    2,
-                    5,
-                    "looking at your configured address and the common local ports",
-                    dim_style(),
+                    &[
+                        ("s", t("wizard-tools-hint-skip-search")),
+                        ("Esc", t("wizard-hint-back")),
+                    ],
+                    0,
                 );
-                draw_footer(f, &[("s", "skip web search"), ("Esc", "back")], 0);
             }
             SetupPhase::Mode {
                 found,
                 warning,
                 focus,
             } => {
-                draw(f, 2, 3, "Where should web search come from?", plain_style());
+                draw(
+                    f,
+                    2,
+                    3,
+                    &t("wizard-tools-search-mode-question"),
+                    plain_style(),
+                );
                 let options = searxng::mode_options(found.as_ref());
                 let mut y: u16 = 5;
                 for (index, option) in options.iter().enumerate() {
@@ -839,10 +847,10 @@ impl Tools {
                 draw_footer(
                     f,
                     &[
-                        ("↑/↓", "option"),
-                        ("⏎", "choose"),
-                        ("s", "skip web search"),
-                        ("Esc", "back"),
+                        ("↑/↓", t("wizard-tools-hint-option")),
+                        ("⏎", t("wizard-tools-hint-choose")),
+                        ("s", t("wizard-tools-hint-skip-search")),
+                        ("Esc", t("wizard-hint-back")),
                     ],
                     1,
                 );
@@ -853,21 +861,36 @@ impl Tools {
                 testing,
                 ..
             } => {
-                draw(f, 2, 3, "Connect to a SearXNG instance", plain_style());
+                draw(
+                    f,
+                    2,
+                    3,
+                    &t("wizard-tools-connect-searxng-title"),
+                    plain_style(),
+                );
                 // One address field: the whole URL (scheme, port and path
                 // prefix) lives here.
-                field_row(f, 5, "Address", address, true);
+                field_row(f, 5, &t("wizard-tools-address"), address, true);
                 // The base URL, so there is no doubt what will be tested.
                 let composed =
-                    searxng::base_url(address).unwrap_or_else(|| "(type an address)".to_owned());
-                draw_truncated(f, 4, 7, &format!("URL: {composed}"), dim_style());
+                    searxng::base_url(address).unwrap_or_else(|| t("wizard-tools-type-address"));
+                draw_truncated(
+                    f,
+                    4,
+                    7,
+                    &ta("wizard-tools-url-line", &[("url", composed.clone())]),
+                    dim_style(),
+                );
                 let mut y: u16 = 9;
                 if *testing {
                     draw(
                         f,
                         2,
                         y,
-                        &format!("{} testing {composed}…", spinner()),
+                        &ta(
+                            "wizard-tools-testing-url",
+                            &[("spin", spinner().to_string()), ("url", composed.clone())],
+                        ),
                         dim_style(),
                     );
                     y += 1;
@@ -878,11 +901,14 @@ impl Tools {
                                 f,
                                 2,
                                 y,
-                                "✓ connected — the JSON search API answered",
+                                &t("wizard-tools-search-ok"),
                                 Style::default().fg(theme::ansi(2)),
                             );
                             y += 1;
-                            for line in searxng::wrap_detail(&format!("test search: {sample}")) {
+                            for line in searxng::wrap_detail(&ta(
+                                "wizard-tools-test-search",
+                                &[("sample", sample.to_string())],
+                            )) {
                                 y = draw_wrapped(f, 4, y, width, &line, dim_style());
                             }
                         }
@@ -891,23 +917,26 @@ impl Tools {
                                 f,
                                 2,
                                 y,
-                                "⚠ reachable, but the JSON API is blocked (403)",
+                                &t("wizard-tools-search-403"),
                                 Style::default().fg(theme::ansi(3)),
                             );
                             y += 1;
-                            for line in searxng::wrap_detail(&format!("fix: {fix}")) {
+                            for line in searxng::wrap_detail(&ta(
+                                "wizard-tools-fix",
+                                &[("fix", fix.to_string())],
+                            )) {
                                 y = draw_wrapped(f, 4, y, width, &line, dim_style());
                             }
                         }
                         Some(ProbeOutcome::Down { reason }) => {
-                            draw(f, 2, y, "✗ not reachable", error_style());
+                            draw(f, 2, y, &t("wizard-tools-search-down"), error_style());
                             y += 1;
                             for line in searxng::wrap_detail(reason) {
                                 y = draw_wrapped(f, 4, y, width, &line, error_style());
                             }
                         }
                         None => {
-                            draw(f, 2, y, "— not tested yet  (Ctrl+T tests it)", dim_style());
+                            draw(f, 2, y, &t("wizard-tools-search-untested"), dim_style());
                             y += 1;
                         }
                     }
@@ -916,37 +945,37 @@ impl Tools {
                 draw_footer(
                     f,
                     &[
-                        ("Ctrl+T", "test"),
-                        ("⏎", "continue (no web search unless tested)"),
-                        ("Esc", "back"),
+                        ("Ctrl+T", t("wizard-hint-test")),
+                        ("⏎", t("wizard-tools-hint-continue-untested")),
+                        ("Esc", t("wizard-hint-back")),
                     ],
                     2,
                 );
             }
             SetupPhase::Consent { dir } => {
-                draw(f, 2, 3, "Install Basher's private SearXNG", plain_style());
+                draw(
+                    f,
+                    2,
+                    3,
+                    &t("wizard-tools-install-search-title"),
+                    plain_style(),
+                );
                 // Task 049: the owner's correction — say what it *is*, not
                 // what it does not need.
-                draw(
+                draw(f, 4, 5, &t("wizard-tools-search-install-what"), dim_style());
+                draw_truncated(
                     f,
                     4,
-                    5,
-                    "uv + a private Python environment, run by granian",
+                    6,
+                    &ta("wizard-tools-install-dir", &[("dir", dir.to_string())]),
                     dim_style(),
                 );
-                draw_truncated(f, 4, 6, &format!("install dir: {dir}"), dim_style());
-                draw(
-                    f,
-                    4,
-                    7,
-                    "≈450 MB on disk · starts and stops with Basher",
-                    dim_style(),
-                );
+                draw(f, 4, 7, &t("wizard-tools-search-install-size"), dim_style());
                 draw(
                     f,
                     4,
                     8,
-                    "includes uv's managed Python and its shareable package cache",
+                    &t("wizard-tools-search-install-detail"),
                     dim_style(),
                 );
                 for (y, line) in (9_u16..).zip(self.install_preview()) {
@@ -955,33 +984,31 @@ impl Tools {
                 // The two ways forward, as rows (task 049): the primary
                 // action and the honest alternative — no hidden key needed.
                 let row = 9 + self.install_preview().len() as u16 + 1;
-                action_row(f, row, "Install and continue", true);
-                action_row(f, row + 1, "Continue without web search        (s)", false);
+                action_row(f, row, &t("wizard-tools-install-continue"), true);
+                action_row(f, row + 1, &t("wizard-tools-continue-no-search"), false);
                 draw_footer(
                     f,
-                    &[("⏎", "install"), ("s", "no web search"), ("Esc", "back")],
+                    &[
+                        ("⏎", t("wizard-tools-hint-install")),
+                        ("s", t("wizard-tools-hint-no-search")),
+                        ("Esc", t("wizard-hint-back")),
+                    ],
                     0,
                 );
             }
             SetupPhase::Installing { stage, detail } => {
-                draw(f, 2, 3, "Installing SearXNG…", plain_style());
+                draw(f, 2, 3, &t("wizard-tools-installing-search"), plain_style());
                 let label = stage.map_or("preparing", SearxngStage::label);
                 draw(f, 4, 5, &format!("{} {label}", spinner()), plain_style());
                 if !detail.is_empty() {
                     draw_truncated(f, 4, 6, detail, dim_style());
                 }
-                draw(
-                    f,
-                    4,
-                    8,
-                    "this runs once — the next start is instant",
-                    dim_style(),
-                );
+                draw(f, 4, 8, &t("wizard-tools-search-install-note"), dim_style());
                 draw_footer(
                     f,
                     &[
-                        ("s", "skip web search"),
-                        ("Esc", "back (the install keeps running)"),
+                        ("s", t("wizard-tools-hint-skip-search")),
+                        ("Esc", t("wizard-tools-hint-back-installing")),
                     ],
                     0,
                 );
@@ -992,21 +1019,37 @@ impl Tools {
                 sample,
             } => {
                 let what = if *managed {
-                    "✓ Basher's private SearXNG is running"
+                    t("wizard-tools-search-managed-running")
                 } else {
-                    "✓ web search is connected"
+                    t("wizard-tools-search-external-running")
                 };
-                draw(f, 2, 3, what, Style::default().fg(theme::ansi(2)).bold());
+                draw(f, 2, 3, &what, Style::default().fg(theme::ansi(2)).bold());
                 draw_truncated(f, 4, 5, base_url, dim_style());
                 let mut y: u16 = 6;
-                for line in searxng::wrap_detail(&format!("test search: {sample}")) {
+                for line in searxng::wrap_detail(&ta(
+                    "wizard-tools-test-search",
+                    &[("sample", sample.to_string())],
+                )) {
                     y = draw_wrapped(f, 4, y, width, &line, dim_style());
                 }
-                draw(f, 4, y + 1, "saved when you finish the wizard", dim_style());
-                draw_footer(f, &[("⏎", "continue"), ("s", "skip web search")], 0);
+                draw(
+                    f,
+                    4,
+                    y + 1,
+                    &t("wizard-tools-search-saved-note"),
+                    dim_style(),
+                );
+                draw_footer(
+                    f,
+                    &[
+                        ("⏎", t("wizard-tools-hint-continue")),
+                        ("s", t("wizard-tools-hint-skip-search")),
+                    ],
+                    0,
+                );
             }
             SetupPhase::Failed { message, dir } => {
-                draw(f, 2, 3, "✗ SearXNG could not be installed", error_style());
+                draw(f, 2, 3, &t("wizard-tools-search-failed"), error_style());
                 let mut y: u16 = 5;
                 for line in searxng::wrap_detail(message) {
                     y = draw_wrapped(f, 2, y, width, &line, error_style());
@@ -1015,20 +1058,20 @@ impl Tools {
                     f,
                     2,
                     y + 1,
-                    &format!("install dir: {dir} — the log is searxng.log next to it"),
+                    &ta("wizard-tools-install-dir-log", &[("dir", dir.to_string())]),
                     dim_style(),
                 );
                 // Three explicit ways out (task 049), always visible.
-                action_row(f, y + 3, "Retry the install", true);
-                action_row(f, y + 4, "Connect to an instance I run      (c)", false);
-                action_row(f, y + 5, "Continue without web search       (s)", false);
+                action_row(f, y + 3, &t("wizard-tools-retry"), true);
+                action_row(f, y + 4, &t("wizard-tools-connect-own"), false);
+                action_row(f, y + 5, &t("wizard-tools-continue-no-search-wide"), false);
                 draw_footer(
                     f,
                     &[
-                        ("⏎", "retry"),
-                        ("c", "connect instead"),
-                        ("s", "no web search"),
-                        ("Esc", "back"),
+                        ("⏎", t("wizard-tools-hint-retry")),
+                        ("c", t("wizard-tools-hint-connect")),
+                        ("s", t("wizard-tools-hint-no-search")),
+                        ("Esc", t("wizard-hint-back")),
                     ],
                     0,
                 );

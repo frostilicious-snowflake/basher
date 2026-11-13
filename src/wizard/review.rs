@@ -4,6 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 
 use crate::config::{config_path, LlmMode};
+use crate::i18n::{t, ta};
 
 use super::{
     continue_row, dim_style, draw, draw_footer, draw_header, draw_wrapped,
@@ -12,7 +13,12 @@ use super::{
 };
 
 /// The footer legend (the first entry is the primary action).
-const REVIEW_HINTS: &[(&str, &str)] = &[("⏎", "save & launch"), ("Esc", "back")];
+fn review_hints() -> Vec<(&'static str, String)> {
+    vec![
+        ("⏎", t("wizard-hint-save-launch")),
+        ("Esc", t("wizard-hint-back")),
+    ]
+}
 
 /// The Review screen (stateless: everything is derived from the draft).
 #[derive(Debug, Clone, Copy, Default)]
@@ -53,13 +59,17 @@ impl Review {
         // right now — the thing finishing the wizard accepts. The terminal is
         // not a setting any more (task 075), so it is not listed here either.
         row = row.saturating_add(1);
-        draw(f, 4, row, "Tools now", dim_style());
+        draw(f, 4, row, &t("wizard-review-tools-now"), dim_style());
         row = row.saturating_add(1);
         draw(
             f,
             6,
             row,
-            &format!("Web search     {}", searxng_state(shared)),
+            &format!(
+                "{:<15}{}",
+                t("wizard-review-web-search"),
+                searxng_state(shared)
+            ),
             plain_style(),
         );
         row = row.saturating_add(1);
@@ -67,7 +77,11 @@ impl Review {
             f,
             6,
             row,
-            &format!("Page fetching  {}", fetch_state_line(shared)),
+            &format!(
+                "{:<15}{}",
+                t("wizard-review-page-fetching"),
+                fetch_state_line(shared)
+            ),
             plain_style(),
         );
         if shared.config.llm.mode == LlmMode::Native {
@@ -76,13 +90,17 @@ impl Review {
                 f,
                 6,
                 row,
-                &format!("Local model    {}", local_state(shared)),
+                &format!(
+                    "{:<15}{}",
+                    t("wizard-review-local-model"),
+                    local_state(shared)
+                ),
                 plain_style(),
             );
         }
 
-        continue_row(f, "Save and launch", true);
-        draw_footer(f, REVIEW_HINTS, 0);
+        continue_row(f, &t("wizard-review-continue"), true);
+        draw_footer(f, &review_hints(), 0);
     }
 }
 
@@ -91,14 +109,16 @@ impl Review {
 fn fetch_state_line(shared: &WizardShared) -> String {
     let fetch = &shared.config.tools.fetch;
     if !fetch.enabled {
-        return "off — the AI keeps to search snippets".to_owned();
+        return t("wizard-review-fetch-off-snippets");
     }
     if fetch.managed {
-        return "on — Basher's own fetcher (trafilatura)".to_owned();
+        return t("wizard-review-fetch-line-managed");
     }
-    format!(
-        "on — crawl4ai at {}",
-        fetch.base_url.as_deref().unwrap_or("(no address)")
+    let no_address = t("wizard-review-no-address");
+    let address = fetch.base_url.as_deref().unwrap_or(&no_address);
+    ta(
+        "wizard-review-fetch-crawl4ai",
+        &[("address", address.to_string())],
     )
 }
 
@@ -112,14 +132,20 @@ fn local_state(shared: &WizardShared) -> String {
         .as_deref()
         .and_then(crate::sidecar::llamacpp::model)
     else {
-        return "no model selected".to_owned();
+        return t("wizard-review-no-model");
     };
     if super::llm::local_model_installed(candidate) {
-        format!("✓ {} installed", candidate.label)
+        ta(
+            "wizard-review-model-installed",
+            &[("model", candidate.label.to_string())],
+        )
     } else {
-        format!(
-            "not downloaded yet — open the AI step to download {}",
-            crate::sidecar::llamacpp::display_size(candidate.download_bytes)
+        ta(
+            "wizard-review-model-missing",
+            &[(
+                "size",
+                crate::sidecar::llamacpp::display_size(candidate.download_bytes),
+            )],
         )
     }
 }
@@ -129,13 +155,13 @@ fn local_state(shared: &WizardShared) -> String {
 fn searxng_state(shared: &WizardShared) -> String {
     let searxng = &shared.config.tools.searxng;
     if !searxng.enabled {
-        return "off — the AI will not search the web".to_owned();
+        return t("wizard-review-search-off");
     }
     let url = searxng
         .base_url
         .clone()
         .unwrap_or_else(|| "http://localhost:8888".to_owned());
-    format!("on — {url}")
+    ta("wizard-review-search-on", &[("url", url)])
 }
 
 /// The summary lines (pure; `saved_to` is the resolved config-file path).
@@ -163,7 +189,7 @@ pub fn summary_lines(shared: &WizardShared, saved_to: &str) -> Vec<String> {
                     )
                 },
             );
-        (label, "managed by Basher".to_owned(), false)
+        (label, t("wizard-review-managed"), false)
     } else {
         (
             llm.model.clone(),
@@ -173,72 +199,122 @@ pub fn summary_lines(shared: &WizardShared, saved_to: &str) -> Vec<String> {
     };
     let context = if context_text_to_u64(&shared.context_text) > 0 {
         let auto = if shared.context_auto {
-            " (auto-detected)"
+            format!(" ({})", t("wizard-review-context-auto"))
         } else {
-            ""
+            String::new()
         };
-        format!("{} tokens{auto}", shared.context_text)
+        ta(
+            "wizard-review-context-tokens",
+            &[("count", shared.context_text.clone()), ("auto", auto)],
+        )
     } else {
-        "unset".to_owned()
+        t("wizard-review-unset")
     };
 
     let searxng = &shared.config.tools.searxng;
     let searxng_state = if searxng.enabled {
-        format!(
-            "on ({})",
-            searxng
-                .base_url
-                .clone()
-                .unwrap_or_else(|| "http://localhost:8888".to_owned())
+        ta(
+            "wizard-review-on-paren",
+            &[(
+                "value",
+                searxng
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| "http://localhost:8888".to_owned()),
+            )],
         )
     } else {
-        "off".to_owned()
+        t("wizard-review-off")
     };
 
     let fetch = &shared.config.tools.fetch;
     let fetch_state = if fetch.enabled {
         if fetch.managed {
-            "on (Basher's own fetcher)".to_owned()
+            t("wizard-review-fetch-on-managed")
         } else {
-            format!(
-                "on ({})",
-                fetch.base_url.clone().unwrap_or_else(|| "—".to_owned())
+            ta(
+                "wizard-review-on-paren",
+                &[(
+                    "value",
+                    fetch.base_url.clone().unwrap_or_else(|| "—".to_owned()),
+                )],
             )
         }
     } else {
-        "off".to_owned()
+        t("wizard-review-off")
     };
 
     // Grouped so the review reads as an overview, not one run-on line.
     let ai_detail = if native {
         format!(
-            "  mode: {} · model: {model} · {url} · context: {context}",
-            mode_label(llm.mode)
+            "  {}",
+            ta(
+                "wizard-review-ai-native",
+                &[
+                    ("mode", mode_label(llm.mode).to_string()),
+                    ("model", model.clone()),
+                    ("url", url.clone()),
+                    ("context", context.clone()),
+                ],
+            )
         )
     } else {
-        format!("  mode: {} · model: {model}", mode_label(llm.mode))
+        format!(
+            "  {}",
+            ta(
+                "wizard-review-ai-basic",
+                &[
+                    ("mode", mode_label(llm.mode).to_string()),
+                    ("model", model.clone()),
+                ],
+            )
+        )
     };
-    let mut lines = vec!["AI".to_owned()];
+    let mut lines = vec![t("wizard-review-section-ai")];
     if llm.mode == LlmMode::Disabled {
         // Item 5 of the owner's report, on this screen too: with the assistant
         // off there is no model, endpoint or key to report — say what that
         // means instead of listing the fields of a mode that is not in use.
-        lines.push(
-            "  off — Basher runs as a plain terminal (no model, no network calls)".to_owned(),
-        );
+        lines.push(format!("  {}", t("wizard-review-ai-off")));
     } else {
         lines.push(ai_detail);
         if !native {
             lines.push(format!(
-                "  endpoint: {url} · API key: {} · context: {context}",
-                if key_set { "yes" } else { "no" }
+                "  {}",
+                ta(
+                    "wizard-review-ai-endpoint",
+                    &[
+                        ("url", url.clone()),
+                        (
+                            "key",
+                            if key_set {
+                                t("wizard-review-yes")
+                            } else {
+                                t("wizard-review-no")
+                            }
+                        ),
+                        ("context", context.clone()),
+                    ],
+                )
             ));
         }
     }
-    lines.push("Tools".to_owned());
-    lines.push(format!("  Web search: {searxng_state}"));
-    lines.push(format!("  Page fetching: {fetch_state}"));
-    lines.push(format!("Saved to: {saved_to}"));
+    lines.push(t("wizard-review-section-tools"));
+    lines.push(format!(
+        "  {}",
+        ta("wizard-review-line-web-search", &[("state", searxng_state)])
+    ));
+    lines.push(format!(
+        "  {}",
+        ta(
+            "wizard-review-line-page-fetching",
+            &[("state", fetch_state)]
+        )
+    ));
+    lines.push(ta(
+        "wizard-review-line-saved-to",
+        &[("path", saved_to.to_owned())],
+    ));
     lines
 }
 

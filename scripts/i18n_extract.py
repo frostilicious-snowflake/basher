@@ -113,12 +113,20 @@ _IDENT = re.compile(r"[a-z0-9_.\-/]+")
 _CONST = re.compile(r"[A-Z0-9_]+")
 _PLACEHOLDER = re.compile(r"\{[^}]*\}")
 
+# Keybinding tokens (the left slot of a footer legend): never translated.
+_KEY_NAMES = {
+    "Esc", "Tab", "Enter", "Space", "Backspace", "Delete", "Home", "End",
+    "PgUp", "PgDn", "⏎", "↑", "↓", "←", "→",
+}
+
 
 def verdict(lit: str) -> tuple[str, str]:
     """A coarse classification: `ui`, `maybe`, or `skip` (with a reason)."""
     s = lit
     if len(s) < 2:
         return "skip", "too-short"
+    if s in _KEY_NAMES or re.fullmatch(r"(?:Ctrl|Alt|Shift)\+[A-Za-z]", s):
+        return "skip", "key"
     if not any(ch.isalpha() for ch in s):
         return "skip", "no-letters"
     if _CONST.fullmatch(s):

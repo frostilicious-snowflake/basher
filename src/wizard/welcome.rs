@@ -5,6 +5,7 @@ use ratatui::style::{Color, Style};
 use ratatui::Frame;
 
 use crate::brand;
+use crate::i18n::t;
 use crate::theme;
 
 use super::{
@@ -13,11 +14,13 @@ use super::{
 };
 
 /// The footer legend ([`PRIMARY_START`] is rendered bright).
-const WELCOME_HINTS: &[(&str, &str)] = &[
-    ("⏎", "start setup"),
-    ("s", "skip, no AI"),
-    ("Ctrl+Q", "quit"),
-];
+fn welcome_hints() -> Vec<(&'static str, String)> {
+    vec![
+        ("⏎", t("wizard-hint-start")),
+        ("s", t("wizard-hint-skip")),
+        ("Ctrl+Q", t("wizard-hint-quit")),
+    ]
+}
 
 /// Index of the footer hint that starts the setup.
 const PRIMARY_START: usize = 0;
@@ -50,33 +53,28 @@ impl Welcome {
         draw_wordmark(f, mid.saturating_sub(11));
 
         let pitch = Style::default().fg(theme::ansi(14));
-        draw_centered(
-            f,
-            mid.saturating_sub(4),
-            "your terminal, with an AI in your corner.",
-            pitch,
-        );
+        draw_centered(f, mid.saturating_sub(4), &t("wizard-welcome-pitch"), pitch);
         draw_centered(
             f,
             mid.saturating_sub(2),
-            "· shell-first — every input runs in the real shell first",
+            &t("wizard-welcome-shell-first"),
             plain_style(),
         );
         draw_centered(
             f,
             mid.saturating_sub(1),
-            "· AI fallback — anything the shell can't run goes to the AI",
+            &t("wizard-welcome-ai-fallback"),
             plain_style(),
         );
         draw_centered(
             f,
             mid.saturating_add(1),
-            "about a minute · you can change any of it later with :settings",
+            &t("wizard-welcome-time"),
             dim_style(),
         );
 
-        continue_row(f, "Start setup", true);
-        draw_footer(f, WELCOME_HINTS, PRIMARY_START);
+        continue_row(f, &t("wizard-welcome-start"), true);
+        draw_footer(f, &welcome_hints(), PRIMARY_START);
     }
 }
 
@@ -87,7 +85,7 @@ fn draw_wordmark(f: &mut Frame, top: u16) {
     let height = f.area().height;
     let plain = || Style::default().fg(theme::ansi(15)).bold();
     let fallback = |f: &mut Frame, top: u16, plain: Style| {
-        draw_centered(f, top.saturating_add(2), "Basher", plain);
+        draw_centered(f, top.saturating_add(2), &t("app-name"), plain);
     };
 
     if !brand::color_ok() {

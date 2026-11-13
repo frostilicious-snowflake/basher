@@ -44,6 +44,7 @@ use ratatui::Terminal;
 
 use crate::config::{Config, LlmMode};
 use crate::error::AppError;
+use crate::i18n::{t, ta};
 use crate::llm::Model;
 use crate::sidecar::{Sidecar, SidecarProgress, SidecarStage};
 use crate::terminal::liveness;
@@ -107,7 +108,14 @@ pub(crate) const TOTAL_STEPS: u16 = 4;
 
 /// The short step labels of the four wizard steps, shown in the header's step
 /// bar (task 044; the Appearance step was removed in task 075).
-pub(crate) const STEP_LABELS: [&str; 4] = ["Welcome", "AI", "Tools", "Review"];
+pub(crate) fn step_labels() -> [String; 4] {
+    [
+        t("wizard-step-welcome"),
+        t("wizard-step-ai"),
+        t("wizard-step-tools"),
+        t("wizard-step-review"),
+    ]
+}
 
 impl Screen {
     /// The next screen in the flow (`None` after [`Screen::Done`]).
@@ -136,13 +144,13 @@ impl Screen {
 
     /// The screen's name, shown in the header.
     #[must_use]
-    pub fn title(self) -> &'static str {
+    pub fn title(self) -> String {
         match self {
-            Screen::Welcome => "Welcome",
-            Screen::Llm => "LLM",
-            Screen::Tools => "Tools",
-            Screen::Review => "Review",
-            Screen::Done => "Done",
+            Screen::Welcome => t("wizard-title-welcome"),
+            Screen::Llm => t("wizard-title-llm"),
+            Screen::Tools => t("wizard-title-tools"),
+            Screen::Review => t("wizard-title-review"),
+            Screen::Done => t("wizard-title-done"),
         }
     }
 
@@ -449,10 +457,7 @@ impl Wizard {
             // healthy instance started earlier (e.g. a re-opened wizard)
             // is reused in ~1 s.
             let Some(sidecar) = Sidecar::new() else {
-                set_install_failure(
-                    &progress,
-                    "no home directory: the sidecar cannot be installed",
-                );
+                set_install_failure(&progress, &t("wizard-sidecar-no-home"));
                 return;
             };
             let report = |p: SidecarProgress| {
@@ -680,8 +685,9 @@ pub(crate) fn draw_rule(f: &mut ratatui::Frame, y: u16) {
 pub(crate) fn draw_header(f: &mut ratatui::Frame, screen: Screen) {
     let area = f.area();
     let title = screen.title();
-    draw(f, 2, 0, "Basher setup", dim_style());
-    let title_x = 2 + "Basher setup".chars().count() as u16 + 3;
+    let brand = t("wizard-header-brand");
+    draw(f, 2, 0, &brand, dim_style());
+    let title_x = 2 + brand.chars().count() as u16 + 3;
     draw(f, title_x, 0, &format!("› {title}"), title_style());
     // The step bar (task 044): where this screen sits in the five steps, so
     // "where am I / how do I move on" is never a guess. The current step is
@@ -689,7 +695,8 @@ pub(crate) fn draw_header(f: &mut ratatui::Frame, screen: Screen) {
     let step = usize::from(screen.step());
     let mut bar = String::new();
     let mut segments: Vec<(usize, usize)> = Vec::new();
-    for (index, label) in STEP_LABELS.iter().enumerate() {
+    let labels = step_labels();
+    for (index, label) in labels.iter().enumerate() {
         if index > 0 {
             bar.push_str(" · ");
         }
@@ -707,7 +714,13 @@ pub(crate) fn draw_header(f: &mut ratatui::Frame, screen: Screen) {
     } else {
         // Too narrow for the bar: the plain step counter still says where
         // this screen sits.
-        let right = format!("step {} of {TOTAL_STEPS}", screen.step());
+        let right = ta(
+            "wizard-header-step",
+            &[
+                ("n", screen.step().to_string()),
+                ("total", TOTAL_STEPS.to_string()),
+            ],
+        );
         let right_x = area
             .width
             .saturating_sub(right.chars().count() as u16 + 2)
@@ -722,13 +735,17 @@ pub(crate) fn draw_header(f: &mut ratatui::Frame, screen: Screen) {
 /// Draw the footer: a rule above and one legend line at the bottom. `primary`
 /// is the index of the hint that continues the flow (rendered bright); the
 /// rest are dim.
-pub(crate) fn draw_footer(f: &mut ratatui::Frame, hints: &[(&str, &str)], primary: usize) {
+pub(crate) fn draw_footer<K: AsRef<str>, L: AsRef<str>>(
+    f: &mut ratatui::Frame,
+    hints: &[(K, L)],
+    primary: usize,
+) {
     let area = f.area();
     let y = area.height.saturating_sub(2);
     draw_rule(f, y.saturating_sub(1));
     let mut x: u16 = 2;
     for (index, (key, label)) in hints.iter().enumerate() {
-        let text = format!("{key}  {label}");
+        let text = format!("{}  {}", key.as_ref(), label.as_ref());
         let style = if index == primary {
             primary_style()
         } else {
