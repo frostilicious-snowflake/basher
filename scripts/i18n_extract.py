@@ -126,7 +126,7 @@ _PLACEHOLDER = re.compile(r"\{[^}]*\}")
 # Keybinding tokens (the left slot of a footer legend): never translated.
 _KEY_NAMES = {
     "Esc", "Tab", "Enter", "Space", "Backspace", "Delete", "Home", "End",
-    "PgUp", "PgDn", "⏎", "↑", "↓", "←", "→",
+    "PgUp", "PgDn", "F1", "⏎", "↑", "↓", "←", "→",
 }
 
 
@@ -135,8 +135,14 @@ def verdict(lit: str) -> tuple[str, str]:
     s = lit
     if len(s) < 2:
         return "skip", "too-short"
-    if s in _KEY_NAMES or re.fullmatch(r"(?:Ctrl|Alt|Shift)\+[A-Za-z]", s):
+    if s in _KEY_NAMES or re.fullmatch(r"(?:[A-Za-z]+\+)+[A-Za-z0-9]+", s):
         return "skip", "key"
+    # A multi-key legend (`Alt+S / Alt+A / Alt+R`) is a binding, not copy.
+    if re.fullmatch(r"(?:[A-Za-z]+\+)+[A-Za-z0-9]+(?: / (?:[A-Za-z]+\+)+[A-Za-z0-9]+)*", s):
+        return "skip", "key"
+    # A typed command name (`:export clip`) is the key slot, not copy.
+    if re.fullmatch(r":[\w ]+", s):
+        return "skip", "command"
     if not any(ch.isalpha() for ch in s):
         return "skip", "no-letters"
     if _CONST.fullmatch(s):

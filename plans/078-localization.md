@@ -201,13 +201,17 @@ them is **two different jobs**:
 Markdown is fine as the *review* surface; a machine-readable column set (TSV or
 a Markdown table with fixed columns) is what the tooling round-trips.
 
-## Phasing (out of this card)
+## Phasing (as built)
 
-- **078 (this card)**: infra + settings panel + wizard + shared setup flows.
-- **079**: chrome — topbar segments, status strip/HUD, command palette (`F1`),
-  splash/banner copy.
-- **080**: notices, `:`-built-in output, approval prompts (`allow? …`),
-  error/notice text, `:undo`/`:memory`/`:notes` listings.
+- **078 (this card)**: infra + settings panel + wizard + shared setup flows +
+  splash tagline.
+- **079**: the string pipeline (extractor, checker, glossary) — not a surface
+  conversion; the extractor was built first so the `en` catalogue is the
+  complete worklist.
+- **080**: chrome — topbar segments + the command palette (`F1`). Done.
+- **081**: notices, `:`-built-in output, approval prompts (`allow? …`),
+  error/notice text, `:undo`/`:memory`/`:notes` listings, and the remaining
+  overlays (`:undo`, `:sessions`, `:resume`).
 
 Deliberately **never** localized: the shell-output needles the router matches
 (`command not found` is shell text, not ours), LLM system prompts and tool

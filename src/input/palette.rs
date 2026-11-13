@@ -15,11 +15,17 @@
 pub struct Entry {
     /// The key or typed command that triggers it.
     pub keys: &'static str,
-    /// What it does (shown dim, searched).
-    pub help: &'static str,
+    /// The Fluent key for the help text (resolved at render time).
+    pub help_key: &'static str,
     /// The exact line to run, for the typed commands (`None` for a key
     /// binding — those are pressed, not run).
     pub command: Option<&'static str>,
+}
+
+/// The localized help text for an entry.
+#[must_use]
+pub fn help_text(entry: &Entry) -> String {
+    crate::i18n::t(entry.help_key)
 }
 
 /// The palette's rows, in display order: the typed commands first (they can be
@@ -27,127 +33,127 @@ pub struct Entry {
 pub const ENTRIES: &[Entry] = &[
     Entry {
         keys: ":settings",
-        help: "open the settings panel",
+        help_key: "palette-settings",
         command: Some(":settings"),
     },
     Entry {
         keys: ":new",
-        help: "start a fresh conversation",
+        help_key: "palette-new",
         command: Some(":new"),
     },
     Entry {
         keys: ":compress",
-        help: "summarise the conversation and replace the context",
+        help_key: "palette-compress",
         command: Some(":compress"),
     },
     Entry {
         keys: ":resume",
-        help: "restore a saved conversation",
+        help_key: "palette-resume",
         command: Some(":resume"),
     },
     Entry {
         keys: ":undo",
-        help: "undo list: preview and restore",
+        help_key: "palette-undo",
         command: Some(":undo"),
     },
     Entry {
         keys: ":explain",
-        help: "explain the last output",
+        help_key: "palette-explain",
         command: Some(":explain"),
     },
     Entry {
         keys: ":export",
-        help: "write the transcript as Markdown",
+        help_key: "palette-export",
         command: Some(":export"),
     },
     Entry {
         keys: ":export clip",
-        help: "copy the transcript to the clipboard",
+        help_key: "palette-export-clip",
         command: Some(":export clip"),
     },
     Entry {
         keys: ":ro",
-        help: "toggle read-only mode",
+        help_key: "palette-ro",
         command: Some(":ro"),
     },
     Entry {
         keys: ":afk",
-        help: "toggle AFK mode",
+        help_key: "palette-afk",
         command: Some(":afk"),
     },
     Entry {
         keys: ":trust",
-        help: "list the session's trust rules",
+        help_key: "palette-trust",
         command: Some(":trust"),
     },
     Entry {
         keys: ":memory",
-        help: "list the phrase → command memory",
+        help_key: "palette-memory",
         command: Some(":memory"),
     },
     Entry {
         keys: ":notes",
-        help: "list the AI notes (:notes rm <id> to remove one)",
+        help_key: "palette-notes",
         command: Some(":notes"),
     },
     Entry {
         keys: ":note",
-        help: "save a note by hand: :note <text>",
+        help_key: "palette-note",
         command: Some(":note"),
     },
     Entry {
         keys: ":journal",
-        help: "journal and snapshot stats",
+        help_key: "palette-journal",
         command: Some(":journal"),
     },
     Entry {
         keys: ":skills",
-        help: "list the skill recipes",
+        help_key: "palette-skills",
         command: Some(":skills"),
     },
     Entry {
         keys: ":help",
-        help: "this list",
+        help_key: "palette-help",
         command: Some(":help"),
     },
     Entry {
         keys: "F1",
-        help: "this list",
+        help_key: "palette-help",
         command: None,
     },
     Entry {
         keys: "Ctrl+Space",
-        help: "toggle AI mode",
+        help_key: "palette-ai",
         command: None,
     },
     Entry {
         keys: "Ctrl+K",
-        help: "compact the conversation (steering prompt)",
+        help_key: "palette-compact",
         command: None,
     },
     Entry {
         keys: "Ctrl+R",
-        help: "fuzzy history picker",
+        help_key: "palette-history",
         command: None,
     },
     Entry {
         keys: "Ctrl+X",
-        help: "explain the last output",
+        help_key: "palette-explain",
         command: None,
     },
     Entry {
         keys: "Ctrl+Alt+B",
-        help: "side panel: ask about a full-screen app's screen",
+        help_key: "palette-panel",
         command: None,
     },
     Entry {
         keys: "Alt+S / Alt+A / Alt+R",
-        help: "settings / AI / read-only",
+        help_key: "palette-alts",
         command: None,
     },
     Entry {
         keys: "Ctrl+Q",
-        help: "quit Basher",
+        help_key: "palette-quit",
         command: None,
     },
 ];
@@ -236,7 +242,7 @@ impl Palette {
             .filter(|(_, entry)| {
                 needle.is_empty()
                     || is_subsequence(&needle, &entry.keys.to_lowercase())
-                    || entry.help.to_lowercase().contains(&query)
+                    || help_text(entry).to_lowercase().contains(&query)
             })
             .map(|(index, _)| index)
             .collect();
@@ -326,7 +332,7 @@ mod tests {
             .expect("the notes listing row");
         assert_eq!(notes.command, Some(":notes"));
         assert!(
-            notes.help.contains(":notes rm"),
+            crate::i18n::t(notes.help_key).contains(":notes rm"),
             "the removal hint is visible"
         );
         let note = ENTRIES

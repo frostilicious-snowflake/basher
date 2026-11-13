@@ -103,28 +103,28 @@ fn left_segments(state: &TopbarState) -> Vec<Segment> {
             // The key rides the label so the click affordance and the
             // shortcut teach each other (task 056). It opens the palette
             // directly — never a synthesized F1 key press.
-            label: "Commands(F1)".to_owned(),
+            label: crate::i18n::t("hud-commands"),
             style: Style::default().fg(theme::fg()).bg(theme::bar_bg()),
             action: Some(TopbarAction::Commands),
             start: 0,
             end: 0,
         },
         Segment {
-            label: "Settings(S)".to_owned(),
+            label: crate::i18n::t("hud-settings"),
             style: Style::default().fg(theme::fg()).bg(theme::bar_bg()),
             action: Some(TopbarAction::Settings),
             start: 0,
             end: 0,
         },
         Segment {
-            label: "AI(A)".to_owned(),
+            label: crate::i18n::t("hud-ai"),
             style: ai_style,
             action: state.ai_enabled.then_some(TopbarAction::ToggleAi),
             start: 0,
             end: 0,
         },
         Segment {
-            label: "RO(R)".to_owned(),
+            label: crate::i18n::t("hud-ro"),
             style: ro_style,
             action: Some(TopbarAction::ToggleReadOnly),
             start: 0,
@@ -139,7 +139,7 @@ fn left_segments(state: &TopbarState) -> Vec<Segment> {
         segments.insert(
             0,
             Segment {
-                label: "Panel(Ctrl+Alt+B)".to_owned(),
+                label: crate::i18n::t("hud-panel"),
                 style: if state.panel_open {
                     Style::default()
                         .fg(theme::ansi(6))
@@ -177,7 +177,7 @@ fn right_items(state: &TopbarState) -> Vec<(String, Style)> {
     )];
     if state.ai_active {
         items.push((
-            "(AI active)".to_owned(),
+            crate::i18n::t("hud-ai-active"),
             Style::default()
                 .fg(theme::ansi(1))
                 .bg(theme::bar_bg())

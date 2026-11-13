@@ -653,9 +653,12 @@ fn palette_view_lines(
 
     let mut lines = Vec::new();
     let header = if palette.query().is_empty() {
-        "commands — type to filter · Esc closes".to_owned()
+        crate::i18n::t("palette-header")
     } else {
-        format!("commands — filter: {} · Esc closes", palette.query())
+        crate::i18n::ta(
+            "palette-header-filter",
+            &[("query", palette.query().to_owned())],
+        )
     };
     lines.push(Line::styled(
         header,
@@ -665,7 +668,10 @@ fn palette_view_lines(
     ));
     if palette.is_empty() {
         lines.push(Line::styled(
-            format!("no command matches {:?}", palette.query()),
+            crate::i18n::ta(
+                "palette-no-match",
+                &[("query", format!("{:?}", palette.query()))],
+            ),
             Style::default().fg(theme::ansi(1)),
         ));
         return lines;
@@ -693,7 +699,7 @@ fn palette_view_lines(
             "{} {:<22} {}",
             if is_selected { "▸" } else { " " },
             entry.keys,
-            entry.help
+            crate::input::palette::help_text(entry)
         );
         let text: String = text.chars().take(width).collect();
         let style = if is_selected {
@@ -707,7 +713,7 @@ fn palette_view_lines(
         lines.push(Line::styled(text, style));
     }
     lines.push(Line::styled(
-        "↑/↓ move · ⏎ run · F1/Ctrl+K are pressed, not run".to_owned(),
+        crate::i18n::t("palette-footer"),
         Style::default()
             .fg(theme::ansi(8))
             .add_modifier(Modifier::DIM),

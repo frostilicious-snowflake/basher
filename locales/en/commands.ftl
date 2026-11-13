@@ -1,0 +1,31 @@
+# The command palette (F1 / :help): the searchable list of every built-in
+# command and key binding, plus the overlay chrome.
+
+palette-header = commands — type to filter · Esc closes
+palette-header-filter = commands — filter: { $query } · Esc closes
+palette-no-match = no command matches { $query }
+palette-footer = ↑/↓ move · ⏎ run · F1/Ctrl+K are pressed, not run
+
+palette-settings = open the settings panel
+palette-new = start a fresh conversation
+palette-compress = summarise the conversation and replace the context
+palette-resume = restore a saved conversation
+palette-undo = undo list: preview and restore
+palette-explain = explain the last output
+palette-export = write the transcript as Markdown
+palette-export-clip = copy the transcript to the clipboard
+palette-ro = toggle read-only mode
+palette-afk = toggle AFK mode
+palette-trust = list the session's trust rules
+palette-memory = list the phrase → command memory
+palette-notes = list the AI notes (:notes rm <id> to remove one)
+palette-note = save a note by hand: :note <text>
+palette-journal = journal and snapshot stats
+palette-skills = list the skill recipes
+palette-help = this list
+palette-ai = toggle AI mode
+palette-compact = compact the conversation (steering prompt)
+palette-history = fuzzy history picker
+palette-panel = side panel: ask about a full-screen app's screen
+palette-alts = settings / AI / read-only
+palette-quit = quit Basher

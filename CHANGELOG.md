@@ -198,6 +198,13 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **The F1 command palette and the topbar speak Swedish (task 080).** The
+  command palette's overlay chrome, its 25 help lines, and the topbar labels
+  (`Commands`, `Settings`, `AI`, `RO`, `Panel`, `(AI active)`) now come from the
+  catalogue, so F1 shows Swedish on a Swedish build. The palette search matches
+  the localized help text, so a Swedish user can filter by Swedish words. Key
+  names (`:export clip`, `Ctrl+Space`, `Alt+S / Alt+A / Alt+R`) stay as-is.
+
 - **`:undo` now sees the edits that actually changed your files (task 076,
   DC-065).** A real AI turn appended a block to `~/.zshrc` through a heredoc and
   then rewrote a line with `sed -i`; the undo list came back empty — "the
@@ -2382,3 +2389,21 @@ translated by `gemma4-31b` run serially. Verified: `cargo test` **1230 passed** 
 `2 locales, 451 keys, placeholders match`, and the static release build is
 unchanged (the catalogues are compile-time embedded — no runtime asset files). No
 test mutates the process locale, so existing English-string assertions stay valid.
+
+### Session — 2026-11-13 (task 080: F1 palette + topbar)
+
+The owner opened the F1 command palette after switching to Swedish and found it
+still English. The palette and the topbar were not in the 078/079 "Surfaces"
+list, so they were never converted. `Entry.help` became `Entry.help_key`
+(`src/input/palette.rs`), resolved at render/search time through `help_text`, so
+the palette search matches the localized text; `palette_view_lines` in
+`src/app.rs` resolves the header, no-match, footer and row help through the
+seam; the topbar segments and the `(AI active)` badge in `src/hud/mod.rs` resolve
+through the seam. New catalogues `locales/{en,sv}/{commands,hud}.ftl` (33 keys
+each, full parity). The extractor's verdict rules now skip key names and typed
+commands (`:export clip`, `Ctrl+Space`, `Alt+S / Alt+A / Alt+R`), so the
+left-slot of the palette is not mistaken for copy. Verified: `cargo test` 1230
+passed / 0 failed / 3 ignored, `cargo fmt --check` clean, and
+`scripts/i18n_check.py` reports 2 locales, 484 keys, placeholders match. The
+`:undo` / `:sessions` / `:resume` overlays remain English; they are tracked as a
+separate pass.
