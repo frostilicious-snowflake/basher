@@ -138,6 +138,46 @@ and this project adheres to semantic versioning.
   screen keeps its **API key** field. The probes' own diagnostics name the
   address the user typed, never the endpoint they call.
 
+- **The wizard and the settings panel got an information architecture (task
+  075, DC-064).** Ten concrete reports from a hands-on session, answered by one
+  rule: say what a thing's state is, once, where it is — and stop explaining it
+  twice. (1) The wizard's **AI step is three focusable mode rows** — `(•) An
+  OpenAI-compatible endpoint` / `A local model` / `No AI`, each with a one-line
+  tag (`your own server`, `Basher runs it for you`, `shell only`) — instead of
+  a caption whose options hid behind `←`/`→`: `↓` walks them, `Enter` picks one
+  and steps into its fields, and the arrows stay as a shortcut. (2) `:settings`
+  **can reach the endpoint's fetched models again**: typing on the **Model** row
+  opens and filters the picker (the panel answered `d`, but never said so and
+  silently dropped typed letters), and the row's hint now reads `type to filter
+  · Enter writes one`. (3) The **section bar is gone**: it duplicated the
+  section titles, and an `↑` from the first row moved the cursor onto the
+  buttons while the bar highlighted a section the cursor was never in. Each
+  heading now carries its own state (`AI — off`, `Tools — 2 on`, `Appearance —
+  tokyo-night`, `General — read-write`); `Tab`/`⇧Tab` still jumps between
+  sections, `/` searches the rows, and the `1..4` jumps went with the bar.
+  (4) **`←`/`→` works everywhere the footer advertises it** (the panel handled
+  no arrow key at all): it flips a tool, cycles the model/theme/banner and turns
+  the assistant on or off, while `Enter` opens a row's guided setup or changes
+  the AI's kind (endpoint ↔ local). (5) **Web search and page fetching are one
+  row each** — the switch *and* the way in, with the `[ ON ]`/`[ OFF ]` chip,
+  the state beside it and `[Test]` at the row's right edge — instead of a
+  toggle plus a `Set up …` row that meant the same thing; both can equally be
+  turned off from inside their own setup, and `←` on an unconfigured tool opens
+  the setup rather than claiming it is on. (6) **Open Terminal is a note, not a
+  row**: the AI's shell tools need it and it cannot be switched off, so it is
+  one dim line in Tools (and gone from the wizard's Tools step and the review);
+  the sidecar still installs, pins and tears itself down unattended. (7) The
+  **wizard lost the Appearance step** — theme and splash live in `:settings`,
+  which that step only existed to point at — so it is Welcome → AI → Tools →
+  Review. (8) **The AI's fields are hidden while the assistant is off**, on the
+  panel *and* on the wizard's Review screen: one row saying what off means
+  instead of an endpoint, a key and a model that are not in use. (9) The panel's
+  footer is **contextual** (it names the keys that apply to the focused row) and
+  a row's value/hint can no longer collide with its `[Test]` chip. (10) Smaller
+  honesty fixes: the local-model row leads with `runtime missing`/`runtime
+  ready` so a long model name cannot clip it, and `Enter` on a mode row that is
+  already active simply continues instead of re-selecting it.
+
 ### Fixed
 
 - **A turn's prompt is never printed twice, and a running turn keeps owning

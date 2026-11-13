@@ -194,7 +194,7 @@ def main():
             session.send("\x1b[D")  # Left → No AI
             session.pump(0.3)
         session.send("\r")
-        tools_up = session.wait_for(lambda s: "Set up web search" in s.text(), timeout=10)
+        tools_up = session.wait_for(lambda s: "Web search" in s.text(), timeout=10)
         checks.append(("wizard: reached the Tools screen", tools_up, session.text()[-300:]))
 
         # ---- Open the web-search sub-flow and walk to the private install. ----
@@ -266,16 +266,16 @@ def main():
             raise SystemExit(1)
 
         # ---- Finish the wizard; the app starts with the managed instance. ----
+        # Tools is three rows now (web search, page fetching, Continue), and
+        # closing the sub-flow returns focus to the web-search row (task 075).
         session.send("\r")  # close the sub-flow
-        session.wait_for(lambda s: "Set up web search" in s.text(), timeout=10)
-        session.send("\x1b[A")  # → web-search row
+        session.wait_for(lambda s: "Web search" in s.text(), timeout=10)
+        session.send("\x1b[B")  # → page-fetching row
         session.pump(0.2)
-        session.send("\x1b[A")  # → Open Terminal row
+        session.send("\x1b[B")  # → Continue
         session.pump(0.2)
-        session.send("\r")  # → Prefs
-        session.wait_for(lambda s: "Preferences" in s.text(), timeout=10)
         session.send("\r")  # → Review
-        session.wait_for(lambda s: "Review" in s.text(), timeout=10)
+        session.wait_for(lambda s: "Save and launch" in s.text(), timeout=10)
         session.send("\r")  # → Done
         session.wait_for(lambda s: "You're all set" in s.text(), timeout=10)
         session.send("\r")  # finish → the app starts

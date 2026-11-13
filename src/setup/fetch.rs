@@ -13,10 +13,6 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
 
-/// A crawl4ai server's default local address (its own convention is port
-/// 11235). Used when the panel switches page fetching on without a URL.
-pub const DEFAULT_LOCAL_URL: &str = "http://localhost:11235";
-
 /// The in-flight connect probe's result (task 050/059): a worker writes it,
 /// the host drains it with [`take_test`]. A `static` because there is exactly
 /// one fetch host per process (the wizard and the settings panel are never

@@ -553,7 +553,6 @@ mod tests {
 
     #[test]
     fn a_real_targz_unpacks_into_the_staging_directory() {
-        use std::io::Write as _;
         let root = std::env::temp_dir().join(format!("basher-untar-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("dir");

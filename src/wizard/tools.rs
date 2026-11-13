@@ -1,24 +1,22 @@
-//! The Tools screen: Open Terminal (required for the AI's shell tools), the web-search row,
-//! and the guided web-search setup (task 015 → task 039).
+//! The Tools screen: web search and page fetching (task 015 → task 075).
 //!
-//! On first entry the screen starts a background sidecar install (for LLM
-//! setups) and renders its live progress on the Open Terminal row. The
-//! install is non-blocking and non-fatal: a failure never prevents finishing
-//! the wizard — a later agent turn retries and surfaces the error in the
-//! transcript.
+//! Each tool is ONE row (task 075, DC-064): the row shows the live state, `←/→`
+//! turns it on or off, and `Enter` opens the guided setup sub-flow where the
+//! tool is configured — or turned off. The switch and the setup are the same
+//! entry, never two rows that duplicate each other.
 //!
 //! The web-search setup is a sub-flow on this screen whose state machine
 //! lives in `crate::setup::searxng` (shared with the settings panel): detect
 //! a running instance, then either use it, connect to an address the user
 //! types (tested, like the LLM endpoint), install Basher's own instance, or
-//! turn web search off. This module only translates keys into intents, applies
-//! the host actions, and renders the wizard skin.
+//! turn web search off. Page fetching is the same shape (`crate::setup::fetch`).
+//! This module only translates keys into intents, applies the host actions, and
+//! renders the wizard skin.
 
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 
 use crate::setup::searxng::{
@@ -31,26 +29,21 @@ use crate::theme;
 use super::{
     action_row, continue_row, dim_style, draw, draw_footer, draw_header, draw_truncated,
     draw_wrapped, error_style, field_row, focused_style, plain_style, spinner, text_field_row,
-    Flow, Screen, WizardShared,
+    Flow, Screen, WizardShared, VALUE_COLUMN,
 };
-
-/// Spinner frames for in-progress install status (the wizard repaints ~10
-/// times a second while something is in flight).
-const SPINNER_FRAMES: &[&str] = &["|", "/", "-", "\\"];
 
 /// The footer legend of the plain Tools rows.
 const TOOLS_HINTS: &[(&str, &str)] = &[
     ("↑/↓", "row"),
-    ("⏎", "open / continue"),
-    ("s", "skip web search"),
+    ("←/→", "on/off"),
+    ("⏎", "set up / continue"),
     ("Esc", "back"),
 ];
 /// The index of the primary hint in [`TOOLS_HINTS`].
-const PRIMARY_TOOLS: usize = 1;
+const PRIMARY_TOOLS: usize = 2;
 
 /// Shared state of the background sidecar install: written by the install
-/// thread, read by the Tools screen (progress) and the wizard loop
-/// (in-flight check).
+/// thread, read by the wizard loop (in-flight check).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstallState {
     /// The last reported stage (`None` = the thread has not reported yet).
@@ -61,29 +54,26 @@ pub struct InstallState {
     pub error: Option<String>,
 }
 
-/// The status suffix for the Open Terminal row: `None` while nothing has
-/// been reported yet, the live detail while the install runs, the running
-/// port when it is ready, and a short failure reason when it failed.
-#[must_use]
-pub fn sidecar_status_line(state: &InstallState) -> Option<String> {
-    match state.stage {
-        None => None,
-        Some(SidecarStage::Failed) => Some(format!(
-            "install failed: {}",
-            state.error.as_deref().unwrap_or("unknown error")
-        )),
-        Some(_) => Some(state.detail.clone()).filter(|detail| !detail.is_empty()),
+/// A tool row (task 075, DC-064): one row that is both the on/off switch
+/// (`←/→`) and the way into the setup (`Enter`).
+fn tool_row(f: &mut Frame, y: u16, label: &str, on: bool, state: &str, focused: bool) {
+    let style = if focused {
+        focused_style()
+    } else {
+        plain_style()
+    };
+    let marker = if focused { ">" } else { " " };
+    draw(f, 2, y, &format!("{marker} {label}"), style);
+    let (chip, mut chip_style) = if on {
+        ("[ ON ]", Style::default().fg(theme::ansi(2)))
+    } else {
+        ("[ OFF ]", dim_style())
+    };
+    if focused {
+        chip_style = chip_style.add_modifier(Modifier::REVERSED);
     }
-}
-
-/// The current spinner frame (time-based; advances every 250 ms).
-#[must_use]
-fn spinner_frame() -> &'static str {
-    let millis = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    SPINNER_FRAMES[(millis / 250 % SPINNER_FRAMES.len() as u128) as usize]
+    draw(f, VALUE_COLUMN, y, chip, chip_style);
+    draw(f, VALUE_COLUMN + 8, y, state, style);
 }
 
 /// The private-install spawner (a function pointer so tests substitute a
@@ -122,32 +112,22 @@ impl Tools {
 
     /// The number of rows (the continue action is always last).
     fn row_count() -> usize {
-        6
-    }
-
-    /// The focus index of the web-search state row.
-    fn setup_info_row() -> usize {
-        1
-    }
-
-    /// The focus index of the "Set up web search…" row.
-    fn setup_row() -> usize {
-        2
-    }
-
-    /// The focus index of the page-fetching state row.
-    fn fetch_info_row() -> usize {
         3
     }
 
-    /// The focus index of the "Set up page fetching…" row.
+    /// The focus index of the web-search row.
+    fn search_row() -> usize {
+        0
+    }
+
+    /// The focus index of the page-fetching row.
     fn fetch_row() -> usize {
-        4
+        1
     }
 
     /// The focus index of the continue action.
     fn continue_row() -> usize {
-        5
+        2
     }
 
     /// Translate a key press into a [`Flow`].
@@ -165,8 +145,6 @@ impl Tools {
             return self.handle_fetch_key(key, shared);
         }
 
-        // Task 044: this screen never changes a value — the row below only
-        // opens the sub-flow, and Enter continues the flow.
         match key.code {
             KeyCode::Up | KeyCode::Tab if !key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.move_focus(-1);
@@ -176,18 +154,24 @@ impl Tools {
                 self.move_focus(1);
                 Flow::Stay
             }
-            // Enter only ever moves forward (task 044): it opens the setup
-            // sub-flow on its row and continues the flow from anywhere else.
-            // Changing *what* web search is happens in the sub-flow, never
-            // by pressing Enter on a row here (the old trap).
+            // `←/→` turns the focused tool on or off (task 075, DC-064): the row
+            // *is* the switch. A tool that has nowhere to talk to yet opens its
+            // setup instead — "on" means "set it up" until it is configured.
+            KeyCode::Left | KeyCode::Right if self.focus == Self::search_row() => {
+                self.toggle_search(shared);
+                Flow::Stay
+            }
+            KeyCode::Left | KeyCode::Right if self.focus == Self::fetch_row() => {
+                self.toggle_fetch(shared);
+                Flow::Stay
+            }
+            // Enter opens the focused tool's setup (where it is configured, and
+            // where it can be turned off) and continues from anywhere else.
             KeyCode::Enter => {
-                if self.focus == Self::setup_row() || self.focus == Self::setup_info_row() {
-                    // Both the state row and its action row open the
-                    // sub-flow: Enter on "Web search (SearXNG): off" must not
-                    // silently leave the step.
+                if self.focus == Self::search_row() {
                     self.start_setup(shared);
                     Flow::Stay
-                } else if self.focus == Self::fetch_row() || self.focus == Self::fetch_info_row() {
+                } else if self.focus == Self::fetch_row() {
                     self.start_fetch_setup();
                     Flow::Stay
                 } else {
@@ -197,6 +181,38 @@ impl Tools {
             KeyCode::Esc => Flow::Back,
             _ => Flow::Stay,
         }
+    }
+
+    /// `←/→` on the web-search row: off, or on when it is already configured
+    /// (a managed instance or an address). An unconfigured tool opens its
+    /// setup instead (task 075) — the row never claims to be on without
+    /// somewhere to send the query.
+    fn toggle_search(&mut self, shared: &mut WizardShared) {
+        let searxng = &mut shared.config.tools.searxng;
+        if searxng.enabled {
+            searxng.enabled = false;
+            return;
+        }
+        if searxng.managed || searxng.base_url.is_some() {
+            searxng.enabled = true;
+            return;
+        }
+        self.start_setup(shared);
+    }
+
+    /// The page-fetching twin: off, on when configured (a managed fetcher or a
+    /// crawl4ai address), otherwise straight into its setup.
+    fn toggle_fetch(&mut self, shared: &mut WizardShared) {
+        let fetch = &mut shared.config.tools.fetch;
+        if fetch.enabled {
+            fetch.enabled = false;
+            return;
+        }
+        if fetch.managed || fetch.base_url.is_some() {
+            fetch.enabled = true;
+            return;
+        }
+        self.start_fetch_setup();
     }
 
     /// Start the setup sub-flow: open the mode screen (detection runs first).
@@ -276,7 +292,7 @@ impl Tools {
     /// Close the sub-flow; focus lands back on the setup row.
     fn close_setup(&mut self) {
         self.setup = None;
-        self.focus = Self::setup_row();
+        self.focus = Self::search_row();
     }
 
     /// Translate a sub-flow key into the shared intent and apply it.
@@ -447,11 +463,10 @@ impl Tools {
         self.focus = (self.focus as isize + delta).rem_euclid(count) as usize;
     }
 
-    /// Paint the screen: the required Open Terminal row (with the live
-    /// sidecar install progress, when one is tracked), the web-search row,
-    /// the "Set up web search…" action, and the footer legend. While the
-    /// setup sub-flow is open, it renders instead of the rows.
-    pub fn render(&self, f: &mut Frame, shared: &WizardShared, install: Option<&InstallState>) {
+    /// Paint the screen: one row per tool — the switch (`←/→`) and the way
+    /// into its setup (`Enter`) — plus the continue action and the footer
+    /// legend. While a setup sub-flow is open, it renders instead of the rows.
+    pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
         draw_header(f, Screen::Tools);
 
         if let Some(setup) = &self.setup {
@@ -463,108 +478,75 @@ impl Tools {
             return;
         }
 
-        // Open Terminal: required for the AI's shell tools (not toggleable).
-        let marker = if self.focus == 0 { ">" } else { " " };
-        let style = if self.focus == 0 {
-            focused_style()
+        // Web search: one row that is both the switch and the way in (task 075,
+        // DC-064). The address is edited in the sub-flow, where it is tested.
+        let searxng = &shared.config.tools.searxng;
+        let search_state = if !searxng.enabled {
+            "not searching the web".to_owned()
+        } else if searxng.managed {
+            "Basher's own instance".to_owned()
         } else {
-            plain_style()
+            searxng
+                .base_url
+                .clone()
+                .unwrap_or_else(|| "(no address)".to_owned())
         };
-        draw(
+        tool_row(
             f,
             2,
-            2,
-            &format!("{marker} ✓ Open Terminal — let the AI run shell commands"),
-            style,
+            "Web search",
+            searxng.enabled,
+            &search_state,
+            self.focus == Self::search_row(),
         );
-        let base = "required for the AI's shell tools · always on";
-        draw(f, 4, 3, base, dim_style());
-        // The live install status, drawn right after the base text.
-        if let Some(state) = install {
-            if let Some(status) = sidecar_status_line(state) {
-                let (text, status_style) = match state.stage {
-                    Some(SidecarStage::Ready) => {
-                        (format!(" · {status}"), Style::default().fg(theme::ansi(2)))
-                    }
-                    Some(SidecarStage::Failed) => {
-                        (format!(" · {status}"), Style::default().fg(theme::ansi(1)))
-                    }
-                    Some(_) => (format!(" · {} {status}", spinner_frame()), dim_style()),
-                    None => (String::new(), dim_style()),
-                };
-                let x = 4 + base.chars().count() as u16;
-                draw(f, x, 3, &text, status_style);
-            }
-        }
-
-        // Web search: one toggle row plus a read-only state line (the address
-        // itself is edited in the sub-flow, where it can be tested).
-        let searxng = &shared.config.tools.searxng;
-        let state = if searxng.enabled { "on" } else { "off" };
-        field_row(f, 5, "Web search (SearXNG)", state, self.focus == 1);
-        let detail = if !searxng.enabled {
+        let search_detail = if !searxng.enabled {
             "the AI answers from its own knowledge only".to_owned()
         } else if searxng.managed {
-            "Basher's own instance — it starts and stops with Basher".to_owned()
+            "starts and stops with Basher · Enter changes it".to_owned()
         } else {
-            format!(
-                "connected to {}",
-                searxng.base_url.as_deref().unwrap_or("(no address)")
-            )
+            "a running instance you connected".to_owned()
         };
-        draw_truncated(f, 4, 6, &detail, dim_style());
+        draw_truncated(f, 4, 3, &search_detail, dim_style());
 
-        // The guided setup action (task 044: the row that *opens* the
-        // sub-flow — never a toggle, so Enter can never leave the user
-        // flipping a boolean on the spot).
-        action_row(
-            f,
-            8,
-            "Set up web search…        connect, install, or turn it off",
-            self.focus == Self::setup_row(),
-        );
-
-        // Page fetching (task 050): the same shape as web search above.
+        // Page fetching: the same shape.
         let fetch = &shared.config.tools.fetch;
         let fetch_state = if !fetch.enabled {
-            "off".to_owned()
+            "working from search snippets".to_owned()
         } else if fetch.managed {
             "Basher's own fetcher".to_owned()
         } else {
-            "connected".to_owned()
+            fetch
+                .base_url
+                .clone()
+                .unwrap_or_else(|| "(no address)".to_owned())
         };
-        // The same shape as the row above: informational, focusable, changed
-        // only inside the sub-flow. It used to be drawn with an arrow
-        // affordance that changed nothing and with the focus marker hard-coded
-        // off — so the cursor could never reach it and nothing happened if the
-        // user tried (the owner hit exactly that).
-        field_row(
+        tool_row(
             f,
-            10,
+            5,
             "Page fetching",
+            fetch.enabled,
             &fetch_state,
-            self.focus == Self::fetch_info_row(),
+            self.focus == Self::fetch_row(),
         );
         let fetch_detail = if !fetch.enabled {
-            "the AI works from search snippets only".to_owned()
+            "reads the pages the search finds".to_owned()
         } else if fetch.managed {
             "trafilatura in a private environment · ready on the first page".to_owned()
         } else {
-            format!(
-                "crawl4ai at {}",
-                fetch.base_url.as_deref().unwrap_or("(no address)")
-            )
+            "crawl4ai · Enter changes it".to_owned()
         };
-        draw_truncated(f, 4, 11, &fetch_detail, dim_style());
-        action_row(
+        draw_truncated(f, 4, 6, &fetch_detail, dim_style());
+
+        draw(
             f,
-            13,
-            "Set up page fetching…",
-            self.focus == Self::fetch_row(),
+            4,
+            8,
+            "↑/↓ picks a row · ←/→ turns it on or off · Enter opens its setup",
+            dim_style(),
         );
 
         let note_y = f.area().height.saturating_sub(7);
-        if note_y > 14 {
+        if note_y > 11 {
             draw(
                 f,
                 2,
@@ -810,7 +792,7 @@ impl Tools {
                     f,
                     2,
                     3,
-                    &format!("{} checking for a running SearXNG…", spinner_frame()),
+                    &format!("{} checking for a running SearXNG…", spinner()),
                     plain_style(),
                 );
                 draw(
@@ -1104,17 +1086,10 @@ mod tests {
     }
 
     /// The text of row `y` of a freshly rendered Tools screen.
-    fn rendered_row(
-        screen: &Tools,
-        shared: &WizardShared,
-        install: Option<&InstallState>,
-        y: u16,
-    ) -> String {
+    fn rendered_row(screen: &Tools, shared: &WizardShared, y: u16) -> String {
         let backend = ratatui::backend::TestBackend::new(90, 24);
         let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
-        terminal
-            .draw(|f| screen.render(f, shared, install))
-            .expect("draw");
+        terminal.draw(|f| screen.render(f, shared)).expect("draw");
         let buffer = terminal.backend().buffer();
         let width = 90usize;
         buffer
@@ -1132,9 +1107,7 @@ mod tests {
     fn rendered_text(screen: &Tools, shared: &WizardShared) -> String {
         let backend = ratatui::backend::TestBackend::new(90, 24);
         let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
-        terminal
-            .draw(|f| screen.render(f, shared, None))
-            .expect("draw");
+        terminal.draw(|f| screen.render(f, shared)).expect("draw");
         terminal
             .backend()
             .buffer()
@@ -1144,56 +1117,85 @@ mod tests {
             .collect()
     }
 
+    /// Task 075: `←/→` is the row's switch — a configured tool flips on the
+    /// spot, an unconfigured one opens its setup instead (turning "on" means
+    /// "set it up" until there is somewhere to send the query).
     #[test]
-    fn enter_never_toggles_the_web_search_row() {
-        // Task 044: the row is informational and Enter never flips it on the
-        // spot — the old behaviour toggled the tool, which is how a user could
-        // press Enter forever without leaving the screen. Since task 053 it
-        // *opens the setup* instead of skipping the step (the same as the
-        // action row below it), and still never changes the value.
+    fn left_right_toggles_a_configured_tool_and_opens_the_setup_otherwise() {
         let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.focus = Tools::setup_info_row();
+        let mut config = Config::default();
+        config.tools.searxng.managed = true;
+        let mut shared = WizardShared::from_prefill(&config, true);
+        screen.focus = Tools::search_row();
         assert_eq!(
-            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            screen.handle_key(press(KeyCode::Right), &mut shared),
+            Flow::Stay
+        );
+        assert!(shared.config.tools.searxng.enabled, "configured → on");
+        screen.handle_key(press(KeyCode::Left), &mut shared);
+        assert!(!shared.config.tools.searxng.enabled, "and off again");
+
+        // Unconfigured (no address and no managed instance): the arrow opens
+        // the setup instead of claiming "on".
+        let mut screen = Tools::new();
+        let mut config = Config::default();
+        config.tools.searxng.base_url = None;
+        let mut shared = WizardShared::from_prefill(&config, true);
+        screen.focus = Tools::search_row();
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Right), &mut shared),
             Flow::Stay
         );
         assert!(screen.setup.is_some(), "the setup opens");
         assert!(!shared.config.tools.searxng.enabled, "and nothing toggles");
 
-        // The Open Terminal row and the continue action still advance.
+        // The page-fetching row behaves the same way: configured → a plain
+        // flip, unconfigured (the default: no address, not managed) → the
+        // setup.
         let mut screen = Tools::new();
-        screen.focus = 0;
-        assert_eq!(
-            screen.handle_key(press(KeyCode::Enter), &mut shared),
-            Flow::Next
-        );
-        let mut screen = Tools::new();
-        assert_eq!(screen.focus, Tools::continue_row());
-        assert_eq!(
-            screen.handle_key(press(KeyCode::Enter), &mut shared),
-            Flow::Next
-        );
-        assert!(!shared.config.tools.searxng.enabled);
-    }
+        let mut config = Config::default();
+        config.tools.fetch.managed = true;
+        config.tools.fetch.enabled = true;
+        let mut shared = WizardShared::from_prefill(&config, true);
+        screen.focus = Tools::fetch_row();
+        screen.handle_key(press(KeyCode::Left), &mut shared);
+        assert!(!shared.config.tools.fetch.enabled);
+        screen.handle_key(press(KeyCode::Right), &mut shared);
+        assert!(shared.config.tools.fetch.enabled, "a plain flip");
 
-    #[test]
-    fn left_right_does_not_change_web_search() {
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
-        screen.focus = 1;
+        screen.focus = Tools::fetch_row();
+        screen.handle_key(press(KeyCode::Right), &mut shared);
+        assert!(screen.fetch_setup.is_some(), "the fetch setup opens");
+        assert!(!shared.config.tools.fetch.enabled, "and nothing toggles");
+    }
+
+    /// Enter opens the focused tool's setup and continues from anywhere else
+    /// (task 044's "Enter never traps you on a row" still holds — the setup is
+    /// where the tool is turned off, so it is always a way forward).
+    #[test]
+    fn enter_opens_the_focused_tools_setup_and_advances_elsewhere() {
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        screen.focus = Tools::search_row();
         assert_eq!(
-            screen.handle_key(press(KeyCode::Left), &mut shared),
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
             Flow::Stay
         );
-        assert!(!shared.config.tools.searxng.enabled);
-    }
+        assert!(screen.setup.is_some(), "the web-search setup opens");
+        assert!(!shared.config.tools.searxng.enabled, "and nothing toggles");
 
-    #[test]
-    fn enter_on_required_row_advances() {
         let mut screen = Tools::new();
-        screen.focus = 0;
-        let mut shared = shared_searxng(false);
+        screen.focus = Tools::fetch_row();
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
+        assert!(screen.fetch_setup.is_some(), "the fetch setup opens");
+
+        let mut screen = Tools::new();
+        assert_eq!(screen.focus, Tools::continue_row());
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
             Flow::Next
@@ -1210,111 +1212,51 @@ mod tests {
         );
     }
 
+    /// Task 075: one row per tool — the chip is the state, the detail line says
+    /// what it means, and the row is reachable (the old screen had four rows for
+    /// two tools, one of which could not be focused at all).
     #[test]
-    fn status_line_is_empty_before_any_report() {
-        assert_eq!(sidecar_status_line(&InstallState::default()), None);
-    }
-
-    #[test]
-    fn status_line_shows_the_live_detail_while_installing() {
-        let installing = InstallState {
-            stage: Some(SidecarStage::UvBootstrap),
-            detail: "installing uv…".to_owned(),
-            error: None,
-        };
-        assert_eq!(
-            sidecar_status_line(&installing),
-            Some("installing uv…".to_owned())
-        );
-    }
-
-    #[test]
-    fn status_line_shows_the_port_when_ready() {
-        let state = InstallState {
-            stage: Some(SidecarStage::Ready),
-            detail: "✓ running on port 43695".to_owned(),
-            error: None,
-        };
-        assert_eq!(
-            sidecar_status_line(&state),
-            Some("✓ running on port 43695".to_owned())
-        );
-    }
-
-    #[test]
-    fn status_line_shows_the_failure_reason() {
-        let state = InstallState {
-            stage: Some(SidecarStage::Failed),
-            detail: String::new(),
-            error: Some("no network".to_owned()),
-        };
-        assert_eq!(
-            sidecar_status_line(&state),
-            Some("install failed: no network".to_owned())
-        );
-    }
-
-    #[test]
-    fn tools_row_shows_the_install_progress() {
+    fn each_tool_is_one_row_with_its_state() {
         let screen = Tools::new();
         let shared = shared_searxng(false);
-        let install = InstallState {
-            stage: Some(SidecarStage::UvBootstrap),
-            detail: "installing uv…".to_owned(),
-            error: None,
-        };
-        let row = rendered_row(&screen, &shared, Some(&install), 3);
-        assert!(
-            row.starts_with("required for the AI's shell tools"),
-            "row was: {row}"
-        );
-        assert!(row.contains("installing uv…"), "row was: {row}");
-    }
+        let row = rendered_row(&screen, &shared, 2);
+        assert!(row.contains("Web search"), "row was: {row}");
+        assert!(row.contains("[ OFF ]"), "row was: {row}");
+        assert!(row.contains("not searching the web"), "row was: {row}");
+        let row = rendered_row(&screen, &shared, 5);
+        assert!(row.contains("Page fetching"), "row was: {row}");
+        assert!(row.contains("[ OFF ]"), "row was: {row}");
 
-    #[test]
-    fn web_search_row_shows_the_mode() {
-        let screen = Tools::new();
-        let shared = shared_searxng(false);
-        assert!(rendered_row(&screen, &shared, None, 5).contains("off"));
-
+        // On and managed: the chip and the state agree, on both rows.
         let mut config = Config::default();
         config.tools.searxng.enabled = true;
         config.tools.searxng.managed = true;
+        config.tools.fetch.enabled = true;
+        config.tools.fetch.managed = true;
         let shared = WizardShared::from_prefill(&config, true);
-        assert!(rendered_row(&screen, &shared, None, 5).contains("on"));
-        assert!(rendered_row(&screen, &shared, None, 6).contains("Basher's own instance"));
+        let row = rendered_row(&screen, &shared, 2);
+        assert!(row.contains("[ ON ]"), "row was: {row}");
+        assert!(row.contains("Basher's own instance"), "row was: {row}");
+        let row = rendered_row(&screen, &shared, 5);
+        assert!(row.contains("[ ON ]"), "row was: {row}");
+        assert!(row.contains("Basher's own fetcher"), "row was: {row}");
 
-        config.tools.searxng.managed = false;
+        // A connected (non-managed) instance shows the address the user typed.
+        let mut config = Config::default();
+        config.tools.searxng.enabled = true;
         config.tools.searxng.base_url = Some("http://box:8080".to_owned());
         let shared = WizardShared::from_prefill(&config, true);
-        assert!(rendered_row(&screen, &shared, None, 6).contains("http://box:8080"));
-    }
-
-    #[test]
-    fn the_page_fetching_row_is_reachable_and_shows_its_state() {
-        // The owner could not move the cursor onto this row: it was drawn with
-        // the focus marker hard-coded off. It is also information, never a
-        // toggle — so it must not be drawn with an arrow affordance.
+        let row = rendered_row(&screen, &shared, 2);
+        assert!(row.contains("http://box:8080"), "row was: {row}");
+        // The focused row carries the marker.
         let mut screen = Tools::new();
-        let shared = shared_searxng(false);
-        screen.focus = Tools::fetch_info_row();
-        let row = rendered_row(&screen, &shared, None, 10);
-        assert!(row.starts_with(">"), "row was: {row}");
-        assert!(row.contains("Page fetching"), "row was: {row}");
-        assert!(row.contains("off"), "row was: {row}");
-        assert!(!row.contains('‹'), "no arrow affordance: {row}");
-        // Out of focus, the marker is gone but the row is still shown.
-        let mut other = Tools::new();
-        other.focus = Tools::continue_row();
-        let row = rendered_row(&other, &shared, None, 10);
-        assert!(
-            row.trim_start().starts_with("Page fetching"),
-            "row was: {row}"
-        );
+        screen.focus = Tools::fetch_row();
+        let row = rendered_row(&screen, &shared, 5);
+        assert!(row.starts_with('>'), "row was: {row}");
     }
 
     #[test]
-    fn the_arrow_keys_walk_every_row_including_both_tool_rows() {
+    fn the_arrow_keys_walk_every_row() {
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
         let mut seen = vec![screen.focus];
@@ -1323,55 +1265,22 @@ mod tests {
             seen.push(screen.focus);
         }
         for row in [
-            0,
-            Tools::setup_info_row(),
-            Tools::setup_row(),
-            Tools::fetch_info_row(),
+            Tools::search_row(),
             Tools::fetch_row(),
             Tools::continue_row(),
         ] {
             assert!(seen.contains(&row), "row {row} was never focused: {seen:?}");
         }
+        // The screen no longer mentions the terminal at all (task 075).
+        let text = rendered_text(&screen, &shared);
+        assert!(!text.contains("Open Terminal"), "{text}");
     }
 
     #[test]
-    fn enter_on_a_tool_state_row_opens_its_setup() {
-        // Enter on "Page fetching: off" must open the page-fetching setup, not
-        // silently advance the step (the owner's second symptom).
+    fn enter_on_the_web_search_row_starts_detection() {
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
-        screen.focus = Tools::fetch_info_row();
-        assert_eq!(
-            screen.handle_key(press(KeyCode::Enter), &mut shared),
-            Flow::Stay
-        );
-        assert!(screen.fetch_setup.is_some(), "the fetch setup must open");
-
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.focus = Tools::setup_info_row();
-        assert_eq!(
-            screen.handle_key(press(KeyCode::Enter), &mut shared),
-            Flow::Stay
-        );
-        assert!(screen.setup.is_some(), "the web-search setup must open");
-    }
-
-    #[test]
-    fn setup_row_is_always_rendered() {
-        for on in [false, true] {
-            let screen = Tools::new();
-            let shared = shared_searxng(on);
-            let row = rendered_row(&screen, &shared, None, 8);
-            assert!(row.contains("Set up web search…"), "row was: {row}");
-        }
-    }
-
-    #[test]
-    fn enter_on_setup_row_starts_detection() {
-        let mut screen = Tools::new();
-        let mut shared = shared_searxng(false);
-        screen.focus = Tools::setup_row();
+        screen.focus = Tools::search_row();
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
             Flow::Stay
@@ -1684,7 +1593,7 @@ mod tests {
         let mut shared = shared_searxng(false);
         screen.handle_key(press(KeyCode::Esc), &mut shared);
         assert!(screen.setup.is_none());
-        assert_eq!(screen.focus, Tools::setup_row());
+        assert_eq!(screen.focus, Tools::search_row());
     }
 
     #[test]

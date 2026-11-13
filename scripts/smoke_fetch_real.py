@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PTY E2E for the page-fetching setup (task 050) — a REAL install.
 
-Walks the wizard's Tools step into "Set up page fetching…", picks Basher's own
+Walks the wizard's Tools step into the page-fetching row, picks Basher's own
 fetcher, consents, waits for the private environment to install (uv + trafilatura,
 ≈20 MB, no browser), finishes the wizard and then proves the tool works: the
 environment is on disk and `fetch_url` fetches a page.
@@ -109,9 +109,10 @@ def main():
         wait_for(lambda: "OpenAI-compatible" in text(), timeout=10)
         send("\x1b[D")  # → No AI (no model needed)
         send("\r")
-        wait_for(lambda: "Set up page fetching" in text(), timeout=10)
+        wait_for(lambda: "Page fetching" in text(), timeout=10)
         checks.append(("tools: the page-fetching row is on the Tools step", True, ""))
-        # Focus starts on Continue (row 5); the fetch action is row 4.
+        # Focus starts on Continue (the last row); the page-fetching row is the
+        # one above it (task 075: one row per tool).
         send("\x1b[A")
         send("\r")
         opened = wait_for(lambda: "read a web page as Markdown" in text(), timeout=10)
@@ -140,14 +141,13 @@ def main():
             send("\r")  # install
         installed = wait_for(lambda: "is ready" in text(), timeout=300)
         checks.append(("fetch: the private environment installs (uv + trafilatura)", installed, text()[-400:]))
-        # Closing the sub-flow lands focus back on the "Set up page
-        # fetching…" row, so walk down to Continue.
+        # Closing the sub-flow lands focus back on the "Page fetching" row, so
+        # walk down to Continue.
         send("\r")  # continue (closes the sub-flow)
         pump(0.5)
         send("\x1b[B")  # Continue
         send("\r")
-        wait_for(lambda: "Theme" in text() or "Appearance" in text(), timeout=10)
-        send("\r")  # Look → Review
+        wait_for(lambda: "Save and launch" in text(), timeout=10)
         send("\r")  # Review → Done
         wait_for(lambda: "You're all set" in text(), timeout=10)
         send("\r")  # finish

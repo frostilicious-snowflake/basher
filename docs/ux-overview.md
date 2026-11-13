@@ -1,9 +1,11 @@
 # Basher — UI/UX overview
 
 A whole-interface map, the conventions every surface follows, and the concrete
-navigation/copy/overview improvements made in this pass (settings + wizard).
+navigation/copy/overview improvements made in these passes (settings + wizard).
 
-Status: current as of the settings/wizard UX pass (task 065, DC-054).
+Status: current as of the wizard/settings information-architecture pass (task
+075, DC-064; it follows the settings/wizard UX pass, task 065, DC-054, whose
+section bar it removes — see §8).
 
 ---
 
@@ -27,7 +29,7 @@ below is reachable from the keyboard; most is also clickable.
 | 11 | **Undo picker** | `:undo` | Journaled destructive commands; preview + restore. |
 | 12 | **Explain** | `Ctrl+X` / `:explain` | Sends the last ~40 output lines + cwd to the AI. |
 | 13 | **AI side panel** | `Ctrl+Alt+B` (app mode) | Splits the screen beside a full-screen app; snapshot-based questions. |
-| 14 | **Setup wizard** | first launch / `basher --wizard` | 5 steps: Welcome → AI → Tools → Appearance → Review (+ Done). |
+| 14 | **Setup wizard** | first launch / `basher --wizard` | 4 steps: Welcome → AI → Tools → Review (+ Done). |
 | 15 | **Settings panel** | `:settings` / topbar `Settings` / `Alt+S` | The permanent control surface; must cover everything the wizard sets (DC-050). |
 | 16 | **Splash** | every launch by default (`ui.splash`) | Wordmark + wipe. |
 | 17 | **Service sub-flows** | wizard Tools step / `:settings` rows | SearXNG and page-fetching detect · connect · install machines. |
@@ -56,7 +58,10 @@ through the same shared helpers (`setup::llm`, `setup::searxng`, `setup::fetch`)
 
 - Row 0 of a modal is a header; the last row is a footer legend. The wizard's
   header carries a numbered step bar; the settings panel's header carries the
-  unsaved marker and a section bar.
+  `● unsaved` marker. (The settings panel had a *section bar* under the header
+  until task 075/DC-064 removed it: each section heading now carries its own
+  state, so `AI — off` / `Tools — 2 on` are read in place, and `Tab`/`⇧Tab`
+  still jump between sections.)
 - Status is always a glyph + word: `✓` ok, `✗` failed, `⚠` warning,
   `⟳`/spinner in flight, `●` unsaved. Never a bare color.
 - Colors come from the active theme; red/amber/green are reserved for
@@ -74,7 +79,8 @@ through the same shared helpers (`setup::llm`, `setup::searxng`, `setup::fetch`)
 **Width**
 
 - The settings panel is designed for **80×24** and up; labels clip at 21 cells
-  and values/hints take the rest. The section bar degrades by dropping states.
+  and values/hints take the rest. The section headings degrade by dropping
+  their state word.
 - The AI side panel refuses to open below 80 columns (DC-019).
 
 ---
@@ -105,7 +111,10 @@ through the same shared helpers (`setup::llm`, `setup::searxng`, `setup::fetch`)
 
 ---
 
-## 4. What changed in this pass
+## 4. What changed in the DC-054 pass
+
+*(The settings/wizard UX pass, task 065/DC-054. The section bar it introduced
+was removed in task 075/DC-064 — see §8; the rest still holds.)*
 
 ### Settings panel (`src/settings/mod.rs`)
 
@@ -149,6 +158,8 @@ file-only exceptions remain the journal retention caps and
 ---
 
 ## 5. Mockups
+
+*(The DC-054 shapes. The current wizard and settings shapes are in §8.)*
 
 ### Settings — before
 
@@ -330,10 +341,182 @@ Running now
 
 | Concern | File |
 |---------|------|
-| Settings panel, model, keys, help, section bar | `src/settings/mod.rs` |
+| Settings panel, model, keys, help | `src/settings/mod.rs` |
 | Settings geometry (render + hit-test + focus) | `src/settings/layout.rs` |
 | Settings sub-flows (SearXNG / fetch skin) | `src/settings/subflow.rs` |
-| Wizard flow, screens, chrome, step bar | `src/wizard/mod.rs` (+ `welcome/llm/tools/prefs/review/done.rs`) |
+| Wizard flow, screens, chrome, step bar | `src/wizard/mod.rs` (+ `welcome/llm/tools/review/done.rs`) |
 | Shared setup logic (DC-050 parity) | `src/setup/{llm,searxng,fetch}.rs` |
 | Palette entries (the command map) | `src/input/palette.rs` |
 | Topbar + status strip | `src/hud/`, `src/app.rs` |
+
+---
+
+## 8. Task 075 / DC-064 — one row per thing, and no second map
+
+The pass after DC-054, from ten reports in a hands-on session. The rule it
+settles: **say what a thing's state is, once, where it is.** The section bar,
+the `Set up …` rows beside the toggles, the wizard's Appearance step and the
+`Open Terminal` row were all second copies of something the surface already
+said (or could not change at all), so they are gone.
+
+What a user can now do that they could not before:
+
+| Report | Now |
+|---|---|
+| "`↓` goes to Base URL; the choice between endpoint/local/off is invisible" | Three focusable mode rows; `↓` walks them, `Enter` picks one and steps into its fields |
+| "`:settings` cannot reach the fetched models" | Typing on the **Model** row opens and filters the picker; the hint says so |
+| "`↑` marks *General* in a row I do not understand" | There is no bar; `↑`/`↓` walks rows (and the buttons), headings read `AI — off` |
+| "Web search has on/off *and* set up" | One row: `←`/`→` is the switch, `Enter` is the way in (which can also turn it off) |
+| "Open Terminal clutters; it cannot be changed" | A dim note in Tools, and nothing in the wizard |
+| "Splash intro should not be in the wizard" | The wizard is Welcome → AI → Tools → Review |
+| "OpenAI fields are shown while the AI is off" | Only the mode row is drawn — on the panel and on Review |
+
+The screens below are captured from the real renderer at 100×30 by
+`scripts/probe_wizard_settings_ia.py` (which also asserts them), with trailing
+blank rows trimmed.
+
+### Wizard — the AI step: the modes are rows
+
+```
+  Basher setup   › LLM                                       1 Welcome · 2 AI · 3 Tools · 4 Review
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  How should Basher talk to a model?
+  > (•) An OpenAI-compatible endpoint       your own server
+    ( ) A local model                       Basher runs it for you
+    ( ) No AI                               shell only
+    Base URL          [ https://api.openai.com/v1 ]
+    API key           [  ]
+    Model             [ gpt-4o ]
+    Context size      [  ]
+      required — the compressor needs an accurate value
+  Connection: — not tested yet  (Ctrl+T tests it)
+
+    Continue
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ↑/↓  field     ←/→  change     Ctrl+T  test     ⏎  select · continue     Esc  back
+```
+
+### Wizard — the Tools step: one row per tool
+
+```
+  Basher setup   › Tools                                     1 Welcome · 2 AI · 3 Tools · 4 Review
+────────────────────────────────────────────────────────────────────────────────────────────────────
+    Web search        [ OFF ] not searching the web
+    the AI answers from its own knowledge only
+
+    Page fetching     [ OFF ] working from search snippets
+    reads the pages the search finds
+
+    ↑/↓ picks a row · ←/→ turns it on or off · Enter opens its setup
+
+  Every option here can be changed later with  :settings
+
+  ▸ Continue
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ↑/↓  row     ←/→  on/off     ⏎  set up / continue     Esc  back
+```
+
+### Wizard — Review: the active mode only
+
+```
+  Basher setup   › Review                                    1 Welcome · 2 AI · 3 Tools · 4 Review
+────────────────────────────────────────────────────────────────────────────────────────────────────
+
+    AI
+      off — Basher runs as a plain terminal (no model, no network calls)
+    Tools
+      Web search: off
+      Page fetching: off
+    Saved to: /home/you/.config/basher/config.json
+
+    Tools now
+      Web search     off — the AI will not search the web
+      Page fetching  off — the AI keeps to search snippets
+
+  ▸ Save and launch
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏎  save & launch     Esc  back
+```
+
+### Settings — the assistant is off
+
+```
+  basher — settings
+
+  AI — off
+  > AI mode               [ OFF ]   off — ←/→ turns the assistant on
+
+  Tools — 4 on
+                          Open Terminal is always available to the AI (its shell tools need it)
+    Web search            [ ON ]  Basher's own instance  Enter changes it                   [Test]
+    Page fetching         [ ON ]  Basher's own fetcher  trafilatura · Enter changes it
+    Journal               [ ON ]    audit log + file snapshots
+    Notes                 [ ON ]    a notebook the AI keeps across sessions
+    Memory cwd scoping    [ ON ]    recall memory only in the current directory
+
+  Appearance — tokyo-night
+    Theme                 tokyo-night  cool blue-grey dark
+    Splash intro          [ OFF ]   the wordmark reveal at startup
+    Startup banner        always  the wordmark above the first prompt
+    Text width            100  0 = full width
+
+  General — read-write
+    Read-only             [ OFF ]   the AI answers, but never runs a command
+
+                                                                                  [ Save ][ Cancel ]
+  ←/→ on/off · Enter changes the kind · ↑/↓ move · Tab section · Esc cancel
+```
+
+Note what is *not* there: no section bar, no `Set up …` rows, no terminal row,
+no endpoint/key/model rows while the assistant is off. The note row is the
+terminal's single mention; `Tab`/`⇧Tab` jumps sections, `/` searches rows.
+
+### Settings — `←` on the AI row turns it on (endpoint)
+
+```
+  basher — settings                                                                    ● unsaved
+
+  AI — endpoint
+  > AI mode               [ ON ]  OpenAI-compatible  any OpenAI-compatible server
+    Endpoint URL          https://api.openai.com/v1  the server's /v1 address               [Test]
+    API key
+    Model                 gpt-4o  type to filter · Enter writes one
+    Context window        unset
+
+  Tools — 2 on
+                          Open Terminal is always available to the AI (its shell tools need it)
+    Web search            [ OFF ]   the AI answers from its own knowledge                   [Test]
+    Page fetching         [ OFF ]   reads the pages a search finds
+    …
+```
+
+Typing on the **Model** row opens the picker and filters it (the list the
+wizard could reach and the panel could not); `Enter` writes the highlighted
+name; `Ctrl+T` tests the endpoint.
+
+### Settings — `Enter` changes the kind (local)
+
+```
+  AI — local
+  > AI mode               [ ON ]  Local (managed)  Basher runs it for you · Apple M2 (Metal)
+    Local model           Qwen 3.5 9B Fable (IQ4_NL) (6.6 GB)  runtime missing · ~9.7 GB RAM · tools
+    Context window        131072
+```
+
+(The probe runs with an isolated state directory, so the runtime reads
+`missing` there; a machine that has downloaded the runtime says `runtime
+ready`, and the model label carries the download size while the hint leads
+with the runtime because a long model name must never clip the part that needs
+an action.)
+
+### Settings — `←` again turns it off, and the fields go with it
+
+```
+  AI — off
+  > AI mode               [ OFF ]   off — ←/→ turns the assistant on
+```
+
+`Enter` on the AI row cycles the kind (endpoint ↔ local); `←`/`→` is the
+switch. Both are how the owner asked for it: "man lätt kan stänga och sätta på
+när man 'går in i' ett menyval" — from the row, and from inside the sub-flow,
+whose own `Turn web search off` / `Don't fetch pages` entries are unchanged.

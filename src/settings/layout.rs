@@ -24,7 +24,8 @@ pub enum RowKind {
 /// What activating a row does (Enter on it, or a click on it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowAction {
-    /// Cycle the AI mode chip (endpoint → local model → no AI).
+    /// Change the AI kind on Enter (endpoint ↔ local model); `←/→` is the
+    /// on/off switch on the same row (task 075, DC-064).
     ToggleAi,
     /// Cycle the managed local model (card 041, DC-053).
     CycleLocalModel,
@@ -46,10 +47,6 @@ pub enum RowAction {
     ToggleNotes,
     /// Flip the memory chip (scope long-term memory to the current directory).
     ToggleMemory,
-    /// Open the SearXNG sub-flow (detect · fix · install).
-    SetupSearxng,
-    /// Open the page-fetching sub-flow (Basher's own fetcher, or crawl4ai).
-    SetupFetch,
     /// Cycle the theme (task 048); the change previews immediately and is
     /// saved with the rest of the draft.
     CycleTheme,
@@ -387,25 +384,16 @@ mod tests {
                 Section {
                     title: "Tools".to_owned(),
                     rows: vec![
-                        SettingsRow::new("Open Terminal", RowKind::Info, None, "on", None, false),
-                        toggle("Web search", RowAction::ToggleSearch, true).testing(),
                         SettingsRow::new(
-                            "Set up SearXNG…",
-                            RowKind::Action,
-                            Some(RowAction::SetupSearxng),
                             "",
-                            Some("detect".to_owned()),
-                            false,
-                        ),
-                        toggle("Page fetching", RowAction::ToggleFetch, true).testing(),
-                        SettingsRow::new(
-                            "Set up page fetching…",
-                            RowKind::Action,
-                            Some(RowAction::SetupFetch),
-                            "",
+                            RowKind::Info,
+                            None,
+                            "Open Terminal is always available to the AI".to_owned(),
                             None,
                             false,
                         ),
+                        toggle("Web search", RowAction::ToggleSearch, true).testing(),
+                        toggle("Page fetching", RowAction::ToggleFetch, true).testing(),
                     ],
                 },
             ],
@@ -431,16 +419,16 @@ mod tests {
     }
 
     /// The flat indices the layout model puts a [Test] button on.
-    const TEST_ROWS: [usize; 3] = [1, 4, 6];
+    const TEST_ROWS: [usize; 3] = [1, 4, 5];
 
     #[test]
     fn flat_rows_walk_sections_then_buttons() {
         let rows = model().flat_rows();
-        assert_eq!(rows.len(), 10);
+        assert_eq!(rows.len(), 8);
         assert_eq!(rows[0].label, "Mode");
-        assert_eq!(rows[8].label, "Save");
-        assert_eq!(rows[9].label, "Cancel");
-        assert_eq!(model().first_button(), Some(8));
+        assert_eq!(rows[6].label, "Save");
+        assert_eq!(rows[7].label, "Cancel");
+        assert_eq!(model().first_button(), Some(6));
     }
 
     #[test]
