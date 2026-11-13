@@ -1,9 +1,10 @@
 //! The wizard's first screen: the wordmark, the pitch, and Start/Skip.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::Frame;
 
+use crate::brand;
 use crate::theme;
 
 use super::{
@@ -44,11 +45,9 @@ impl Welcome {
     pub fn render(&self, f: &mut Frame) {
         draw_header(f, Screen::Welcome);
         let mid = f.area().height / 2;
-        let wordmark = Style::default().fg(theme::ansi(15)).bold();
-        // One wordmark only: the old "double height" trick drew the same word
-        // on two consecutive rows and read as a duplication (card 037). Card
-        // 040 replaces it with the large ASCII art.
-        draw_centered(f, mid.saturating_sub(7), "Basher", wordmark);
+        // One shared, legible wordmark (card 040): the big art when it fits and
+        // colour is allowed, plain bold otherwise. Never drawn twice.
+        draw_wordmark(f, mid.saturating_sub(11));
 
         let pitch = Style::default().fg(theme::ansi(14));
         draw_centered(
@@ -78,6 +77,54 @@ impl Welcome {
 
         continue_row(f, "Start setup", true);
         draw_footer(f, WELCOME_HINTS, PRIMARY_START);
+    }
+}
+
+/// Draw the shared wordmark, centered, tinted with the active theme's gradient
+/// (plain bold when colour is off or even the compact art will not fit).
+fn draw_wordmark(f: &mut Frame, top: u16) {
+    let width = f.area().width;
+    let height = f.area().height;
+    let plain = || Style::default().fg(theme::ansi(15)).bold();
+    let fallback = |f: &mut Frame, top: u16, plain: Style| {
+        draw_centered(f, top.saturating_add(2), "Basher", plain);
+    };
+
+    if !brand::color_ok() {
+        fallback(f, top, plain());
+        return;
+    }
+    let Some(art) = brand::wordmark_for(width, brand::unicode_ok()) else {
+        fallback(f, top, plain());
+        return;
+    };
+    let art_w = brand::art_width(art);
+    let art_h = art.len() as u16;
+    if art_w + 2 > width || art_h + top > height {
+        fallback(f, top, plain());
+        return;
+    }
+    let x0 = (width - art_w) / 2;
+    let stops = theme::gradient();
+    for (row_i, row) in art.iter().enumerate() {
+        for (col_i, ch) in row.chars().enumerate() {
+            if ch == ' ' {
+                continue;
+            }
+            let x = x0 + col_i as u16;
+            let y = top + row_i as u16;
+            if x >= width || y >= height {
+                continue;
+            }
+            let rgb = brand::lerp3(
+                stops[0],
+                stops[1],
+                stops[2],
+                brand::diagonal(col_i as u16, row_i as u16, art_w, art_h),
+            );
+            let style = Style::default().fg(Color::Rgb(rgb.0, rgb.1, rgb.2)).bold();
+            f.buffer_mut()[(x, y)].set_char(ch).set_style(style);
+        }
     }
 }
 
