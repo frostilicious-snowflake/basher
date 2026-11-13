@@ -147,7 +147,7 @@ fn searxng_state(shared: &WizardShared) -> String {
 ///
 /// Covers: LLM mode · model · base URL · API key set? (never the key
 /// itself) · context size (with an "auto-detected" marker); the tools; the
-/// theme and splash mode; and the save path.
+/// theme and splash switch; and the save path.
 #[must_use]
 pub fn summary_lines(shared: &WizardShared, saved_to: &str) -> Vec<String> {
     let llm = &shared.config.llm;
@@ -241,7 +241,7 @@ pub fn mode_label(mode: LlmMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, SplashMode};
+    use crate::config::Config;
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -256,7 +256,7 @@ mod tests {
         config.tools.searxng.enabled = true;
         config.tools.searxng.base_url = Some("http://sx:8888".to_owned());
         config.ui.theme = "light".to_owned();
-        config.ui.splash = SplashMode::Never;
+        config.ui.splash = false;
         let mut shared = WizardShared::from_prefill(&config, true);
         shared.context_text = "131072".to_owned();
         shared.context_auto = true;
@@ -275,7 +275,7 @@ mod tests {
         assert!(all.contains("auto-detected"));
         assert!(all.contains("SearXNG: on (http://sx:8888)"));
         assert!(all.contains("Theme: light"));
-        assert!(all.contains("never"));
+        assert!(all.contains("splash: skipped"));
         assert!(all.contains("Saved to: /cfg/config.json"));
     }
 

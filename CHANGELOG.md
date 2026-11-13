@@ -101,7 +101,27 @@ and this project adheres to semantic versioning.
   Appearance / Saved-to blocks. Parity is unchanged: everything the wizard sets
   is still editable in `:settings` (DC-050). See `docs/ux-overview.md`.
 
+- **The splash plays on every launch, and `ui.splash` is a plain on/off
+  (DC-058).** It used to be a three-word mode (`first_launch` — the default —
+  / `always` / `never`), so a fresh install showed the splash once and then
+  never again. The setting is now a boolean that is **on by default**, and both
+  surfaces treat it the same way: a `[ ON ]`/`[ OFF ]` row (**Splash intro**)
+  in `:settings` and a two-state switch in the wizard's Appearance step. An
+  existing config keeps working — the deserializer still reads
+  `"first_launch"`/`"always"` as on and `"never"` as off (there is no way to
+  say "only the first launch" any more), and `--splash` still forces it. The
+  splash-seen marker file is gone with the mode.
+
 ### Fixed
+
+- **Action rows in `:settings` show their value again (DC-058).** The panel's
+  `RowKind::Action` rows drew only their hint, never their value, so **Splash
+  intro** showed the static hint "first launch → always → never" where its
+  current value belonged — pressing Enter cycled the value while the text on
+  screen never changed, which read as "the setting cannot be changed". The same
+  applied to **Theme** (only its palette description was shown) and **Startup
+  banner**. The renderer now draws the value first and the hint after it, like
+  the Toggle/Text/Info rows always did.
 
 - **The splash no longer glides into a banner that never appears (DC-057).**
   On a first launch the splash's last 0.8 s glides `BASHER` to the top-left so

@@ -46,7 +46,7 @@ mod wizard;
 
 use clap::Parser;
 use cli::Cli;
-use config::{Config, SplashMode};
+use config::Config;
 use error::AppError;
 use wizard::WizardOutcome;
 
@@ -134,17 +134,12 @@ fn main() -> Result<(), AppError> {
     // must stop cleanly instead of spinning in crossterm's EOF busy-loop.
     terminal::liveness::install();
 
-    // The splash plays when forced with `--splash`, or when the configured
-    // mode says so: `never` → never, `always` → every launch,
-    // `first_launch` → only before the marker file exists. It is skippable by
-    // a key typed after a short grace window; everything typed while it was up
-    // is handed to the shell as type-ahead (held back from the wizard below).
-    let show_splash = cli.splash
-        || match config.ui.splash {
-            SplashMode::Never => false,
-            SplashMode::Always => true,
-            SplashMode::FirstLaunch => !splash::has_been_seen(),
-        };
+    // The splash plays when forced with `--splash`, or when `ui.splash` is on —
+    // which it is by default, so the splash shows on every launch unless it is
+    // turned off (DC-058). It is skippable by a key typed after a short grace
+    // window; everything typed while it was up is handed to the shell as
+    // type-ahead (held back from the wizard below).
+    let show_splash = cli.splash || config.ui.splash;
     let mut typeahead: Vec<u8> = Vec::new();
     // The onboarding wizard takes the screen right after the splash on first
     // launch (or with `--wizard`), so the splash must not glide the wordmark
@@ -159,10 +154,6 @@ fn main() -> Result<(), AppError> {
     if show_splash {
         match splash::run(app::splash_ending(wizard_runs, config.ui.banner)) {
             Ok(collected) => {
-                // Mark seen only when the splash actually displayed (or was
-                // deliberately skipped after the grace window). A failed run
-                // leaves the marker unset so the next launch retries it.
-                splash::mark_seen();
                 typeahead = collected;
             }
             Err(err) => {

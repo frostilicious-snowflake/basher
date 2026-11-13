@@ -53,8 +53,8 @@ pub enum RowAction {
     /// Cycle the theme (task 048); the change previews immediately and is
     /// saved with the rest of the draft.
     CycleTheme,
-    /// Cycle the splash intro (first launch → always → never).
-    CycleSplash,
+    /// Flip the splash intro (shown at every start, or skipped).
+    ToggleSplash,
     /// Cycle the startup banner (always → first launch → never).
     CycleBanner,
     /// Start editing the AI text width (`0` = full width).

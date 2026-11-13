@@ -1,10 +1,8 @@
-//! The Appearance screen: theme and splash mode, both cycled with
-//! left/right arrows.
+//! The Appearance screen: the theme and the splash switch, both changed
+//! with left/right arrows.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-
-use crate::config::SplashMode;
 
 use super::{
     choice_row, continue_row, dim_style, draw, draw_footer, draw_header, Flow, Screen, WizardShared,
@@ -89,29 +87,8 @@ impl Prefs {
                 crate::theme::set_by_name(&shared.config.ui.theme);
             }
             1 => {
-                shared.config.ui.splash = match shared.config.ui.splash {
-                    SplashMode::FirstLaunch => {
-                        if dir > 0 {
-                            SplashMode::Always
-                        } else {
-                            SplashMode::Never
-                        }
-                    }
-                    SplashMode::Always => {
-                        if dir > 0 {
-                            SplashMode::Never
-                        } else {
-                            SplashMode::FirstLaunch
-                        }
-                    }
-                    SplashMode::Never => {
-                        if dir > 0 {
-                            SplashMode::FirstLaunch
-                        } else {
-                            SplashMode::Always
-                        }
-                    }
-                };
+                // Two states only (DC-058): either arrow flips it.
+                shared.config.ui.splash = !shared.config.ui.splash;
             }
             _ => {}
         }
@@ -154,13 +131,13 @@ impl Prefs {
     }
 }
 
-/// The splash-mode label, in the order it cycles.
+/// The splash row's label: the switch is on unless it was turned off.
 #[must_use]
-pub fn splash_label(mode: SplashMode) -> &'static str {
-    match mode {
-        SplashMode::FirstLaunch => "first launch",
-        SplashMode::Always => "always",
-        SplashMode::Never => "never",
+pub fn splash_label(on: bool) -> &'static str {
+    if on {
+        "plays on every start"
+    } else {
+        "skipped"
     }
 }
 
@@ -199,17 +176,20 @@ mod tests {
         assert_eq!(shared.config.ui.theme, "solarized-light");
     }
 
+    /// DC-058: the splash is a plain on/off switch, on by default, and either
+    /// arrow flips it.
     #[test]
-    fn splash_cycles() {
+    fn splash_toggles() {
         let mut screen = Prefs::new();
         screen.focus = 1;
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        assert!(shared.config.ui.splash, "on by default");
         screen.handle_key(press(KeyCode::Right), &mut shared);
-        assert_eq!(shared.config.ui.splash, SplashMode::Always);
-        screen.handle_key(press(KeyCode::Right), &mut shared);
-        assert_eq!(shared.config.ui.splash, SplashMode::Never);
+        assert!(!shared.config.ui.splash);
         screen.handle_key(press(KeyCode::Left), &mut shared);
-        assert_eq!(shared.config.ui.splash, SplashMode::Always);
+        assert!(shared.config.ui.splash);
+        screen.handle_key(press(KeyCode::Left), &mut shared);
+        assert!(!shared.config.ui.splash);
     }
 
     #[test]

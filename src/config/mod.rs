@@ -31,19 +31,6 @@ pub enum LlmMode {
     Disabled,
 }
 
-/// When the splash screen plays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SplashMode {
-    /// Only on the very first launch (marker-file based).
-    #[default]
-    FirstLaunch,
-    /// Every launch.
-    Always,
-    /// Never.
-    Never,
-}
-
 /// When the startup banner — the ASCII wordmark printed above the first prompt
 /// (card 040/066) — is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -53,7 +40,7 @@ pub enum BannerMode {
     /// start and scrolls away with output.
     #[default]
     Always,
-    /// Only the very first launch (marker-file based, like [`SplashMode`]).
+    /// Only the very first launch (marker-file based, `.seen-banner`).
     FirstLaunch,
     /// Never.
     Never,
@@ -253,7 +240,15 @@ impl Default for ToolsConfig {
 #[serde(default, rename_all = "snake_case")]
 pub struct UiConfig {
     pub theme: String,
-    pub splash: SplashMode,
+    /// Whether the splash screen plays at startup (DC-058). On by default:
+    /// the splash shows on **every** launch unless it is turned off. `--splash`
+    /// always forces it, and a non-tty run prints one plain line instead.
+    ///
+    /// A plain bool, but the deserializer still accepts the pre-DC-058
+    /// spelling (`"first_launch"`/`"always"` → on, `"never"` → off) so an old
+    /// config file keeps working.
+    #[serde(default = "splash_default", deserialize_with = "de_splash")]
+    pub splash: bool,
     /// The startup banner above the first prompt (card 040/066).
     pub banner: BannerMode,
     /// The maximum visible width of the AI's text (task 043): long answers
@@ -265,11 +260,44 @@ pub struct UiConfig {
 /// The default maximum AI-text width (columns); see [`UiConfig::text_width`].
 pub const DEFAULT_TEXT_WIDTH: u16 = 100;
 
+/// The serde/`Default` value of `ui.splash`: the splash is on unless turned off.
+#[must_use]
+pub const fn splash_default() -> bool {
+    true
+}
+
+/// Deserialize `ui.splash`, accepting the pre-DC-058 word spelling.
+///
+/// `"first_launch"` and `"always"` both meant "the splash plays" and `"never"`
+/// meant it does not; there is no way to express "only the first launch" any
+/// more (DC-058), so both words map to on and every launch plays it.
+fn de_splash<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Bool(bool),
+        Word(String),
+    }
+    match Raw::deserialize(deserializer)? {
+        Raw::Bool(on) => Ok(on),
+        Raw::Word(word) => match word.as_str() {
+            "never" | "off" | "false" => Ok(false),
+            "always" | "first_launch" | "on" | "true" => Ok(true),
+            other => Err(serde::de::Error::custom(format!(
+                "ui.splash: expected true or false, got `{other}`"
+            ))),
+        },
+    }
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: "dark".to_owned(),
-            splash: SplashMode::default(),
+            splash: splash_default(),
             banner: BannerMode::default(),
             text_width: DEFAULT_TEXT_WIDTH,
         }
@@ -427,7 +455,7 @@ mod tests {
         config.llm.context_size = 4096;
         config.tools.searxng.enabled = true;
         config.ui.theme = "light".to_owned();
-        config.ui.splash = SplashMode::Never;
+        config.ui.splash = false;
 
         let path = temp_path("round-trip.json");
         config.save_to(&path).unwrap();
@@ -459,7 +487,32 @@ mod tests {
         assert!(config.tools.open_terminal.enabled);
         assert!(!config.tools.searxng.enabled);
         assert_eq!(config.ui.theme, "dark");
-        assert_eq!(config.ui.splash, SplashMode::FirstLaunch);
+        assert!(config.ui.splash, "the splash is on by default");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// DC-058: `ui.splash` was a three-word enum. The old words still load as
+    /// the plain on/off bool they now mean, so an existing config keeps
+    /// working (and both "on" words now play the splash every launch).
+    #[test]
+    fn a_legacy_splash_word_still_loads() {
+        for (word, expected) in [("first_launch", true), ("always", true), ("never", false)] {
+            let path = temp_path(&format!("splash-{word}.json"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                format!(r#"{{"ui": {{"splash": "{word}"}}}}"#).as_bytes(),
+            )
+            .unwrap();
+            let config = Config::load_from(&path).unwrap();
+            assert_eq!(config.ui.splash, expected, "ui.splash = {word:?}");
+            let _ = std::fs::remove_file(&path);
+        }
+
+        let path = temp_path("splash-bool.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"ui": {"splash": false}}"#).unwrap();
+        assert!(!Config::load_from(&path).unwrap().ui.splash);
         let _ = std::fs::remove_file(&path);
     }
 
