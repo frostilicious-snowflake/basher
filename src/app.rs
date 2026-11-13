@@ -63,6 +63,7 @@ use crate::input::{self, builtins, editor::AiEditor, ghost, InputAction};
 use crate::journal;
 use crate::llm::{ChatMessage, LlmClient};
 use crate::settings;
+use crate::sidecar::gpu;
 use crate::sidecar::llamacpp::{self, LlamaSidecar};
 use crate::sidecar::searxng::SearxngSidecar;
 use crate::sidecar::{Sidecar, SidecarInfo};
@@ -1715,6 +1716,10 @@ struct App {
     /// The managed llama.cpp manager (card 041, DC-053): present when the
     /// local-model mode is configured, so the server dies with Basher.
     llama: Option<LlamaSidecar>,
+    /// What GPU detection concluded at startup, and therefore which official
+    /// llama.cpp runtime the native mode uses (DC-062). Detected once (the
+    /// probe runs a query tool) and never a user choice.
+    gpu: gpu::Detection,
     /// The UI side of the approval channel of the running turn; `None` when
     /// no turn is active (dropping it makes the gates default to Deny).
     gate_sender: Option<Sender<ApprovalDecision>>,
@@ -1985,6 +1990,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         sidecar_info: None,
         searxng: None,
         llama: None,
+        gpu: gpu::detect(),
         gate_sender: None,
         read_only: false,
         afk: false,
@@ -2085,10 +2091,11 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                 app.config.llm.api_key.clear();
                 let ctx = app.config.llm.effective_context_size();
                 let installed = llama.model_installed(candidate);
+                let flavor = app.gpu.flavor;
                 app.llama = Some(llama.clone());
                 if installed {
                     std::thread::spawn(move || {
-                        let _ = llama.ensure_running(candidate, ctx);
+                        let _ = llama.ensure_running(candidate, ctx, flavor);
                     });
                 } else {
                     app.notice = Some((
@@ -4232,9 +4239,10 @@ impl App {
                     self.config.llm.model = candidate.id.to_owned();
                     self.config.llm.api_key.clear();
                     let ctx = self.config.llm.effective_context_size();
+                    let flavor = self.gpu.flavor;
                     if llama.model_installed(candidate) {
                         std::thread::spawn(move || {
-                            let _ = llama.ensure_running(candidate, ctx);
+                            let _ = llama.ensure_running(candidate, ctx, flavor);
                         });
                     }
                 }
@@ -5965,6 +5973,7 @@ impl App {
         let searxng = self.searxng.clone();
         let llama = self.llama.clone();
         let config = self.config.clone();
+        let flavor = self.gpu.flavor;
         let read_only = session.read_only;
         let policy = session.policy;
         let started_at = session.started_at;
@@ -6026,17 +6035,22 @@ impl App {
                 let ctx = config.llm.effective_context_size();
                 let notice_llama = !matches!(
                     &llama,
-                    Some(manager) if manager.healthy_instance(candidate, ctx).is_some()
+                    Some(manager) if manager.healthy_instance(candidate, ctx, flavor).is_some()
                 );
                 if notice_llama {
                     notify(AgentEvent::notice("starting the local model…"));
                 }
                 match llama {
-                    Some(manager) => match manager.ensure_running(candidate, ctx) {
+                    Some(manager) => match manager.ensure_running(candidate, ctx, flavor) {
                         Ok(info) => {
                             config.llm.base_url = info.base_url();
                             config.llm.model = info.model;
                             config.llm.api_key.clear();
+                            // The server's own answer, not our request: `--fit`
+                            // may have capped the context to fit the device
+                            // memory, and the turn accounts against the truth
+                            // (DC-062).
+                            config.llm.context_size = info.ctx_size;
                         }
                         Err(err) => {
                             let _ = outcome_sender.send(TurnOutcome {

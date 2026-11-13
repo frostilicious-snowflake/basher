@@ -44,8 +44,8 @@ use crate::setup::llm as llm_probe;
 use crate::setup::searxng::{
     self, ProbeOutcome, SearxngSetup, SetupHostAction, SetupIntent, SetupPhase, SetupProgress,
 };
-use crate::sidecar::llamacpp;
 use crate::sidecar::searxng::SearxngSidecar;
+use crate::sidecar::{gpu, llamacpp, release};
 use crate::terminal::liveness;
 use crate::theme;
 use crate::widgets::combobox::Combobox;
@@ -206,12 +206,19 @@ impl SettingsPanel {
         terminal_status: Option<u16>,
     ) -> Self {
         let mut prefill = prefill;
-        if prefill.llm.mode == LlmMode::Native {
+        if prefill.llm.mode == LlmMode::Native
+            && (prefill.llm.local_model.is_none() || prefill.llm.context_size == 0)
+        {
+            // Card 074: the prefill follows the same policy as the wizard —
+            // the detected GPU picks the model and the context.
+            let detection = crate::sidecar::gpu::detection();
+            let choice =
+                crate::sidecar::policy::choose(detection.vram_bytes(), &llamacpp::CURATED_MODELS);
             if prefill.llm.local_model.is_none() {
-                prefill.llm.local_model = Some(llamacpp::default_model().id.to_owned());
+                prefill.llm.local_model = Some(choice.model_id.to_owned());
             }
             if prefill.llm.context_size == 0 {
-                prefill.llm.context_size = llamacpp::DEFAULT_CONTEXT_SIZE;
+                prefill.llm.context_size = choice.ctx;
             }
         }
         let context_text = if prefill.llm.context_size > 0 {
@@ -776,14 +783,21 @@ impl SettingsPanel {
             .as_deref()
             .and_then(llamacpp::model)
             .map(|model| {
+                // Card 073/074: the row also says what the machine will run it
+                // on — the detected backend, whether its official runtime is
+                // installed, and the context the policy asks for.
+                let detection = crate::sidecar::gpu::detection();
+                let runtime = Self::runtime_state(detection.flavor);
                 format!(
-                    "~{} RAM · {} · Enter cycles",
+                    "~{} RAM · {} · {} · {} · Enter cycles",
                     llamacpp::display_size(model.ram_bytes_8k),
                     if model.tool_calling {
                         "tools"
                     } else {
                         "no tools"
-                    }
+                    },
+                    detection.summary(),
+                    runtime
                 )
             })
     }
@@ -818,6 +832,23 @@ impl SettingsPanel {
             Some(line) => format!("↳ ✗ {}", line.message),
             None => String::new(),
         }
+    }
+
+    /// Whether the official runtime for `flavor` is installed, as the row's copy.
+    fn runtime_state(flavor: gpu::Flavor) -> String {
+        if Self::llama_runtime_installed(flavor) {
+            return format!("{} runtime ready", flavor.backend());
+        }
+        format!(
+            "{} build not installed ({} — the wizard downloads it)",
+            flavor.backend(),
+            llamacpp::display_size(release::asset(flavor).bytes)
+        )
+    }
+
+    fn llama_runtime_installed(flavor: gpu::Flavor) -> bool {
+        llamacpp::LlamaPaths::default_dirs()
+            .is_some_and(|paths| release::installed(&paths, flavor).is_some())
     }
 
     /// The status line under the Page fetching row (the [Test] probe report).
@@ -1004,11 +1035,18 @@ impl SettingsPanel {
                     LlmMode::Disabled => LlmMode::OpenAiCompatible,
                 };
                 if self.draft.llm.mode == LlmMode::Native {
+                    // Card 074: entering the local mode preselects the model
+                    // and the context from the detected GPU, never a picker.
+                    let detection = crate::sidecar::gpu::detection();
+                    let choice = crate::sidecar::policy::choose(
+                        detection.vram_bytes(),
+                        &llamacpp::CURATED_MODELS,
+                    );
                     if self.draft.llm.local_model.is_none() {
-                        self.draft.llm.local_model = Some(llamacpp::default_model().id.to_owned());
+                        self.draft.llm.local_model = Some(choice.model_id.to_owned());
                     }
                     if self.context_text.is_empty() {
-                        self.context_text = llamacpp::DEFAULT_CONTEXT_SIZE.to_string();
+                        self.context_text = choice.ctx.to_string();
                     }
                 }
                 None
