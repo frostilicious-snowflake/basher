@@ -12,7 +12,10 @@
 //! English is the fallback language; DC-007 governs the *development* language
 //! and is not a constraint on user-facing copy.
 //!
-//! A miss returns the key text and never panics (CONVENTIONS: no `unwrap`).
+//! The resolution and lookup logic is pure ([`resolve_index`], [`lookup_in`]),
+//! so tests never have to mutate the process-wide language — which keeps the
+//! rest of the suite deterministic under parallel execution (the default is
+//! English, and only [`set_by_name`] changes it).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -44,17 +47,21 @@ const LANGS: [(u8, &str, &LanguageIdentifier); 2] = [(0, "en", &EN), (1, "sv", &
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
 /// Activate a language by its `ui.language` value.
+pub fn set_by_name(name: &str) {
+    CURRENT.store(resolve_index(name), Ordering::Relaxed);
+}
+
+/// Resolve a `ui.language` word to a [`LANGS`] index (pure).
 ///
 /// `"auto"` (or empty/unknown) resolves from the system locale via
-/// `sys-locale`, falling back to English; `"en"`/`"sv"` select directly. An
-/// unknown value resolves to English (tolerant, like `de_splash`).
-pub fn set_by_name(name: &str) {
-    let index = match name.trim().to_ascii_lowercase().as_str() {
+/// `sys-locale`, falling back to English; `"en"`/`"sv"` select directly; any
+/// other value resolves to English (tolerant, like `de_splash`).
+fn resolve_index(name: &str) -> u8 {
+    match name.trim().to_ascii_lowercase().as_str() {
         "auto" | "" => detect_index(),
         "sv" | "svenska" | "swedish" => 1,
         _ => 0,
-    };
-    CURRENT.store(index, Ordering::Relaxed);
+    }
 }
 
 /// The language index the system locale asks for (English when unknown).
@@ -78,28 +85,36 @@ pub fn name() -> &'static str {
 }
 
 /// Translate `key` in the current language.
-///
-/// Falls back to English, then to the key text itself; it never panics and
-/// never surfaces `fluent-templates`' "Unknown localization key" debug string.
 #[must_use]
 pub fn t(key: &str) -> String {
+    lookup_in(current(), key)
+}
+
+/// Translate `key` with Fluent arguments in the current language, e.g.
+/// `ta("settings-port", &[("port", port.to_string())])`.
+#[must_use]
+pub fn ta(key: &str, args: &[(&'static str, String)]) -> String {
+    lookup_args_in(current(), key, args)
+}
+
+/// Look up `key` for an explicit language, falling back to English and then to
+/// the key text itself — never panicking, and never surfacing
+/// `fluent-templates`' "Unknown localization key" debug string. Pure.
+fn lookup_in(lang: &LanguageIdentifier, key: &str) -> String {
     LOCALES
-        .try_lookup(current(), key)
+        .try_lookup(lang, key)
         .or_else(|| LOCALES.try_lookup(&EN, key))
         .unwrap_or_else(|| key.to_owned())
 }
 
-/// Translate `key` with Fluent arguments, e.g.
-/// `ta("settings.port", &[("port", port.to_string())])`. Same English/key
-/// fallback as [`t`].
-#[must_use]
-pub fn ta(key: &str, args: &[(&'static str, String)]) -> String {
+/// The argument form of [`lookup_in`]. Pure.
+fn lookup_args_in(lang: &LanguageIdentifier, key: &str, args: &[(&'static str, String)]) -> String {
     let map: HashMap<Cow<'static, str>, _> = args
         .iter()
         .map(|(k, v)| (Cow::Borrowed(*k), v.as_str().into()))
         .collect();
     LOCALES
-        .try_lookup_with_args(current(), key, &map)
+        .try_lookup_with_args(lang, key, &map)
         .or_else(|| LOCALES.try_lookup_with_args(&EN, key, &map))
         .unwrap_or_else(|| key.to_owned())
 }
@@ -108,48 +123,43 @@ pub fn ta(key: &str, args: &[(&'static str, String)]) -> String {
 mod tests {
     use super::*;
 
-    /// Tests pin English so the many English-string assertions elsewhere stay
-    /// valid regardless of the host's locale.
-    fn english() {
-        set_by_name("en");
-    }
+    // These tests never call `set_by_name`: the resolution and lookup logic is
+    // pure, so the process-wide language stays at its English default and the
+    // rest of the suite (which asserts English UI strings) is deterministic.
 
     #[test]
-    fn explicit_names_select_and_unknown_falls_back_to_english() {
-        set_by_name("en");
-        assert_eq!(name(), "en");
-        set_by_name("sv");
-        assert_eq!(name(), "sv");
-        set_by_name("Svenska");
-        assert_eq!(name(), "sv");
+    fn resolution_selects_by_name_and_defaults_to_english() {
+        assert_eq!(resolve_index("en"), 0);
+        assert_eq!(resolve_index("EN"), 0);
+        assert_eq!(resolve_index("sv"), 1);
+        assert_eq!(resolve_index("Svenska"), 1);
         // Unknown / garbage / empty → English.
-        set_by_name("nonsense");
-        assert_eq!(name(), "en");
-        set_by_name("");
-        assert_eq!(name(), "en");
-        english();
+        assert_eq!(resolve_index("nonsense"), 0);
+        assert_eq!(resolve_index(""), 0);
     }
 
     #[test]
     fn a_keyed_string_resolves() {
-        english();
-        assert_eq!(t("app-name"), "Basher");
-    }
-
-    /// The English-fallback guarantee: until `sv` has its own catalogue (and
-    /// for any key a translation is missing), a Swedish selection still renders
-    /// English rather than the key.
-    #[test]
-    fn a_language_without_the_key_falls_back_to_english() {
-        set_by_name("sv");
-        assert_eq!(name(), "sv");
-        assert_eq!(t("yes"), "Yes");
-        english();
+        assert_eq!(lookup_in(&EN, "app-name"), "Basher");
     }
 
     #[test]
     fn a_missing_key_returns_the_key_and_never_panics() {
-        english();
-        assert_eq!(t("does-not-exist"), "does-not-exist");
+        assert_eq!(lookup_in(&EN, "does-not-exist"), "does-not-exist");
+    }
+
+    /// The English-fallback guarantee: until `sv` has its own catalogue (and
+    /// for any key a translation is missing), a Swedish lookup renders English
+    /// rather than the key.
+    #[test]
+    fn a_language_without_the_key_falls_back_to_english() {
+        assert_eq!(lookup_in(&SV, "yes"), "Yes");
+    }
+
+    /// The default active language is English, and `name()` reports it.
+    #[test]
+    fn the_default_active_language_is_english() {
+        assert_eq!(name(), "en");
+        assert_eq!(t("app-name"), "Basher");
     }
 }

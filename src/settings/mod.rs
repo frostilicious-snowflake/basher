@@ -199,6 +199,11 @@ pub struct SettingsPanel {
 /// background probe/install runs — the wizard modal's pattern).
 const MODAL_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// The `ui.language` values the Language row cycles through, in order
+/// (task 078, DC-066). A new language is one entry here plus its
+/// `locales/<code>/` catalogue.
+const LANGUAGES: [&str; 3] = ["auto", "en", "sv"];
+
 impl SettingsPanel {
     /// A new panel over a prefilled config (the file's current contents, or
     /// the live config as a fallback).
@@ -539,6 +544,14 @@ impl SettingsPanel {
                             false,
                         ),
                         SettingsRow::new(
+                            crate::i18n::t("settings-language"),
+                            RowKind::Action,
+                            Some(RowAction::CycleLanguage),
+                            language_label(&self.draft.ui.language),
+                            Some(crate::i18n::t("settings-language-hint")),
+                            false,
+                        ),
+                        SettingsRow::new(
                             "Splash intro",
                             RowKind::Toggle,
                             Some(RowAction::ToggleSplash),
@@ -697,7 +710,7 @@ impl SettingsPanel {
             Some(RowAction::CycleLocalModel) => {
                 "←/→ or Enter picks another model · ↑/↓ move · Esc cancel".to_owned()
             }
-            Some(RowAction::CycleTheme | RowAction::CycleBanner) => {
+            Some(RowAction::CycleTheme | RowAction::CycleBanner | RowAction::CycleLanguage) => {
                 "←/→ or Enter changes it · ↑/↓ move · Tab section · Esc cancel".to_owned()
             }
             Some(RowAction::ToggleSplash)
@@ -1095,6 +1108,12 @@ impl SettingsPanel {
                 crate::theme::set_by_name(&self.draft.ui.theme);
                 None
             }
+            Some(RowAction::CycleLanguage) => {
+                // Task 078, DC-066: draft-only — the panel is not re-localized
+                // live; Save applies it via `apply_config`.
+                self.cycle_language(1);
+                None
+            }
             Some(RowAction::ToggleSplash) => {
                 self.draft.ui.splash = !self.draft.ui.splash;
                 None
@@ -1315,8 +1334,23 @@ impl SettingsPanel {
                     (BannerMode::Never, _) => BannerMode::Always,
                 };
             }
+            Some(RowAction::CycleLanguage) => self.cycle_language(dir),
             _ => {}
         }
+    }
+
+    /// Cycle `ui.language` through [`LANGUAGES`] (task 078, DC-066). Draft-only:
+    /// the panel is not re-localized live — Save applies the new language via
+    /// `apply_config`, and Cancel leaves the config untouched.
+    fn cycle_language(&mut self, dir: isize) {
+        let current = self.draft.ui.language.trim().to_ascii_lowercase();
+        let index = LANGUAGES
+            .iter()
+            .position(|lang| *lang == current)
+            .unwrap_or(0);
+        let count = LANGUAGES.len() as isize;
+        let next = (index as isize + dir).rem_euclid(count) as usize;
+        self.draft.ui.language = LANGUAGES[next].to_owned();
     }
 
     /// Set the AI mode (seeding the local defaults when it turns on — card 074:
@@ -2539,6 +2573,16 @@ fn banner_label(mode: BannerMode) -> String {
     }
 }
 
+/// The label of a `ui.language` word (the Language row's value; the config
+/// keeps the raw word). Task 078, DC-066.
+fn language_label(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "en" => crate::i18n::t("settings-language-english"),
+        "sv" => crate::i18n::t("settings-language-swedish"),
+        _ => crate::i18n::t("settings-language-auto"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2784,6 +2828,55 @@ mod tests {
         assert_eq!(p.draft.ui.banner, BannerMode::Never);
         enter_on_action(&mut p, RowAction::CycleBanner);
         assert_eq!(p.draft.ui.banner, BannerMode::Always);
+    }
+
+    /// DC-066: the Language row cycles `ui.language` auto → en → sv and only
+    /// edits the draft; the panel itself keeps its language until Save.
+    #[test]
+    fn the_language_row_cycles_auto_en_sv_in_the_draft() {
+        let mut p = panel();
+        let row = &p.model().flat_rows()[row_of(&p, RowAction::CycleLanguage)];
+        assert_eq!(row.label, "Language");
+        assert_eq!(row.value, "Auto (system)");
+        assert_eq!(p.draft.ui.language, "auto");
+        assert!(!p.dirty());
+
+        enter_on_action(&mut p, RowAction::CycleLanguage);
+        assert_eq!(p.draft.ui.language, "en");
+        assert_eq!(
+            p.model().flat_rows()[row_of(&p, RowAction::CycleLanguage)].value,
+            "English"
+        );
+        enter_on_action(&mut p, RowAction::CycleLanguage);
+        assert_eq!(p.draft.ui.language, "sv");
+        assert_eq!(
+            p.model().flat_rows()[row_of(&p, RowAction::CycleLanguage)].value,
+            "Svenska"
+        );
+        // Back to auto, and the draft is dirty because it left the start value.
+        enter_on_action(&mut p, RowAction::CycleLanguage);
+        assert_eq!(p.draft.ui.language, "auto");
+        assert!(!p.dirty());
+
+        // `←/→` is the same cycle (`change_value`).
+        focus_action(&mut p, RowAction::CycleLanguage);
+        press(&mut p, KeyCode::Left);
+        assert_eq!(p.draft.ui.language, "sv");
+        press(&mut p, KeyCode::Right);
+        assert_eq!(p.draft.ui.language, "auto");
+    }
+
+    /// The Language row's selection flows into the Save outcome (and thus the
+    /// config + `apply_config`).
+    #[test]
+    fn saving_the_language_reaches_the_outcome() {
+        let mut p = panel();
+        focus_action(&mut p, RowAction::CycleLanguage);
+        press(&mut p, KeyCode::Right); // auto → en
+        match p.save_outcome() {
+            SettingsOutcome::Saved { config, .. } => assert_eq!(config.ui.language, "en"),
+            other => panic!("expected Saved, got {other:?}"),
+        }
     }
 
     #[test]

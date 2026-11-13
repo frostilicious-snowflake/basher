@@ -50,6 +50,9 @@ pub enum RowAction {
     /// Cycle the theme (task 048); the change previews immediately and is
     /// saved with the rest of the draft.
     CycleTheme,
+    /// Cycle the UI language (`ui.language`: auto → en → sv). Draft-only: the
+    /// panel does not re-render live — Save applies it (task 078, DC-066).
+    CycleLanguage,
     /// Flip the splash intro (shown at every start, or skipped).
     ToggleSplash,
     /// Cycle the startup banner (always → first launch → never).
