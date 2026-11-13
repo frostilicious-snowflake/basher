@@ -163,7 +163,6 @@ settings-sub-install-searxng = install Basher's private SearXNG
 settings-sub-searxng-deps = uv + a private Python environment, run by granian
 settings-sub-install-dir = install dir: { $dir }
 settings-sub-searxng-size = ≈450 MB on disk · starts and stops with Basher
-settings-sub-preparing = preparing
 settings-sub-installing-searxng = installing SearXNG — { $label }
 settings-sub-searxng-running = ✓ Basher's private SearXNG is running
 settings-sub-search-connected = ✓ web search is connected

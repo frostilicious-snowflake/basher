@@ -29,9 +29,19 @@ def find_sources(patterns: list[str]) -> list[Path]:
     return sorted((ROOT / "src").rglob("*.rs"))
 
 
+TEST_MOD = re.compile(
+    r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub\s+(?:\([^)]*\)\s*)?)?mod\s"
+)
+
+
 def strip_test_tail(text: str) -> str:
-    """Drop everything from the first `#[cfg(test)]` (test modules live at EOF)."""
-    match = re.search(r"#\[cfg\(test\)\]", text)
+    """Drop everything from the `#[cfg(test)] mod …` test module (it is at EOF).
+
+    Matches only the attribute that actually gates a module: `#[cfg(test)]` also
+    appears on individual test-only helper items (e.g. a `#[cfg(test)]` method
+    in the middle of a file), and cutting at those would hide real copy.
+    """
+    match = TEST_MOD.search(text)
     return text[: match.start()] if match else text
 
 

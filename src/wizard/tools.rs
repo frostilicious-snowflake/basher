@@ -565,8 +565,8 @@ impl Tools {
                 for (index, mode) in MODES.iter().enumerate() {
                     let (label, note) = crate::setup::fetch::mode_line(*mode);
                     let focused = index == *focus;
-                    action_row(f, y, label, focused);
-                    draw_truncated(f, 6, y + 1, note, dim_style());
+                    action_row(f, y, &label, focused);
+                    draw_truncated(f, 6, y + 1, &note, dim_style());
                     y += 3;
                 }
                 draw_footer(
@@ -998,7 +998,7 @@ impl Tools {
             }
             SetupPhase::Installing { stage, detail } => {
                 draw(f, 2, 3, &t("wizard-tools-installing-search"), plain_style());
-                let label = stage.map_or("preparing", SearxngStage::label);
+                let label = stage.map_or_else(|| t("setup-preparing"), SearxngStage::label);
                 draw(f, 4, 5, &format!("{} {label}", spinner()), plain_style());
                 if !detail.is_empty() {
                     draw_truncated(f, 4, 6, detail, dim_style());

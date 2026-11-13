@@ -27,6 +27,7 @@
 //! Portability (DC-025): detection and the connect test are pure HTTP/JSON;
 //! the private install is the sidecar's business (DC-037), not this module's.
 
+use crate::i18n::{t, ta};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -74,12 +75,15 @@ impl ProbeOutcome {
 /// SearXNG refuses `format=json` unless its settings allow it, so the error
 /// must name the fix, not just the status code.
 pub const JSON_BLOCKED_FIX: &str =
-    "set `search.formats: [html, json]` in settings.yml (search section) and restart";
+    "set `search.formats: [html, json]` in settings.yml (search section) and restart"; // i18n-exempt: the AI reads this (web_search tool), not the user
 
 /// The full 403 explanation (URL-less; the caller shows the URL).
 #[must_use]
 pub fn json_blocked_message() -> String {
-    format!("SearXNG refused the JSON API (403). Fix: {JSON_BLOCKED_FIX}")
+    ta(
+        "setup-searxng-json-blocked",
+        &[("fix", JSON_BLOCKED_FIX.to_string())],
+    )
 }
 
 /// Probe a SearXNG base URL with the JSON search API.
@@ -105,11 +109,17 @@ pub fn probe(base_url: &str) -> ProbeOutcome {
         Err(err) => {
             return ProbeOutcome::Down {
                 reason: if err.is_timeout() {
-                    format!("could not reach SearXNG at {base} (timed out)")
+                    ta("setup-searxng-timeout", &[("base", base.to_string())])
                 } else if err.is_connect() {
-                    format!("nothing is listening at {base}")
+                    ta(
+                        "setup-searxng-nothing-listening",
+                        &[("base", base.to_string())],
+                    )
                 } else {
-                    format!("request to {base} failed: {err}")
+                    ta(
+                        "setup-searxng-request-failed",
+                        &[("base", base.to_string()), ("err", err.to_string())],
+                    )
                 },
             };
         }
@@ -122,14 +132,20 @@ pub fn probe(base_url: &str) -> ProbeOutcome {
     }
     if !status.is_success() {
         return ProbeOutcome::Down {
-            reason: format!("SearXNG at {base} answered with HTTP {status}"),
+            reason: ta(
+                "setup-searxng-http-status",
+                &[("base", base.to_string()), ("status", status.to_string())],
+            ),
         };
     }
     let body = match response.text() {
         Ok(body) => body,
         Err(err) => {
             return ProbeOutcome::Down {
-                reason: format!("could not read the SearXNG response at {base}: {err}"),
+                reason: ta(
+                    "setup-searxng-read-failed",
+                    &[("base", base.to_string()), ("err", err.to_string())],
+                ),
             };
         }
     };
@@ -137,11 +153,11 @@ pub fn probe(base_url: &str) -> ProbeOutcome {
         Ok(value) => value,
         Err(_) => {
             return ProbeOutcome::Down {
-                reason: format!("SearXNG at {base} did not return JSON"),
+                reason: ta("setup-searxng-not-json", &[("base", base.to_string())]),
             };
         }
     };
-    let sample = first_result_line(&value).unwrap_or_else(|| "(no results for 'test')".to_owned());
+    let sample = first_result_line(&value).unwrap_or_else(|| t("setup-searxng-no-results"));
     ProbeOutcome::Up { sample }
 }
 
@@ -154,7 +170,7 @@ pub fn first_result_line(body: &Value) -> Option<String> {
     let title = first
         .get("title")
         .and_then(Value::as_str)
-        .unwrap_or("(no title)");
+        .map_or_else(|| t("setup-searxng-no-title"), str::to_owned);
     let url = first.get("url").and_then(Value::as_str).unwrap_or("");
     if url.is_empty() {
         Some(title.to_owned())
@@ -377,20 +393,20 @@ pub fn mode_options(found: Option<&(String, String)>) -> Vec<ModeOption> {
 pub fn mode_line(option: &ModeOption) -> (String, String) {
     match option {
         ModeOption::UseFound(url) => (
-            format!("Use the running instance at {url}"),
-            "it answered a test search".to_owned(),
+            ta("setup-searxng-mode-found", &[("url", url.to_string())]),
+            t("setup-searxng-mode-found-note"),
         ),
         ModeOption::Connect => (
-            "Connect to an instance…".to_owned(),
-            "type an address, then test it".to_owned(),
+            t("setup-searxng-mode-connect"),
+            t("setup-searxng-mode-connect-note"),
         ),
         ModeOption::InstallPrivate => (
-            "Let Basher install and run its own SearXNG".to_owned(),
-            "≈450 MB on disk · runs as your user · starts and stops with Basher".to_owned(),
+            t("setup-searxng-mode-install"),
+            t("setup-searxng-mode-install-note"),
         ),
         ModeOption::Off => (
-            "Turn web search off".to_owned(),
-            "the AI answers from its own knowledge only".to_owned(),
+            t("setup-searxng-mode-off"),
+            t("setup-searxng-mode-off-note"),
         ),
     }
 }
@@ -705,7 +721,7 @@ fn handle_connect(
                 set_connect(setup, &|phase| {
                     if let SetupPhase::Connect { test, .. } = phase {
                         *test = Some(ProbeOutcome::Down {
-                            reason: "type an address first".to_owned(),
+                            reason: t("setup-type-address-first"),
                         });
                     }
                 });
@@ -826,9 +842,10 @@ pub fn setup_tick(setup: &mut SearxngSetup, config: &mut Config) {
             // An instance that answered 403 is worth naming: the fix is one
             // settings line away.
             let warning = results.iter().find_map(|(url, outcome)| match outcome {
-                ProbeOutcome::JsonBlocked { fix } => {
-                    Some(format!("{url} answered but blocks the JSON API — {fix}"))
-                }
+                ProbeOutcome::JsonBlocked { fix } => Some(ta(
+                    "setup-searxng-blocks-json",
+                    &[("url", url.to_string()), ("fix", fix.clone())],
+                )),
                 _ => None,
             });
             setup.phase = SetupPhase::Mode {
@@ -860,9 +877,7 @@ pub fn setup_tick(setup: &mut SearxngSetup, config: &mut Config) {
                 // wizard on "installing…" forever.
                 None => {
                     setup.phase = SetupPhase::Failed {
-                        message: "the install ended without reporting a result — check the \
-                                  SearXNG log next to the install directory"
-                            .to_owned(),
+                        message: t("setup-searxng-install-no-result"),
                         dir,
                     };
                 }
@@ -975,8 +990,9 @@ const PROBE_ATTEMPTS: u32 = 3;
 const PROBE_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// What a success with a slow first search reports as its sample.
-const SLOW_SEARCH_NOTE: &str =
-    "the first search was slow (an engine hung) — the instance is up and will warm up";
+fn slow_search_note() -> String {
+    t("setup-searxng-first-search-slow")
+}
 
 /// Confirm the freshly started private instance is usable.
 ///
@@ -997,8 +1013,9 @@ fn usable_outcome(
         match probe(&base) {
             ProbeOutcome::Up { sample } => return Ok((base, sample)),
             ProbeOutcome::JsonBlocked { fix } => {
-                return Err(format!(
-                    "the private instance started but blocks the JSON API — {fix}"
+                return Err(ta(
+                    "setup-searxng-private-blocks-json",
+                    &[("fix", fix.clone())],
                 ));
             }
             ProbeOutcome::Down { reason } => last = Some(reason),
@@ -1008,9 +1025,9 @@ fn usable_outcome(
         }
     }
     if sidecar.healthy_instance().is_some() {
-        return Ok((base, SLOW_SEARCH_NOTE.to_owned()));
+        return Ok((base, slow_search_note()));
     }
-    Err(last.unwrap_or_else(|| format!("the private instance did not answer at {base}")))
+    Err(last.unwrap_or_else(|| ta("setup-searxng-private-no-answer", &[("base", base.clone())])))
 }
 
 /// Spawn the private install thread (detached, like the sidecar install: if

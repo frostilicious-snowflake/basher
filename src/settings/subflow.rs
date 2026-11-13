@@ -227,7 +227,7 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
             lines.push(SubflowLine::Skip);
         }
         SetupPhase::Installing { stage, detail } => {
-            let label = stage.map_or_else(|| t("settings-sub-preparing"), |s| s.label().to_owned());
+            let label = stage.map_or_else(|| t("setup-preparing"), |s| s.label().to_owned());
             lines.push(SubflowLine::Status {
                 text: ta("settings-sub-installing-searxng", &[("label", label)]),
                 kind: StatusKind::Busy,

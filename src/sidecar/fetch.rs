@@ -15,6 +15,7 @@
 //! each fetch runs its console script with a timeout. Startup costs the
 //! install; after that a fetch is one process.
 
+use crate::i18n::t;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -83,11 +84,11 @@ pub fn ensure_installed(paths: &FetchPaths, stage: &mut dyn FnMut(&str)) -> Resu
         return Ok(());
     }
     // The uv binary is shared with the other sidecars.
-    stage("preparing uv…");
+    stage(&t("sidecar-fetch-stage-uv"));
     let uv_bin = uv::ensure_uv(&paths.uv_dir)?;
     std::fs::create_dir_all(&paths.install_root)?;
 
-    stage("creating a private Python environment…");
+    stage(&t("sidecar-fetch-stage-venv"));
     let output = Command::new(&uv_bin)
         .arg("venv")
         .arg("--python")
@@ -103,7 +104,7 @@ pub fn ensure_installed(paths: &FetchPaths, stage: &mut dyn FnMut(&str)) -> Resu
         )));
     }
 
-    stage("installing the page reader (trafilatura)…");
+    stage(&t("sidecar-fetch-stage-deps"));
     let python = paths.venv().join("bin").join("python");
     let output = Command::new(&uv_bin)
         .arg("pip")
@@ -121,11 +122,9 @@ pub fn ensure_installed(paths: &FetchPaths, stage: &mut dyn FnMut(&str)) -> Resu
         )));
     }
     if !is_installed(paths) {
-        return Err(AppError::Sidecar(
-            "the environment installed but the trafilatura command is missing".to_owned(),
-        ));
+        return Err(AppError::Sidecar(t("sidecar-fetch-missing-command")));
     }
-    stage("ready");
+    stage(&t("sidecar-fetch-stage-ready"));
     Ok(())
 }
 

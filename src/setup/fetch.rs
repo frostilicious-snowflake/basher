@@ -9,6 +9,7 @@
 //! ([`HostAction::StartInstall`] and [`HostAction::TestConnect`]) — the host
 //! owns the threads — so the whole flow is unit-testable.
 
+use crate::i18n::{t, ta};
 use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
@@ -44,14 +45,14 @@ pub fn take_test() -> Option<(String, Result<String, String>)> {
 /// reported as a failure, never a panic.
 pub fn spawn_install(setup: &mut FetchSetup) {
     let progress = Arc::new(Mutex::new(Progress {
-        detail: "starting…".to_owned(),
+        detail: t("setup-progress-starting"),
         done: false,
         error: None,
     }));
     setup.progress = Some(progress.clone());
     std::thread::spawn(move || {
         let result = crate::sidecar::fetch::FetchPaths::default_dirs()
-            .ok_or_else(|| "no home directory: the fetcher cannot be installed".to_owned());
+            .ok_or_else(|| t("setup-fetch-no-home"));
         let outcome = match result {
             Ok(paths) => {
                 let mut report = |stage: &str| {
@@ -65,7 +66,7 @@ pub fn spawn_install(setup: &mut FetchSetup) {
             Err(err) => Err(err),
         };
         if let Ok(mut state) = progress.lock() {
-            state.detail = "done".to_owned();
+            state.detail = t("setup-progress-done");
             state.done = true;
             state.error = outcome.err();
         }
@@ -102,10 +103,11 @@ pub fn probe(base_url: &str, token: &str) -> Result<String, String> {
                 })
                 .unwrap_or(false);
             if answered {
-                Ok("fetched example.com".to_owned())
+                Ok(t("setup-fetch-fetched"))
             } else {
-                Err(format!(
-                    "{base_url} answered, but not like crawl4ai (expected a markdown answer)"
+                Err(ta(
+                    "setup-fetch-not-crawl4ai",
+                    &[("base", base_url.to_string())],
                 ))
             }
         }
@@ -114,17 +116,31 @@ pub fn probe(base_url: &str, token: &str) -> Result<String, String> {
             let body = response.text().unwrap_or_default();
             let head: String = body.chars().take(160).collect();
             match status.as_u16() {
-                404 => Err(format!(
-                    "{base_url} is not a crawl4ai server: its markdown endpoint is missing \
-                     (page fetching needs crawl4ai there, or a bridge in front of it)"
+                404 => Err(ta(
+                    "setup-fetch-not-crawl4ai-404",
+                    &[("base", base_url.to_string())],
                 )),
-                401 | 403 => Err(format!(
-                    "{base_url} rejected the token ({status}) — check the API key"
+                401 | 403 => Err(ta(
+                    "setup-fetch-token-rejected",
+                    &[
+                        ("base", base_url.to_string()),
+                        ("status", status.to_string()),
+                    ],
                 )),
-                _ => Err(format!("{base_url} answered {status}: {head}")),
+                _ => Err(ta(
+                    "setup-fetch-answered",
+                    &[
+                        ("base", base_url.to_string()),
+                        ("status", status.to_string()),
+                        ("head", head.clone()),
+                    ],
+                )),
             }
         }
-        Err(err) => Err(format!("{base_url}: {err}")),
+        Err(err) => Err(ta(
+            "setup-fetch-error",
+            &[("base", base_url.to_string()), ("err", err.to_string())],
+        )),
     }
 }
 
@@ -144,20 +160,14 @@ pub const MODES: [Mode; 3] = [Mode::Own, Mode::Connect, Mode::Off];
 
 /// The label and note of one option.
 #[must_use]
-pub fn mode_line(mode: Mode) -> (&'static str, &'static str) {
+pub fn mode_line(mode: Mode) -> (String, String) {
     match mode {
-        Mode::Own => (
-            "Let Basher install its own fetcher",
-            "trafilatura in a private environment · ≈20 MB · reads articles and docs",
-        ),
+        Mode::Own => (t("setup-fetch-mode-own"), t("setup-fetch-mode-own-note")),
         Mode::Connect => (
-            "Connect to a crawl4ai server…",
-            "type an address, then test it · renders JavaScript",
+            t("setup-fetch-mode-connect"),
+            t("setup-fetch-mode-connect-note"),
         ),
-        Mode::Off => (
-            "Don't fetch pages",
-            "the AI works from search snippets and its own knowledge",
-        ),
+        Mode::Off => (t("setup-fetch-mode-off"), t("setup-fetch-mode-off-note")),
     }
 }
 
@@ -407,7 +417,7 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                         wire_managed(config);
                         let dir = install_dir();
                         setup.phase = Phase::Success {
-                            detail: format!("Basher's own fetcher is ready ({dir})"),
+                            detail: ta("setup-fetch-ready", &[("dir", dir.to_string())]),
                         };
                         HostAction::None
                     } else {
@@ -484,7 +494,7 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                     setup.phase = Phase::Connect {
                         address,
                         focus,
-                        state: ConnectState::Failed("type an address first".to_owned()),
+                        state: ConnectState::Failed(t("setup-type-address-first")),
                     };
                     HostAction::None
                 }
@@ -508,7 +518,10 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                     let url = base_url(&address);
                     wire_connected(config, &url, &setup.token);
                     setup.phase = Phase::Success {
-                        detail: format!("connected to {url} — {message}"),
+                        detail: ta(
+                            "setup-fetch-connected",
+                            &[("url", url.to_string()), ("message", message.to_string())],
+                        ),
                     };
                     HostAction::None
                 }
@@ -529,7 +542,7 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                                 setup.phase = Phase::Connect {
                                     address,
                                     focus,
-                                    state: ConnectState::Failed("type an address first".to_owned()),
+                                    state: ConnectState::Failed(t("setup-type-address-first")),
                                 };
                                 HostAction::None
                             }
@@ -557,7 +570,7 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
         Phase::Consent { .. } => match intent {
             Intent::Activate => {
                 setup.phase = Phase::Installing {
-                    detail: "starting…".to_owned(),
+                    detail: t("setup-progress-starting"),
                 };
                 HostAction::StartInstall
             }
@@ -575,7 +588,7 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
         Phase::Failed { .. } => match intent {
             Intent::Activate => {
                 setup.phase = Phase::Installing {
-                    detail: "retrying…".to_owned(),
+                    detail: t("setup-progress-retrying"),
                 };
                 HostAction::StartInstall
             }
@@ -640,7 +653,7 @@ pub fn tick(setup: &mut FetchSetup, config: &mut Config) {
             wire_managed(config);
             let dir = install_dir();
             setup.phase = Phase::Success {
-                detail: format!("Basher's own fetcher is ready ({dir})"),
+                detail: ta("setup-fetch-ready", &[("dir", dir.to_string())]),
             };
         }
         Some(error) => {

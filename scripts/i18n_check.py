@@ -8,7 +8,9 @@ Two jobs:
    keys English does, and carry the same `{ $arg }` names per key.
 2. `--modules a.rs b.rs …`: a completeness scan — flag any remaining
    UI-looking string literal in the listed (already-converted) Rust modules, so
-   an untranslated leak cannot hide.
+   an untranslated leak cannot hide. A literal may opt out by carrying an
+   `i18n-exempt` marker on its own line (for copy that reaches the model, not
+   the user — e.g. the `web_search` fix text).
 
 Python 3 stdlib only. Reuses the extractor so the two never disagree.
 
@@ -106,11 +108,15 @@ def check_modules(modules: list[str]) -> int:
             print(f"warn: no such file: {name}", file=sys.stderr)
             continue
         text = strip_test_tail(path.read_text(encoding="utf-8", errors="replace"))
+        source_lines = text.splitlines()
         for line, lit in extract_literals(text):
             v, note = verdict(lit)
-            if v == "ui":
-                leaks += 1
-                print(f"{name}:{line}\t{lit}")
+            if v != "ui":
+                continue
+            if "i18n-exempt" in source_lines[line - 1]:
+                continue
+            leaks += 1
+            print(f"{name}:{line}\t{lit}")
     if leaks:
         print(f"FAIL: {leaks} UI-looking literal(s) still in the converted modules")
         return 1

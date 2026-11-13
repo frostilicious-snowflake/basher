@@ -26,6 +26,7 @@
 //! The manager takes explicit paths ([`SearxngSidecar::with_paths`]) so
 //! unit tests never touch the real home directory.
 
+use crate::i18n::{t, ta};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -177,17 +178,17 @@ pub enum SearxngStage {
 impl SearxngStage {
     /// A short human label for the stage (progress lines and the wizard).
     #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Uv => "preparing uv",
-            Self::Download => "downloading the source",
-            Self::Extract => "unpacking the source",
-            Self::Environment => "creating the Python environment",
-            Self::Dependencies => "installing dependencies",
-            Self::Starting => "starting the server",
-            Self::Ready => "ready",
-            Self::Failed => "failed",
-        }
+    pub fn label(self) -> String {
+        t(match self {
+            Self::Uv => "sidecar-searxng-stage-uv",
+            Self::Download => "sidecar-searxng-stage-download",
+            Self::Extract => "sidecar-searxng-stage-extract",
+            Self::Environment => "sidecar-searxng-stage-environment",
+            Self::Dependencies => "sidecar-searxng-stage-dependencies",
+            Self::Starting => "sidecar-searxng-stage-starting",
+            Self::Ready => "sidecar-searxng-stage-ready",
+            Self::Failed => "sidecar-searxng-stage-failed",
+        })
     }
 }
 
@@ -216,7 +217,7 @@ pub struct SearxngState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallStep {
     /// Shown while the step runs ("downloading the SearXNG source…").
-    pub label: &'static str,
+    pub label: String,
     /// The absolute program path (or a bare name resolved on `PATH`).
     pub program: String,
     /// The arguments, in order.
@@ -441,7 +442,7 @@ server:
 #[must_use]
 pub fn download_step(install_root: &Path) -> InstallStep {
     InstallStep {
-        label: "downloading the SearXNG source…",
+        label: t("sidecar-searxng-step-download"),
         program: "curl".to_owned(),
         args: vec![
             "-LsSf".to_owned(),
@@ -456,7 +457,7 @@ pub fn download_step(install_root: &Path) -> InstallStep {
 #[must_use]
 pub fn venv_step(uv_binary: &Path, install_root: &Path) -> InstallStep {
     InstallStep {
-        label: "creating the Python environment…",
+        label: t("sidecar-searxng-step-venv"),
         program: uv_binary.display().to_string(),
         args: vec![
             "venv".to_owned(),
@@ -474,7 +475,7 @@ pub fn deps_step(uv_binary: &Path, install_root: &Path) -> InstallStep {
     let src = src_dir(install_root);
     let venv_python = venv_dir(install_root).join("bin").join("python");
     InstallStep {
-        label: "installing dependencies…",
+        label: t("sidecar-searxng-step-deps"),
         program: uv_binary.display().to_string(),
         args: vec![
             "pip".to_owned(),
@@ -687,7 +688,10 @@ impl SearxngSidecar {
             if should_reuse(healthy, &state.version) {
                 report(SearxngProgress {
                     stage: SearxngStage::Ready,
-                    detail: format!("✓ running on port {}", state.port),
+                    detail: ta(
+                        "sidecar-searxng-running",
+                        &[("port", state.port.to_string())],
+                    ),
                 });
                 return Ok(SearxngInfo {
                     pid: state.pid,
@@ -783,7 +787,7 @@ impl SearxngSidecar {
 
         report(SearxngProgress {
             stage: SearxngStage::Starting,
-            detail: "starting web search…".to_owned(),
+            detail: t("sidecar-searxng-starting"),
         });
         let port = free_port().map_err(fail)?;
         let (program, args) = server_command(&self.paths.install_root, port);
@@ -810,9 +814,12 @@ impl SearxngSidecar {
             command.process_group(0);
         }
         let child = command.spawn().map_err(|err| {
-            AppError::Sidecar(format!(
-                "failed to start the SearXNG server ({}): {err}",
-                program.display()
+            AppError::Sidecar(ta(
+                "sidecar-searxng-start-failed",
+                &[
+                    ("program", program.display().to_string()),
+                    ("err", err.to_string()),
+                ],
             ))
         });
         let child = child.map_err(fail)?;
@@ -826,17 +833,19 @@ impl SearxngSidecar {
                 break;
             }
             if !pid_alive(pid) {
-                return Err(fail(AppError::Sidecar(format!(
-                    "the SearXNG server exited during startup (see {})",
-                    self.paths.log_file.display()
+                return Err(fail(AppError::Sidecar(ta(
+                    "sidecar-searxng-exited",
+                    &[("log", self.paths.log_file.display().to_string())],
                 ))));
             }
             if Instant::now() >= deadline {
                 self.stop_saved(pid);
-                return Err(fail(AppError::Sidecar(format!(
-                    "SearXNG did not become healthy within {}s (see {})",
-                    STARTUP_TIMEOUT.as_secs(),
-                    self.paths.log_file.display()
+                return Err(fail(AppError::Sidecar(ta(
+                    "sidecar-searxng-unhealthy",
+                    &[
+                        ("secs", STARTUP_TIMEOUT.as_secs().to_string()),
+                        ("log", self.paths.log_file.display().to_string()),
+                    ],
                 ))));
             }
             std::thread::sleep(HEALTH_POLL_INTERVAL);
@@ -859,7 +868,7 @@ impl SearxngSidecar {
         .map_err(fail)?;
         report(SearxngProgress {
             stage: SearxngStage::Ready,
-            detail: format!("✓ running on port {port}"),
+            detail: ta("sidecar-searxng-running", &[("port", port.to_string())]),
         });
         Ok(info)
     }
@@ -883,7 +892,7 @@ impl SearxngSidecar {
 
         report(SearxngProgress {
             stage: SearxngStage::Uv,
-            detail: "installing uv…".to_owned(),
+            detail: t("sidecar-searxng-installing-uv"),
         });
         uv::ensure_uv(&self.paths.uv_dir)?;
         let uv_binary = uv::uv_binary(&self.paths.uv_dir);
@@ -903,7 +912,7 @@ impl SearxngSidecar {
         if !src_dir(root).join("searx").join("webapp.py").is_file() {
             report(SearxngProgress {
                 stage: SearxngStage::Extract,
-                detail: "unpacking the SearXNG source…".to_owned(),
+                detail: t("sidecar-searxng-step-extract"),
             });
             extract_tarball(&tarball, root)?;
         }
@@ -969,9 +978,9 @@ fn run_step(step: &InstallStep, cwd: &Path) -> Result<(), AppError> {
     let output = match output {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(AppError::Sidecar(format!(
-                "`{}` was not found — install it and retry",
-                step.program
+            return Err(AppError::Sidecar(ta(
+                "sidecar-searxng-tool-missing",
+                &[("tool", step.program.clone())],
             )));
         }
         Err(err) => {
@@ -1145,7 +1154,7 @@ mod tests {
     #[test]
     fn display_quotes_arguments_with_spaces() {
         let step = InstallStep {
-            label: "l",
+            label: "l".to_owned(),
             program: "curl".to_owned(),
             args: vec!["a b".to_owned(), "c".to_owned()],
         };
@@ -1577,7 +1586,7 @@ mod tests {
     fn run_step_reports_a_missing_program() {
         let dir = temp_dir("run-step-missing");
         let step = InstallStep {
-            label: "doing something…",
+            label: "doing something…".to_owned(),
             program: "definitely-not-a-program-basher".to_owned(),
             args: vec![],
         };
@@ -1591,7 +1600,7 @@ mod tests {
     fn run_step_quotes_the_failing_output() {
         let dir = temp_dir("run-step-fail");
         let step = InstallStep {
-            label: "failing…",
+            label: "failing…".to_owned(),
             program: "sh".to_owned(),
             args: vec!["-c".to_owned(), "echo boom >&2; exit 3".to_owned()],
         };
