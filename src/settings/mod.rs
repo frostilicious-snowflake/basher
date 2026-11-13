@@ -745,14 +745,17 @@ impl SettingsPanel {
     /// A one-line explanation of the active mode (DC-053). Always present, so
     /// the value never stands unexplained.
     fn mode_hint(&self) -> Option<String> {
-        Some(
-            match self.draft.llm.mode {
-                LlmMode::OpenAiCompatible => "any OpenAI-compatible server",
-                LlmMode::Native => "Basher runs it for you",
-                LlmMode::Disabled => "no AI features; the shell works as usual",
-            }
-            .to_owned(),
-        )
+        Some(match self.draft.llm.mode {
+            LlmMode::OpenAiCompatible => "any OpenAI-compatible server".to_owned(),
+            // Card 073: the row that says "Basher runs it for you" is also
+            // where the backend belongs — and, once the runtime is installed,
+            // the device the *server itself* reports (its own verdict, cached).
+            LlmMode::Native => match gpu::runtime_devices().first() {
+                Some(device) => format!("Basher runs it for you · {device}"),
+                None => format!("Basher runs it for you · {}", gpu::detection().summary()),
+            },
+            LlmMode::Disabled => "no AI features; the shell works as usual".to_owned(),
+        })
     }
 
     /// The managed local model row's value: label plus download size.
@@ -786,17 +789,19 @@ impl SettingsPanel {
                 // Card 073/074: the row also says what the machine will run it
                 // on — the detected backend, whether its official runtime is
                 // installed, and the context the policy asks for.
+                // Card 073/074: the row says what it costs and whether the
+                // machine can run it yet. The detected backend is on the mode
+                // row above, so this line stays inside the panel's width.
                 let detection = crate::sidecar::gpu::detection();
                 let runtime = Self::runtime_state(detection.flavor);
                 format!(
-                    "~{} RAM · {} · {} · {} · Enter cycles",
+                    "~{} RAM · {} · {} · Enter cycles",
                     llamacpp::display_size(model.ram_bytes_8k),
                     if model.tool_calling {
                         "tools"
                     } else {
                         "no tools"
                     },
-                    detection.summary(),
                     runtime
                 )
             })
@@ -840,7 +845,7 @@ impl SettingsPanel {
             return format!("{} runtime ready", flavor.backend());
         }
         format!(
-            "{} build not installed ({} — the wizard downloads it)",
+            "{} build not installed ({})",
             flavor.backend(),
             llamacpp::display_size(release::asset(flavor).bytes)
         )

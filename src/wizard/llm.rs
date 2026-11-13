@@ -911,8 +911,11 @@ impl LlmScreen {
         }
         let backend = Flavor::from_key(&state.flavor).map_or("llama.cpp", Flavor::backend);
         if state.done {
+            let version = gpu::runtime_version()
+                .map(|line| format!(" ({line})"))
+                .unwrap_or_default();
             return Some((
-                format!("✓ the {backend} build is installed"),
+                format!("✓ the {backend} build is installed{version}"),
                 Style::default().fg(theme::ansi(2)),
             ));
         }

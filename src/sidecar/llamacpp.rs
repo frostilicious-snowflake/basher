@@ -241,27 +241,8 @@ impl LlamaPaths {
     }
 
     #[must_use]
-    pub fn bin_dir(&self) -> PathBuf {
-        self.root.join("bin")
-    }
-
-    #[must_use]
     pub fn model_path(&self, candidate: &CuratedModel) -> PathBuf {
         self.models_dir().join(candidate.file)
-    }
-
-    /// The generic path used by a packaged/installed server.
-    #[must_use]
-    pub fn installed_binary(&self) -> PathBuf {
-        self.bin_dir().join(server_exe_name())
-    }
-}
-
-fn exe_suffix() -> &'static str {
-    if cfg!(windows) {
-        ".exe"
-    } else {
-        ""
     }
 }
 
