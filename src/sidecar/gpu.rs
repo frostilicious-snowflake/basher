@@ -16,7 +16,11 @@
 use std::path::{Path, PathBuf};
 
 /// A GPU vendor Basher can name (used for the report, not the decision).
+///
+/// Only the vendors a *host* probe can construct are live code on that host;
+/// the rest exist for the parsers, which are unit-tested everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub enum Vendor {
     Nvidia,
     Amd,
@@ -28,6 +32,7 @@ pub enum Vendor {
 impl Vendor {
     /// The short label the settings/wizard rows show.
     #[must_use]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Nvidia => "NVIDIA",
@@ -69,7 +74,9 @@ pub enum Flavor {
 }
 
 /// Every flavor, in catalog order (kept in sync with
-/// [`crate::sidecar::release::CATALOG`] by a test).
+/// [`crate::sidecar::release::CATALOG`] by a test, which is also its only
+/// reader: the *live* list is the catalog table).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const FLAVORS: [Flavor; 10] = [
     Flavor::MetalArm64,
     Flavor::MetalX64,
@@ -223,6 +230,7 @@ pub fn flavor_for(os: Os, arch: HostArch, gpus: &[Gpu], vulkan: bool) -> Flavor 
 /// output: one `name, MiB` line per GPU. Unparseable lines are skipped (a
 /// driver that answers with an error must not turn into a fake GPU).
 #[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_nvidia_smi(output: &str) -> Vec<Gpu> {
     output
         .lines()
@@ -244,6 +252,7 @@ pub fn parse_nvidia_smi(output: &str) -> Vec<Gpu> {
 
 /// Map a `/sys/class/drm/card*/device/vendor` value (`0x10de`) to a vendor.
 #[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_drm_vendor(value: &str) -> Option<Vendor> {
     match value.trim().to_ascii_lowercase().as_str() {
         "0x10de" => Some(Vendor::Nvidia),
@@ -257,6 +266,7 @@ pub fn parse_drm_vendor(value: &str) -> Option<Vendor> {
 /// 3): one `Name|AdapterRAM` line per device (`AdapterRAM` is bytes and is
 /// often 0 for cards above 4 GB, which the policy treats as unknown).
 #[must_use]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn parse_windows_gpus(output: &str) -> Vec<Gpu> {
     output
         .lines()
@@ -522,6 +532,7 @@ fn vulkan_loader_present() -> bool {
 }
 
 /// Where distros put the Vulkan loader when `ldconfig` is not helpful.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const VULKAN_LOADER_PATHS: [&str; 5] = [
     "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
     "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
@@ -556,10 +567,37 @@ pub fn list_devices(binary: &Path) -> Vec<String> {
     parse_device_list(&output)
 }
 
-/// A Path for the runtime's own directory (`llama-server`'s parent).
+/// The installed runtime binary for the decided flavor, when there is one.
+fn runtime_binary() -> Option<PathBuf> {
+    let paths = crate::sidecar::llamacpp::LlamaPaths::default_dirs()?;
+    crate::sidecar::release::installed(&paths, detection().flavor).map(|runtime| runtime.binary())
+}
+
+/// The devices the *installed* runtime reports (`--list-devices`), cached for
+/// the process: it is a subprocess call, the answer cannot change while Basher
+/// runs, and this is the honest "what is actually running" line the status
+/// surfaces show (the server's own verdict, not our guess).
 #[must_use]
-pub fn binary_in(dir: &Path) -> PathBuf {
-    dir.join(crate::sidecar::llamacpp::server_exe_name())
+pub fn runtime_devices() -> Vec<String> {
+    static DEVICES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    DEVICES
+        .get_or_init(|| {
+            runtime_binary()
+                .map(|binary| list_devices(&binary))
+                .unwrap_or_default()
+        })
+        .clone()
+}
+
+/// The installed runtime's own version line, cached like [`runtime_devices`].
+#[must_use]
+pub fn runtime_version() -> Option<String> {
+    static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            runtime_binary().and_then(|binary| crate::sidecar::llamacpp::server_version(&binary))
+        })
+        .clone()
 }
 
 #[cfg(test)]

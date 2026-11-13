@@ -24,10 +24,6 @@ pub const CONTEXT_CAP: u64 = 131_072;
 pub const CPU_CONTEXT_CAP: u64 = 32_768;
 
 const GB: u64 = 1_000_000_000;
-/// Usable VRAM thresholds (weights + 128k KV + working room).
-const QWEN_VRAM: u64 = 9_500_000_000;
-const E4B_VRAM: u64 = 5_500_000_000;
-const E2B_VRAM: u64 = 3_800_000_000;
 
 /// What the policy picked, and why (the wizard and `:settings` show all of
 /// it: the owner's item 5 is "show what is actually running").

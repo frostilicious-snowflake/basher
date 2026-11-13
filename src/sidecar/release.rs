@@ -29,7 +29,10 @@ use crate::error::AppError;
 
 /// The pinned upstream release tag (llama.cpp rolling build).
 pub const TAG: &str = "b12345";
-/// The commit behind [`TAG`], recorded so a running build can be identified.
+/// The commit behind [`TAG`], recorded so a running build can be identified
+/// (the paths are keyed by the tag; this is the traceable pin, and
+/// `scripts/pin-llama.sh` rewrites both).
+#[allow(dead_code)]
 pub const COMMIT: &str = "2a4daf0e08d6a9b6993ee0d4a9a3cfc35a6f405c";
 
 /// How the archive is packed (Windows ships `.zip`, everything else `.tar.gz`).
@@ -37,16 +40,6 @@ pub const COMMIT: &str = "2a4daf0e08d6a9b6993ee0d4a9a3cfc35a6f405c";
 pub enum Archive {
     TarGz,
     Zip,
-}
-
-impl Archive {
-    #[must_use]
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::TarGz => "tar.gz",
-            Self::Zip => "zip",
-        }
-    }
 }
 
 /// One pinned asset: the flavor it serves, its release file name, the digest
