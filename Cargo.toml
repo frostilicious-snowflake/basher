@@ -11,6 +11,13 @@ chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive"] }
 crossterm = "0.29.0"
 dirs = "7.0.0"
+# Localization (task 078, DC-066): Fluent catalogues embedded into the binary at
+# compile time by `static_loader!`. Pure Rust (fluent-bundle/langid/intl-memoizer),
+# so the self-contained static artifact is unchanged; nothing is read from disk.
+fluent-templates = "0.15"
+# `ui.language = "auto"`: resolve the system locale (pure Rust; correct on
+# Linux, macOS and Windows), the same seam `brand.rs`'s UTF-8 check stands in for.
+sys-locale = "0.3"
 # pure-Rust CommonMark parser (no system deps): the single markdown parser for
 # the model's answer, rendered by two thin renderers (ratatui + ANSI/SGR).
 pulldown-cmark = { version = "0.13", default-features = false }

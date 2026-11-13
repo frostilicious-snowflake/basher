@@ -240,6 +240,12 @@ impl Default for ToolsConfig {
 #[serde(default, rename_all = "snake_case")]
 pub struct UiConfig {
     pub theme: String,
+    /// The UI language (task 078, DC-066): `"auto"` follows the system locale
+    /// (resolved via `sys-locale`, English when unknown) and is the default;
+    /// `"en"`/`"sv"` select a language directly. An unknown value resolves to
+    /// English at runtime (tolerant, like the `ui.splash` words).
+    #[serde(default = "language_default")]
+    pub language: String,
     /// Whether the splash screen plays at startup (DC-058). On by default:
     /// the splash shows on **every** launch unless it is turned off. `--splash`
     /// always forces it, and a non-tty run prints one plain line instead.
@@ -259,6 +265,12 @@ pub struct UiConfig {
 
 /// The default maximum AI-text width (columns); see [`UiConfig::text_width`].
 pub const DEFAULT_TEXT_WIDTH: u16 = 100;
+
+/// The serde/`Default` value of `ui.language`: follow the system locale.
+#[must_use]
+pub fn language_default() -> String {
+    "auto".to_owned()
+}
 
 /// The serde/`Default` value of `ui.splash`: the splash is on unless turned off.
 #[must_use]
@@ -297,6 +309,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: "dark".to_owned(),
+            language: language_default(),
             splash: splash_default(),
             banner: BannerMode::default(),
             text_width: DEFAULT_TEXT_WIDTH,
@@ -487,6 +500,7 @@ mod tests {
         assert!(config.tools.open_terminal.enabled);
         assert!(!config.tools.searxng.enabled);
         assert_eq!(config.ui.theme, "dark");
+        assert_eq!(config.ui.language, "auto");
         assert!(config.ui.splash, "the splash is on by default");
         let _ = std::fs::remove_file(&path);
     }
@@ -513,6 +527,25 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, r#"{"ui": {"splash": false}}"#).unwrap();
         assert!(!Config::load_from(&path).unwrap().ui.splash);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// DC-066: `ui.language` defaults to `auto` and round-trips; an unknown
+    /// value still loads (it resolves to English at runtime, so the config
+    /// parse is tolerant).
+    #[test]
+    fn language_defaults_to_auto_and_accepts_any_value() {
+        assert_eq!(Config::default().ui.language, "auto");
+
+        let path = temp_path("language.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"ui": {"language": "sv"}}"#).unwrap();
+        assert_eq!(Config::load_from(&path).unwrap().ui.language, "sv");
+
+        let mut config = Config::default();
+        config.ui.language = "sv".to_owned();
+        config.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path).unwrap().ui.language, "sv");
         let _ = std::fs::remove_file(&path);
     }
 
