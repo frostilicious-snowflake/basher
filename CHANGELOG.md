@@ -112,6 +112,16 @@ and this project adheres to semantic versioning.
   say "only the first launch" any more), and `--splash` still forces it. The
   splash-seen marker file is gone with the mode.
 
+- **The distribution artifact is named for its platform (DC-059).**
+  `scripts/dist.sh` produced `dist/basher` on every host, so a Mac build and a
+  Linux build were indistinguishable by name (and easy to mix up when copying
+  a binary between machines). It now writes **`dist/basher-mac`** on macOS,
+  **`dist/basher-linux`** on Linux and **`dist/basher-windows`** on Windows —
+  the last one recognized but still refused, since Windows support has not
+  started (DC-025 tier 3, task 062; the error names the artifact it would
+  build). The script also prints the binary's platform (`file -b`) on every
+  host, not just for the static musl build.
+
 ### Fixed
 
 - **Action rows in `:settings` show their value again (DC-058).** The panel's

@@ -279,17 +279,19 @@ You can reopen the wizard any time with `./basher.sh --wizard`, or — after set
 Basher ships as a **single self-contained binary** — no Rust toolchain, no system packages, no build step on the target (DC-034):
 
 ```bash
-./scripts/dist.sh            # host build: macOS (arm64/x86_64) or Linux x86_64 glibc
+./scripts/dist.sh            # host build → dist/basher-mac or dist/basher-linux
 ./scripts/dist.sh --static   # Linux only: static musl build (any x86_64 Linux)
 ./scripts/dist.sh --macos    # explicit macOS host build
 ```
 
-Copy `dist/basher` to the other machine (check the printed sha256), `chmod +x` it, and run it. On first launch the onboarding wizard runs locally (API key, tools, theme). The Open Terminal sidecar installs its pinned `uv` under the data directory on first use — that one step needs network + curl; without it Basher runs fully, the Open Terminal tool is simply unavailable. All state (config, sessions, journal, notes, skills) lives per-machine under `~/.config/basher/` on Linux and `~/Library/Application Support/basher/` on macOS.
+The artifact is named for the platform it was built for — `basher-mac` on macOS, `basher-linux` on Linux, `basher-windows` on Windows (recognized, not built yet: DC-025 tier 3 / task 062) — so a binary always says which system it belongs to (DC-059).
+
+Copy it (e.g. `dist/basher-mac`) to the other machine (check the printed sha256), `chmod +x` it, and run it. On first launch the onboarding wizard runs locally (API key, tools, theme). The Open Terminal sidecar installs its pinned `uv` under the data directory on first use — that one step needs network + curl; without it Basher runs fully, the Open Terminal tool is simply unavailable. All state (config, sessions, journal, notes, skills) lives per-machine under `~/.config/basher/` on Linux and `~/Library/Application Support/basher/` on macOS.
 
 On macOS an unsigned binary that arrived through a browser or a chat app is quarantined by Gatekeeper; clear that one attribute after copying it:
 
 ```bash
-xattr -d com.apple.quarantine ./basher
+xattr -d com.apple.quarantine ./basher-mac
 ```
 
 Building locally and copying the file yourself does not set the quarantine flag. Signing and notarization need an Apple Developer identity and are a separate packaging step (DC-056).
