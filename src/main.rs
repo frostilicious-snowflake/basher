@@ -18,6 +18,12 @@ mod export;
 mod hud;
 // `history` feeds the `Ctrl+R` fuzzy history picker (task 019).
 mod history;
+// `i18n` is the localization seam (task 078, DC-066): the compile-time-embedded
+// Fluent catalogues and the process-wide active language. The lookup helpers
+// are consumed as the settings/wizard copy is converted, so the module carries
+// the same in-progress `allow(dead_code)` as `llm`/`settings` above.
+#[allow(dead_code)]
+mod i18n;
 mod input;
 // `journal` exposes the record hooks consumed by `app` (human path) and
 // `tools` (AI path); the binary initializes it at startup.
@@ -117,6 +123,10 @@ fn main() -> Result<(), AppError> {
     // The active palette (task 048): the config's `ui.theme`, resolved before
     // anything paints.
     theme::set_by_name(&config.ui.theme);
+    // The active language (task 078, DC-066): resolved before the splash, the
+    // wizard and the app so every surface paints in `ui.language` (`auto` =
+    // the system locale). A saved change re-applies via `apply_config`.
+    i18n::set_by_name(&config.ui.language);
     let first_launch = config::first_launch();
     trace::log(format!(
         "config loaded (first launch: {first_launch}, theme {}, text width {}, llm {:?}, open_terminal {}, searxng {}{})",

@@ -4208,6 +4208,9 @@ impl App {
         self.config = config;
         // A theme change takes effect on the next frame (task 048).
         crate::theme::set_by_name(&self.config.ui.theme);
+        // A language change repaints on the next frame too (task 078 DC-066):
+        // the panel edits the draft and Save applies it here.
+        crate::i18n::set_by_name(&self.config.ui.language);
         self.filter
             .set_enabled(AiAvailability::from_config(&self.config).is_enabled());
         // Journal master switch (DC-024): hot-applied; retention/caps take
