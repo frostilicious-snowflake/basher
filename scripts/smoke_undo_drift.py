@@ -342,6 +342,21 @@ def main():
     checks["C: single r restores silently"] = c.read_file() == "v0\n"
     codes.append(c.close())
 
+    # --- Scenario D: the in-place edit (the owner's report, task 076) ---
+    # `sed -i` writes without a redirect, so the classifier used to track
+    # nothing and the op never reached the undo list.
+    print("=== D: sed -i is undoable ===")
+    d = Session("sed")
+    d.seed_file("v1\n")
+    d.run_line("sed -i '' 's/v1/v2/' f.txt")
+    checks["D: the sed edit landed"] = d.read_file() == "v2\n"
+    listing = phase_text(d.open_undo())
+    checks["D: the undo list shows the sed op"] = "sed -i" in listing
+    restored = phase_text(type_slow(d.master, "r") + wait_for(d.master, "restored"))
+    checks["D: r restores the pre-edit content"] = d.read_file() == "v1\n"
+    checks["D: restore notice"] = "restored" in restored
+    codes.append(d.close())
+
     with open("/tmp/opencode/undo_drift_raw.bin", "wb") as f:
         f.write(all_data)
 

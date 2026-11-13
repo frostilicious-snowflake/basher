@@ -180,6 +180,24 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **`:undo` now sees the edits that actually changed your files (task 076,
+  DC-065).** A real AI turn appended a block to `~/.zshrc` through a heredoc and
+  then rewrote a line with `sed -i`; the undo list came back empty — "the
+  journal says there are no undoable operations" — even though both commands
+  were in the journal. Two independent gaps: the classifier discarded the
+  **whole line** when it contained an unquoted `;` (the heredoc *body* is a
+  script — its `;` is data, not a command separator), and `sed -i` was not a
+  known command class at all, so an in-place edit was invisible. Now the line is
+  cut into **statements**, each analyzed on its own with the targets unioned
+  (`cat f | grep x > out.txt` tracks `out.txt`, `rm a; rm b` tracks both),
+  heredoc bodies are skipped, leading shell keywords (`then`, `do`, `{`,
+  `time`) no longer hide the command behind them, and `sed -i` / `perl -i` /
+  `ex` / `patch` are tracked — their file arguments, never the program text.
+  `untracked` now means only "this line cannot be cut into statements at all"
+  (an unterminated quote or heredoc). Found on the way and fixed: an input
+  redirect's target (`patch f < d.diff`) was tracked as a file the command
+  writes.
+
 - **A turn's prompt is never printed twice, and a running turn keeps owning
   the input (task 070, DC-060).** The AI-mode path echoed the submitted line
   into the terminal grid as well as adding it to the transcript, so after the

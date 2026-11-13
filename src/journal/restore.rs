@@ -918,6 +918,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The owner's report (2026-11-13, task 076/DC-065): an AI's
+    /// `cat >> file << 'EOF'` append and a `sed -i` edit were journalled but
+    /// never reached the undo list — the whole line was discarded (`;` inside
+    /// the heredoc *body*, and `sed` was not a class at all). Both must now be
+    /// listed *and* restorable.
+    #[test]
+    fn a_heredoc_append_and_an_in_place_edit_are_undoable() {
+        let (journal, base, work) = setup("owner-report");
+        let zshrc = work.join("zshrc");
+        std::fs::write(&zshrc, b"# original\n").unwrap();
+
+        // 1. The heredoc append (its body is a shell script full of `;`).
+        let append = "cat >> zshrc << 'EOF'\n\n# Colored prompt\n\
+                      if [ \"$USER\" = root ]; then\n  PS1='red'\nfi\nEOF";
+        journal.process(append, Some(work.clone()), Author::Ai);
+        std::fs::write(&zshrc, b"# original\n\n# Colored prompt\n").unwrap();
+
+        // 2. The in-place edit.
+        let sed_line = "sed -i '' 's|# original|# edited|' zshrc";
+        journal.process(sed_line, Some(work.clone()), Author::Ai);
+        std::fs::write(&zshrc, b"# edited\n\n# Colored prompt\n").unwrap();
+
+        let records = load_records(journal.journal_dir());
+        let ops = build_ops(&records, 10);
+        assert_eq!(ops.len(), 2, "both commands are undoable now");
+        assert!(ops.iter().all(Op::has_snapshot), "both carry a blob");
+        assert_eq!(ops[0].line, sed_line, "newest first");
+        assert!(ops.iter().all(|op| op.author == Author::Ai));
+
+        // Undoing the edit restores the file as the append left it.
+        let report = restore(&journal, &ops[0], Author::Human).unwrap();
+        assert!(report.ok(), "report: {}", report.summary());
+        assert_eq!(
+            std::fs::read(&zshrc).unwrap(),
+            b"# original\n\n# Colored prompt\n"
+        );
+
+        // The append op is still there and restores the pre-append state.
+        let records = load_records(journal.journal_dir());
+        let ops = build_ops(&records, 10);
+        let append_op = ops
+            .iter()
+            .find(|op| op.line.starts_with("cat >> zshrc"))
+            .expect("the append op is undoable");
+        assert_eq!(append_op.class, OpClass::Modify);
+        let report = restore(&journal, append_op, Author::Human).unwrap();
+        assert!(report.ok(), "report: {}", report.summary());
+        assert_eq!(std::fs::read(&zshrc).unwrap(), b"# original\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn restore_reverts_a_modified_file_and_undoes_itself() {
         let (journal, base, work) = setup("revert");
