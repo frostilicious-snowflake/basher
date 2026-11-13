@@ -146,6 +146,10 @@ fn main() -> Result<(), AppError> {
             SplashMode::FirstLaunch => !splash::has_been_seen(),
         };
     let mut typeahead: Vec<u8> = Vec::new();
+    // The onboarding wizard takes the screen right after the splash on first
+    // launch (or with `--wizard`), so the splash must not glide the wordmark
+    // into a startup banner that will never paint (DC-057).
+    let wizard_runs = cli.wizard || first_launch;
     trace::log(if show_splash {
         "splash: start"
     } else {
@@ -153,7 +157,7 @@ fn main() -> Result<(), AppError> {
     });
     let splash_at = std::time::Instant::now();
     if show_splash {
-        match splash::run() {
+        match splash::run(app::splash_ending(wizard_runs, config.ui.banner)) {
             Ok(collected) => {
                 // Mark seen only when the splash actually displayed (or was
                 // deliberately skipped after the grace window). A failed run
@@ -175,7 +179,7 @@ fn main() -> Result<(), AppError> {
         trace::took("splash", splash_at.elapsed());
     }
     let wizard_at = std::time::Instant::now();
-    if cli.wizard || first_launch {
+    if wizard_runs {
         trace::log("wizard: start");
         match wizard::run(&config, first_launch)? {
             WizardOutcome::Saved(saved) => {
@@ -194,7 +198,7 @@ fn main() -> Result<(), AppError> {
         }
     }
 
-    if cli.wizard || first_launch {
+    if wizard_runs {
         trace::took("wizard", wizard_at.elapsed());
     }
 

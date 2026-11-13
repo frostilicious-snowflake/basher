@@ -2748,6 +2748,24 @@ fn banner_enabled(mode: BannerMode) -> bool {
     }
 }
 
+/// Whether the splash should settle into the startup banner, or end on the
+/// centred wordmark (DC-057).
+///
+/// The settle exists only to hand the wordmark to the banner's top-left origin,
+/// so it is skipped whenever nothing will paint that banner next: the
+/// onboarding wizard takes the screen (first launch, or `--wizard`), and
+/// `ui.banner = never` paints no art at all. Deciding it here keeps one
+/// predicate for "the banner shows", the same one [`banner_enabled`] uses, so
+/// the two surfaces cannot drift.
+#[must_use]
+pub(crate) fn splash_ending(wizard_runs: bool, banner: BannerMode) -> splash::Ending {
+    if wizard_runs || !banner_enabled(banner) {
+        splash::Ending::Stay
+    } else {
+        splash::Ending::Settle
+    }
+}
+
 /// Compute the terminal-grid area from the full terminal size (minus the
 /// HUD row and the status strip row).
 ///
@@ -8961,6 +8979,29 @@ mod tests {
         assert!(banner_enabled(BannerMode::Always));
         assert!(!banner_enabled(BannerMode::Never));
         // `FirstLaunch` depends on a marker file; only assert the pure cases.
+    }
+
+    /// DC-057: the splash settles only when the banner will continue the
+    /// wordmark. The wizard wins regardless of the banner mode, and `never`
+    /// never settles; `always` settles on a normal launch.
+    #[test]
+    fn the_splash_settles_only_into_a_banner_that_paints() {
+        assert_eq!(
+            splash_ending(false, BannerMode::Always),
+            splash::Ending::Settle
+        );
+        assert_eq!(
+            splash_ending(true, BannerMode::Always),
+            splash::Ending::Stay
+        );
+        assert_eq!(
+            splash_ending(true, BannerMode::FirstLaunch),
+            splash::Ending::Stay
+        );
+        assert_eq!(
+            splash_ending(false, BannerMode::Never),
+            splash::Ending::Stay
+        );
     }
 
     /// Task 010 regression: the resize race left a 20-row grid (stale state)

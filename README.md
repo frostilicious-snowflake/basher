@@ -59,7 +59,7 @@ The shell remains the default executor and the old `command not found` seam rema
 ### Shell experience
 
 - **🎨 Bash-like TUI** — your real shell (`$SHELL -i -l`) in a real terminal: native rendering, 10k-line scrollback, mouse wheel + `Ctrl+Alt+↑/↓`, full-screen apps.
-- **🎬 Splash + startup banner** — a large, legible `BASHER` wordmark (ANSI Shadow) revealed by a diagonal-gradient wipe with a shimmer and a fading tagline; its last beat glides the wordmark up to sit as a banner above the first prompt on every launch, then scrolls away with output (a MOTD, not fixed chrome). Skippable after 300 ms, and it degrades cleanly: `NO_COLOR` / reduced motion render it static, `tmux`/`screen` skip the shimmer, narrow or non-UTF-8 terminals fall back to ASCII art, and a non-tty / `TERM=dumb` / `CI` run prints one plain line and skips the alternate screen (cards 040/066, DC-055).
+- **🎬 Splash + startup banner** — a large, legible `BASHER` wordmark (ANSI Shadow) revealed by a diagonal-gradient wipe with a shimmer and a fading tagline; its last beat glides the wordmark up to sit as a banner above the first prompt on every launch, then scrolls away with output (a MOTD, not fixed chrome). Skippable after 300 ms, and it degrades cleanly: `NO_COLOR` / reduced motion render it static, `tmux`/`screen` skip the shimmer, narrow or non-UTF-8 terminals fall back to ASCII art, and a non-tty / `TERM=dumb` / `CI` run prints one plain line and skips the alternate screen (cards 040/066, DC-055; the glide is skipped when the onboarding wizard takes the screen next, DC-057).
 - **⌨️ App-mode keyboard** — when a full-screen app owns the alternate screen every key is the app's: `Ctrl+X` exits nano, `Ctrl+Q` is the app's own, `F1` is its help, and Alt/Meta arrives as an `ESC` prefix. Basher does not start a turn, run a `:`-command, suggest ghost text, or journal the app's keystrokes.
 - **🧩 AI side panel** — `Ctrl+Alt+B` (or the topbar's `Panel(Ctrl+Alt+B)`) splits the terminal beside the app. Off by default, app-mode only; the normal shell keeps its inline transcript.
 - **⚡ Ghost-text** — type natural language at the real prompt and Basher suggests a shell command as a dim ghost suffix (`Tab`/`→` accepts, any other key dismisses). Accepted pairs are **remembered locally**: similar phrases get an instant `· remembered` suggestion with no model call.
@@ -196,7 +196,7 @@ Every setting below is also editable in `:settings` after setup — parity with 
 - `tools.fetch` — page fetching: `enabled`, `managed` (Basher's own trafilatura environment), `base_url` (a crawl4ai server, preferred when set and also used for JavaScript pages) and `api_key` (its bearer token, if it needs one).
 - `ui.theme` — `tokyo-night` (default), `gruvbox-dark`, `nord`, or `solarized-light`. Picked in the wizard's appearance step (live preview) or in `:settings`; `dark`/`light` are accepted as aliases for the first and last.
 - `ui.text_width` — the maximum visible width of the AI's text (default `100` columns); `0` uses the whole terminal width. Long answers wrap here instead of running the full width of a wide terminal.
-- `ui.banner` — `always` (the default), `first_launch`, or `never`: the ASCII wordmark printed as a startup banner above the first prompt, on every launch and scrolling away with output (the splash's settle glides into the same spot). Editable as **Startup banner** in `:settings`. Takes effect on the next launch.
+- `ui.banner` — `always` (the default), `first_launch`, or `never`: the ASCII wordmark printed as a startup banner above the first prompt, on every launch and scrolling away with output (the splash's settle glides into the same spot, except when the onboarding wizard follows, DC-057). Editable as **Startup banner** in `:settings`. Takes effect on the next launch.
 - `ui.splash` — `first_launch`, `always`, or `never`; `--splash` always forces it. The splash reveals a large, legible wordmark (ANSI Shadow `BASHER`) with a short diagonal-gradient wipe and a fading tagline, over a light starfield. It degrades everywhere: `NO_COLOR` or reduced motion (`BASHER_REDUCE_MOTION`/`NO_ANIMATIONS`) render it static, `tmux`/`screen` skip the shimmer, a non-UTF-8 terminal or a narrow one falls back to ASCII art, and a non-tty / `TERM=dumb` / `CI` run prints one plain `Basher v…` line and skips the alternate screen.
 
 Data layout under the config directory (`~/.config/basher/`, or
@@ -260,7 +260,7 @@ One command — `basher.sh` handles the toolchain PATH, builds if the binary is 
 
 ### First Launch
 
-On first launch (no config file yet), a short splash plays, the `BASHER` wordmark settles into a startup banner above your prompt (every launch by default; `ui.banner`), and Basher runs an onboarding wizard with five steps:
+On first launch (no config file yet), a short splash plays and Basher runs an onboarding wizard with five steps. (The splash's wordmark settles into the startup banner only when the banner will actually follow — on a first launch the wizard takes the screen, so the splash ends on the centred art; DC-057.) Afterwards the `BASHER` wordmark sits above your prompt as a startup banner (every launch by default; `ui.banner`):
 
 1. Welcome
 2. LLM — mode, endpoint, API key, model, context size
