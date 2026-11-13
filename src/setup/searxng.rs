@@ -168,57 +168,52 @@ pub fn normalize(base_url: &str) -> String {
     base_url.trim().trim_end_matches('/').to_owned()
 }
 
-/// Compose the address + port fields into a base URL.
+/// The connect screen's one address field, as a base URL.
 ///
-/// `None` when the address is empty. A missing scheme becomes `http://`, and
-/// a trailing port on the address is replaced by a non-empty port field, so
-/// the two fields can never produce a URL with two ports.
+/// The user types or pastes a single address — `http://192.0.2.1:3000`,
+/// `https://search.example.com/searxng`, or the browser URL of a search page
+/// (`http://box:8888/search`). A missing scheme becomes `http://`, trailing
+/// `/` characters go, and a pasted `/search` suffix goes too: the JSON
+/// search endpoint is appended by the probe itself and is never stored or
+/// shown. An explicit port, an `https` scheme, and a path prefix survive.
+/// `None` when there is nothing to test (empty, or nothing but a scheme).
 #[must_use]
-pub fn compose_url(address: &str, port: &str) -> Option<String> {
-    let address = address.trim();
-    if address.is_empty() {
+pub fn base_url(address: &str) -> Option<String> {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let with_scheme = if address.contains("://") {
-        address.to_owned()
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_owned()
     } else {
-        format!("http://{address}")
+        format!("http://{trimmed}")
     };
-    let without_trailing = with_scheme.trim_end_matches('/').to_owned();
-    let port = port.trim();
-    if port.is_empty() {
-        // No port field: whatever the address says stands.
-        return Some(normalize(&without_trailing));
+    // Only a scheme (`http://`) is nothing to test.
+    let after_scheme = with_scheme
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&with_scheme);
+    if after_scheme.is_empty() || after_scheme.chars().all(|c| c == '/') {
+        return None;
     }
-    // An explicit port field wins over one typed into the address: drop the
-    // address's own port so the URL can never end up with two.
-    let base = match without_trailing.rsplit_once(':') {
-        Some((head, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => {
-            head.to_owned()
-        }
-        _ => without_trailing,
-    };
-    Some(normalize(&format!("{base}:{port}")))
+    Some(strip_endpoint_suffix(&with_scheme, "/search"))
 }
 
-/// Split a URL into the address and port fields (the connect screen's
-/// prefill). `(address, port)`, port empty when the URL has none.
-#[must_use]
-pub fn split_url(url: &str) -> (String, String) {
-    let normalized = normalize(url);
-    // Only a port after the authority's `:` counts (never the scheme's).
-    let after_scheme = match normalized.split_once("://") {
-        Some((_, rest)) => rest,
-        None => normalized.as_str(),
-    };
-    match after_scheme.rsplit_once(':') {
-        Some((_, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => {
-            let (head, port) = normalized
-                .rsplit_once(':')
-                .unwrap_or((normalized.as_str(), ""));
-            (head.to_owned(), port.to_owned())
+/// Drop trailing `/` characters and a pasted internal endpoint suffix from a
+/// URL. The suffix is only stripped while an authority remains, so a host
+/// literally named like the suffix (`http://search`) is never mangled.
+fn strip_endpoint_suffix(url: &str, suffix: &str) -> String {
+    let mut current = url.to_owned();
+    loop {
+        let trimmed = current.trim_end_matches('/');
+        let stripped = trimmed
+            .strip_suffix(suffix)
+            .filter(|rest| rest.contains("://"))
+            .map_or_else(|| trimmed.to_owned(), str::to_owned);
+        if stripped == current {
+            return stripped;
         }
-        _ => (normalized, String::new()),
+        current = stripped;
     }
 }
 
@@ -350,22 +345,6 @@ pub struct SetupProgress {
     pub done: bool,
 }
 
-/// The connect screen's two text fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectField {
-    Address,
-    Port,
-}
-
-impl ConnectField {
-    fn other(self) -> Self {
-        match self {
-            Self::Address => Self::Port,
-            Self::Port => Self::Address,
-        }
-    }
-}
-
 /// One option on the mode screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModeOption {
@@ -402,7 +381,7 @@ pub fn mode_line(option: &ModeOption) -> (String, String) {
         ),
         ModeOption::Connect => (
             "Connect to an instance…".to_owned(),
-            "type an address and port, then test it".to_owned(),
+            "type an address, then test it".to_owned(),
         ),
         ModeOption::InstallPrivate => (
             "Let Basher install and run its own SearXNG".to_owned(),
@@ -430,13 +409,11 @@ pub enum SetupPhase {
         /// The focused option index.
         focus: usize,
     },
-    /// Type an address + port and test it (the LLM-endpoint-style screen).
+    /// Type an address and test it (the LLM-endpoint-style screen).
     Connect {
         /// Carried so `Esc` can go back to the mode screen with its options.
         found: Option<(String, String)>,
         address: String,
-        port: String,
-        focus: ConnectField,
         /// The last test outcome (`None` = never tested).
         test: Option<ProbeOutcome>,
         /// A test is in flight.
@@ -577,13 +554,9 @@ pub fn setup_handle(
         SetupPhase::Connect {
             found,
             address,
-            port,
-            focus,
             test,
             testing,
-        } => handle_connect(
-            setup, config, found, address, port, focus, test, testing, intent,
-        ),
+        } => handle_connect(setup, config, found, address, test, testing, intent),
         SetupPhase::Consent { dir } => match intent {
             SetupIntent::Activate => SetupHostAction::StartPrivate {
                 dir: PathBuf::from(dir),
@@ -602,15 +575,16 @@ pub fn setup_handle(
             },
             // "connect instead" — the other way to get web search.
             SetupIntent::ConnectInstead => {
-                let (address, port) = match &config.tools.searxng.base_url {
-                    Some(url) => split_url(url),
-                    None => ("http://localhost".to_owned(), String::new()),
-                };
+                let address = config
+                    .tools
+                    .searxng
+                    .base_url
+                    .as_deref()
+                    .and_then(base_url)
+                    .unwrap_or_else(|| DEFAULT_LOCAL_URL.to_owned());
                 setup.phase = SetupPhase::Connect {
                     found: None,
                     address,
-                    port,
-                    focus: ConnectField::Address,
                     test: None,
                     testing: false,
                 };
@@ -664,18 +638,15 @@ fn handle_mode(
                     SetupHostAction::None
                 }
                 ModeOption::Connect => {
-                    let (address, port) = match &found {
-                        Some((url, _)) => split_url(url),
-                        None => {
-                            let (address, port) = split_url(DEFAULT_LOCAL_URL);
-                            (address, port)
+                    let address = match found {
+                        Some((url, _)) => {
+                            base_url(&url).unwrap_or_else(|| DEFAULT_LOCAL_URL.to_owned())
                         }
+                        None => DEFAULT_LOCAL_URL.to_owned(),
                     };
                     setup.phase = SetupPhase::Connect {
                         found: found.clone(),
                         address,
-                        port,
-                        focus: ConnectField::Address,
                         test: None,
                         testing: false,
                     };
@@ -711,22 +682,20 @@ fn handle_mode(
     }
 }
 
-/// The connect screen's intent handling.
-#[allow(clippy::too_many_arguments)]
+/// The connect screen's intent handling. One field: the keyboard always
+/// edits the address.
 fn handle_connect(
     setup: &mut SearxngSetup,
     config: &mut Config,
     found: Option<(String, String)>,
     address: String,
-    port: String,
-    focus: ConnectField,
     test: Option<ProbeOutcome>,
     testing: bool,
     intent: SetupIntent,
 ) -> SetupHostAction {
-    let compose = || compose_url(&address, &port);
+    let compose = || base_url(&address);
     match intent {
-        // The test runs against whatever the fields currently say.
+        // The test runs against whatever the address currently says.
         SetupIntent::Test => {
             if testing {
                 return SetupHostAction::None;
@@ -747,46 +716,18 @@ fn handle_connect(
             }
             SetupHostAction::TestConnect { url }
         }
-        // The connect screen has two fields: any focus move toggles them.
-        SetupIntent::MoveFocus(_) => {
-            let next = focus.other();
-            if let SetupPhase::Connect { focus, .. } = &mut setup.phase {
-                *focus = next;
-            }
-            SetupHostAction::None
-        }
+        // One field only: there is nothing to move the focus between.
+        SetupIntent::MoveFocus(_) => SetupHostAction::None,
         SetupIntent::Input(c) => {
-            if let SetupPhase::Connect {
-                address,
-                port,
-                focus,
-                test,
-                ..
-            } = &mut setup.phase
-            {
-                let field = match focus {
-                    ConnectField::Address => address,
-                    ConnectField::Port => port,
-                };
-                field.push(c);
+            if let SetupPhase::Connect { address, test, .. } = &mut setup.phase {
+                address.push(c);
                 *test = None;
             }
             SetupHostAction::None
         }
         SetupIntent::Backspace => {
-            if let SetupPhase::Connect {
-                address,
-                port,
-                focus,
-                test,
-                ..
-            } = &mut setup.phase
-            {
-                let field = match focus {
-                    ConnectField::Address => address,
-                    ConnectField::Port => port,
-                };
-                field.pop();
+            if let SetupPhase::Connect { address, test, .. } = &mut setup.phase {
+                address.pop();
                 *test = None;
             }
             SetupHostAction::None
@@ -852,7 +793,7 @@ pub fn setup_tick(setup: &mut SearxngSetup, config: &mut Config) {
     // the next test starts clean).
     if let Some((url, outcome)) = report.test.clone() {
         let current = match &setup.phase {
-            SetupPhase::Connect { address, port, .. } => compose_url(address, port),
+            SetupPhase::Connect { address, .. } => base_url(address),
             _ => None,
         };
         if current.as_deref() == Some(url.as_str()) {
@@ -1113,13 +1054,11 @@ mod tests {
         )
     }
 
-    fn connect_setup(address: &str, port: &str) -> SearxngSetup {
+    fn connect_setup(address: &str) -> SearxngSetup {
         SearxngSetup::with_paths(
             SetupPhase::Connect {
                 found: None,
                 address: address.to_owned(),
-                port: port.to_owned(),
-                focus: ConnectField::Address,
                 test: None,
                 testing: false,
             },
@@ -1129,42 +1068,54 @@ mod tests {
     }
 
     #[test]
-    fn compose_url_handles_scheme_port_and_defaults() {
+    fn base_url_defaults_the_scheme_and_keeps_ports_and_paths() {
+        // A missing scheme becomes http://.
         assert_eq!(
-            compose_url("http://localhost", "8888").as_deref(),
+            base_url("localhost:8888").as_deref(),
             Some("http://localhost:8888")
         );
+        // An explicit port survives.
         assert_eq!(
-            compose_url("localhost:8888", "").as_deref(),
+            base_url("http://localhost:8888").as_deref(),
             Some("http://localhost:8888")
         );
-        // The port field wins over a port typed into the address.
+        // https and a path prefix survive.
         assert_eq!(
-            compose_url("http://box:8080", "8888").as_deref(),
-            Some("http://box:8888")
+            base_url("https://search.example.com/searxng").as_deref(),
+            Some("https://search.example.com/searxng")
         );
+        // Surrounding whitespace is trimmed.
         assert_eq!(
-            compose_url("https://search.example.com", "443").as_deref(),
-            Some("https://search.example.com:443")
+            base_url("  http://box:8080  ").as_deref(),
+            Some("http://box:8080")
         );
-        assert_eq!(compose_url("   ", "8888"), None);
     }
 
     #[test]
-    fn split_url_round_trips_compose_url() {
+    fn base_url_strips_trailing_slashes_and_the_search_suffix() {
         assert_eq!(
-            split_url("http://localhost:8888"),
-            ("http://localhost".to_owned(), "8888".to_owned())
+            base_url("http://localhost:8888/").as_deref(),
+            Some("http://localhost:8888")
+        );
+        // The user pastes a browser URL; the /search endpoint is ours.
+        assert_eq!(
+            base_url("http://box:8888/search").as_deref(),
+            Some("http://box:8888")
         );
         assert_eq!(
-            split_url("https://search.example.com"),
-            ("https://search.example.com".to_owned(), String::new())
+            base_url("http://box:8888/search/").as_deref(),
+            Some("http://box:8888")
         );
-        let url = compose_url("http://localhost", "8888").expect("compose");
-        assert_eq!(
-            compose_url(&split_url(&url).0, &split_url(&url).1),
-            Some(url)
-        );
+        // A host literally named like the suffix is never mangled.
+        assert_eq!(base_url("http://search").as_deref(), Some("http://search"));
+    }
+
+    #[test]
+    fn base_url_is_none_when_there_is_nothing_to_test() {
+        assert_eq!(base_url(""), None);
+        assert_eq!(base_url("   "), None);
+        assert_eq!(base_url("http://"), None);
+        assert_eq!(base_url("http:///"), None);
     }
 
     #[test]
@@ -1256,9 +1207,8 @@ mod tests {
         setup_handle(&mut setup, &mut config, key(SetupIntent::MoveFocus(1))); // Connect
         setup_handle(&mut setup, &mut config, key(SetupIntent::Activate));
         match &setup.phase {
-            SetupPhase::Connect { address, port, .. } => {
-                assert_eq!(address, "http://box");
-                assert_eq!(port, "8080");
+            SetupPhase::Connect { address, .. } => {
+                assert_eq!(address, "http://box:8080");
             }
             other => panic!("expected Connect, got {other:?}"),
         }
@@ -1270,11 +1220,12 @@ mod tests {
 
     #[test]
     fn connect_typing_and_test_flow() {
-        let mut setup = connect_setup("http://localhost", "");
+        let mut setup = connect_setup("http://localhost");
         let mut config = Config::default();
-        // Type into the port field.
+        // The keyboard always edits the one address field; a focus move is a
+        // no-op now that there is a single field.
         setup_handle(&mut setup, &mut config, key(SetupIntent::MoveFocus(1)));
-        for c in "8888".chars() {
+        for c in ":8888".chars() {
             setup_handle(&mut setup, &mut config, key(SetupIntent::Input(c)));
         }
         // Backspace works too.
@@ -1298,7 +1249,7 @@ mod tests {
 
     #[test]
     fn connect_confirm_requires_a_passing_test() {
-        let mut setup = connect_setup("http://localhost", "8888");
+        let mut setup = connect_setup("http://localhost:8888");
         let mut config = Config::default();
         // Untested → continue without web search.
         let action = setup_handle(&mut setup, &mut config, key(SetupIntent::Activate));
@@ -1306,7 +1257,7 @@ mod tests {
         assert!(!config.tools.searxng.enabled);
 
         // Tested and failing → same.
-        let mut setup = connect_setup("http://localhost", "8888");
+        let mut setup = connect_setup("http://localhost:8888");
         let mut config = Config::default();
         if let SetupPhase::Connect { test, .. } = &mut setup.phase {
             *test = Some(ProbeOutcome::Down {
@@ -1318,7 +1269,7 @@ mod tests {
         assert!(!config.tools.searxng.enabled);
 
         // Tested and passing → wire and succeed.
-        let mut setup = connect_setup("http://localhost", "8888");
+        let mut setup = connect_setup("http://localhost:8888");
         let mut config = Config::default();
         if let SetupPhase::Connect { test, .. } = &mut setup.phase {
             *test = Some(ProbeOutcome::Up {
@@ -1341,7 +1292,7 @@ mod tests {
 
     #[test]
     fn connect_test_with_no_address_reports_it() {
-        let mut setup = connect_setup("", "");
+        let mut setup = connect_setup("");
         let mut config = Config::default();
         let action = setup_handle(&mut setup, &mut config, key(SetupIntent::Test));
         assert_eq!(action, SetupHostAction::None);
@@ -1362,9 +1313,7 @@ mod tests {
         let mut setup = SearxngSetup::with_paths(
             SetupPhase::Connect {
                 found: Some(found.clone()),
-                address: "http://box".to_owned(),
-                port: "8080".to_owned(),
-                focus: ConnectField::Address,
+                address: "http://box:8080".to_owned(),
                 test: None,
                 testing: false,
             },
@@ -1396,8 +1345,6 @@ mod tests {
             SetupPhase::Connect {
                 found: None,
                 address: String::new(),
-                port: String::new(),
-                focus: ConnectField::Address,
                 test: None,
                 testing: false,
             },
@@ -1592,7 +1539,7 @@ mod tests {
 
     #[test]
     fn tick_applies_a_connect_test_to_the_matching_url() {
-        let mut setup = connect_setup("http://localhost", "8888");
+        let mut setup = connect_setup("http://localhost:8888");
         let progress = Arc::new(Mutex::new(SetupProgress {
             test: Some((
                 "http://localhost:8888".to_owned(),
@@ -1653,7 +1600,7 @@ mod tests {
         assert!(!setup_in_flight(&Some(setup)));
 
         // A connect test in flight counts too.
-        let mut setup = connect_setup("http://localhost", "8888");
+        let mut setup = connect_setup("http://localhost:8888");
         if let SetupPhase::Connect { testing, .. } = &mut setup.phase {
             *testing = true;
         }

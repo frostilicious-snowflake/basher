@@ -13,7 +13,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 
 use crate::setup::fetch::{self, FetchSetup};
-use crate::setup::searxng::{self, ConnectField, ProbeOutcome, SearxngSetup, SetupPhase};
+use crate::setup::searxng::{self, ProbeOutcome, SearxngSetup, SetupPhase};
 use crate::sidecar::searxng::SearxngStage;
 use crate::theme;
 
@@ -72,7 +72,8 @@ pub enum StatusKind {
 pub enum SubflowHit {
     /// An option row (its index in the mode screen's option list).
     Option(usize),
-    /// A connect-screen text field (0 = address, 1 = port, 2 = API key).
+    /// A connect-screen text field (0 = address, 1 = the fetch screen's
+    /// API key).
     Field(usize),
     /// The skip row.
     Skip,
@@ -149,8 +150,6 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
         }
         SetupPhase::Connect {
             address,
-            port,
-            focus,
             test,
             testing,
             ..
@@ -158,17 +157,13 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
             lines.push(SubflowLine::Header(
                 "connect to a SearXNG instance".to_owned(),
             ));
+            // One address field: the whole URL (scheme, port and path
+            // prefix) lives here.
             lines.push(SubflowLine::Field {
                 index: 0,
                 label: "Address".to_owned(),
                 value: address.clone(),
-                focused: *focus == ConnectField::Address,
-            });
-            lines.push(SubflowLine::Field {
-                index: 1,
-                label: "Port".to_owned(),
-                value: port.clone(),
-                focused: *focus == ConnectField::Port,
+                focused: true,
             });
             if *testing {
                 lines.push(SubflowLine::Status {
@@ -311,13 +306,13 @@ fn build_fetch_lines(setup: &FetchSetup) -> Vec<SubflowLine> {
         }
         Phase::Connect {
             address,
-            port,
             focus,
             state,
         } => {
             lines.push(SubflowLine::Header(
                 "connect to a crawl4ai server".to_owned(),
             ));
+            // One address field (the whole URL) plus the API key.
             lines.push(SubflowLine::Field {
                 index: 0,
                 label: "Address".to_owned(),
@@ -326,12 +321,6 @@ fn build_fetch_lines(setup: &FetchSetup) -> Vec<SubflowLine> {
             });
             lines.push(SubflowLine::Field {
                 index: 1,
-                label: "Port".to_owned(),
-                value: port.clone(),
-                focused: *focus == Field::Port,
-            });
-            lines.push(SubflowLine::Field {
-                index: 2,
                 label: "API key".to_owned(),
                 value: "*".repeat(setup.token.len()),
                 focused: *focus == Field::Token,
@@ -342,7 +331,7 @@ fn build_fetch_lines(setup: &FetchSetup) -> Vec<SubflowLine> {
                     kind: StatusKind::Busy,
                 }),
                 ConnectState::Testing => lines.push(SubflowLine::Status {
-                    text: format!("testing {} …", fetch::compose_url(address, port)),
+                    text: format!("testing {} …", fetch::base_url(address)),
                     kind: StatusKind::Busy,
                 }),
                 ConnectState::Ok(message) => lines.push(SubflowLine::Status {
@@ -498,7 +487,7 @@ fn searxng_hint_line(phase: &SetupPhase) -> String {
             "↑/↓ — option · Enter — choose · s — skip web search · Esc — back".to_owned()
         }
         SetupPhase::Connect { .. } => {
-            "↑/↓ — field · Ctrl+T — test · Enter — use (only once tested) · Esc — back".to_owned()
+            "Ctrl+T — test · Enter — use (only once tested) · Esc — back".to_owned()
         }
         SetupPhase::Consent { .. } => "Enter — install now · s — skip · Esc — back".to_owned(),
         SetupPhase::Installing { .. } => {
@@ -720,12 +709,10 @@ mod tests {
     }
 
     #[test]
-    fn connect_lines_carry_both_fields_and_a_skip() {
+    fn connect_lines_carry_one_field_and_a_skip() {
         let lines = build_lines(&setup(SetupPhase::Connect {
             found: None,
-            address: "http://localhost".to_owned(),
-            port: "8888".to_owned(),
-            focus: ConnectField::Port,
+            address: "http://localhost:8888".to_owned(),
             test: None,
             testing: false,
         }));
@@ -733,15 +720,16 @@ mod tests {
             .iter()
             .filter(|l| matches!(l, SubflowLine::Field { .. }))
             .count();
-        assert_eq!(fields, 2);
-        // The focused flag follows the phase.
+        assert_eq!(fields, 1, "one address field, no port");
+        // The single field is the focused address, carrying the whole URL.
         assert!(lines.iter().any(|l| matches!(
             l,
             SubflowLine::Field {
                 focused: true,
+                label,
                 value,
                 ..
-            } if value == "8888"
+            } if label == "Address" && value == "http://localhost:8888"
         )));
         assert!(lines.iter().any(|l| matches!(l, SubflowLine::Skip)));
         // Task 071: no `URL: …` meta line — the fields speak for themselves.
@@ -813,22 +801,20 @@ mod tests {
             SubflowHit::Cancel
         );
 
-        // The connect screen's fields.
+        // The connect screen's single address field.
         let lines = build_lines(&setup(SetupPhase::Connect {
             found: None,
-            address: "http://localhost".to_owned(),
-            port: "8888".to_owned(),
-            focus: ConnectField::Address,
+            address: "http://localhost:8888".to_owned(),
             test: None,
             testing: false,
         }));
         let lay = layout_subflow(80, 24, &lines, 0);
-        let port_line = lines
+        let address_line = lines
             .iter()
-            .position(|l| matches!(l, SubflowLine::Field { index: 1, .. }))
-            .expect("port line");
-        let y = lay.line_y[port_line].expect("visible");
-        assert_eq!(lay.hit_test(&lines, 5, y), SubflowHit::Field(1));
+            .position(|l| matches!(l, SubflowLine::Field { index: 0, .. }))
+            .expect("address line");
+        let y = lay.line_y[address_line].expect("visible");
+        assert_eq!(lay.hit_test(&lines, 5, y), SubflowHit::Field(0));
     }
 
     /// Task 071: an option with a note consumes two rows — the line after
@@ -895,9 +881,7 @@ mod tests {
         // The connect screen's skip row (the mode screen has no skip line).
         let lines = build_lines(&setup(SetupPhase::Connect {
             found: None,
-            address: "http://localhost".to_owned(),
-            port: "8888".to_owned(),
-            focus: ConnectField::Address,
+            address: "http://localhost:8888".to_owned(),
             test: None,
             testing: false,
         }));
@@ -987,10 +971,9 @@ mod tests {
     }
 
     #[test]
-    fn fetch_connect_carries_three_fields_and_plain_copy() {
+    fn fetch_connect_carries_two_fields_and_plain_copy() {
         let lines = build_lines(&fetch_setup(fetch::Phase::Connect {
-            address: "http://localhost".to_owned(),
-            port: "11235".to_owned(),
+            address: "http://localhost:11235".to_owned(),
             focus: fetch::Field::Token,
             state: fetch::ConnectState::Untested,
         }));
@@ -998,7 +981,16 @@ mod tests {
             .iter()
             .filter(|l| matches!(l, SubflowLine::Field { .. }))
             .count();
-        assert_eq!(fields, 3, "address + port + API key");
+        assert_eq!(fields, 2, "address + API key, no port");
+        // The focused flag follows the phase.
+        assert!(lines.iter().any(|l| matches!(
+            l,
+            SubflowLine::Field {
+                focused: true,
+                label,
+                ..
+            } if label == "API key"
+        )));
         // Task 071: no `URL: …` meta line and no internal endpoint in the
         // untested status — the user is told what to do next, not what the
         // machine calls.
@@ -1019,18 +1011,17 @@ mod tests {
     #[test]
     fn fetch_hit_test_finds_its_fields() {
         let lines = build_lines(&fetch_setup(fetch::Phase::Connect {
-            address: "http://localhost".to_owned(),
-            port: "11235".to_owned(),
+            address: "http://localhost:11235".to_owned(),
             focus: fetch::Field::Address,
             state: fetch::ConnectState::Untested,
         }));
         let lay = layout_subflow(80, 24, &lines, 0);
         let token_line = lines
             .iter()
-            .position(|l| matches!(l, SubflowLine::Field { index: 2, .. }))
+            .position(|l| matches!(l, SubflowLine::Field { index: 1, .. }))
             .expect("token line");
         let y = lay.line_y[token_line].expect("visible");
-        assert_eq!(lay.hit_test(&lines, 5, y), SubflowHit::Field(2));
+        assert_eq!(lay.hit_test(&lines, 5, y), SubflowHit::Field(1));
     }
 
     #[test]
