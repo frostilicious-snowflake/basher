@@ -444,7 +444,7 @@ impl SettingsPanel {
             RowKind::Action,
             Some(RowAction::SetupSearxng),
             "",
-            Some("detect · fix · install".to_owned()),
+            Some("use a running one, connect, or install".to_owned()),
             false,
         ));
         // The page-fetching [Test] only makes sense against a crawl4ai server
@@ -477,7 +477,7 @@ impl SettingsPanel {
             RowKind::Action,
             Some(RowAction::SetupFetch),
             "",
-            Some("own fetcher or crawl4ai".to_owned()),
+            Some("Basher's own fetcher or a running server".to_owned()),
             false,
         ));
         tools_rows.push(SettingsRow::new(

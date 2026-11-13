@@ -85,7 +85,7 @@ pub enum SubflowHit {
 /// The computed geometry of the sub-flow at one size and scroll offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubflowLayout {
-    /// The y of each line (`None` = scrolled out).
+    /// The y of each line's first row (`None` = scrolled out).
     pub line_y: Vec<Option<u16>>,
     /// The clamped scroll offset actually used.
     pub scroll: u16,
@@ -95,6 +95,19 @@ pub struct SubflowLayout {
     pub hint_y: u16,
     /// The width the layout was computed for.
     pub width: u16,
+    /// The first row past the viewport (the lines' rows, not the button's):
+    /// a wrapped note is never drawn on or below this row.
+    pub viewport_bottom: u16,
+}
+
+/// How many rows a line consumes (task 071): a mode option with a note
+/// wraps onto a second row; every other line takes one.
+#[must_use]
+pub fn line_rows(line: &SubflowLine) -> u16 {
+    match line {
+        SubflowLine::Option { note, .. } if !note.is_empty() => 2,
+        _ => 1,
+    }
 }
 
 /// Build the sub-flow's line model for the current phase. Pure. Dispatches to
@@ -157,11 +170,6 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
                 value: port.clone(),
                 focused: *focus == ConnectField::Port,
             });
-            lines.push(SubflowLine::Meta(format!(
-                "URL: {}",
-                searxng::compose_url(address, port)
-                    .unwrap_or_else(|| "(type an address)".to_owned())
-            )));
             if *testing {
                 lines.push(SubflowLine::Status {
                     text: "testing…".to_owned(),
@@ -171,7 +179,7 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
                 match test {
                     Some(ProbeOutcome::Up { sample }) => {
                         lines.push(SubflowLine::Status {
-                            text: "✓ connected — the JSON search API answered".to_owned(),
+                            text: "✓ connected — it answered a test search".to_owned(),
                             kind: StatusKind::Ok,
                         });
                         for line in searxng::wrap_detail(&format!("test search: {sample}")) {
@@ -183,7 +191,7 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
                     }
                     Some(ProbeOutcome::JsonBlocked { fix }) => {
                         lines.push(SubflowLine::Status {
-                            text: "⚠ reachable, but the JSON API is blocked (403)".to_owned(),
+                            text: "⚠ reachable, but search is blocked (403)".to_owned(),
                             kind: StatusKind::Err,
                         });
                         for line in searxng::wrap_detail(&format!("fix: {fix}")) {
@@ -328,17 +336,13 @@ fn build_fetch_lines(setup: &FetchSetup) -> Vec<SubflowLine> {
                 value: "*".repeat(setup.token.len()),
                 focused: *focus == Field::Token,
             });
-            lines.push(SubflowLine::Meta(format!(
-                "URL: {}",
-                fetch::compose_url(address, port)
-            )));
             match state {
                 ConnectState::Untested => lines.push(SubflowLine::Status {
-                    text: "— not tested yet (Ctrl+T tests /md)".to_owned(),
+                    text: "— not tested yet (Ctrl+T)".to_owned(),
                     kind: StatusKind::Busy,
                 }),
                 ConnectState::Testing => lines.push(SubflowLine::Status {
-                    text: format!("testing {}/md …", fetch::compose_url(address, port)),
+                    text: format!("testing {} …", fetch::compose_url(address, port)),
                     kind: StatusKind::Busy,
                 }),
                 ConnectState::Ok(message) => lines.push(SubflowLine::Status {
@@ -418,14 +422,22 @@ pub fn layout_subflow(
     let hint_y = height.saturating_sub(1);
     let viewport_top: u16 = 2;
     let viewport_h = height.saturating_sub(5);
-    let max_scroll = lines.len().saturating_sub(viewport_h as usize) as u16;
+    // Task 071: rows, not lines — an option with a note consumes two.
+    let total_rows: usize = lines.iter().map(|l| line_rows(l) as usize).sum();
+    let max_scroll = total_rows.saturating_sub(viewport_h as usize) as u16;
     let scroll = scroll.min(max_scroll);
 
     let mut line_y = vec![None; lines.len()];
-    for (i, _) in lines.iter().enumerate() {
-        if (i as u16) >= scroll && (i as u16) < scroll.saturating_add(viewport_h) {
-            line_y[i] = Some(viewport_top + (i as u16) - scroll);
+    let mut row: u16 = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let top = row;
+        let bottom = row.saturating_add(line_rows(line));
+        // The line is in the viewport when any of its rows is.
+        if (bottom as u32) > (scroll as u32) && (top as u32) < (scroll as u32) + (viewport_h as u32)
+        {
+            line_y[i] = Some(viewport_top + top.saturating_sub(scroll));
         }
+        row = bottom;
     }
 
     SubflowLayout {
@@ -434,6 +446,7 @@ pub fn layout_subflow(
         cancel_rect: Rect::new(width.saturating_sub(10), button_y, 10, 1),
         hint_y,
         width,
+        viewport_bottom: viewport_top.saturating_add(viewport_h),
     }
 }
 
@@ -450,7 +463,10 @@ impl SubflowLayout {
             let Some(line_y) = self.line_y[i] else {
                 continue;
             };
-            if y != line_y {
+            // Task 071: the line owns every row it consumes (an option's
+            // note row included), clamped at the viewport's bottom.
+            let span = line_rows(line).min(self.viewport_bottom.saturating_sub(line_y));
+            if y < line_y || y >= line_y.saturating_add(span) {
                 continue;
             }
             return match line {
@@ -565,7 +581,10 @@ pub fn render_subflow(
                     Style::default().fg(theme::fg())
                 };
                 draw(f, 2, y, &format!("{marker} {label}"), base);
-                if !note.is_empty() {
+                // Task 071: the note owns the row below the label — clipped
+                // at the viewport's bottom so it never lands on the next
+                // line's row (or the button's).
+                if !note.is_empty() && y + 1 < layout.viewport_bottom {
                     draw(f, 6, y + 1, note, Style::default().fg(theme::ansi(8)));
                 }
             }
@@ -725,9 +744,13 @@ mod tests {
             } if value == "8888"
         )));
         assert!(lines.iter().any(|l| matches!(l, SubflowLine::Skip)));
-        assert!(lines
+        // Task 071: no `URL: …` meta line — the fields speak for themselves.
+        assert!(!lines
             .iter()
-            .any(|l| matches!(l, SubflowLine::Meta(t) if t.contains("http://localhost:8888"))));
+            .any(|l| matches!(l, SubflowLine::Meta(t) if t.starts_with("URL:"))));
+        assert!(lines.iter().any(
+            |l| matches!(l, SubflowLine::Status { text, .. } if text.contains("not tested yet"))
+        ));
     }
 
     #[test]
@@ -808,6 +831,138 @@ mod tests {
         assert_eq!(lay.hit_test(&lines, 5, y), SubflowHit::Field(1));
     }
 
+    /// Task 071: an option with a note consumes two rows — the line after
+    /// it starts two rows below, so the note never lands on the next
+    /// line's row.
+    #[test]
+    fn an_option_note_does_not_collide_with_the_next_line() {
+        let lines = build_lines(&setup(SetupPhase::Mode {
+            found: None,
+            warning: None,
+            focus: 0,
+        }));
+        let lay = layout_subflow(80, 24, &lines, 0);
+        for i in 0..lines.len() {
+            let Some(y) = lay.line_y[i] else {
+                continue;
+            };
+            let rows = line_rows(&lines[i]) as usize;
+            let next_y = lay.line_y[i + 1..].iter().find_map(|&n| n);
+            if let Some(next_y) = next_y {
+                assert!(
+                    (next_y - y) as usize >= rows,
+                    "line {i} ({} rows) at {y} collides with the next line at {next_y}",
+                    rows
+                );
+            }
+        }
+        // The note's row is the option's second row, and the note row is
+        // inside the viewport.
+        let option = lines
+            .iter()
+            .position(|l| matches!(l, SubflowLine::Option { index: 0, .. }))
+            .expect("option line");
+        let y = lay.line_y[option].expect("visible");
+        assert_eq!(lay.line_y[option + 1], Some(y + 2));
+        assert!(y + 1 < lay.viewport_bottom);
+    }
+
+    /// Task 071: both of an option's rows (label and note) hit the option;
+    /// fields, skip, and cancel are still found.
+    #[test]
+    fn hit_test_covers_the_option_note_row() {
+        let lines = build_lines(&setup(SetupPhase::Mode {
+            found: None,
+            warning: None,
+            focus: 0,
+        }));
+        let lay = layout_subflow(80, 24, &lines, 0);
+        let option = lines
+            .iter()
+            .position(|l| matches!(l, SubflowLine::Option { index: 0, .. }))
+            .expect("option line");
+        let y = lay.line_y[option].expect("visible");
+        assert_eq!(
+            lay.hit_test(&lines, 5, y),
+            SubflowHit::Option(0),
+            "label row"
+        );
+        assert_eq!(
+            lay.hit_test(&lines, 8, y + 1),
+            SubflowHit::Option(0),
+            "note row"
+        );
+        // The connect screen's skip row (the mode screen has no skip line).
+        let lines = build_lines(&setup(SetupPhase::Connect {
+            found: None,
+            address: "http://localhost".to_owned(),
+            port: "8888".to_owned(),
+            focus: ConnectField::Address,
+            test: None,
+            testing: false,
+        }));
+        let lay = layout_subflow(80, 24, &lines, 0);
+        let skip = lines
+            .iter()
+            .position(|l| matches!(l, SubflowLine::Skip))
+            .expect("skip line");
+        let y = lay.line_y[skip].expect("visible");
+        assert_eq!(lay.hit_test(&lines, 5, y), SubflowHit::Skip);
+        assert_eq!(
+            lay.hit_test(&lines, lay.cancel_rect.x + 1, lay.cancel_rect.y),
+            SubflowHit::Cancel
+        );
+    }
+
+    /// Task 071: scrolling by consumed rows keeps every visible line inside
+    /// the viewport, and the last option's note is clipped at the viewport's
+    /// bottom instead of spilling onto the button's row.
+    #[test]
+    fn layout_and_clipping_hold_with_wrapped_notes() {
+        let lines = build_lines(&setup(SetupPhase::Mode {
+            found: None,
+            warning: None,
+            focus: 0,
+        }));
+        let total_rows: usize = lines.iter().map(|l| line_rows(l) as usize).sum();
+        let lay = layout_subflow(80, 8, &lines, 100);
+        // Clamped to the real maximum (rows, not lines).
+        let viewport_h = 8u16.saturating_sub(5);
+        assert_eq!(lay.scroll, (total_rows - viewport_h as usize) as u16);
+        for (i, line) in lines.iter().enumerate() {
+            let Some(y) = lay.line_y[i] else {
+                continue;
+            };
+            let rows = line_rows(line);
+            assert!(
+                y >= 2 && y < lay.viewport_bottom,
+                "line {i} at {y} is outside the viewport"
+            );
+            assert!(
+                y.saturating_add(rows) <= lay.viewport_bottom + 1,
+                "line {i} at {y} overflows past the viewport's bottom"
+            );
+        }
+        // The bottom-most visible option's note must not be drawn.
+        let last_option = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| matches!(l, SubflowLine::Option { .. }))
+            .filter_map(|(i, _)| lay.line_y[i].map(|y| (i, y)))
+            .max_by_key(|&(_, y)| y);
+        if let Some((i, y)) = last_option {
+            let note_row_ok = y + 1 < lay.viewport_bottom;
+            // The renderer draws the note only when `note_row_ok`; here we
+            // assert the geometry agrees with that guard for the option that
+            // sits on the viewport's last row.
+            if y == lay.viewport_bottom - 1 {
+                assert!(!note_row_ok, "the note would spill past the viewport");
+            } else {
+                assert!(note_row_ok);
+            }
+        }
+    }
+
     #[test]
     fn installing_lines_stream_the_stage() {
         let lines = build_lines(&setup(SetupPhase::Installing {
@@ -832,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_connect_carries_three_fields_and_the_md_contract() {
+    fn fetch_connect_carries_three_fields_and_plain_copy() {
         let lines = build_lines(&fetch_setup(fetch::Phase::Connect {
             address: "http://localhost".to_owned(),
             port: "11235".to_owned(),
@@ -844,14 +999,20 @@ mod tests {
             .filter(|l| matches!(l, SubflowLine::Field { .. }))
             .count();
         assert_eq!(fields, 3, "address + port + API key");
-        assert!(lines
+        // Task 071: no `URL: …` meta line and no internal endpoint in the
+        // untested status — the user is told what to do next, not what the
+        // machine calls.
+        assert!(!lines
             .iter()
-            .any(|l| matches!(l, SubflowLine::Meta(t) if t.contains("11235"))));
+            .any(|l| matches!(l, SubflowLine::Meta(t) if t.starts_with("URL:"))));
+        let untested = lines.iter().find_map(|l| match l {
+            SubflowLine::Status { text, .. } if text.contains("not tested yet") => Some(text),
+            _ => None,
+        });
+        let text = untested.expect("the untested status line");
         assert!(
-            lines
-                .iter()
-                .any(|l| matches!(l, SubflowLine::Status { text, .. } if text.contains("/md"))),
-            "the connect screen names the real /md contract"
+            !text.contains('/'),
+            "no internal endpoint in the copy: {text:?}"
         );
     }
 

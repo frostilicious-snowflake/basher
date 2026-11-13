@@ -197,9 +197,9 @@ AI endpoint   Tools 4 on   Appearance tokyo-night   General read-write
   Tools
     Open Terminal      ✓ required · always on
     Web search         [ ON ] Basher's own instance
-    Set up web search… connect, install, or turn it off
+    Set up web search… use a running one, connect, or install
     Page fetching      [ OFF ] off
-    Set up page fetching…
+    Set up page fetching… Basher's own fetcher or a running server
     Journal            [ ON ] audit log + file snapshots
     Notes              [ ON ] a notebook the AI keeps across sessions
     Memory cwd scoping [ ON ] recall memory only in the current directory
