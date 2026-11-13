@@ -1,22 +1,25 @@
-//! Basher's managed llama.cpp sidecar (card 041, DC-053).
+//! Basher's managed llama.cpp sidecar (card 073, DC-062).
 //!
-//! Basher runs its *own* pinned `llama-server` — built from the upstream source
-//! by `scripts/build-llama.sh`, never downloaded as a prebuilt release — and
-//! downloads one curated GGUF on demand. The server speaks the OpenAI API, so
-//! the rest of Basher keeps using the single OpenAI-compatible client path:
-//! `llm.mode = "native"` is resolved at runtime to
-//! `http://127.0.0.1:<port>/v1`.
+//! Basher runs the *official* pinned `llama-server` for the detected backend
+//! ([`crate::sidecar::release`], [`crate::sidecar::gpu`]) — never a binary
+//! Basher built itself — and downloads one curated GGUF on demand. The server
+//! speaks the OpenAI API, so the rest of Basher keeps using the single
+//! OpenAI-compatible client path: `llm.mode = "native"` is resolved at runtime
+//! to `http://127.0.0.1:<port>/v1`.
 //!
 //! Lifecycle mirrors the Open Terminal and SearXNG sidecars (DC-014, DC-037):
-//! dynamic loopback port, state file, log file, reuse-if-healthy-and-same-model,
-//! process-wide lock, and SIGTERM teardown when Basher exits.
+//! dynamic loopback port, state file, log file, reuse-if-healthy-and-same-model
+//! (and same runtime flavor), process-wide lock, and SIGTERM teardown when
+//! Basher exits or the mode changes away from Native, so the VRAM is freed.
 //!
-//! Binary sources, in order (the seam that lets release packaging replace the
-//! development embed without touching this module):
+//! Binary sources, in order (DC-062: no fallback, no embed):
 //! 1. `BASHER_LLAMA_SERVER` (explicit override, also used by tests),
-//! 2. a packaged `llama-server` next to the Basher executable (DMG/deb/MSI),
-//! 3. Basher's managed install (`~/.local/state/basher/llama/bin/`),
-//! 4. the binary embedded in Basher for development/testing.
+//! 2. the installed official runtime for the decided flavor,
+//! 3. nothing — a clear "install it" error, never a silent downgrade.
+//!
+//! The context size is a *request*: llama.cpp's `--fit` caps it to the free
+//! device memory, so the server's own `/props` answer is the effective value
+//! ([`server_props`]) and the number the client accounts against.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -30,13 +33,15 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+use crate::sidecar::gpu::Flavor;
 use crate::sidecar::{free_port, open_log_file, pid_alive, terminate_pid};
 
-/// The pinned upstream commit (llama.cpp `b12345`). Bump together with
-/// `scripts/build-llama.sh` and [`LLAMACPP_BUILD`].
-pub const LLAMACPP_COMMIT: &str = "2a4daf0e08d6a9b6993ee0d4a9a3cfc35a6f405c";
-/// The upstream rolling build number that contains [`LLAMACPP_COMMIT`].
-pub const LLAMACPP_BUILD: &str = "b12345";
+/// The pinned upstream release tag (the same value the runtime catalog and
+/// the install directory are keyed by).
+pub const LLAMACPP_TAG: &str = crate::sidecar::release::TAG;
+/// The floor `--fit-ctx` keeps when llama.cpp's `--fit` has to shrink the
+/// context to fit the device memory (DC-062).
+pub const FIT_CTX_FLOOR: u64 = 8192;
 
 /// Default context window for a managed local model. Editable in the wizard
 /// and `:settings`; the RAM estimate is based on this value.
@@ -60,11 +65,6 @@ fn llama_lock() -> MutexGuard<'static, ()> {
     }
 }
 
-/// The development/testing embed written by `build.rs`. An empty slice means
-/// Basher was built without `dist/llama/current`; the runtime then requires an
-/// external/package binary instead.
-static EMBEDDED_SERVER: &[u8] = include_bytes!(env!("BASHER_LLAMA_SERVER_BYTES"));
-
 /// One of the curated GGUF models Basher knows how to install and run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CuratedModel {
@@ -80,6 +80,13 @@ pub struct CuratedModel {
     pub download_bytes: u64,
     /// Conservative RAM estimate at [`DEFAULT_CONTEXT_SIZE`].
     pub ram_bytes_8k: u64,
+    /// The model's own maximum context (the policy never requests more).
+    pub ctx_max: u64,
+    /// What the model needs on a *GPU* to run at 128k: the weights plus the
+    /// 8-bit KV cache plus working room (measured bottom-up in
+    /// `plans/073-native-runtime.md`). The policy picks the largest model in
+    /// its list whose figure fits the detected VRAM.
+    pub vram_bytes_128k: u64,
     /// Whether the model reliably calls tools through llama.cpp's `--jinja`
     /// chat template. All three curated models do (DC-015).
     pub tool_calling: bool,
@@ -99,6 +106,8 @@ pub const CURATED_MODELS: [CuratedModel; 3] = [
         file: "gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf",
         download_bytes: 2_620_370_976,
         ram_bytes_8k: 4_294_967_296,
+        ctx_max: 131_072,
+        vram_bytes_128k: 3_100_000_000,
         tool_calling: true,
         in_wizard: true,
     },
@@ -109,6 +118,8 @@ pub const CURATED_MODELS: [CuratedModel; 3] = [
         file: "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
         download_bytes: 4_215_695_776,
         ram_bytes_8k: 6_442_450_944,
+        ctx_max: 131_072,
+        vram_bytes_128k: 5_200_000_000,
         tool_calling: true,
         in_wizard: true,
     },
@@ -119,6 +130,8 @@ pub const CURATED_MODELS: [CuratedModel; 3] = [
         file: "Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-IQ4_NL.gguf",
         download_bytes: 6_618_098_976,
         ram_bytes_8k: 9_663_676_416,
+        ctx_max: 131_072,
+        vram_bytes_128k: 10_500_000_000,
         tool_calling: true,
         in_wizard: false,
     },
@@ -211,6 +224,22 @@ impl LlamaPaths {
         self.root.join("models")
     }
 
+    /// Where a pinned official runtime for `flavor` lives
+    /// (`<root>/runtime/<flavor>-<tag>/`, DC-062).
+    #[must_use]
+    pub fn runtime_dir(&self, flavor: crate::sidecar::gpu::Flavor) -> PathBuf {
+        self.root
+            .join("runtime")
+            .join(format!("{}-{}", flavor.key(), crate::sidecar::release::TAG))
+    }
+
+    /// Where downloaded runtime archives are cached (verified before use, so
+    /// they are reusable and never unpacked twice).
+    #[must_use]
+    pub fn archives_dir(&self) -> PathBuf {
+        self.root.join("runtime").join(".archives")
+    }
+
     #[must_use]
     pub fn bin_dir(&self) -> PathBuf {
         self.root.join("bin")
@@ -226,15 +255,6 @@ impl LlamaPaths {
     pub fn installed_binary(&self) -> PathBuf {
         self.bin_dir().join(server_exe_name())
     }
-
-    /// The embed path is keyed by commit so an upgraded Basher never reuses an
-    /// older embedded build left in the managed directory.
-    #[must_use]
-    fn embedded_binary(&self) -> PathBuf {
-        let short = LLAMACPP_COMMIT.get(..8).unwrap_or(LLAMACPP_COMMIT);
-        self.bin_dir()
-            .join(format!("llama-server-{short}{}", exe_suffix()))
-    }
 }
 
 fn exe_suffix() -> &'static str {
@@ -245,7 +265,7 @@ fn exe_suffix() -> &'static str {
     }
 }
 
-fn server_exe_name() -> &'static str {
+pub fn server_exe_name() -> &'static str {
     if cfg!(windows) {
         "llama-server.exe"
     } else {
@@ -259,7 +279,12 @@ pub struct LlamaInfo {
     pub pid: u32,
     pub port: u16,
     pub model: String,
+    /// The context the server actually serves: the requested size capped by
+    /// llama.cpp's `--fit` to the free device memory (`/props`). This is the
+    /// number the client's accounting, ring, and compaction use (DC-062).
     pub ctx_size: u64,
+    /// The runtime flavor that is running (`metal-arm64`, `vulkan-x64`, …).
+    pub flavor: String,
     /// `true` when this call started the process (vs. reusing a healthy one).
     pub started: bool,
 }
@@ -280,8 +305,12 @@ pub struct LlamaState {
     /// Curated model id.
     pub model: String,
     pub ctx_size: u64,
-    /// Identity of the server binary (commit for embedded builds).
+    /// Identity of the server binary (release tag + flavor + digest).
     pub binary: String,
+    /// The runtime flavor that is running, so the UI can name the backend and
+    /// a flavor change restarts the server.
+    #[serde(default)]
+    pub flavor: String,
     pub started_at: String,
 }
 
@@ -309,13 +338,21 @@ pub struct LlamaProgress {
 }
 
 impl LlamaProgress {
-    fn simple(stage: LlamaStage, detail: impl Into<String>) -> Self {
+    /// A progress report for `stage` with no byte counts.
+    #[must_use]
+    pub fn simple(stage: LlamaStage, detail: impl Into<String>) -> Self {
         Self {
             stage,
             detail: detail.into(),
             received: 0,
             total: 0,
         }
+    }
+
+    /// A "this is ready" report (the ready stage, no byte counts).
+    #[must_use]
+    pub fn ready(detail: impl Into<String>) -> Self {
+        Self::simple(LlamaStage::Ready, detail)
     }
 }
 
@@ -336,7 +373,8 @@ pub fn model_installed(paths: &LlamaPaths, candidate: &CuratedModel) -> bool {
 }
 
 /// The pure reuse decision: a healthy saved instance is reused only when it
-/// runs the same model, context size, and binary.
+/// runs the same model, the same requested context size, and the same binary
+/// (whose id carries the release tag and the flavor, DC-062).
 #[must_use]
 pub fn should_reuse(
     healthy: bool,
@@ -349,8 +387,9 @@ pub fn should_reuse(
 }
 
 /// The server arguments. Kept pure so tests can pin the contract: loopback
-/// only, explicit context, Jinja chat templates (required for tool calling),
-/// and no bundled web UI.
+/// only, an explicit (requested) context, the 8-bit KV cache, a floor for
+/// `--fit`, Jinja chat templates (required for tool calling), and no bundled
+/// web UI.
 #[must_use]
 pub fn server_args(model_path: &Path, port: u16, ctx_size: u64) -> Vec<String> {
     vec![
@@ -362,6 +401,17 @@ pub fn server_args(model_path: &Path, port: u16, ctx_size: u64) -> Vec<String> {
         port.to_string(),
         "--ctx-size".to_owned(),
         ctx_size.to_string(),
+        // `--fit` is on by default: llama.cpp caps the context to the free
+        // device memory and `--fit-ctx` is the floor it must keep. The server
+        // then reports the size it settled on, which `server_props` reads
+        // back (DC-062). The 8-bit KV cache is what makes a long context
+        // affordable on a consumer GPU.
+        "--fit-ctx".to_owned(),
+        FIT_CTX_FLOOR.to_string(),
+        "-ctk".to_owned(),
+        "q8_0".to_owned(),
+        "-ctv".to_owned(),
+        "q8_0".to_owned(),
         "--jinja".to_owned(),
         "--no-webui".to_owned(),
     ]
@@ -387,14 +437,16 @@ impl LlamaSidecar {
         model_installed(&self.paths, candidate)
     }
 
-    /// Ensure a managed server is running for `candidate` and `ctx_size`.
+    /// Ensure a managed server is running for `candidate`, `ctx_size` and the
+    /// detected backend `flavor`.
     pub fn ensure_running(
         &self,
         candidate: &CuratedModel,
         ctx_size: u64,
+        flavor: Flavor,
     ) -> Result<LlamaInfo, AppError> {
         let report = |_: LlamaProgress| {};
-        self.ensure_running_with_progress(candidate, ctx_size, &report)
+        self.ensure_running_with_progress(candidate, ctx_size, flavor, &report)
     }
 
     /// Ensure a managed server is running, reporting download/start progress.
@@ -402,9 +454,10 @@ impl LlamaSidecar {
         &self,
         candidate: &CuratedModel,
         ctx_size: u64,
+        flavor: Flavor,
         report: &(dyn Fn(LlamaProgress) + Send + Sync),
     ) -> Result<LlamaInfo, AppError> {
-        let result = self.ensure_running_inner(candidate, ctx_size, report);
+        let result = self.ensure_running_inner(candidate, ctx_size, flavor, report);
         if let Err(err) = &result {
             report(LlamaProgress::simple(LlamaStage::Failed, err.to_string()));
         }
@@ -415,6 +468,7 @@ impl LlamaSidecar {
         &self,
         candidate: &CuratedModel,
         ctx_size: u64,
+        flavor: Flavor,
         report: &(dyn Fn(LlamaProgress) + Send + Sync),
     ) -> Result<LlamaInfo, AppError> {
         let _guard = llama_lock();
@@ -429,12 +483,17 @@ impl LlamaSidecar {
             )));
         }
 
-        let binary = resolve_binary(&self.paths)?;
-        let binary_id = binary_id(&binary);
+        let binary = resolve_binary(&self.paths, flavor)?;
+        let binary_id = binary_id(&binary, flavor);
 
         if let Some(saved) = load_state(&self.paths.state_file) {
             let healthy = pid_alive(saved.pid) && health_check(saved.port, REUSE_PROBE_TIMEOUT);
             if should_reuse(healthy, &saved, candidate, ctx_size, &binary_id) {
+                // The served context comes from the server itself: `--fit` may
+                // have capped it below what we asked for (DC-062).
+                let effective = server_props(saved.port)
+                    .and_then(|props| props.n_ctx)
+                    .unwrap_or(saved.ctx_size);
                 report(LlamaProgress::simple(
                     LlamaStage::Ready,
                     format!("reusing the local model on port {}", saved.port),
@@ -443,7 +502,8 @@ impl LlamaSidecar {
                     pid: saved.pid,
                     port: saved.port,
                     model: saved.model,
-                    ctx_size: saved.ctx_size,
+                    ctx_size: effective,
+                    flavor: flavor.key().to_owned(),
                     started: false,
                 });
             }
@@ -494,6 +554,7 @@ impl LlamaSidecar {
             model: candidate.id.to_owned(),
             ctx_size,
             binary: binary_id,
+            flavor: flavor.key().to_owned(),
             started_at: chrono::Utc::now().to_rfc3339(),
         };
         save_state(&self.paths.state_file, &state)?;
@@ -521,6 +582,18 @@ impl LlamaSidecar {
             std::thread::sleep(HEALTH_POLL_INTERVAL);
         }
 
+        // The requested context is only a request: `--fit` caps it to the
+        // free device memory, and the server's answer is the truth the client
+        // accounts against (DC-062).
+        let effective = server_props(port)
+            .and_then(|props| props.n_ctx)
+            .unwrap_or(ctx_size);
+        if effective != ctx_size {
+            report(LlamaProgress::simple(
+                LlamaStage::Ready,
+                format!("the device fitted the context to {effective} tokens"),
+            ));
+        }
         report(LlamaProgress::simple(
             LlamaStage::Ready,
             format!("local model ready on port {port}"),
@@ -529,7 +602,8 @@ impl LlamaSidecar {
             pid,
             port,
             model: candidate.id.to_owned(),
-            ctx_size,
+            ctx_size: effective,
+            flavor: flavor.key().to_owned(),
             started: true,
         })
     }
@@ -543,17 +617,24 @@ impl LlamaSidecar {
             port: state.port,
             model: state.model,
             ctx_size: state.ctx_size,
+            flavor: state.flavor,
             started: false,
         })
     }
 
     /// A saved instance that answers `/health` for the same model/context.
     #[must_use]
-    pub fn healthy_instance(&self, candidate: &CuratedModel, ctx_size: u64) -> Option<LlamaInfo> {
+    pub fn healthy_instance(
+        &self,
+        candidate: &CuratedModel,
+        ctx_size: u64,
+        flavor: Flavor,
+    ) -> Option<LlamaInfo> {
         let state = load_state(&self.paths.state_file)?;
         if !pid_alive(state.pid)
             || state.model != candidate.id
             || state.ctx_size != ctx_size
+            || state.flavor != flavor.key()
             || !health_check(state.port, REUSE_PROBE_TIMEOUT)
         {
             return None;
@@ -563,6 +644,7 @@ impl LlamaSidecar {
             port: state.port,
             model: state.model,
             ctx_size: state.ctx_size,
+            flavor: state.flavor,
             started: false,
         })
     }
@@ -586,43 +668,52 @@ pub fn download_model(
 }
 
 /// The URL-parameterised core, so tests can point it at a local stub.
-fn download_from_url(
+/// Download (or resume) a pinned file of a known size, reporting progress.
+///
+/// The one downloader behind both the curated GGUF models and the official
+/// llama.cpp runtime archives (DC-062): the `.part` file survives a
+/// cancellation, a `Range` request resumes an interrupted transfer, the exact
+/// expected byte count is enforced, and a completed file is renamed into
+/// place.
+pub fn download_file(
     url: &str,
-    paths: &LlamaPaths,
-    candidate: &CuratedModel,
+    final_path: &Path,
+    bytes: u64,
+    label: &str,
     cancel: &AtomicBool,
     report: &mut dyn FnMut(LlamaProgress),
 ) -> Result<DownloadOutcome, AppError> {
-    let final_path = paths.model_path(candidate);
-    if model_installed(paths, candidate) {
+    if fs::metadata(final_path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes) {
         report(LlamaProgress {
             stage: LlamaStage::Downloading,
-            detail: format!("{} is already installed", candidate.label),
-            received: candidate.download_bytes,
-            total: candidate.download_bytes,
+            detail: format!("{label} is already installed"),
+            received: bytes,
+            total: bytes,
         });
-        return Ok(DownloadOutcome::Installed(final_path));
+        return Ok(DownloadOutcome::Installed(final_path.to_path_buf()));
     }
 
-    fs::create_dir_all(paths.models_dir())?;
-    let part = part_path(&final_path);
+    if let Some(parent) = final_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let part = part_path(final_path);
     let mut start = fs::metadata(&part).map_or(0, |meta| meta.len());
-    if start > candidate.download_bytes {
+    if start > bytes {
         // A truncated or unrelated leftover cannot be resumed; start over.
         let _ = fs::remove_file(&part);
         start = 0;
     }
 
-    if start == candidate.download_bytes {
+    if start == bytes {
         // A complete `.part` left by an interrupted final rename: promote it.
-        fs::rename(&part, &final_path)?;
+        fs::rename(&part, final_path)?;
         report(LlamaProgress {
             stage: LlamaStage::Downloading,
-            detail: format!("{} is ready", candidate.label),
-            received: candidate.download_bytes,
-            total: candidate.download_bytes,
+            detail: format!("{label} is ready"),
+            received: bytes,
+            total: bytes,
         });
-        return Ok(DownloadOutcome::Installed(final_path));
+        return Ok(DownloadOutcome::Installed(final_path.to_path_buf()));
     }
 
     let client = reqwest::blocking::Client::builder()
@@ -641,14 +732,13 @@ fn download_from_url(
     let status = response.status();
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         return Err(AppError::Sidecar(format!(
-            "the server rejected the resume range for {}; delete {} and retry",
-            candidate.label,
+            "the server rejected the resume range for {label}; delete {} and retry",
             part.display()
         )));
     }
     if !status.is_success() {
         return Err(AppError::Sidecar(format!(
-            "the model download failed with HTTP {status} ({url})"
+            "the download of {label} failed with HTTP {status} ({url})"
         )));
     }
 
@@ -657,14 +747,12 @@ fn download_from_url(
         // The server ignored `Range` and is sending the whole file.
         start = 0;
     }
-    let remaining = response.content_length();
-    if let Some(remaining) = remaining {
-        let expected = candidate.download_bytes.saturating_sub(start);
+    if let Some(remaining) = response.content_length() {
+        let expected = bytes.saturating_sub(start);
         if remaining != expected {
             return Err(AppError::Sidecar(format!(
-                "{} has an unexpected size (expected {expected} bytes, server sent {remaining}); \
+                "{label} has an unexpected size (expected {expected} bytes, server sent {remaining}); \
                  delete {} and retry",
-                candidate.label,
                 part.display()
             )));
         }
@@ -680,9 +768,9 @@ fn download_from_url(
     let mut last_report = Instant::now();
     report(LlamaProgress {
         stage: LlamaStage::Downloading,
-        detail: format!("downloading {}…", candidate.label),
+        detail: format!("downloading {label}…"),
         received,
-        total: candidate.download_bytes,
+        total: bytes,
     });
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -698,9 +786,9 @@ fn download_from_url(
         if last_report.elapsed() >= Duration::from_millis(200) {
             report(LlamaProgress {
                 stage: LlamaStage::Downloading,
-                detail: format!("downloading {}…", candidate.label),
+                detail: format!("downloading {label}…"),
                 received,
-                total: candidate.download_bytes,
+                total: bytes,
             });
             last_report = Instant::now();
         }
@@ -708,21 +796,39 @@ fn download_from_url(
     file.sync_all()?;
     drop(file);
 
-    if received != candidate.download_bytes {
+    if received != bytes {
         let _ = fs::remove_file(&part);
         return Err(AppError::Sidecar(format!(
-            "{} downloaded {received} bytes, expected {}; the partial file was removed",
-            candidate.label, candidate.download_bytes
+            "{label} downloaded {received} bytes, expected {bytes}; the partial file was removed"
         )));
     }
-    fs::rename(&part, &final_path)?;
+    fs::rename(&part, final_path)?;
     report(LlamaProgress {
         stage: LlamaStage::Downloading,
-        detail: format!("{} is ready", candidate.label),
-        received: candidate.download_bytes,
-        total: candidate.download_bytes,
+        detail: format!("{label} is ready"),
+        received: bytes,
+        total: bytes,
     });
-    Ok(DownloadOutcome::Installed(final_path))
+    Ok(DownloadOutcome::Installed(final_path.to_path_buf()))
+}
+
+/// The URL-parameterised core for a curated model, so tests can point it at a
+/// local stub.
+fn download_from_url(
+    url: &str,
+    paths: &LlamaPaths,
+    candidate: &CuratedModel,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(LlamaProgress),
+) -> Result<DownloadOutcome, AppError> {
+    download_file(
+        url,
+        &paths.model_path(candidate),
+        candidate.download_bytes,
+        candidate.label,
+        cancel,
+        report,
+    )
 }
 
 fn part_path(final_path: &Path) -> PathBuf {
@@ -731,98 +837,102 @@ fn part_path(final_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Resolve the server binary through the binary-source seam.
-pub fn resolve_binary(paths: &LlamaPaths) -> Result<PathBuf, AppError> {
+/// Resolve the server binary through the binary-source seam (DC-062): an
+/// explicit override for development and tests, then the installed official
+/// runtime for the decided flavor. There is deliberately no third option —
+/// the owner's decision is "no fallback, no own build" — so a missing runtime
+/// is a clear, actionable error.
+pub fn resolve_binary(paths: &LlamaPaths, flavor: Flavor) -> Result<PathBuf, AppError> {
     if let Some(path) = std::env::var_os("BASHER_LLAMA_SERVER")
         .map(PathBuf::from)
         .filter(|path| usable_binary(path))
     {
         return Ok(path);
     }
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidates = [
-                dir.join(server_exe_name()),
-                dir.join("llama").join(server_exe_name()),
-                dir.join("..")
-                    .join("lib")
-                    .join("basher")
-                    .join(server_exe_name()),
-                dir.join("..")
-                    .join("libexec")
-                    .join("basher")
-                    .join(server_exe_name()),
-            ];
-            for candidate in candidates {
-                if usable_binary(&candidate) {
-                    return Ok(candidate);
-                }
-            }
-        }
+    if let Some(runtime) = crate::sidecar::release::installed(paths, flavor) {
+        return Ok(runtime.binary());
     }
-
-    let installed = paths.installed_binary();
-    if usable_binary(&installed) {
-        return Ok(installed);
-    }
-
-    extract_embedded(paths)
+    let pinned = crate::sidecar::release::asset(flavor);
+    Err(AppError::Sidecar(format!(
+        "the {} llama.cpp runtime is not installed ({} MB, llm.cpp {}) — open \
+         :settings (or run the wizard) to download it",
+        flavor.backend(),
+        pinned.bytes / 1_000_000,
+        LLAMACPP_TAG
+    )))
 }
 
 fn usable_binary(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
-fn extract_embedded(paths: &LlamaPaths) -> Result<PathBuf, AppError> {
-    let destination = paths.embedded_binary();
-    if usable_binary(&destination) {
-        return Ok(destination);
-    }
-    if EMBEDDED_SERVER.is_empty() {
-        return Err(AppError::Sidecar(
-            "Basher was built without an embedded llama.cpp server. Run \
-             `scripts/build-llama.sh`, or install the packaged llama-server \
-             next to the Basher executable."
-                .to_owned(),
-        ));
-    }
-    fs::create_dir_all(paths.bin_dir())?;
-    let staging = destination.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&staging, EMBEDDED_SERVER)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
-    }
-    fs::rename(&staging, &destination)?;
-    Ok(destination)
+/// The runtime's own version string (`llama-server --version`), for the
+/// status rows. Best effort: `None` when the binary cannot be asked.
+#[must_use]
+pub fn server_version(binary: &Path) -> Option<String> {
+    let output = crate::sidecar::run_capture_path(binary, &["--version"])?;
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| line.to_ascii_lowercase().contains("version"))
+        .map(str::to_owned)
 }
 
-/// Identity used in the state file: the packaged `BUILD-INFO` when present,
-/// otherwise the embedded commit (the filename is commit-keyed).
+/// Identity used in the state file: the pinned release tag plus the flavor
+/// and the binary's size. A different tag, flavor, or build restarts the
+/// server instead of reusing a stale one (DC-062).
 #[must_use]
-pub fn binary_id(binary: &Path) -> String {
-    if let Some(dir) = binary.parent() {
-        if let Ok(info) = fs::read_to_string(dir.join("BUILD-INFO")) {
-            let commit = info
-                .lines()
-                .find_map(|line| line.strip_prefix("llama.cpp commit:"))
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
-            if let Some(commit) = commit {
-                return commit.to_owned();
-            }
-        }
-    }
+pub fn binary_id(binary: &Path, flavor: Flavor) -> String {
     let name = binary
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("llama-server");
     format!(
-        "{LLAMACPP_BUILD}/{name}:{}",
+        "{LLAMACPP_TAG}/{}/{name}:{}",
+        flavor.key(),
         fs::metadata(binary).map_or(0, |meta| meta.len())
     )
+}
+
+/// What the server's `/props` reports: the context size it actually serves
+/// after `--fit` capped it (DC-062).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerProps {
+    /// The served context size, when the server named one.
+    pub n_ctx: Option<u64>,
+}
+
+/// Ask a running server what it is serving. Best effort: `None` when the
+/// request fails or the body does not parse.
+#[must_use]
+pub fn server_props(port: u16) -> Option<ServerProps> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(HEALTH_PROBE_TIMEOUT)
+        .connect_timeout(std::time::Duration::from_millis(500))
+        .build()
+        .ok()?;
+    let body = client
+        .get(format!("http://127.0.0.1:{port}/props"))
+        .send()
+        .ok()?
+        .text()
+        .ok()?;
+    Some(parse_props(&body))
+}
+
+/// Parse a `/props` body: `default_generation_settings.n_ctx` is the served
+/// context. Pure, so the shape is pinned by a unit test.
+#[must_use]
+pub fn parse_props(body: &str) -> ServerProps {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return ServerProps::default();
+    };
+    let n_ctx = value
+        .get("default_generation_settings")
+        .and_then(|settings| settings.get("n_ctx"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|n| *n > 0);
+    ServerProps { n_ctx }
 }
 
 fn stop_saved(paths: &LlamaPaths, saved: Option<LlamaState>) {
@@ -900,6 +1010,8 @@ mod tests {
             file: "fake.gguf",
             download_bytes: size,
             ram_bytes_8k: 1,
+            ctx_max: 131_072,
+            vram_bytes_128k: 3_100_000_000,
             tool_calling: true,
             in_wizard: false,
         }
@@ -907,8 +1019,9 @@ mod tests {
 
     #[test]
     fn curated_models_are_unique_and_complete() {
-        assert!(LLAMACPP_BUILD.starts_with('b'));
-        assert_eq!(LLAMACPP_COMMIT.len(), 40);
+        assert!(LLAMACPP_TAG.starts_with('b'));
+        assert_eq!(crate::sidecar::release::COMMIT.len(), 40);
+        assert_eq!(CURATED_MODELS.len(), 3);
         let mut ids = std::collections::HashSet::new();
         for candidate in &CURATED_MODELS {
             assert!(ids.insert(candidate.id), "duplicate id {}", candidate.id);
@@ -952,8 +1065,34 @@ mod tests {
         assert_eq!(args[5], "41234");
         assert_eq!(args[6], "--ctx-size");
         assert_eq!(args[7], "8192");
+        // DC-062: the 8-bit KV cache and the `--fit` floor.
+        assert!(args.contains(&"-ctk".to_owned()));
+        assert!(args.contains(&"-ctv".to_owned()));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-ctk" && pair[1] == "q8_0"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-ctv" && pair[1] == "q8_0"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--fit-ctx" && pair[1] == FIT_CTX_FLOOR.to_string()));
         assert!(args.contains(&"--jinja".to_owned()));
         assert!(args.contains(&"--no-webui".to_owned()));
+    }
+
+    #[test]
+    fn props_parse_the_served_context() {
+        let props =
+            parse_props(r#"{"default_generation_settings":{"n_ctx":131072},"total_slots":1}"#);
+        assert_eq!(props.n_ctx, Some(131_072));
+        // A body without the field, or noise, is not fatal.
+        assert_eq!(parse_props("{}").n_ctx, None);
+        assert_eq!(parse_props("not json").n_ctx, None);
+        assert_eq!(
+            parse_props(r#"{"default_generation_settings":{"n_ctx":0}}"#).n_ctx,
+            None
+        );
     }
 
     #[test]
@@ -964,6 +1103,7 @@ mod tests {
             model: "gemma-4-e4b".to_owned(),
             ctx_size: 8192,
             binary: "abc".to_owned(),
+            flavor: "metal-arm64".to_owned(),
             started_at: "now".to_owned(),
         };
         let candidate = model("gemma-4-e4b").expect("model");
@@ -985,6 +1125,7 @@ mod tests {
             model: "gemma-4-e4b".to_owned(),
             ctx_size: DEFAULT_CONTEXT_SIZE,
             binary: "abc".to_owned(),
+            flavor: "vulkan-x64".to_owned(),
             started_at: "now".to_owned(),
         };
         save_state(&paths.state_file, &state).expect("save");
@@ -1166,7 +1307,11 @@ mod tests {
         }
         let sidecar = LlamaSidecar::new().expect("sidecar");
         let info = sidecar
-            .ensure_running(candidate, DEFAULT_CONTEXT_SIZE)
+            .ensure_running(
+                candidate,
+                DEFAULT_CONTEXT_SIZE,
+                crate::sidecar::gpu::detect().flavor,
+            )
             .expect("start the server");
         assert!(health_check(info.port, Duration::from_secs(2)));
         // A loaded CPU host can take minutes for a prompt; never let the
