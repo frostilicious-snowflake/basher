@@ -9,25 +9,26 @@ and this project adheres to semantic versioning.
 
 ### Added
 
-- **Basher runs its own llama.cpp: `llm.mode: native` is real (task 041,
-  DC-053).** The reserved `native` mode now installs and runs a curated local
-  model with no endpoint and no API key. Basher builds the server itself from a
-  pinned upstream commit (`b12345`) via `scripts/build-llama.sh` (Linux/macOS)
-  and `scripts/build-llama.ps1` (Windows) — server only, no toolkit, no
-  OpenSSL/OpenMP, a portable CPU baseline — instead of shipping ggml-org's
-  prebuilt bundle; `build.rs` embeds that binary for development/testing, and
-  the runtime resolves a packaged `llama-server` first, so the DMG/deb/MSI can
-  replace the embed. The server speaks the OpenAI API, so streaming, native
-  tool calling, ghost text, describe, and compaction keep using the single
-  client path. The wizard now offers three honest modes (endpoint, local model,
-  no AI); the local list shows each model's size, RAM estimate, and
-  tool-calling support (Gemma 4 E2B ~2.6 GB and E4B ~4.2 GB, E4B
-  pre-selected; a Qwen 3.5 9B is `:settings`-only). Downloads are resumable and
-  cancellable, verified against the pinned size, and a partial file never
-  counts as installed; the context defaults to 8k and is editable in both the
-  wizard and `:settings`. The server starts with Basher (pre-warmed when a
-  model is selected) and is stopped on exit, reusing a healthy instance only
-  when the model, context, and binary match.
+- **The local model runs the *official* llama.cpp build for your GPU (tasks
+  073/074, DC-062/DC-063).** `llm.mode: native` still needs no endpoint and no
+  API key, but it no longer builds or embeds a server: Basher detects what the
+  machine has, downloads the matching **official** llama.cpp release archive
+  (`b12345`, digest-verified before it is unpacked) and runs it in place —
+  **Metal on macOS, Vulkan on Linux and Windows when a GPU is present, the CPU
+  build otherwise**. There is no backend picker: the flavor is a consequence of
+  the hardware, and the detection *is* shown ("Apple M2 (Metal)"). The
+  archive is small (13–38 MB), resumable and cancellable; a mismatch against
+  the pinned sha256 removes it instead of unpacking it. The **model and the
+  context come from the detected memory** (a 16 GB GPU gets the 4B model at
+  128k, a 10 GB one the 9B, a small one the 2B with the context the driver can
+  fit), and the KV cache is 8-bit so 128k stays affordable. The context is a
+  *request*: llama.cpp's `--fit` caps it to the free device memory and Basher
+  reads the real size back from the server's `/props`, so the ring, the
+  accounting and compaction all work from what is actually being served. The
+  server starts with the first turn (or pre-warmed when the model is already
+  installed) and is stopped — freeing the VRAM — when the mode changes away
+  from `native` or Basher exits. `:settings` shows the backend, the runtime's
+  state and the context the device fitted.
 
 - **macOS support: build, run and package (task 061, DC-056).** Basher now
   builds and runs natively on macOS (Apple Silicon and Intel) with the same

@@ -78,7 +78,19 @@ The shell remains the default executor and the old `command not found` seam rema
 
 ### AI-mode and conversations
 
-- **🧠 Local model, no API key** — `llm.mode: native` makes Basher **download and run its own llama.cpp server** with a curated model: Gemma 4 E2B (~2.6 GB), Gemma 4 E4B (~4.2 GB, the default) or a Qwen 3.5 9B (`:settings` only). Basher builds `llama-server` from a pinned upstream commit (no prebuilt bundle) and embeds/bundles it; the server speaks the OpenAI API, so streaming, native tool calling, ghost text and compaction are unchanged. Downloads are resumable and verified against the pinned size (a partial file never counts as installed), the server is pre-warmed with Basher and stopped on exit, and `base_url`/`api_key`/`model` are resolved from the live instance. Pick it in the wizard's AI step or `:settings` (DC-053).
+- **🧠 Local model, no API key** — `llm.mode: native` makes Basher
+  **download and run the official llama.cpp build for your GPU** with a
+  curated model: Gemma 4 E2B (~2.6 GB), Gemma 4 E4B (~4.2 GB) or a Qwen 3.5 9B
+  (~6.6 GB, `:settings` only). Basher detects the hardware and picks the
+  backend itself — **Metal on macOS, Vulkan on Linux and Windows when a GPU is
+  there, CPU otherwise** — then downloads that flavor's official release
+  archive (13–38 MB, sha256-verified before it is unpacked); there is no
+  backend picker and no build step. The model *and* the context follow the
+  detected memory (up to 128k, with an 8-bit KV cache, and the real size is
+  read back from the server), the server speaks the OpenAI API so streaming,
+  tool calling, ghost text and compaction are unchanged, and it is stopped —
+  freeing the VRAM — when the mode changes or Basher exits. Pick it in the
+  wizard's AI step or `:settings` (DC-062, DC-063).
 - **🤖 AI-mode** (`Ctrl+Space`) — Basher owns the prompt row (`(AI active)`), every line goes to the agent (real commands run through its tools, results stream as transcript steps), the conversation never expires, and the shell lines you ran between turns are injected as context. `Esc`/`Ctrl+Space` returns to the shell.
 - **🧠 Line routing** — the first word decides, before the shell runs: a command (or a path, or a shell built-in) to the shell; anything else straight to the assistant. A command-shaped sentence or an unterminated quote asks first, with the shell as the default answer.
 - **📐 Answers rendered as Markdown** — headings keep their markers and level colours, lists are numbered/nested (with `[ ]`/`[x]` task boxes), code blocks are labelled and barred with their indentation intact, tables align in screen columns, quotes and rules render, and prose reflows instead of breaking where the model wrapped.
@@ -186,9 +198,9 @@ Every setting below is also editable in `:settings` after setup — parity with 
 }
 ```
 
-- `llm.mode` — `openai_compatible` (any OpenAI-compatible endpoint), `native` (Basher runs its own curated llama.cpp model — see `llm.local_model`), or `disabled` (no AI).
-- `llm.local_model` — with `native`, the curated model Basher downloads and runs: `gemma-4-e2b` (Gemma 4 E2B QAT, ~2.6 GB), `gemma-4-e4b` (Gemma 4 E4B QAT, ~4.2 GB, the wizard default), or `qwen3.5-9b-fable` (Qwen 3.5 9B Fable, ~6.6 GB, `:settings` only). The wizard and `:settings` show each model's size, RAM estimate, and tool-calling support; `base_url`/`api_key`/`model` are resolved from the live instance.
-- `llm.context_size` — token budget for the context ring; `0` = unset (no ring, no compaction). A managed local model defaults to `8192`.
+- `llm.mode` — `openai_compatible` (any OpenAI-compatible endpoint), `native` (Basher downloads and runs the official llama.cpp build for your GPU with a curated model — see `llm.local_model`), or `disabled` (no AI).
+- `llm.local_model` — with `native`, the curated model Basher downloads and runs: `gemma-4-e2b` (Gemma 4 E2B QAT, ~2.6 GB), `gemma-4-e4b` (Gemma 4 E4B QAT, ~4.2 GB, the wizard default), or `qwen3.5-9b-fable` (Qwen 3.5 9B Fable, ~6.6 GB, `:settings` only). The detected memory picks the model on first setup (DC-063) and both surfaces show each model's size, RAM estimate, and tool-calling support; `base_url`/`api_key`/`model` are resolved from the live instance.
+- `llm.context_size` — token budget for the context ring; `0` = unset (no ring, no compaction). With `native` this is a *request*: the policy preselects it from the detected memory (up to 128k), llama.cpp's `--fit` caps it to what the device can hold, and Basher reads the served size back from the server and accounts against it (DC-063).
 - `tools.journal` — the terminal-undo journal (see Safety above). `retention_bytes` and `max_snapshot_bytes` are byte caps.
 - `tools.memory` — `same_cwd_only` keeps ghost-memory hits scoped to the directory where the pair was learned.
 - `tools.notes` — the AI's durable notes: `enabled` (default `true`) turns the `remember`/`recall`/`forget` tools and the notes index on. The store is `notes.jsonl`, next to this file; `:notes` inspects it, `:notes rm <id>` removes one, `:note <text>` adds one by hand.
@@ -223,7 +235,7 @@ llama.json             managed local-model state (pid · port · model · ctx)
   not on `PATH`
 - A working shell (`bash`, `zsh`, etc.) — macOS uses `/bin/zsh` by default
 - An OpenAI API key (or compatible endpoint) — optional: you can also run a **local model** with no key (see Building), or disable AI entirely
-- CMake + a C++ toolchain — only to build the bundled local model (`scripts/build-llama.sh`)
+- No build step and no toolchain for the local model: Basher downloads the official llama.cpp build for your GPU
 
 ### Building
 
@@ -233,7 +245,12 @@ cd basher
 cargo build --release
 ```
 
-To use the **local model** (`llm.mode: native`) the binary needs Basher's own `llama-server`. Build it once and it is embedded into the binary:
+To use the **local model** (`llm.mode: native`) no build step is needed:
+Basher detects your GPU, downloads the matching **official** llama.cpp release
+archive (Metal on macOS, Vulkan on Linux/Windows, CPU when there is no GPU) and
+runs it in place. The wizard's AI step and `:settings` do the download (13–38
+MB, digest-verified, resumable and cancellable) — `cargo build --release` alone
+never needs CMake, and a machine without a GPU still works on the CPU build.
 
 ```bash
 ./scripts/build-llama.sh        # Linux/macOS (scripts/build-llama.ps1 on Windows)
@@ -330,7 +347,7 @@ Reproduce the slowness for a minute or two, quit, and send that file (plus `unam
 - [x] Full-screen app keyboard ownership + the AI side panel (DC-047/DC-048)
 - [x] AI notes (`remember` / `recall` / `forget`, `:notes` / `:note`)
 - [x] Single self-contained binary distribution (`scripts/dist.sh`)
-- [x] Native local model mode (`llm.mode: native` runs Basher's own llama.cpp; DC-053)
+- [x] Native local model mode (`llm.mode: native` detects the GPU and runs the official llama.cpp build for it; DC-062, DC-063)
 - [x] Settings/wizard navigation: section-bar overview, `/` search, `?` help, free step walking (DC-054)
 - [x] Gradient splash wordmark that settles into a startup banner above the prompt (DC-055)
 - [ ] MCP tool server protocol support
