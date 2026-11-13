@@ -1,6 +1,8 @@
-//! Onboarding wizard: a full-screen, six-step setup flow.
+//! Onboarding wizard: a full-screen, step-based setup flow.
 //!
-//! Welcome → LLM → Tools → Prefs → Review → Done.
+//! Welcome → AI → Tools → Review → Done. The Appearance step (the theme and
+//! the splash) was removed in task 075: appearance lives in `:settings`, where
+//! it carries no second "step" in onboarding.
 //!
 //! [`run`] takes over the terminal exactly like [`crate::splash::run`] does
 //! (raw mode + alternate screen), restores it on every exit path, and returns
@@ -14,7 +16,7 @@
 //! screen transitions and outcomes. Rendering is a thin wrapper over that
 //! state.
 //!
-//! Key bindings (card 037: `Enter` never has a side effect):
+//! Key bindings (card 037: `Enter` never has a side effect outside the modes):
 //! - Up/Down or Tab/Shift+Tab: move field focus (per screen).
 //! - Enter: continue to the next screen (validating the draft first).
 //! - `t`: run the current screen's connection test. It runs on a background
@@ -50,7 +52,6 @@ use crate::theme;
 mod done;
 mod job;
 mod llm;
-mod prefs;
 mod review;
 mod tools;
 mod welcome;
@@ -97,17 +98,16 @@ pub enum Screen {
     Welcome,
     Llm,
     Tools,
-    Prefs,
     Review,
     Done,
 }
 
 /// How many steps the header advertises (`Welcome` … `Review`).
-pub(crate) const TOTAL_STEPS: u16 = 5;
+pub(crate) const TOTAL_STEPS: u16 = 4;
 
-/// The short step labels of the five wizard steps, shown in the header's step
-/// bar (task 044).
-pub(crate) const STEP_LABELS: [&str; 5] = ["Welcome", "AI", "Tools", "Appearance", "Review"];
+/// The short step labels of the four wizard steps, shown in the header's step
+/// bar (task 044; the Appearance step was removed in task 075).
+pub(crate) const STEP_LABELS: [&str; 4] = ["Welcome", "AI", "Tools", "Review"];
 
 impl Screen {
     /// The next screen in the flow (`None` after [`Screen::Done`]).
@@ -116,8 +116,7 @@ impl Screen {
         match self {
             Screen::Welcome => Some(Screen::Llm),
             Screen::Llm => Some(Screen::Tools),
-            Screen::Tools => Some(Screen::Prefs),
-            Screen::Prefs => Some(Screen::Review),
+            Screen::Tools => Some(Screen::Review),
             Screen::Review => Some(Screen::Done),
             Screen::Done => None,
         }
@@ -130,8 +129,7 @@ impl Screen {
             Screen::Welcome => None,
             Screen::Llm => Some(Screen::Welcome),
             Screen::Tools => Some(Screen::Llm),
-            Screen::Prefs => Some(Screen::Tools),
-            Screen::Review => Some(Screen::Prefs),
+            Screen::Review => Some(Screen::Tools),
             Screen::Done => Some(Screen::Review),
         }
     }
@@ -143,7 +141,6 @@ impl Screen {
             Screen::Welcome => "Welcome",
             Screen::Llm => "LLM",
             Screen::Tools => "Tools",
-            Screen::Prefs => "Appearance",
             Screen::Review => "Review",
             Screen::Done => "Done",
         }
@@ -156,7 +153,6 @@ impl Screen {
             Screen::Welcome => 1,
             Screen::Llm => 2,
             Screen::Tools => 3,
-            Screen::Prefs => 4,
             Screen::Review | Screen::Done => TOTAL_STEPS,
         }
     }
@@ -294,7 +290,6 @@ pub struct Wizard {
     welcome: welcome::Welcome,
     llm: llm::LlmScreen,
     tools: tools::Tools,
-    prefs: prefs::Prefs,
     review: review::Review,
     done: done::Done,
 }
@@ -313,9 +308,13 @@ impl Wizard {
             tools_visited: false,
             install: None,
             welcome: welcome::Welcome,
-            llm: llm::LlmScreen::new(),
+            llm: {
+                let mut llm = llm::LlmScreen::new();
+                // Land the cursor on the active mode radio (task 075).
+                llm.focus_mode(prefill.llm.mode);
+                llm
+            },
             tools: tools::Tools::new(),
-            prefs: prefs::Prefs::new(),
             review: review::Review,
             done: done::Done,
         }
@@ -346,7 +345,6 @@ impl Wizard {
             Screen::Welcome => self.welcome.handle_key(key, &mut self.shared),
             Screen::Llm => self.llm.handle_key(key, &mut self.shared),
             Screen::Tools => self.tools.handle_key(key, &mut self.shared),
-            Screen::Prefs => self.prefs.handle_key(key, &mut self.shared),
             Screen::Review => self.review.handle_key(key, &mut self.shared),
             Screen::Done => self.done.handle_key(key, &mut self.shared),
         };
@@ -359,15 +357,8 @@ impl Wizard {
         match self.screen {
             Screen::Welcome => self.welcome.render(f),
             Screen::Llm => self.llm.render(f, &self.shared),
-            Screen::Tools => {
-                let install = self.install.as_deref().and_then(|state| state.lock().ok());
-                self.tools.render(f, &self.shared, install.as_deref())
-            }
-            Screen::Prefs => self.prefs.render(f, &self.shared),
-            Screen::Review => {
-                let install = self.install.as_deref().and_then(|state| state.lock().ok());
-                self.review.render(f, &self.shared, install.as_deref())
-            }
+            Screen::Tools => self.tools.render(f, &self.shared),
+            Screen::Review => self.review.render(f, &self.shared),
             Screen::Done => self.done.render(f),
         }
     }
@@ -842,20 +833,6 @@ fn field_row(f: &mut ratatui::Frame, y: u16, label: &str, value: &str, focused: 
 /// The column where a row's value starts (labels are shorter than this).
 pub(crate) const VALUE_COLUMN: u16 = 22;
 
-/// A row whose value is chosen with ←/→: `label  ‹ value ›` (task 044). The
-/// arrows are drawn so the row reads as changeable; `Enter` never changes a
-/// value, it continues.
-pub(crate) fn choice_row(f: &mut ratatui::Frame, y: u16, label: &str, value: &str, focused: bool) {
-    let style = if focused {
-        focused_style()
-    } else {
-        plain_style()
-    };
-    let marker = if focused { ">" } else { " " };
-    draw(f, 2, y, &format!("{marker} {label}"), style);
-    draw(f, VALUE_COLUMN, y, &format!("‹ {value} ›"), style);
-}
-
 /// A row whose value is typed: `label  [ value▊ ]` (task 044). The brackets
 /// and the caret are the affordance that says "type here" — the wizard's
 /// fields used to read as static text.
@@ -935,11 +912,10 @@ mod tests {
         assert_eq!(Screen::Welcome.step(), 1);
         assert_eq!(Screen::Llm.step(), 2);
         assert_eq!(Screen::Tools.step(), 3);
-        assert_eq!(Screen::Prefs.step(), 4);
         assert_eq!(Screen::Review.step(), TOTAL_STEPS);
         assert_eq!(Screen::Done.step(), TOTAL_STEPS);
         assert_eq!(Screen::Llm.title(), "LLM");
-        assert_eq!(Screen::Prefs.title(), "Appearance");
+        assert_eq!(Screen::Review.title(), "Review");
     }
 
     /// Card 037: every screen's footer renders one legend line of
@@ -1006,8 +982,7 @@ mod tests {
     fn screen_next_walks_the_whole_flow() {
         assert_eq!(Screen::Welcome.next(), Some(Screen::Llm));
         assert_eq!(Screen::Llm.next(), Some(Screen::Tools));
-        assert_eq!(Screen::Tools.next(), Some(Screen::Prefs));
-        assert_eq!(Screen::Prefs.next(), Some(Screen::Review));
+        assert_eq!(Screen::Tools.next(), Some(Screen::Review));
         assert_eq!(Screen::Review.next(), Some(Screen::Done));
         assert_eq!(Screen::Done.next(), None);
     }
@@ -1016,8 +991,7 @@ mod tests {
     fn screen_previous_walks_back_to_welcome() {
         assert_eq!(Screen::Llm.previous(), Some(Screen::Welcome));
         assert_eq!(Screen::Tools.previous(), Some(Screen::Llm));
-        assert_eq!(Screen::Prefs.previous(), Some(Screen::Tools));
-        assert_eq!(Screen::Review.previous(), Some(Screen::Prefs));
+        assert_eq!(Screen::Review.previous(), Some(Screen::Tools));
         assert_eq!(Screen::Done.previous(), Some(Screen::Review));
         assert_eq!(Screen::Welcome.previous(), None);
     }
@@ -1037,16 +1011,18 @@ mod tests {
         // Welcome → AI (Ctrl+→ is the screen's own Enter).
         assert!(wizard.handle_key(ctrl(KeyCode::Right)).is_none());
         assert_eq!(wizard.screen, Screen::Llm);
-        // Choose "no AI" so walking into Tools starts no sidecar install.
+        // Choose "no AI" so walking into Tools starts no sidecar install. The
+        // screen lands the cursor on the active radio (task 075).
         wizard.shared.config.llm.mode = LlmMode::Disabled;
+        wizard.llm.focus_mode(LlmMode::Disabled);
         wizard.shared.config.ui.theme = "kept-theme".to_owned();
-        for expected in [Screen::Tools, Screen::Prefs, Screen::Review] {
+        for expected in [Screen::Tools, Screen::Review] {
             assert!(wizard.handle_key(ctrl(KeyCode::Right)).is_none());
             assert_eq!(wizard.screen, expected);
         }
         // Ctrl+← steps back and the draft is untouched.
         assert!(wizard.handle_key(ctrl(KeyCode::Left)).is_none());
-        assert_eq!(wizard.screen, Screen::Prefs);
+        assert_eq!(wizard.screen, Screen::Tools);
         assert_eq!(wizard.shared.config.ui.theme, "kept-theme");
     }
 
@@ -1134,6 +1110,7 @@ mod tests {
     fn tools_entry_records_the_visit_and_skips_install_without_llm() {
         let mut wizard = wizard(true);
         wizard.shared.config.llm.mode = LlmMode::Disabled; // no thread spawn
+        wizard.llm.focus_mode(LlmMode::Disabled); // the active radio (task 075)
         wizard.shared.context_text = "1234".to_owned(); // Llm validation
         assert!(wizard.handle_key(press(KeyCode::Enter)).is_none()); // → Llm
         assert!(wizard.handle_key(press(KeyCode::Enter)).is_none()); // → Tools

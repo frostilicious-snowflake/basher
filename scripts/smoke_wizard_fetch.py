@@ -192,31 +192,29 @@ def main():
         session.pump(0.3)
         session.send("\r")  # → Tools
         tools_up = session.wait_for(
-            lambda s: "Page fetching" in s.text() and "Set up page fetching" in s.text(),
+            lambda s: "Web search" in s.text() and "Page fetching" in s.text(),
             timeout=10,
         )
         checks.append(
-            ("tools: the page-fetching state row and its action row are shown",
+            ("tools: each tool is one row — the switch and the way in",
              tools_up, session.text()[-400:])
         )
 
-        # ---- the state row is reachable (the reported bug) ----
-        # Focus starts on Continue: Up → the fetch action row, Up → its state
-        # row (which used to be drawn with the focus marker hard-coded off).
-        session.send("\x1b[A")
-        session.pump(0.3)
+        # ---- the one page-fetching row is reachable and carries its state ----
+        # Focus starts on Continue: one Up reaches the page-fetching row (task
+        # 075: the switch and the way into the setup are the same row).
         session.send("\x1b[A")
         session.pump(0.3)
         focused = session.rows()
         state_row = next((r for r in focused if "Page fetching" in r), "")
         checks.append(
-            ("tools: the cursor reaches the page-fetching state row",
+            ("tools: the cursor reaches the page-fetching row",
              state_row.strip().startswith(">"),
              "\n".join(focused))
         )
         checks.append(
-            ("tools: it reads as information, not a phantom toggle",
-             "‹" not in state_row and row_is_state(state_row),
+            ("tools: one row carries the chip and its state",
+             "[ OFF ]" in state_row,
              state_row)
         )
 
@@ -302,11 +300,13 @@ def main():
         session.wait_for(lambda s: "connected to" in s.text(), timeout=10)
         session.send("\r")  # close the sub-flow, back to the Tools rows
         back = session.wait_for(
-            lambda s: "Set up page fetching" in s.text() and "connected" in s.text(),
+            lambda s: "Page fetching" in s.text()
+            and f"127.0.0.1:{stub.port}" in s.text()
+            and "[ ON ]" in s.text(),
             timeout=10,
         )
         checks.append(
-            ("the Tools screen shows page fetching connected",
+            ("the Tools screen shows page fetching on, at the address",
              back, session.text()[-400:])
         )
 
@@ -320,13 +320,7 @@ def main():
                 break
             session.send("\x1b[B")
             session.pump(0.25)
-        session.send("\r")  # Continue → Prefs
-        # The Prefs title is "Appearance", but that word also appears in the
-        # step bar on wider screens, so match its body text instead.
-        session.wait_for(
-            lambda s: "Text width, the AI, and every tool" in s.text(), timeout=10
-        )
-        session.send("\r")  # Prefs → Review
+        session.send("\r")  # Continue → Review (the wizard has no Prefs step)
         session.wait_for(lambda s: "Save and launch" in s.text(), timeout=10)
         session.send("\r")  # → Done
         session.wait_for(lambda s: "You're all set" in s.text(), timeout=10)

@@ -8,9 +8,11 @@
 //! the model download (local); both run in the background and report through a
 //! spinner/progress line, so the event loop never blocks.
 //!
-//! The mode row offers three honest choices: an OpenAI-compatible endpoint, a
-//! local model Basher runs itself (`LlmMode::Native`), or no AI at all
-//! (`LlmMode::Disabled`).
+//! The mode is three focusable rows (task 075, DC-064): an OpenAI-compatible
+//! endpoint, a local model Basher runs itself (`LlmMode::Native`), or no AI at
+//! all (`LlmMode::Disabled`). `↑/↓` walks them like any other field and `Enter`
+//! picks the focused one — no hidden `←/→` step. `←/→` still cycles the mode as
+//! a shortcut.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -40,7 +42,12 @@ use super::{
 /// (see [`focused_fields`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
-    Mode,
+    /// The "OpenAI-compatible endpoint" mode radio (task 075).
+    ModeEndpoint,
+    /// The "local model" mode radio.
+    ModeLocal,
+    /// The "no AI" mode radio.
+    ModeOff,
     BaseUrl,
     ApiKey,
     Model,
@@ -53,28 +60,52 @@ pub enum Field {
     Continue,
 }
 
+/// The mode radio that selects `mode` (task 075: each mode is its own focus
+/// stop, so `↑/↓` + `Enter` chooses it — the wizard's fields all work that way).
+#[must_use]
+pub fn mode_field(mode: LlmMode) -> Field {
+    match mode {
+        LlmMode::OpenAiCompatible => Field::ModeEndpoint,
+        LlmMode::Native => Field::ModeLocal,
+        LlmMode::Disabled => Field::ModeOff,
+    }
+}
+
+/// The mode a mode radio selects (`None` = the field is not a mode radio).
+#[must_use]
+pub fn field_mode(field: Field) -> Option<LlmMode> {
+    match field {
+        Field::ModeEndpoint => Some(LlmMode::OpenAiCompatible),
+        Field::ModeLocal => Some(LlmMode::Native),
+        Field::ModeOff => Some(LlmMode::Disabled),
+        _ => None,
+    }
+}
+
 /// Focus order for a mode (Down/Tab walks forward, Up/Shift+Tab backward,
-/// wrapping). The endpoint-only and local-only rows never share a screen.
+/// wrapping). The three mode radios are always walkable (task 075): `↑/↓`
+/// reaches them from anywhere and `Enter` picks one; the body below them is
+/// what depends on the mode.
 #[must_use]
 pub fn focused_fields(mode: LlmMode) -> Vec<Field> {
+    let mut fields = vec![Field::ModeEndpoint, Field::ModeLocal, Field::ModeOff];
     match mode {
-        LlmMode::OpenAiCompatible => vec![
-            Field::Mode,
+        LlmMode::OpenAiCompatible => fields.extend([
             Field::BaseUrl,
             Field::ApiKey,
             Field::Model,
             Field::ContextSize,
             Field::Continue,
-        ],
-        LlmMode::Native => vec![
-            Field::Mode,
+        ]),
+        LlmMode::Native => fields.extend([
             Field::LocalModel,
             Field::ContextSize,
             Field::Download,
             Field::Continue,
-        ],
-        LlmMode::Disabled => vec![Field::Mode, Field::Continue],
+        ]),
+        LlmMode::Disabled => fields.push(Field::Continue),
     }
+    fields
 }
 
 /// The footer legend; the entry at [`PRIMARY_CONTINUE`] is rendered bright.
@@ -82,7 +113,7 @@ const LLM_HINTS: &[(&str, &str)] = &[
     ("↑/↓", "field"),
     ("←/→", "change"),
     ("Ctrl+T", "test"),
-    ("⏎", "continue"),
+    ("⏎", "select · continue"),
     ("Esc", "back"),
 ];
 
@@ -269,13 +300,19 @@ impl LlmScreen {
         let mut model_box = Combobox::new();
         model_box.close();
         Self {
-            focus: Field::Mode,
+            focus: Field::ModeEndpoint,
             model_box,
             error: None,
             open_on_fetch: false,
             download: None,
             runtime: None,
         }
+    }
+
+    /// Focus the radio for `mode`: the wizard lands the cursor on the active
+    /// choice instead of always on the first one (task 075).
+    pub(crate) fn focus_mode(&mut self, mode: LlmMode) {
+        self.focus = mode_field(mode);
     }
 
     /// Whether the managed-model download is in flight (the wizard loop keeps
@@ -322,8 +359,13 @@ impl LlmScreen {
                 self.move_focus(1, shared);
                 Flow::Stay
             }
-            KeyCode::Left | KeyCode::Right if self.focus == Field::Mode => {
+            // `←/→` stays a shortcut for the mode rows; `Enter` picks one. The
+            // cursor follows the mode, so the two markers never disagree (press
+            // `←` twice and the cursor sits on `No AI`, not on `Endpoint` with
+            // `No AI` selected — task 075).
+            KeyCode::Left | KeyCode::Right if field_mode(self.focus).is_some() => {
                 cycle_mode(shared);
+                self.focus = mode_field(shared.config.llm.mode);
                 self.error = None;
                 Flow::Stay
             }
@@ -414,6 +456,22 @@ impl LlmScreen {
         }
     }
 
+    /// Land on the first field below the mode radios after a mode was picked
+    /// (task 075), mirroring what a `↓` right after `Enter` would do.
+    fn step_into_body(&mut self, shared: &mut WizardShared) {
+        let order = focused_fields(shared.config.llm.mode);
+        self.focus = order
+            .iter()
+            .find(|field| field_mode(**field).is_none())
+            .copied()
+            .unwrap_or(Field::Continue);
+        if self.focus == Field::Model {
+            self.on_model_focus(shared);
+        } else {
+            self.model_box.close();
+        }
+    }
+
     /// Gained focus on the Model field: fetch the model list for the current
     /// base URL when it has not been fetched, then open the dropdown (or
     /// degrade to free text on failure / empty URL).
@@ -444,10 +502,21 @@ impl LlmScreen {
         }
     }
 
-    /// Enter: validate the draft and continue. Card 037: `Enter` never has a
-    /// side effect — the connection test moved to `Ctrl+T`, the model picker
-    /// to `d`.
+    /// Enter: on a mode radio, pick that mode; on the download row, start the
+    /// install; anywhere else validate the draft and continue. `Ctrl+T` tests
+    /// the connection, `d` opens the model picker (card 037).
     fn on_enter(&mut self, shared: &mut WizardShared) -> Flow {
+        // A mode radio: Enter picks a *different* choice and steps into its
+        // fields (task 075). On the radio that is already active it falls
+        // through to continue — the wizard's `Enter` still moves forward.
+        if let Some(mode) = field_mode(self.focus) {
+            if shared.config.llm.mode != mode {
+                select_mode(shared, mode);
+                self.error = None;
+                self.step_into_body(shared);
+                return Flow::Stay;
+            }
+        }
         // Enter on the download row is the install action.
         if self.focus == Field::Download {
             self.toggle_download(shared);
@@ -523,7 +592,7 @@ impl LlmScreen {
     fn on_char(&mut self, c: char, shared: &mut WizardShared) {
         self.error = None;
         match self.focus {
-            Field::Mode => {}
+            Field::ModeEndpoint | Field::ModeLocal | Field::ModeOff => {}
             Field::BaseUrl => {
                 shared.config.llm.base_url.push(c);
                 // An address change invalidates the last test (card 037): the
@@ -572,7 +641,12 @@ impl LlmScreen {
                     shared.context_auto = false;
                 }
             }
-            Field::Mode | Field::LocalModel | Field::Download | Field::Continue => {}
+            Field::ModeEndpoint
+            | Field::ModeLocal
+            | Field::ModeOff
+            | Field::LocalModel
+            | Field::Download
+            | Field::Continue => {}
         }
     }
 
@@ -694,59 +768,56 @@ impl LlmScreen {
         }
     }
 
-    /// The mode rows: three honest choices (cards 037 and 041), the active one
-    /// bright. They stack so every label reads in full.
+    /// The mode rows (task 075, DC-064): one focusable row per mode, so `↑/↓`
+    /// walks them and `Enter` picks one. The active mode is bright, the focused
+    /// row carries the marker — no hidden `←/→` step (the reason the old single
+    /// focus stop read as "the list just swallowed the arrow keys").
     fn render_mode_row(&self, f: &mut Frame, shared: &WizardShared) {
-        let focused = self.focus == Field::Mode;
-        let label_style = if focused {
-            focused_style()
-        } else {
-            plain_style()
-        };
-        let marker = if focused { ">" } else { " " };
-        draw(f, 2, 3, &format!("{marker} AI mode:"), label_style);
         let active = Style::default().fg(theme::ansi(15)).bold();
-        let option_style = |selected: bool| {
-            if selected {
-                if focused {
-                    focused_style()
-                } else {
-                    active
-                }
+        let width = f.area().width;
+        let options: [(Field, LlmMode, &str, &str); 3] = [
+            (
+                Field::ModeEndpoint,
+                LlmMode::OpenAiCompatible,
+                "An OpenAI-compatible endpoint",
+                "your own server",
+            ),
+            (
+                Field::ModeLocal,
+                LlmMode::Native,
+                "A local model",
+                "Basher runs it for you",
+            ),
+            (Field::ModeOff, LlmMode::Disabled, "No AI", "shell only"),
+        ];
+        for (i, (field, mode, label, tag)) in options.iter().enumerate() {
+            let focused = self.focus == *field;
+            let selected = shared.config.llm.mode == *mode;
+            let style = if focused {
+                focused_style()
+            } else if selected {
+                active
             } else {
                 dim_style()
+            };
+            let y = 3 + i as u16;
+            draw(
+                f,
+                2,
+                y,
+                &format!(
+                    "{} {} {label}",
+                    if focused { ">" } else { " " },
+                    if selected { "(•)" } else { "( )" }
+                ),
+                style,
+            );
+            // The one-word tag rides a fixed column when the terminal is wide
+            // enough for it (it never crowds the label).
+            if width >= 52 {
+                draw(f, 44, y, tag, dim_style());
             }
-        };
-        let endpoint = shared.config.llm.mode == LlmMode::OpenAiCompatible;
-        let local = shared.config.llm.mode == LlmMode::Native;
-        let no_ai = shared.config.llm.mode == LlmMode::Disabled;
-        draw(
-            f,
-            12,
-            3,
-            &format!(
-                "{} An OpenAI-compatible endpoint (your own server)",
-                if endpoint { "(•)" } else { "( )" }
-            ),
-            option_style(endpoint),
-        );
-        draw(
-            f,
-            12,
-            4,
-            &format!(
-                "{} A local model (Basher downloads and runs it)",
-                if local { "(•)" } else { "( )" }
-            ),
-            option_style(local),
-        );
-        draw(
-            f,
-            12,
-            5,
-            &format!("{} No AI (shell only)", if no_ai { "(•)" } else { "( )" }),
-            option_style(no_ai),
-        );
+        }
     }
 
     /// The managed local-model list, its size/RAM/tool-calling facts, the
@@ -1159,19 +1230,16 @@ impl LlmScreen {
     }
 }
 
-/// Cycle the mode: endpoint → local model → no AI → endpoint. Entering the
-/// local mode seeds the recommended model and an 8k context so the screen is
-/// never empty (card 041).
-pub fn cycle_mode(shared: &mut WizardShared) {
-    let next = match shared.config.llm.mode {
-        LlmMode::OpenAiCompatible => LlmMode::Native,
-        LlmMode::Native => LlmMode::Disabled,
-        LlmMode::Disabled => LlmMode::OpenAiCompatible,
-    };
-    shared.config.llm.mode = next;
-    if next == LlmMode::Native {
-        // Card 074: the model AND the context come from what the machine has,
-        // never from a backend/model picker. A stored choice is respected.
+/// Pick a mode explicitly (the radio rows, task 075). Entering the local mode
+/// seeds the recommended model and a context size so the screen is never empty
+/// (card 041; card 074: the model AND the context come from the machine, never
+/// from a backend picker). A stored choice is respected.
+pub fn select_mode(shared: &mut WizardShared, mode: LlmMode) {
+    if shared.config.llm.mode == mode {
+        return;
+    }
+    shared.config.llm.mode = mode;
+    if mode == LlmMode::Native {
         let models: Vec<CuratedModel> = wizard_model_list(shared).into_iter().copied().collect();
         let (model_id, ctx) = match shared
             .detection
@@ -1191,6 +1259,17 @@ pub fn cycle_mode(shared: &mut WizardShared) {
             shared.context_auto = false;
         }
     }
+}
+
+/// Cycle the mode: endpoint → local model → no AI → endpoint. The `←/→`
+/// shortcut on the mode rows; `Enter` picks a row through [`select_mode`].
+pub fn cycle_mode(shared: &mut WizardShared) {
+    let next = match shared.config.llm.mode {
+        LlmMode::OpenAiCompatible => LlmMode::Native,
+        LlmMode::Native => LlmMode::Disabled,
+        LlmMode::Disabled => LlmMode::OpenAiCompatible,
+    };
+    select_mode(shared, next);
 }
 
 /// The detected backend's name ("Metal", "Vulkan", "CPU").
@@ -1579,7 +1658,7 @@ mod tests {
     fn left_right_cycle_the_mode_on_focus() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        assert_eq!(screen.focus, Field::Mode);
+        assert_eq!(screen.focus, Field::ModeEndpoint);
         screen.handle_key(press(KeyCode::Left), &mut shared);
         assert_eq!(shared.config.llm.mode, LlmMode::Native);
         screen.handle_key(press(KeyCode::Left), &mut shared);
@@ -1607,13 +1686,23 @@ mod tests {
         );
     }
 
-    /// Card 037: `Enter` continues and never has a side effect — the Test row
-    /// is gone and `Ctrl+T` is the only way to start a test.
+    /// Card 037 + task 075: `Enter` never starts a test (`Ctrl+T` does). On a
+    /// mode radio it picks the mode; anywhere else it validates and continues.
     #[test]
-    fn enter_continues_without_starting_a_test() {
+    fn enter_validates_without_starting_a_test() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        // The draft is incomplete: Enter reports the problem and stays.
+        // Enter on the mode radio picks the (already active) mode.
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
+        assert!(shared.llm_test.running().is_none());
+        assert!(shared.llm_test.last().is_none());
+
+        // The draft is incomplete: Enter below the radios reports the problem
+        // and stays.
+        screen.focus = Field::Continue;
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
             Flow::Stay
@@ -1637,6 +1726,7 @@ mod tests {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         shared.config.llm.mode = LlmMode::Disabled;
+        screen.focus_mode(LlmMode::Disabled);
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
             Flow::Next
@@ -1648,7 +1738,11 @@ mod tests {
         // `Ctrl+T` tests; `t` must keep working in URLs (card 037).
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        screen.handle_key(press(KeyCode::Down), &mut shared); // → BaseUrl
+        // `↓` walks the three mode radios first, then the endpoint fields
+        // (task 075).
+        for _ in 0..3 {
+            screen.handle_key(press(KeyCode::Down), &mut shared); // → BaseUrl
+        }
         screen.handle_key(press(KeyCode::Char('t')), &mut shared);
         assert!(
             shared.config.llm.base_url.ends_with('t'),
@@ -1700,7 +1794,10 @@ mod tests {
     fn typing_into_base_url_and_backspace() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        screen.handle_key(press(KeyCode::Down), &mut shared); // → BaseUrl
+        // Three `↓`s walk the mode radios, then the base URL (task 075).
+        for _ in 0..3 {
+            screen.handle_key(press(KeyCode::Down), &mut shared);
+        }
         for c in "abc".chars() {
             screen.handle_key(press(KeyCode::Char(c)), &mut shared);
         }
@@ -1762,6 +1859,7 @@ mod tests {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         shared.config.llm.mode = LlmMode::Native;
+        screen.focus_mode(LlmMode::Native);
         shared.context_text = "8192".to_owned();
         // No model chosen: Enter stays and names the problem (never starts a
         // download for an unknown model).
@@ -1774,10 +1872,13 @@ mod tests {
 
     #[test]
     fn native_mode_focus_order_has_the_local_rows() {
+        // The three radios come first, then the mode's body (task 075).
         assert_eq!(
             focused_fields(LlmMode::Native),
             vec![
-                Field::Mode,
+                Field::ModeEndpoint,
+                Field::ModeLocal,
+                Field::ModeOff,
                 Field::LocalModel,
                 Field::ContextSize,
                 Field::Download,
@@ -1786,8 +1887,67 @@ mod tests {
         );
         assert_eq!(
             focused_fields(LlmMode::Disabled),
-            vec![Field::Mode, Field::Continue]
+            vec![
+                Field::ModeEndpoint,
+                Field::ModeLocal,
+                Field::ModeOff,
+                Field::Continue
+            ]
         );
+    }
+
+    /// Task 075: the mode is a radio group — `↑/↓` walks the three rows,
+    /// `Enter` picks the focused one and steps into its fields.
+    #[test]
+    fn the_mode_rows_walk_and_enter_picks() {
+        let mut screen = LlmScreen::new();
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        assert_eq!(screen.focus, Field::ModeEndpoint);
+        // Down/Up walk the radios (the old screen jumped straight to Base URL).
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(screen.focus, Field::ModeLocal);
+        assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(screen.focus, Field::ModeOff);
+        screen.handle_key(press(KeyCode::Up), &mut shared);
+        assert_eq!(screen.focus, Field::ModeLocal);
+        // Enter picks the focused mode and lands on the first field below it.
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
+        assert_eq!(shared.config.llm.mode, LlmMode::Native);
+        assert_eq!(screen.focus, Field::LocalModel);
+        // Picking "no AI" leaves only the continue action below the radios.
+        screen.focus = Field::ModeOff;
+        screen.handle_key(press(KeyCode::Enter), &mut shared);
+        assert_eq!(shared.config.llm.mode, LlmMode::Disabled);
+        assert_eq!(screen.focus, Field::Continue);
+        assert_eq!(field_mode(Field::ModeOff), Some(LlmMode::Disabled));
+        assert_eq!(field_mode(Field::BaseUrl), None);
+    }
+
+    /// Task 075: the arrows cycle the mode *and* move the cursor with it, so
+    /// the `>` and the `(•)` never point at different rows — and a following
+    /// `Enter` then simply continues (which is what the old flow relied on).
+    #[test]
+    fn the_arrows_cycle_the_mode_and_the_cursor_follows() {
+        let mut screen = LlmScreen::new();
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
+        screen.focus = Field::ModeEndpoint;
+        screen.handle_key(press(KeyCode::Left), &mut shared);
+        assert_eq!(shared.config.llm.mode, LlmMode::Native);
+        assert_eq!(screen.focus, Field::ModeLocal);
+        screen.handle_key(press(KeyCode::Left), &mut shared);
+        assert_eq!(shared.config.llm.mode, LlmMode::Disabled);
+        assert_eq!(screen.focus, Field::ModeOff);
+        // On the radio that is already active, Enter continues (no re-pick).
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Next
+        );
+        assert_eq!(shared.config.llm.mode, LlmMode::Disabled);
     }
 
     #[test]
@@ -1861,12 +2021,17 @@ mod tests {
     fn tab_and_shift_tab_move_focus() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        // Tab walks the three radios, then the endpoint body (task 075).
+        screen.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut shared);
+        assert_eq!(screen.focus, Field::ModeLocal);
+        screen.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut shared);
+        assert_eq!(screen.focus, Field::ModeOff);
         screen.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut shared);
         assert_eq!(screen.focus, Field::BaseUrl);
         screen.handle_key(
             KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
             &mut shared,
         );
-        assert_eq!(screen.focus, Field::Mode);
+        assert_eq!(screen.focus, Field::ModeOff);
     }
 }

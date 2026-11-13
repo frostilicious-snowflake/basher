@@ -168,6 +168,10 @@ pub struct SettingsPanel {
     open_on_fetch: bool,
     /// The model picker's filter box.
     model_box: Combobox,
+    /// Characters typed on the Model row before the model list was ready: they
+    /// are replayed into the picker when the fetch lands (task 075), so typing
+    /// is never swallowed while the endpoint is being listed.
+    pending_model_query: String,
     /// The page-fetching [Test] probe in flight (probes the configured
     /// crawl4ai server's `/md`).
     fetch_probe: AsyncJob<Result<String, String>>,
@@ -256,6 +260,7 @@ impl SettingsPanel {
             model_error: None,
             open_on_fetch: false,
             model_box,
+            pending_model_query: String::new(),
             fetch_probe: AsyncJob::new(),
             fetch_status: None,
             subflow: None,
@@ -302,80 +307,94 @@ impl SettingsPanel {
                 self.text_width_text.clone()
             }
         };
-        let terminal_line = if self.terminal_status.is_some() {
-            "✓ required · always on · service running".to_owned()
-        } else {
-            "✓ required · always on".to_owned()
+        let open_terminal_note = match self.terminal_status {
+            Some(port) => format!(
+                "Open Terminal is always available to the AI (its shell tools need it) · running on port {port}"
+            ),
+            None => {
+                "Open Terminal is always available to the AI (its shell tools need it)".to_owned()
+            }
         };
 
-        // The AI section: the mode chip, then the endpoint fields in the
-        // wizard's order (Mode, Endpoint, API key, Model, Context size).
-        // The mode and local-model rows are `Text` (no ON/OFF chip): with three
-        // honest modes a binary chip would lie, and the value names the mode.
+        // The AI section (task 075, DC-064): ONE mode row that is both the
+        // on/off switch (`←/→`) and the kind chooser (`Enter`: endpoint ↔
+        // local). The fields below belong to the active mode — and when the
+        // assistant is off there are none, so the section stays one line instead
+        // of listing settings that cannot do anything.
         let mut ai_rows = vec![SettingsRow::new(
             "AI mode",
-            RowKind::Text,
+            RowKind::Toggle,
             Some(RowAction::ToggleAi),
-            self.mode_label(),
+            if ai_on {
+                self.mode_label()
+            } else {
+                String::new()
+            },
             self.mode_hint(),
             ai_on,
         )];
-        if self.draft.llm.mode == LlmMode::Native {
-            // A managed local model replaces the endpoint fields (DC-053):
-            // one row for the curated model (Enter/←/→ cycles) and the shared
-            // context limit.
-            ai_rows.push(SettingsRow::new(
-                "Local model",
-                RowKind::Text,
-                Some(RowAction::CycleLocalModel),
-                self.local_model_value(),
-                self.local_model_hint(),
-                false,
-            ));
-            ai_rows.push(SettingsRow::new(
-                "Context window",
-                RowKind::Text,
-                Some(RowAction::EditContext),
-                context_value,
-                self.usage_hint(),
-                false,
-            ));
-        } else {
-            ai_rows.push(
-                SettingsRow::new(
-                    "Endpoint URL",
+        match self.draft.llm.mode {
+            LlmMode::Native => {
+                // A managed local model replaces the endpoint fields (DC-053):
+                // one row for the curated model (Enter/←/→ cycles) and the
+                // shared context limit.
+                ai_rows.push(SettingsRow::new(
+                    "Local model",
                     RowKind::Text,
-                    Some(RowAction::EditEndpoint),
-                    self.draft.llm.base_url.clone(),
-                    Some("the server's /v1 address".to_owned()),
+                    Some(RowAction::CycleLocalModel),
+                    self.local_model_value(),
+                    self.local_model_hint(),
                     false,
-                )
-                .testing(),
-            );
-            ai_rows.push(SettingsRow::new(
-                "API key",
-                RowKind::Text,
-                Some(RowAction::EditApiKey),
-                masked,
-                key_hint,
-                false,
-            ));
-            ai_rows.push(SettingsRow::new(
-                "Model",
-                RowKind::Text,
-                Some(RowAction::EditModel),
-                self.draft.llm.model.clone(),
-                self.model_hint(),
-                false,
-            ));
-            ai_rows.push(SettingsRow::new(
-                "Context window",
-                RowKind::Text,
-                Some(RowAction::EditContext),
-                context_value,
-                self.usage_hint(),
-                false,
-            ));
+                ));
+                ai_rows.push(SettingsRow::new(
+                    "Context window",
+                    RowKind::Text,
+                    Some(RowAction::EditContext),
+                    context_value,
+                    self.usage_hint(),
+                    false,
+                ));
+            }
+            LlmMode::OpenAiCompatible => {
+                ai_rows.push(
+                    SettingsRow::new(
+                        "Endpoint URL",
+                        RowKind::Text,
+                        Some(RowAction::EditEndpoint),
+                        self.draft.llm.base_url.clone(),
+                        Some("the server's /v1 address".to_owned()),
+                        false,
+                    )
+                    .testing(),
+                );
+                ai_rows.push(SettingsRow::new(
+                    "API key",
+                    RowKind::Text,
+                    Some(RowAction::EditApiKey),
+                    masked,
+                    key_hint,
+                    false,
+                ));
+                ai_rows.push(SettingsRow::new(
+                    "Model",
+                    RowKind::Text,
+                    Some(RowAction::EditModel),
+                    self.draft.llm.model.clone(),
+                    self.model_hint(),
+                    false,
+                ));
+                ai_rows.push(SettingsRow::new(
+                    "Context window",
+                    RowKind::Text,
+                    Some(RowAction::EditContext),
+                    context_value,
+                    self.usage_hint(),
+                    false,
+                ));
+            }
+            // Off: nothing below the row — `mode_hint` says what that means
+            // and how to undo it.
+            LlmMode::Disabled => {}
         }
         if self.llm_status_visible() {
             ai_rows.push(SettingsRow::new(
@@ -388,15 +407,14 @@ impl SettingsPanel {
             ));
         }
 
-        // The Tools section. A managed instance has no fixed URL: its port is
-        // dynamic, so the row says what it is instead of an empty address.
+        // The Tools section (task 075, DC-064): one row per tool. The chip is
+        // the switch and `Enter` opens the guided setup — the two entries that
+        // used to sit next to each other ("Web search" + "Set up web search…")
+        // are the same thing now. The terminal is a fixed fact, so it is a note,
+        // not a row (it cannot be configured from here at all).
         let search_on = self.draft.tools.searxng.enabled;
-        let search_url = if self.draft.tools.searxng.managed {
-            if search_on {
-                "Basher's own instance".to_owned()
-            } else {
-                String::new()
-            }
+        let search_value = if self.draft.tools.searxng.managed {
+            "Basher's own instance".to_owned()
         } else {
             self.draft
                 .tools
@@ -405,32 +423,36 @@ impl SettingsPanel {
                 .clone()
                 .unwrap_or_default()
         };
+        let search_hint = if search_on {
+            Some("Enter changes it".to_owned())
+        } else {
+            Some("the AI answers from its own knowledge".to_owned())
+        };
         let fetch_cfg = &self.draft.tools.fetch;
         let (fetch_value, fetch_hint) = if !fetch_cfg.enabled {
             (
-                "off".to_owned(),
-                Some("reads pages as Markdown when on".to_owned()),
+                String::new(),
+                Some("reads the pages a search finds".to_owned()),
             )
         } else if fetch_cfg.managed {
-            ("Basher's own fetcher".to_owned(), None)
+            (
+                "Basher's own fetcher".to_owned(),
+                Some("trafilatura · Enter changes it".to_owned()),
+            )
         } else {
-            ("connected".to_owned(), fetch_cfg.base_url.clone())
+            (
+                "connected".to_owned(),
+                Some(fetch_cfg.base_url.clone().unwrap_or_default()),
+            )
         };
         let mut tools_rows = vec![
-            SettingsRow::new(
-                "Open Terminal",
-                RowKind::Info,
-                None,
-                terminal_line,
-                None,
-                false,
-            ),
+            SettingsRow::new("", RowKind::Info, None, open_terminal_note, None, false),
             SettingsRow::new(
                 "Web search",
                 RowKind::Toggle,
                 Some(RowAction::ToggleSearch),
-                search_url,
-                None,
+                search_value,
+                search_hint,
                 search_on,
             )
             .testing(),
@@ -445,14 +467,6 @@ impl SettingsPanel {
                 false,
             ));
         }
-        tools_rows.push(SettingsRow::new(
-            "Set up web search…",
-            RowKind::Action,
-            Some(RowAction::SetupSearxng),
-            "",
-            Some("use a running one, connect, or install".to_owned()),
-            false,
-        ));
         // The page-fetching [Test] only makes sense against a crawl4ai server
         // (a managed trafilatura has nothing to probe).
         let mut fetch_row = SettingsRow::new(
@@ -478,14 +492,6 @@ impl SettingsPanel {
                 false,
             ));
         }
-        tools_rows.push(SettingsRow::new(
-            "Set up page fetching…",
-            RowKind::Action,
-            Some(RowAction::SetupFetch),
-            "",
-            Some("Basher's own fetcher or a running server".to_owned()),
-            false,
-        ));
         tools_rows.push(SettingsRow::new(
             "Journal",
             RowKind::Toggle,
@@ -614,45 +620,8 @@ impl SettingsPanel {
         self.final_config() != self.original
     }
 
-    /// The section that owns the focused row (for the section bar).
-    fn active_section(&self) -> usize {
-        let model = self.model();
-        let mut start = 0;
-        for (si, section) in model.sections.iter().enumerate() {
-            let end = start + section.rows.len();
-            if self.focus < end {
-                return si;
-            }
-            start = end;
-        }
-        model.sections.len().saturating_sub(1)
-    }
-
-    /// The at-a-glance section bar: every section title with a one-word state,
-    /// the active one highlighted. Returns the bar text and the char range of
-    /// the active title.
-    fn section_bar(&self) -> (String, Option<(usize, usize)>) {
-        let active = self.active_section();
-        let mut bar = String::new();
-        let mut highlight = None;
-        for (si, section) in self.model().sections.iter().enumerate() {
-            if si > 0 {
-                bar.push_str("   ");
-            }
-            let start = bar.chars().count();
-            bar.push_str(&section.title);
-            if si == active {
-                highlight = Some((start, section.title.chars().count()));
-            }
-            if let Some(state) = self.section_state(si, &section.title) {
-                bar.push(' ');
-                bar.push_str(&state);
-            }
-        }
-        (bar, highlight)
-    }
-
-    /// The one-word state that follows a section title in the section bar.
+    /// The one-word state that follows a section title in its heading (task
+    /// 075, DC-064: it used to be a separate bar that duplicated the titles).
     fn section_state(&self, si: usize, title: &str) -> Option<String> {
         match title {
             "AI" => Some(
@@ -706,6 +675,50 @@ impl SettingsPanel {
         Some(format!("{ring}▏ {pct}% used"))
     }
 
+    /// The footer legend: the keys that apply to the focused row (task 075).
+    /// The old line was fixed and never mentioned the model picker, `Ctrl+T`, or
+    /// the tool setups — the keys existed but nothing advertised them.
+    fn footer_hint(&self) -> String {
+        match self.focused_action() {
+            Some(RowAction::EditModel) => {
+                "type to filter · d picks · Enter writes · Ctrl+T test · ↑/↓ move · Esc cancel"
+                    .to_owned()
+            }
+            Some(RowAction::EditEndpoint) => {
+                "Enter edits · Ctrl+T tests it · ↑/↓ move · Tab section · Esc cancel".to_owned()
+            }
+            Some(RowAction::ToggleSearch | RowAction::ToggleFetch) => {
+                "←/→ on/off · Enter sets it up · Ctrl+T test · ↑/↓ move · Esc cancel".to_owned()
+            }
+            Some(RowAction::ToggleAi) => {
+                "←/→ on/off · Enter changes the kind · ↑/↓ move · Tab section · Esc cancel"
+                    .to_owned()
+            }
+            Some(RowAction::CycleLocalModel) => {
+                "←/→ or Enter picks another model · ↑/↓ move · Esc cancel".to_owned()
+            }
+            Some(RowAction::CycleTheme | RowAction::CycleBanner) => {
+                "←/→ or Enter changes it · ↑/↓ move · Tab section · Esc cancel".to_owned()
+            }
+            Some(RowAction::ToggleSplash)
+            | Some(RowAction::ToggleJournal)
+            | Some(RowAction::ToggleNotes)
+            | Some(RowAction::ToggleMemory)
+            | Some(RowAction::ToggleReadOnly) => {
+                "←/→ or Enter flips it · ↑/↓ move · Tab section · Esc cancel".to_owned()
+            }
+            Some(RowAction::EditApiKey | RowAction::EditContext | RowAction::EditTextWidth) => {
+                "Enter edits · ↑/↓ move · Tab section · Esc cancel".to_owned()
+            }
+            Some(RowAction::Save) => "Enter saves · Esc cancels".to_owned(),
+            Some(RowAction::Cancel) => "Enter cancels (nothing is saved)".to_owned(),
+            None => {
+                "↑/↓ move · ←/→ change · Enter opens · Tab section · / search · ? keys · Esc cancel"
+                    .to_owned()
+            }
+        }
+    }
+
     /// The status line under the Web search row (the [Test] probe report).
     fn search_status_line(&self) -> String {
         if self.search_probe.is_some() {
@@ -722,15 +735,19 @@ impl SettingsPanel {
     }
 
     /// The hint on the Model row: the picker affordance, the in-flight fetch,
-    /// or the last fetch failure.
+    /// or the last fetch failure. Task 075: it now says how to reach the list
+    /// (typing), instead of the cryptic `d pick`.
     fn model_hint(&self) -> Option<String> {
         if self.model_fetch.running().is_some() {
             return Some("listing models…".to_owned());
         }
         if let Some(err) = &self.model_error {
-            return Some(format!("⚠ {err}"));
+            return Some(format!("⚠ {err} · Enter writes one"));
         }
-        Some("d pick".to_owned())
+        if self.models_ready() {
+            return Some(format!("{} found · type to filter", self.models.len()));
+        }
+        Some("type to filter · Enter writes one".to_owned())
     }
 
     /// The mode chip's value: which of the three honest modes is active.
@@ -754,7 +771,7 @@ impl SettingsPanel {
                 Some(device) => format!("Basher runs it for you · {device}"),
                 None => format!("Basher runs it for you · {}", gpu::detection().summary()),
             },
-            LlmMode::Disabled => "no AI features; the shell works as usual".to_owned(),
+            LlmMode::Disabled => "off — ←/→ turns the assistant on".to_owned(),
         })
     }
 
@@ -794,15 +811,19 @@ impl SettingsPanel {
                 // row above, so this line stays inside the panel's width.
                 let detection = crate::sidecar::gpu::detection();
                 let runtime = Self::runtime_state(detection.flavor);
+                // The actionable part first: a long model label must never push
+                // the "no runtime yet" out of the row (the hint is clipped to
+                // the space the value leaves; the mode row above names the
+                // backend).
                 format!(
-                    "~{} RAM · {} · {} · Enter cycles",
+                    "{} · ~{} RAM · {}",
+                    runtime,
                     llamacpp::display_size(model.ram_bytes_8k),
                     if model.tool_calling {
                         "tools"
                     } else {
                         "no tools"
                     },
-                    runtime
                 )
             })
     }
@@ -842,13 +863,9 @@ impl SettingsPanel {
     /// Whether the official runtime for `flavor` is installed, as the row's copy.
     fn runtime_state(flavor: gpu::Flavor) -> String {
         if Self::llama_runtime_installed(flavor) {
-            return format!("{} runtime ready", flavor.backend());
+            return "runtime ready".to_owned();
         }
-        format!(
-            "{} build not installed ({})",
-            flavor.backend(),
-            llamacpp::display_size(release::asset(flavor).bytes)
-        )
+        "runtime missing".to_owned()
     }
 
     fn llama_runtime_installed(flavor: gpu::Flavor) -> bool {
@@ -968,29 +985,6 @@ impl SettingsPanel {
         }
     }
 
-    /// Jump straight to section `si` (the `1..9` keys and the section bar's
-    /// order): focus its first focusable row.
-    fn jump_to_section(&mut self, si: usize) {
-        let model = self.model();
-        let rows = model.flat_rows();
-        let mut start = 0;
-        for (index, section) in model.sections.iter().enumerate() {
-            let end = start + section.rows.len();
-            if index == si {
-                if let Some(first) = rows[start..end]
-                    .iter()
-                    .position(|row| row.action.is_some())
-                    .map(|offset| start + offset)
-                {
-                    self.focus = first;
-                    self.ensure_visible(first);
-                }
-                return;
-            }
-            start = end;
-        }
-    }
-
     /// After a `/` filter is applied, land the focus on the first row that
     /// survived (or the last row when nothing matched).
     fn focus_on_first_match(&mut self) {
@@ -1032,28 +1026,14 @@ impl SettingsPanel {
         let action = self.model().flat_rows()[row].action;
         match action {
             Some(RowAction::ToggleAi) => {
-                // The three honest modes, cycled in the wizard's order
-                // (DC-053): endpoint → local model → no AI.
-                self.draft.llm.mode = match self.draft.llm.mode {
+                // Enter changes *which* kind of AI it is (endpoint ↔ local);
+                // `←/→` is the on/off switch (task 075, DC-064).
+                let next = match self.draft.llm.mode {
                     LlmMode::OpenAiCompatible => LlmMode::Native,
-                    LlmMode::Native => LlmMode::Disabled,
+                    LlmMode::Native => LlmMode::OpenAiCompatible,
                     LlmMode::Disabled => LlmMode::OpenAiCompatible,
                 };
-                if self.draft.llm.mode == LlmMode::Native {
-                    // Card 074: entering the local mode preselects the model
-                    // and the context from the detected GPU, never a picker.
-                    let detection = crate::sidecar::gpu::detection();
-                    let choice = crate::sidecar::policy::choose(
-                        detection.vram_bytes(),
-                        &llamacpp::CURATED_MODELS,
-                    );
-                    if self.draft.llm.local_model.is_none() {
-                        self.draft.llm.local_model = Some(choice.model_id.to_owned());
-                    }
-                    if self.context_text.is_empty() {
-                        self.context_text = choice.ctx.to_string();
-                    }
-                }
+                self.set_mode(next);
                 None
             }
             Some(RowAction::CycleLocalModel) => {
@@ -1083,26 +1063,15 @@ impl SettingsPanel {
                 self.editing = Some(EditTarget::Context);
                 None
             }
+            // Enter on a tool row opens its guided setup (where it is
+            // configured — and where it can be turned off). The chip itself is
+            // the `←/→` switch.
             Some(RowAction::ToggleSearch) => {
-                self.draft.tools.searxng.enabled = !self.draft.tools.searxng.enabled;
-                if self.draft.tools.searxng.enabled && !self.draft.tools.searxng.managed {
-                    self.draft
-                        .tools
-                        .searxng
-                        .base_url
-                        .get_or_insert_with(|| searxng::DEFAULT_LOCAL_URL.to_owned());
-                }
+                self.open_searxng_setup();
                 None
             }
             Some(RowAction::ToggleFetch) => {
-                let fetch_cfg = &mut self.draft.tools.fetch;
-                fetch_cfg.enabled = !fetch_cfg.enabled;
-                // Mirror the web-search toggle: switching on without a URL
-                // points at crawl4ai's conventional local address (the
-                // sub-flow is where it is set and tested).
-                if fetch_cfg.enabled && !fetch_cfg.managed && fetch_cfg.base_url.is_none() {
-                    fetch_cfg.base_url = Some(fetch::DEFAULT_LOCAL_URL.to_owned());
-                }
+                self.open_fetch_setup();
                 None
             }
             Some(RowAction::ToggleJournal) => {
@@ -1115,19 +1084,6 @@ impl SettingsPanel {
             }
             Some(RowAction::ToggleMemory) => {
                 self.draft.tools.memory.same_cwd_only = !self.draft.tools.memory.same_cwd_only;
-                None
-            }
-            Some(RowAction::SetupSearxng) => {
-                let candidates = searxng::candidates(&self.draft);
-                self.open_subflow(Subflow::Searxng(SearxngSetup::starting_detection(
-                    candidates,
-                )));
-                None
-            }
-            Some(RowAction::SetupFetch) => {
-                self.open_subflow(Subflow::Fetch(FetchSetup::starting(
-                    fetch::managed_installed(),
-                )));
                 None
             }
             Some(RowAction::CycleTheme) => {
@@ -1263,6 +1219,16 @@ impl SettingsPanel {
             self.open_model_picker();
             return None;
         }
+        // Typing on the Model row opens the picker and filters it (task 075) —
+        // the wizard's behaviour, and the only discoverable way to reach the
+        // fetched models. A row with a word break in it (a space) keeps its
+        // Enter-to-write path; every other character goes to the picker.
+        if let KeyCode::Char(c) = key.code {
+            if !ctrl && self.focused_action() == Some(RowAction::EditModel) {
+                self.type_into_model_picker(c);
+                return None;
+            }
+        }
 
         match key.code {
             KeyCode::Up => self.move_focus(-1),
@@ -1276,16 +1242,145 @@ impl SettingsPanel {
                 self.filter.clear();
                 self.filter_open = true;
             }
-            // 1..9 jump straight to a section (the section bar's order).
-            KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
-                self.jump_to_section(usize::from(c as u8 - b'1'));
-            }
+            // `←/→` changes the focused value — the switch on a toggle row, the
+            // next/previous value on the enumerated ones (task 075: the footer
+            // promised this long before it worked).
+            KeyCode::Left => self.change_value(-1),
+            KeyCode::Right => self.change_value(1),
             // Esc clears an applied filter first, then cancels the panel.
             KeyCode::Esc if !self.filter.is_empty() => self.filter.clear(),
             KeyCode::Esc => return Some(SettingsOutcome::Cancelled),
             _ => {}
         }
         None
+    }
+
+    /// Change the focused row's value with `←/→` (task 075, DC-064): the
+    /// panel's "change" keys. A row whose action is a one-shot edit (a text
+    /// field, Save) has nothing to change and ignores the arrows.
+    fn change_value(&mut self, dir: isize) {
+        match self.focused_action() {
+            Some(RowAction::ToggleAi) => {
+                // The chip's switch: off, or back on as an endpoint (the kind
+                // is Enter's job).
+                if self.draft.llm.mode == LlmMode::Disabled {
+                    self.set_mode(LlmMode::OpenAiCompatible);
+                } else {
+                    self.set_mode(LlmMode::Disabled);
+                }
+            }
+            Some(RowAction::ToggleSearch) => self.toggle_search(),
+            Some(RowAction::ToggleFetch) => self.toggle_fetch(),
+            Some(RowAction::ToggleJournal) => {
+                self.draft.tools.journal.enabled = !self.draft.tools.journal.enabled;
+            }
+            Some(RowAction::ToggleNotes) => {
+                self.draft.tools.notes.enabled = !self.draft.tools.notes.enabled;
+            }
+            Some(RowAction::ToggleMemory) => {
+                self.draft.tools.memory.same_cwd_only = !self.draft.tools.memory.same_cwd_only;
+            }
+            Some(RowAction::CycleLocalModel) => {
+                let models = &llamacpp::CURATED_MODELS;
+                let current = self.draft.llm.local_model.as_deref();
+                let index = models
+                    .iter()
+                    .position(|model| Some(model.id) == current)
+                    .unwrap_or(0);
+                let count = models.len() as isize;
+                let next = (index as isize + dir).rem_euclid(count) as usize;
+                self.draft.llm.local_model = Some(models[next].id.to_owned());
+            }
+            Some(RowAction::ToggleSplash) => {
+                self.draft.ui.splash = !self.draft.ui.splash;
+            }
+            Some(RowAction::ToggleReadOnly) => {
+                self.read_only = !self.read_only;
+            }
+            Some(RowAction::CycleTheme) => {
+                let themes = crate::theme::THEMES;
+                let active = crate::theme::active_index();
+                let count = themes.len() as isize;
+                let next = (active as isize + dir).rem_euclid(count) as usize;
+                self.draft.ui.theme = themes[next].name.to_owned();
+                crate::theme::set_by_name(&self.draft.ui.theme);
+            }
+            Some(RowAction::CycleBanner) => {
+                self.draft.ui.banner = match (self.draft.ui.banner, dir) {
+                    (BannerMode::Always, d) if d < 0 => BannerMode::Never,
+                    (BannerMode::Always, _) => BannerMode::FirstLaunch,
+                    (BannerMode::FirstLaunch, d) if d < 0 => BannerMode::Always,
+                    (BannerMode::FirstLaunch, _) => BannerMode::Never,
+                    (BannerMode::Never, d) if d < 0 => BannerMode::FirstLaunch,
+                    (BannerMode::Never, _) => BannerMode::Always,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// Set the AI mode (seeding the local defaults when it turns on — card 074:
+    /// the detected GPU picks the model and the context).
+    fn set_mode(&mut self, mode: LlmMode) {
+        self.draft.llm.mode = mode;
+        if mode == LlmMode::Native {
+            let detection = crate::sidecar::gpu::detection();
+            let choice =
+                crate::sidecar::policy::choose(detection.vram_bytes(), &llamacpp::CURATED_MODELS);
+            if self.draft.llm.local_model.is_none() {
+                self.draft.llm.local_model = Some(choice.model_id.to_owned());
+            }
+            if self.context_text.is_empty() {
+                self.context_text = choice.ctx.to_string();
+            }
+        }
+    }
+
+    /// `←/→` on the Web-search row: off, or on when it is already configured.
+    /// A tool with nowhere to talk to opens its setup instead (task 075) — the
+    /// row never claims to be on without an address behind it.
+    fn toggle_search(&mut self) {
+        let configured =
+            self.draft.tools.searxng.managed || self.draft.tools.searxng.base_url.is_some();
+        if self.draft.tools.searxng.enabled {
+            self.draft.tools.searxng.enabled = false;
+            return;
+        }
+        if configured {
+            self.draft.tools.searxng.enabled = true;
+            return;
+        }
+        self.open_searxng_setup();
+    }
+
+    /// The page-fetching twin.
+    fn toggle_fetch(&mut self) {
+        let configured =
+            self.draft.tools.fetch.managed || self.draft.tools.fetch.base_url.is_some();
+        if self.draft.tools.fetch.enabled {
+            self.draft.tools.fetch.enabled = false;
+            return;
+        }
+        if configured {
+            self.draft.tools.fetch.enabled = true;
+            return;
+        }
+        self.open_fetch_setup();
+    }
+
+    /// Open the SearXNG sub-flow (detect · use · connect · install · off).
+    fn open_searxng_setup(&mut self) {
+        let candidates = searxng::candidates(&self.draft);
+        self.open_subflow(Subflow::Searxng(SearxngSetup::starting_detection(
+            candidates,
+        )));
+    }
+
+    /// Open the page-fetching sub-flow.
+    fn open_fetch_setup(&mut self) {
+        self.open_subflow(Subflow::Fetch(FetchSetup::starting(
+            fetch::managed_installed(),
+        )));
     }
 
     /// Push a char into the edited field.
@@ -1337,8 +1432,8 @@ impl SettingsPanel {
     /// Close the sub-flow: focus lands back on the row that opened it.
     fn close_subflow(&mut self) {
         let return_action = match &self.subflow {
-            Some(Subflow::Searxng(_)) => RowAction::SetupSearxng,
-            Some(Subflow::Fetch(_)) => RowAction::SetupFetch,
+            Some(Subflow::Searxng(_)) => RowAction::ToggleSearch,
+            Some(Subflow::Fetch(_)) => RowAction::ToggleFetch,
             None => return,
         };
         self.subflow = None;
@@ -1711,6 +1806,39 @@ impl SettingsPanel {
         }
     }
 
+    /// A character typed on the Model row (task 075): open the picker and filter
+    /// it, fetching the list first when it is not there yet. The wizard worked
+    /// this way already; on the panel the key did nothing at all unless the user
+    /// knew about `d`, which is why the fetched models were unreachable.
+    fn type_into_model_picker(&mut self, c: char) {
+        let url = self.draft.llm.base_url.trim().to_owned();
+        if url.is_empty() {
+            self.model_error = Some("set the endpoint first".to_owned());
+            self.editing = Some(EditTarget::Model);
+            self.edit_push(EditTarget::Model, c);
+            return;
+        }
+        if self.models_ready() {
+            self.model_box.open();
+            self.model_box.type_char(c);
+            return;
+        }
+        if self.fetched_for.as_deref() == Some(url.as_str()) && self.model_error.is_some() {
+            // The endpoint listed no models: the field stays free text, so the
+            // typed character edits the model id.
+            self.editing = Some(EditTarget::Model);
+            self.edit_push(EditTarget::Model, c);
+            return;
+        }
+        // The list is not ready: remember the character and let the fetch land
+        // in the background (the UI never blocks on the network).
+        self.pending_model_query.push(c);
+        self.open_on_fetch = true;
+        if self.model_fetch.running().is_none() {
+            self.start_model_fetch();
+        }
+    }
+
     /// Fetch the endpoint's model list on a background thread (the result is
     /// consumed by [`Self::apply_model_fetch`]).
     fn start_model_fetch(&mut self) {
@@ -1749,8 +1877,17 @@ impl SettingsPanel {
                 if self.open_on_fetch {
                     self.model_box.open();
                 }
+                // Replay whatever the user typed while the list was on its way
+                // (task 075): the picker opens already filtered.
+                if !self.pending_model_query.is_empty() {
+                    for c in self.pending_model_query.chars() {
+                        self.model_box.type_char(c);
+                    }
+                    self.pending_model_query.clear();
+                }
             } else {
                 self.model_box.close();
+                self.pending_model_query.clear();
             }
             self.open_on_fetch = false;
         }
@@ -2061,33 +2198,24 @@ impl SettingsPanel {
                 Style::default().fg(theme::ansi(3)).bold(),
             );
         }
-        // The section bar is the overview: every section and its one-word
-        // state, with the active one bright (and reachable by 1..9).
-        let (bar, highlight) = self.section_bar();
-        draw(f, 2, 1, &bar, dim_style());
-        if let Some((offset, len)) = highlight {
-            let text: String = bar.chars().skip(offset).take(len).collect();
-            draw(
-                f,
-                2 + offset as u16,
-                1,
-                &text,
-                Style::default().fg(theme::ansi(15)).bold(),
-            );
-        }
         let items = model.content_items();
         for (i, item) in items.iter().enumerate() {
             let Some(y) = lay.item_y[i] else {
                 continue;
             };
             match item {
-                ContentItem::Title(si) => draw(
-                    f,
-                    2,
-                    y,
-                    &model.sections[*si].title,
-                    Style::default().fg(theme::ansi(15)).bold(),
-                ),
+                ContentItem::Title(si) => {
+                    // The section's state rides its heading (task 075, DC-064):
+                    // the old section bar duplicated these titles and
+                    // highlighted the "active" one, which read as a stray
+                    // selection whenever the focus sat on a button.
+                    let title = &model.sections[*si].title;
+                    let text = match self.section_state(*si, title) {
+                        Some(state) => format!("{title} — {state}"),
+                        None => title.clone(),
+                    };
+                    draw(f, 2, y, &text, Style::default().fg(theme::ansi(15)).bold());
+                }
                 ContentItem::Gap => {}
                 ContentItem::Row(r) => self.render_row(f, &rows, &lay, *r, y),
             }
@@ -2147,13 +2275,7 @@ impl SettingsPanel {
                 Style::default().fg(theme::ansi(15)),
             );
         } else {
-            draw(
-                f,
-                2,
-                lay.hint_y,
-                "↑/↓ move · ←/→ change · Enter edit · Tab section · 1..4 jump · / search · ? keys · Esc cancel",
-                dim_style(),
-            );
+            draw(f, 2, lay.hint_y, &self.footer_hint(), dim_style());
         }
         if self.help {
             render_help(f);
@@ -2179,6 +2301,11 @@ impl SettingsPanel {
         // value/hint column (task 059 added wider labels).
         let label_max = lay.value_x.saturating_sub(5) as usize;
         draw_clipped(f, 4, y, &row.label, label_max, base);
+        // A row with a `[Test]` button ends at its left edge: the value and the
+        // hint must stop short of it, or the two collide (task 075).
+        let text_right = lay
+            .test_rect(r)
+            .map_or(f.area().width, |rect| rect.x.saturating_sub(2));
         match row.kind {
             RowKind::Toggle => {
                 let chip = if row.on { "[ ON ]" } else { "[ OFF ]" };
@@ -2193,21 +2320,27 @@ impl SettingsPanel {
                 draw(f, lay.value_x, y, chip, chip_style);
                 let mut value_end = lay.value_x + 8;
                 if !row.value.is_empty() {
-                    draw(f, lay.value_x + 8, y, &row.value, base);
+                    let max = text_right.saturating_sub(value_end) as usize;
+                    draw_clipped(f, value_end, y, &row.value, max, base);
                     value_end += row.value.chars().count() as u16;
                 }
                 if let Some(hint) = &row.hint {
-                    draw(f, value_end.saturating_add(2), y, hint, dim_style());
+                    let x = value_end.saturating_add(2);
+                    let max = text_right.saturating_sub(x) as usize;
+                    draw_clipped(f, x, y, hint, max, dim_style());
                 }
             }
             RowKind::Text => {
-                draw(f, lay.value_x, y, &row.value, base);
+                let max = text_right.saturating_sub(lay.value_x) as usize;
+                draw_clipped(f, lay.value_x, y, &row.value, max, base);
                 let value_end = lay.value_x + row.value.chars().count() as u16;
-                if self.editing_row(r) {
+                if self.editing_row(r) && value_end < text_right {
                     draw(f, value_end, y, "▏", base);
                 }
                 if let Some(hint) = &row.hint {
-                    draw(f, value_end.saturating_add(2), y, hint, dim_style());
+                    let x = value_end.saturating_add(2);
+                    let max = text_right.saturating_sub(x) as usize;
+                    draw_clipped(f, x, y, hint, max, dim_style());
                 }
             }
             RowKind::Action => {
@@ -2215,20 +2348,25 @@ impl SettingsPanel {
                 // must be visible, or pressing Enter looks like a no-op (the
                 // splash row showed only its static hint, DC-058).
                 if !row.value.is_empty() {
-                    draw(f, lay.value_x, y, &row.value, base);
+                    let max = text_right.saturating_sub(lay.value_x) as usize;
+                    draw_clipped(f, lay.value_x, y, &row.value, max, base);
                 }
                 let value_end = lay.value_x + row.value.chars().count() as u16;
                 if let Some(hint) = &row.hint {
-                    draw(f, value_end.saturating_add(2), y, hint, dim_style());
+                    let x = value_end.saturating_add(2);
+                    let max = text_right.saturating_sub(x) as usize;
+                    draw_clipped(f, x, y, hint, max, dim_style());
                 }
             }
             RowKind::Info => {
                 if !row.value.is_empty() {
-                    draw(f, lay.value_x, y, &row.value, base);
+                    let max = text_right.saturating_sub(lay.value_x) as usize;
+                    draw_clipped(f, lay.value_x, y, &row.value, max, base);
                 }
                 if let Some(hint) = &row.hint {
-                    let value_end = lay.value_x + row.value.chars().count() as u16;
-                    draw(f, value_end.saturating_add(1), y, hint, dim_style());
+                    let x = lay.value_x + row.value.chars().count() as u16 + 1;
+                    let max = text_right.saturating_sub(x) as usize;
+                    draw_clipped(f, x, y, hint, max, dim_style());
                 }
             }
         }
@@ -2312,11 +2450,11 @@ fn render_help(f: &mut Frame) {
     let lines = [
         "↑ / ↓       move between rows",
         "Tab / ⇧Tab  next / previous section",
-        "1 .. 4      jump straight to a section",
-        "← / →       change the focused value",
-        "Enter       edit a field, open a setup, or save",
+        "← / →       change the focused value (on/off, next theme …)",
+        "Enter       edit a field, open a tool's setup, save",
+        "type        on the Model row: filter the endpoint's models",
+        "d           on the Model row: open the model picker",
         "/           search the rows",
-        "d           pick a model (on the Model row)",
         "Ctrl+T      test the endpoint (or the row's [Test])",
         "Ctrl+S      save the draft",
         "Esc         cancel — nothing is saved",
@@ -2449,10 +2587,10 @@ mod tests {
         }
     }
 
-    /// Navigate (arrows only) to the row with this action, then Enter.
+    /// Navigate (arrows only) to the row with this action, and return its index.
     /// (Exit edit mode and the sub-flow first — while either is open, the
     /// arrows belong to it, not to the panel.)
-    fn enter_on_action(panel: &mut SettingsPanel, action: RowAction) -> Option<SettingsOutcome> {
+    fn focus_action(panel: &mut SettingsPanel, action: RowAction) -> usize {
         if panel.editing.is_some() || panel.subflow.is_some() {
             press(panel, KeyCode::Esc);
         }
@@ -2468,6 +2606,12 @@ mod tests {
             press(panel, KeyCode::Down);
         }
         assert_eq!(panel.focus, target);
+        target
+    }
+
+    /// Navigate (arrows only) to the row with this action, then Enter.
+    fn enter_on_action(panel: &mut SettingsPanel, action: RowAction) -> Option<SettingsOutcome> {
+        focus_action(panel, action);
         press(panel, KeyCode::Enter)
     }
 
@@ -2522,31 +2666,46 @@ mod tests {
     #[test]
     fn toggles_flip_their_state() {
         let mut p = panel();
-        // The AI chip cycles all three honest modes (DC-053).
+        // The AI row (task 075): Enter changes the kind (endpoint ↔ local),
+        // `←/→` is the on/off switch.
         enter_on_action(&mut p, RowAction::ToggleAi);
         assert_eq!(p.draft.llm.mode, LlmMode::Native);
         enter_on_action(&mut p, RowAction::ToggleAi);
+        assert_eq!(p.draft.llm.mode, LlmMode::OpenAiCompatible);
+        focus_action(&mut p, RowAction::ToggleAi);
+        press(&mut p, KeyCode::Left);
         assert_eq!(p.draft.llm.mode, LlmMode::Disabled);
-        enter_on_action(&mut p, RowAction::ToggleAi);
+        press(&mut p, KeyCode::Right);
         assert_eq!(p.draft.llm.mode, LlmMode::OpenAiCompatible);
 
-        enter_on_action(&mut p, RowAction::ToggleSearch);
-        assert!(!p.draft.tools.searxng.enabled);
-        enter_on_action(&mut p, RowAction::ToggleSearch);
-        assert!(p.draft.tools.searxng.enabled);
-
-        // Page fetching turns on with crawl4ai's conventional address when
-        // none was set (mirroring the web-search toggle).
+        // A tool row: `←/→` flips a configured tool, Enter opens its setup.
         let mut p = panel();
-        assert!(!p.draft.tools.fetch.enabled);
-        enter_on_action(&mut p, RowAction::ToggleFetch);
+        focus_action(&mut p, RowAction::ToggleSearch);
+        press(&mut p, KeyCode::Left);
+        assert!(!p.draft.tools.searxng.enabled);
+        press(&mut p, KeyCode::Right);
+        assert!(p.draft.tools.searxng.enabled);
+        press(&mut p, KeyCode::Enter);
+        assert!(p.subflow.is_some(), "Enter opens the setup");
+
+        // Page fetching mirrors it (managed = configured → a plain flip).
+        let mut p = panel();
+        p.draft.tools.fetch.enabled = false;
+        p.draft.tools.fetch.managed = true;
+        focus_action(&mut p, RowAction::ToggleFetch);
+        press(&mut p, KeyCode::Right);
         assert!(p.draft.tools.fetch.enabled);
-        assert!(!p.draft.tools.fetch.managed);
-        assert_eq!(
-            p.draft.tools.fetch.base_url.as_deref(),
-            Some(fetch::DEFAULT_LOCAL_URL)
-        );
-        enter_on_action(&mut p, RowAction::ToggleFetch);
+        press(&mut p, KeyCode::Enter);
+        assert!(p.subflow.is_some(), "Enter opens the setup");
+
+        // An unconfigured tool opens its setup instead of claiming to be on.
+        let mut p = panel();
+        p.draft.tools.fetch.enabled = false;
+        p.draft.tools.fetch.managed = false;
+        p.draft.tools.fetch.base_url = None;
+        focus_action(&mut p, RowAction::ToggleFetch);
+        press(&mut p, KeyCode::Right);
+        assert!(p.subflow.is_some(), "the fetch setup opens");
         assert!(!p.draft.tools.fetch.enabled);
 
         let mut p = panel();
@@ -2586,9 +2745,9 @@ mod tests {
             .find(|row| row.action == Some(RowAction::CycleLocalModel))
             .expect("local model row");
         assert!(local.value.contains("Gemma 4 E4B"));
-        // The chip cycles on: Native → Disabled.
+        // Enter changes the kind: Native → endpoint (task 075).
         enter_on_action(&mut p, RowAction::ToggleAi);
-        assert_eq!(p.draft.llm.mode, LlmMode::Disabled);
+        assert_eq!(p.draft.llm.mode, LlmMode::OpenAiCompatible);
     }
 
     /// DC-058: the splash intro is a plain on/off row, on by default.
@@ -2714,8 +2873,7 @@ mod tests {
         assert_eq!(row(RowAction::EditTextWidth).label, "Text width");
         assert_eq!(row(RowAction::EditTextWidth).value, "100");
         assert_eq!(row(RowAction::ToggleFetch).label, "Page fetching");
-        assert_eq!(row(RowAction::ToggleFetch).value, "off");
-        assert_eq!(row(RowAction::SetupFetch).label, "Set up page fetching…");
+        assert_eq!(row(RowAction::ToggleFetch).value, "");
     }
 
     #[test]
@@ -2736,8 +2894,8 @@ mod tests {
             ("llm.api_key", RowAction::EditApiKey),
             ("llm.model", RowAction::EditModel),
             ("llm.context_size", RowAction::EditContext),
-            ("tools.searxng.*", RowAction::SetupSearxng),
-            ("tools.fetch.*", RowAction::SetupFetch),
+            ("tools.searxng.*", RowAction::ToggleSearch),
+            ("tools.fetch.*", RowAction::ToggleFetch),
             ("tools.journal.enabled", RowAction::ToggleJournal),
             ("tools.notes.enabled", RowAction::ToggleNotes),
             ("tools.memory.same_cwd_only", RowAction::ToggleMemory),
@@ -2828,9 +2986,7 @@ mod tests {
             RowAction::EditApiKey,
             RowAction::EditContext,
             RowAction::ToggleSearch,
-            RowAction::SetupSearxng,
             RowAction::ToggleFetch,
-            RowAction::SetupFetch,
             RowAction::ToggleJournal,
             RowAction::ToggleNotes,
             RowAction::ToggleMemory,
@@ -2888,30 +3044,30 @@ mod tests {
     #[test]
     fn subflow_opens_and_esc_returns_to_the_panel() {
         let mut p = panel();
-        enter_on_action(&mut p, RowAction::SetupSearxng);
+        enter_on_action(&mut p, RowAction::ToggleSearch);
         assert!(p.subflow.is_some());
         assert!(matches!(
             p.searxng_setup().map(|setup| &setup.phase),
             Some(SetupPhase::Detecting)
         ));
-        // Esc closes the sub-flow; focus lands back on the action row.
+        // Esc closes the sub-flow; focus lands back on the tool row.
         press(&mut p, KeyCode::Esc);
         assert!(p.subflow.is_none());
-        assert_eq!(p.focus, row_of(&p, RowAction::SetupSearxng));
+        assert_eq!(p.focus, row_of(&p, RowAction::ToggleSearch));
     }
 
     #[test]
     fn fetch_subflow_opens_and_esc_returns_to_the_panel() {
         let mut p = panel();
-        enter_on_action(&mut p, RowAction::SetupFetch);
+        enter_on_action(&mut p, RowAction::ToggleFetch);
         assert!(matches!(
             p.fetch_setup().map(|setup| &setup.phase),
             Some(fetch::Phase::Choosing { .. })
         ));
-        // Esc closes it; focus lands back on the "Set up page fetching…" row.
+        // Esc closes it; focus lands back on the page-fetching row.
         press(&mut p, KeyCode::Esc);
         assert!(p.subflow.is_none());
-        assert_eq!(p.focus, row_of(&p, RowAction::SetupFetch));
+        assert_eq!(p.focus, row_of(&p, RowAction::ToggleFetch));
     }
 
     #[test]
@@ -2943,7 +3099,7 @@ mod tests {
         // Enter on Success closes it.
         press(&mut p, KeyCode::Enter);
         assert!(p.subflow.is_none());
-        assert_eq!(p.focus, row_of(&p, RowAction::SetupFetch));
+        assert_eq!(p.focus, row_of(&p, RowAction::ToggleFetch));
     }
 
     #[test]
@@ -3189,27 +3345,107 @@ mod tests {
         ));
     }
 
+    /// Task 075, DC-064: the section bar is gone — its state rides the section
+    /// headings instead, so there is no second row of titles to highlight (and
+    /// nothing that can read as a stray selection when the focus sits on a
+    /// button).
     #[test]
-    fn section_bar_is_an_overview_of_every_section() {
+    fn every_section_heading_carries_its_state() {
         let p = panel();
-        let (bar, highlight) = p.section_bar();
-        for title in ["AI", "Tools", "Appearance", "General"] {
-            assert!(bar.contains(title), "section bar lists {title}: {bar}");
-        }
-        // The AI section is active first and its state names the mode.
-        assert!(bar.contains("endpoint"), "AI state names the mode: {bar}");
-        assert_eq!(highlight, Some((0, 2)), "the active title is highlighted");
+        let states: Vec<(String, String)> = p
+            .model()
+            .sections
+            .iter()
+            .enumerate()
+            .map(|(si, section)| {
+                let state = p
+                    .section_state(si, &section.title)
+                    .unwrap_or_else(|| panic!("no state for {}", section.title));
+                (section.title.clone(), state)
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("AI".to_owned(), "endpoint".to_owned()),
+                ("Tools".to_owned(), "3 on".to_owned()),
+                (
+                    "Appearance".to_owned(),
+                    crate::theme::current().name.to_owned()
+                ),
+                ("General".to_owned(), "read-write".to_owned()),
+            ]
+        );
+        // The rendered headings end with the state, so the overview survives.
+        let mut p = panel();
+        p.size = (100, 30);
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| p.render(f)).expect("draw");
+        let text = buffer_text(terminal.backend().buffer(), 100, 30);
+        assert!(text.contains("AI — endpoint"), "{text}");
+        assert!(text.contains("Tools — 3 on"), "{text}");
+        assert!(text.contains("General — read-write"), "{text}");
     }
 
+    /// Item 5 of the owner's report: with the AI off, the endpoint fields are
+    /// gone — one row, not a form that cannot do anything.
     #[test]
-    fn number_keys_jump_straight_to_a_section() {
+    fn the_ai_fields_are_hidden_when_the_assistant_is_off() {
         let mut p = panel();
-        press(&mut p, KeyCode::Char('3'));
-        assert_eq!(p.focused_action(), Some(RowAction::CycleTheme));
-        press(&mut p, KeyCode::Char('4'));
-        assert_eq!(p.focused_action(), Some(RowAction::ToggleReadOnly));
-        press(&mut p, KeyCode::Char('1'));
-        assert_eq!(p.focused_action(), Some(RowAction::ToggleAi));
+        p.draft.llm.mode = LlmMode::Disabled;
+        let actions: Vec<RowAction> = p
+            .model()
+            .flat_rows()
+            .into_iter()
+            .filter_map(|row| row.action)
+            .collect();
+        assert_eq!(actions.first(), Some(&RowAction::ToggleAi));
+        for hidden in [
+            RowAction::EditEndpoint,
+            RowAction::EditApiKey,
+            RowAction::EditModel,
+            RowAction::EditContext,
+        ] {
+            assert!(!actions.contains(&hidden), "{hidden:?} must be hidden");
+        }
+        // The row says what "off" means and how to undo it.
+        let rows = p.model().flat_rows();
+        let mode = rows
+            .iter()
+            .find(|row| row.action == Some(RowAction::ToggleAi))
+            .expect("AI row");
+        assert!(!mode.on);
+        assert!(mode.value.is_empty(), "no kind to show when off");
+        assert!(mode
+            .hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("turns the assistant on")));
+    }
+
+    /// Item 2 of the owner's report: the terminal is not a setting — it is one
+    /// note in the Tools section, and no row to edit or toggle.
+    #[test]
+    fn the_terminal_is_a_note_not_a_row() {
+        let p = panel();
+        let rows = p.model().flat_rows();
+        assert!(
+            !rows.iter().any(|row| row.label == "Open Terminal"),
+            "the Open Terminal row is gone"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.kind == RowKind::Info && row.value.contains("Open Terminal")),
+            "one informational note stays"
+        );
+        assert!(
+            !rows.iter().any(|row| row.label.starts_with("Set up")),
+            "no duplicate 'Set up …' rows: {}",
+            rows.iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     #[test]
@@ -3250,7 +3486,9 @@ mod tests {
     fn dirty_tracks_edits_and_ctrl_s_saves() {
         let mut p = panel();
         assert!(!p.dirty(), "an untouched panel is clean");
-        enter_on_action(&mut p, RowAction::ToggleSearch);
+        // `←/→` is the tool row's switch (task 075); Enter opens the setup.
+        focus_action(&mut p, RowAction::ToggleSearch);
+        press(&mut p, KeyCode::Left);
         assert!(p.dirty(), "a toggle marks the draft unsaved");
         let outcome = p.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(matches!(outcome, Some(SettingsOutcome::Saved { .. })));

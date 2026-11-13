@@ -4,16 +4,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 
 use crate::config::{config_path, LlmMode};
-use crate::sidecar::SidecarStage;
 
 use super::{
     continue_row, dim_style, draw, draw_footer, draw_header, draw_wrapped,
     llm::{context_text_to_u64, resolve_api_key},
-    plain_style,
-    prefs::splash_label,
-    spinner,
-    tools::InstallState,
-    Flow, Screen, WizardShared,
+    plain_style, Flow, Screen, WizardShared,
 };
 
 /// The footer legend (the first entry is the primary action).
@@ -25,7 +20,7 @@ pub struct Review;
 
 impl Review {
     /// Translate a key press into a [`Flow`]: Enter → Save & launch (the
-    /// Done screen), Esc → back to Appearance.
+    /// Done screen), Esc → back to Tools.
     pub fn handle_key(&mut self, key: KeyEvent, _shared: &mut WizardShared) -> Flow {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
@@ -38,8 +33,8 @@ impl Review {
         }
     }
 
-    /// Paint the summary, the live service state, and the footer.
-    pub fn render(&self, f: &mut Frame, shared: &WizardShared, install: Option<&InstallState>) {
+    /// Paint the summary, the live tool state, and the footer.
+    pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
         draw_header(f, Screen::Review);
         let area = f.area();
 
@@ -54,16 +49,17 @@ impl Review {
             row = draw_wrapped(f, 4, row, width, line, plain_style());
         }
 
-        // The live state of both services (card 037): what is actually running
-        // right now — the thing finishing the wizard accepts.
+        // The live state of the tools (card 037): what the AI can actually do
+        // right now — the thing finishing the wizard accepts. The terminal is
+        // not a setting any more (task 075), so it is not listed here either.
         row = row.saturating_add(1);
-        draw(f, 4, row, "Running now", dim_style());
+        draw(f, 4, row, "Tools now", dim_style());
         row = row.saturating_add(1);
         draw(
             f,
             6,
             row,
-            &format!("Open Terminal  {}", terminal_state(install)),
+            &format!("Web search     {}", searxng_state(shared)),
             plain_style(),
         );
         row = row.saturating_add(1);
@@ -71,7 +67,7 @@ impl Review {
             f,
             6,
             row,
-            &format!("Web search     {}", searxng_state(shared)),
+            &format!("Page fetching  {}", fetch_state_line(shared)),
             plain_style(),
         );
         if shared.config.llm.mode == LlmMode::Native {
@@ -90,21 +86,20 @@ impl Review {
     }
 }
 
-/// One line describing the background sidecar install's live state.
+/// One line describing the page-fetching draft.
 #[must_use]
-fn terminal_state(install: Option<&InstallState>) -> String {
-    match install {
-        None => "not started yet (it starts with the first turn)".to_owned(),
-        Some(state) => match state.stage {
-            None => "starting…".to_owned(),
-            Some(SidecarStage::Ready) => state.detail.clone(),
-            Some(SidecarStage::Failed) => format!(
-                "failed — {}",
-                state.error.as_deref().unwrap_or("unknown error")
-            ),
-            Some(_) => format!("{} {}", spinner(), state.detail),
-        },
+fn fetch_state_line(shared: &WizardShared) -> String {
+    let fetch = &shared.config.tools.fetch;
+    if !fetch.enabled {
+        return "off — the AI keeps to search snippets".to_owned();
     }
+    if fetch.managed {
+        return "on — Basher's own fetcher (trafilatura)".to_owned();
+    }
+    format!(
+        "on — crawl4ai at {}",
+        fetch.base_url.as_deref().unwrap_or("(no address)")
+    )
 }
 
 /// One line describing the managed local model's install state (card 041).
@@ -146,8 +141,8 @@ fn searxng_state(shared: &WizardShared) -> String {
 /// The summary lines (pure; `saved_to` is the resolved config-file path).
 ///
 /// Covers: LLM mode · model · base URL · API key set? (never the key
-/// itself) · context size (with an "auto-detected" marker); the tools; the
-/// theme and splash switch; and the save path.
+/// itself) · context size (with an "auto-detected" marker); the tools; and the
+/// save path. Appearance is not part of onboarding any more (task 075).
 #[must_use]
 pub fn summary_lines(shared: &WizardShared, saved_to: &str) -> Vec<String> {
     let llm = &shared.config.llm;
@@ -200,6 +195,20 @@ pub fn summary_lines(shared: &WizardShared, saved_to: &str) -> Vec<String> {
         "off".to_owned()
     };
 
+    let fetch = &shared.config.tools.fetch;
+    let fetch_state = if fetch.enabled {
+        if fetch.managed {
+            "on (Basher's own fetcher)".to_owned()
+        } else {
+            format!(
+                "on ({})",
+                fetch.base_url.clone().unwrap_or_else(|| "—".to_owned())
+            )
+        }
+    } else {
+        "off".to_owned()
+    };
+
     // Grouped so the review reads as an overview, not one run-on line.
     let ai_detail = if native {
         format!(
@@ -209,21 +218,26 @@ pub fn summary_lines(shared: &WizardShared, saved_to: &str) -> Vec<String> {
     } else {
         format!("  mode: {} · model: {model}", mode_label(llm.mode))
     };
-    let mut lines = vec!["AI".to_owned(), ai_detail];
-    if !native {
-        lines.push(format!(
-            "  endpoint: {url} · API key: {} · context: {context}",
-            if key_set { "yes" } else { "no" }
-        ));
+    let mut lines = vec!["AI".to_owned()];
+    if llm.mode == LlmMode::Disabled {
+        // Item 5 of the owner's report, on this screen too: with the assistant
+        // off there is no model, endpoint or key to report — say what that
+        // means instead of listing the fields of a mode that is not in use.
+        lines.push(
+            "  off — Basher runs as a plain terminal (no model, no network calls)".to_owned(),
+        );
+    } else {
+        lines.push(ai_detail);
+        if !native {
+            lines.push(format!(
+                "  endpoint: {url} · API key: {} · context: {context}",
+                if key_set { "yes" } else { "no" }
+            ));
+        }
     }
     lines.push("Tools".to_owned());
-    lines.push(format!("  Open Terminal: on · SearXNG: {searxng_state}"));
-    lines.push("Appearance".to_owned());
-    lines.push(format!(
-        "  Theme: {} · splash: {}",
-        shared.config.ui.theme,
-        splash_label(shared.config.ui.splash)
-    ));
+    lines.push(format!("  Web search: {searxng_state}"));
+    lines.push(format!("  Page fetching: {fetch_state}"));
     lines.push(format!("Saved to: {saved_to}"));
     lines
 }
@@ -255,8 +269,8 @@ mod tests {
         config.llm.api_key = "sk-secret".to_owned();
         config.tools.searxng.enabled = true;
         config.tools.searxng.base_url = Some("http://sx:8888".to_owned());
-        config.ui.theme = "light".to_owned();
-        config.ui.splash = false;
+        config.tools.fetch.enabled = true;
+        config.tools.fetch.managed = true;
         let mut shared = WizardShared::from_prefill(&config, true);
         shared.context_text = "131072".to_owned();
         shared.context_auto = true;
@@ -273,9 +287,13 @@ mod tests {
         assert!(all.contains("API key: yes"));
         assert!(all.contains("131072 tokens"));
         assert!(all.contains("auto-detected"));
-        assert!(all.contains("SearXNG: on (http://sx:8888)"));
-        assert!(all.contains("Theme: light"));
-        assert!(all.contains("splash: skipped"));
+        assert!(all.contains("Web search: on (http://sx:8888)"));
+        assert!(all.contains("Page fetching: on (Basher's own fetcher)"));
+        // Appearance is not part of onboarding (task 075): the summary never
+        // mentions the theme or the splash.
+        assert!(!all.contains("Theme"), "{all}");
+        assert!(!all.contains("splash"), "{all}");
+        assert!(!all.contains("Open Terminal"), "{all}");
         assert!(all.contains("Saved to: /cfg/config.json"));
     }
 
@@ -285,6 +303,20 @@ mod tests {
         for line in summary_lines(&shared, "/cfg/config.json") {
             assert!(!line.contains("sk-secret"));
         }
+    }
+
+    #[test]
+    fn summary_says_what_off_means_instead_of_listing_fields() {
+        let mut shared = review_shared();
+        shared.config.llm.mode = LlmMode::Disabled;
+        let all = summary_lines(&shared, "/x").join("\n");
+        assert!(
+            all.contains("off — Basher runs as a plain terminal"),
+            "{all}"
+        );
+        assert!(!all.contains("API key"), "{all}");
+        assert!(!all.contains("endpoint:"), "{all}");
+        assert!(all.contains("Web search:"), "{all}");
     }
 
     #[test]

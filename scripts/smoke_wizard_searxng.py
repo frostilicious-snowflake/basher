@@ -20,7 +20,7 @@ wizard is robust and web search is optional, end to end:
          names what is missing AND the way out ("press s to skip web
          search") — the old dead end is gone.
   4. `s` skips: the sub-flow closes, the Tools rows are back, the Review
-     screen shows "SearXNG: off", the app starts, Ctrl+Q exits 0, and the
+     screen shows "Web search: off", the app starts, Ctrl+Q exits 0, and the
      saved config has `llm.mode: "disabled"` and `tools.searxng.enabled:
      false`.
 
@@ -184,19 +184,19 @@ def main():
 
         # ---- 3. Tools screen: open the SearXNG setup. ----
         tools_up = session.wait_for(
-            lambda s: "Set up web search" in s.text() and "Open Terminal" in s.text(),
+            lambda s: "Web search" in s.text() and "Page fetching" in s.text(),
             timeout=8,
         )
         checks.append(
-            ("tools: the screen shows Open Terminal and the web-search setup row",
-             tools_up, session.text()[-400:])
+            ("tools: the screen shows one row per tool (no Open Terminal row)",
+             tools_up and "Open Terminal" not in session.text(),
+             session.text()[-400:])
         )
-        # From Continue (row 5) up past the page-fetching rows to the
-        # web-search setup row (row 2).
-        for _ in range(3):
+        # Focus starts on Continue (the last row); two rows up is web search.
+        for _ in range(2):
             session.send("\x1b[A")
             session.pump(0.2)
-        session.send("\r")  # Enter on the setup row → detection
+        session.send("\r")  # Enter on the web-search row → its setup
 
         # ---- 4. Detection reaches the decision screen — never stuck. ----
         # The Detecting phase itself can legitimately complete before the
@@ -232,7 +232,7 @@ def main():
         # ---- 6. `s` skips: the sub-flow closes, the Tools rows are back. ----
         session.send("s")
         back = session.wait_for(
-            lambda s: "Set up web search" in s.text()
+            lambda s: "Web search" in s.text()
             and "Where should web search come from?" not in s.text(),
             timeout=8,
         )
@@ -241,26 +241,20 @@ def main():
              back, session.text()[-400:])
         )
 
-        # ---- 7. Continue: Tools (row 0) → Prefs → Review → Done. ----
-        session.send("\x1b[A")  # Up: setup row → web-search row
+        # ---- 7. Continue: Tools → Review → Done (no Prefs step). ----
+        session.send("\x1b[B")  # → page-fetching row
         session.pump(0.2)
-        session.send("\x1b[A")  # Up: → Open Terminal row
+        session.send("\x1b[B")  # → Continue
         session.pump(0.2)
-        session.send("\r")  # Enter on the required row → Prefs
-        # "Appearance" and "Review" also appear in the step bar, so match each
-        # screen's own body text: the Prefs note, then the Review action.
-        prefs = session.wait_for(
-            lambda s: "Text width, the AI, and every tool" in s.text(), timeout=8
-        )
         session.send("\r")  # → Review
         review = session.wait_for(
             lambda s: "Save and launch" in s.text(), timeout=8
         )
-        checks.append(("flow: Prefs and Review are reached", prefs and review,
+        checks.append(("flow: Review is reached", review,
                        session.text()[-400:]))
         checks.append(
-            ("review: the summary shows SearXNG: off",
-             "SearXNG: off" in session.text(), session.text()[-400:])
+            ("review: the summary shows Web search: off",
+             "Web search: off" in session.text(), session.text()[-400:])
         )
         session.send("\r")  # → Done
         done = session.wait_for(lambda s: "You're all set" in s.text(), timeout=8)

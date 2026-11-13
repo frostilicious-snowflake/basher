@@ -6,11 +6,13 @@ wizard does … no way to set up url fetching". This drives the permanent
 settings panel (`:settings`) in a real interactive session, against a stub
 crawl4ai server, and proves the page-fetching path works end to end:
 
-  A. `:settings` opens the panel, and every parity row is on it (Endpoint,
-     Page fetching, Set up page fetching…, Notes, Memory cwd scoping, Splash
-     intro, Text width).
-  B. The "Set up page fetching…" row opens the shared page-fetching sub-flow,
-     the chooser leads to the connect screen, and a passing test returns to the
+  A. `:settings` opens the panel, and every parity row is on it (Web search,
+     Page fetching — one row each, the switch and the way in — Notes, Memory cwd
+     scoping, Splash intro, Text width). The section headings carry their state,
+     the section bar is gone, the AI fields are hidden while the assistant is
+     off, and the terminal is a note rather than a row (task 075, DC-064).
+  B. The "Page fetching" row opens the shared page-fetching sub-flow, the
+     chooser leads to the connect screen, and a passing test returns to the
      panel.
   C. The connect test runs the real `POST /md` contract against the stub (not a
      `/health` probe).
@@ -244,10 +246,11 @@ def main():
         checks.append(
             ("A1: :settings opens the permanent panel", opened, session.text()[-200:])
         )
+        # The assistant is off in this fixture, so the endpoint fields are
+        # hidden (item 5) and each tool is a single row (items 3 and 8).
         expected_rows = [
-            "Endpoint",
+            "Web search",
             "Page fetching",
-            "Set up page fetching",
             "Notes",
             "Memory cwd scoping",
             "Splash intro",
@@ -262,18 +265,37 @@ def main():
                 f"missing: {missing}",
             )
         )
+        checks.append(
+            (
+                "A2b: the assistant is off, so no endpoint fields are drawn",
+                "Endpoint" not in text and "API key" not in text,
+                session.text()[-200:],
+            )
+        )
+        checks.append(
+            (
+                "A2c: the terminal is a note, not an unreachable row",
+                "Open Terminal is always available" in text
+                and "✓ required" not in text,
+                session.text()[-200:],
+            )
+        )
 
-        # ---- A3: the overview and the new navigation surfaces (DC-054). ----
+        # ---- A3: the headings carry the state; the section bar is gone ----
+        # (task 075, DC-064 — items 6 and 9 of the owner's report: the bar
+        # duplicated the titles and highlighted "General" on an Up press).
         overview = session.wait_for(
-            lambda s: "AI off" in s.text()
-            and "Appearance" in s.text()
-            and "General" in s.text(),
+            lambda s: "AI — off" in s.text()
+            and "Tools —" in s.text()
+            and "General —" in s.text(),
             timeout=8,
         )
         checks.append(
             (
-                "A3: the section bar shows every section and its state",
-                overview,
+                "A3: every section heading carries its state (no section bar)",
+                overview
+                and "AI endpoint" not in session.text()
+                and "Tools 3 on" not in session.text(),
                 session.text()[-200:],
             )
         )
@@ -319,7 +341,7 @@ def main():
         )
 
         # ---- B: the action row opens the shared sub-flow. ----
-        reached = step_down_until(session, "Set up page fetching")
+        reached = step_down_until(session, "Page fetching")
         session.send(ENTER)
         session.pump(0.5)
         subflow = session.wait_for(

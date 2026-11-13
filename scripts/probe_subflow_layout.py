@@ -144,7 +144,7 @@ def main():
         # sub-flow.
         for _ in range(40):
             if any(
-                len(r) > 4 and r[2] == ">" and "Set up page fetching" in r
+                len(r) > 4 and r[2] == ">" and "Page fetching" in r
                 for r in session.rows()
             ):
                 break

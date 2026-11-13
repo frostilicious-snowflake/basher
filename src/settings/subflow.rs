@@ -934,7 +934,7 @@ mod tests {
             .filter(|(_, l)| matches!(l, SubflowLine::Option { .. }))
             .filter_map(|(i, _)| lay.line_y[i].map(|y| (i, y)))
             .max_by_key(|&(_, y)| y);
-        if let Some((i, y)) = last_option {
+        if let Some((_i, y)) = last_option {
             let note_row_ok = y + 1 < lay.viewport_bottom;
             // The renderer draws the note only when `note_row_ok`; here we
             // assert the geometry agrees with that guard for the option that
