@@ -89,7 +89,8 @@ pub fn json_blocked_message() -> String {
 /// it when `json` is missing from the `search.formats` allowlist.
 #[must_use]
 pub fn probe(base_url: &str) -> ProbeOutcome {
-    let url = format!("{}/search", normalize(base_url));
+    let base = normalize(base_url);
+    let url = format!("{base}/search");
     let http = reqwest::blocking::Client::builder()
         .connect_timeout(PROBE_CONNECT_TIMEOUT)
         .timeout(PROBE_TIMEOUT)
@@ -104,11 +105,11 @@ pub fn probe(base_url: &str) -> ProbeOutcome {
         Err(err) => {
             return ProbeOutcome::Down {
                 reason: if err.is_timeout() {
-                    format!("could not reach SearXNG at {url} (timed out)")
+                    format!("could not reach SearXNG at {base} (timed out)")
                 } else if err.is_connect() {
-                    format!("nothing is listening at {url}")
+                    format!("nothing is listening at {base}")
                 } else {
-                    format!("request to {url} failed: {err}")
+                    format!("request to {base} failed: {err}")
                 },
             };
         }
@@ -121,14 +122,14 @@ pub fn probe(base_url: &str) -> ProbeOutcome {
     }
     if !status.is_success() {
         return ProbeOutcome::Down {
-            reason: format!("SearXNG at {url} answered with HTTP {status}"),
+            reason: format!("SearXNG at {base} answered with HTTP {status}"),
         };
     }
     let body = match response.text() {
         Ok(body) => body,
         Err(err) => {
             return ProbeOutcome::Down {
-                reason: format!("could not read the SearXNG response at {url}: {err}"),
+                reason: format!("could not read the SearXNG response at {base}: {err}"),
             };
         }
     };
@@ -136,7 +137,7 @@ pub fn probe(base_url: &str) -> ProbeOutcome {
         Ok(value) => value,
         Err(_) => {
             return ProbeOutcome::Down {
-                reason: format!("SearXNG at {url} did not return JSON"),
+                reason: format!("SearXNG at {base} did not return JSON"),
             };
         }
     };

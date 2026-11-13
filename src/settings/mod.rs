@@ -823,7 +823,7 @@ impl SettingsPanel {
     /// The status line under the Page fetching row (the [Test] probe report).
     fn fetch_status_line(&self) -> String {
         if let Some(in_flight) = self.fetch_probe.running() {
-            return format!("↳ ⟳ testing {} /md …", in_flight.target);
+            return format!("↳ ⟳ testing {} …", in_flight.target);
         }
         match &self.fetch_status {
             Some(Ok(message)) => format!("↳ ✓ {message}"),

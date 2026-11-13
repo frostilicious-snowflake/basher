@@ -134,7 +134,8 @@ and this project adheres to semantic versioning.
   `/search`/`/md` suffix is stripped because Basher appends that endpoint
   itself. The stored config shape is unchanged (`tools.searxng.base_url` /
   `tools.fetch.base_url` were already full URLs), and the page-fetching
-  screen keeps its **API key** field.
+  screen keeps its **API key** field. The probes' own diagnostics name the
+  address the user typed, never the endpoint they call.
 
 ### Fixed
 

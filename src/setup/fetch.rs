@@ -109,7 +109,7 @@ pub fn probe(base_url: &str, token: &str) -> Result<String, String> {
                 Ok("fetched example.com".to_owned())
             } else {
                 Err(format!(
-                    "{base_url}/md answered but not like crawl4ai (expected a `markdown` answer)"
+                    "{base_url} answered, but not like crawl4ai (expected a markdown answer)"
                 ))
             }
         }
@@ -119,13 +119,13 @@ pub fn probe(base_url: &str, token: &str) -> Result<String, String> {
             let head: String = body.chars().take(160).collect();
             match status.as_u16() {
                 404 => Err(format!(
-                    "{base_url} has no /md endpoint — page fetching needs a crawl4ai server \
-                     there (or a bridge that exposes /md); it may still answer /health"
+                    "{base_url} is not a crawl4ai server: its markdown endpoint is missing \
+                     (page fetching needs crawl4ai there, or a bridge in front of it)"
                 )),
                 401 | 403 => Err(format!(
-                    "{base_url}/md rejected the token ({status}) — check the API key"
+                    "{base_url} rejected the token ({status}) — check the API key"
                 )),
-                _ => Err(format!("{base_url}/md answered {status}: {head}")),
+                _ => Err(format!("{base_url} answered {status}: {head}")),
             }
         }
         Err(err) => Err(format!("{base_url}: {err}")),

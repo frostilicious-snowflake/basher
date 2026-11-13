@@ -112,3 +112,16 @@ Acceptance criteria:
   modules.
 
 **Completed 2026-11-13.**
+
+## Review follow-up (2026-11-13)
+
+The rule ("no `/search` or `/md` in what the user sees") was not yet applied
+to the *diagnostics*: the probe messages in both setup modules named the
+endpoint they hit (`nothing is listening at http://box:8888/search`,
+`http://box:11235/md rejected the token`), and the `:settings` Page-fetching
+row's in-flight line printed `testing <url> /md …`. All of them now name the
+address the user typed (`http://box:8888`, `http://box:11235`), matching the
+wizard's line. The 404 message also stopped saying "has no /md endpoint" and
+now says it is not a crawl4ai server. `cargo test` 1197, fmt clean, release
+build clean, and the same four pyte harnesses stay green (11/11, 14/14, 13/13,
+4/4).
