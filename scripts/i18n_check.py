@@ -65,6 +65,33 @@ def catalogue(lang_dir: Path) -> dict[str, str]:
     return out
 
 
+def parity_problems(
+    base: dict[str, str], other: dict[str, str], base_name: str = "en"
+) -> list[str]:
+    """The catalogue drift between a baseline and one locale, one message each.
+
+    A key missing in `other`, a key only in `other`, and a key whose `{ $arg }`
+    set differs are problems. Pure, so `i18n_selftest.py` exercises the negative
+    cases directly.
+    """
+    problems: list[str] = []
+    missing = sorted(set(base) - set(other))
+    extra = sorted(set(other) - set(base))
+    if missing:
+        problems.append(f"missing {len(missing)} key(s): {', '.join(missing)}")
+    if extra:
+        problems.append(f"{len(extra)} key(s) not in {base_name}: {', '.join(extra)}")
+    for key, text in other.items():
+        if key in base:
+            expected = set(VAR.findall(base[key]))
+            actual = set(VAR.findall(text))
+            if expected != actual:
+                problems.append(
+                    f"{key}: placeholders differ — {base_name}={sorted(expected)} vs {sorted(actual)}"
+                )
+    return problems
+
+
 def check_locales() -> int:
     locales = ROOT / "locales"
     core = parse_ftl(locales / "core.ftl") if (locales / "core.ftl").is_file() else {}
@@ -78,20 +105,9 @@ def check_locales() -> int:
 
     for lang in langs:
         cat = {**core, **catalogue(lang)}
-        missing = sorted(set(base) - set(cat))
-        extra = sorted(set(cat) - set(base))
-        if missing:
+        for problem in parity_problems(base, cat, base_name=base_dir.name):
             failures += 1
-            print(f"[{lang.name}] missing {len(missing)} key(s): {', '.join(missing)}")
-        if extra:
-            failures += 1
-            print(f"[{lang.name}] {len(extra)} key(s) not in {base_dir.name}: {', '.join(extra)}")
-        for key, text in cat.items():
-            if key in base:
-                a, b = set(VAR.findall(base[key])), set(VAR.findall(text))
-                if a != b:
-                    failures += 1
-                    print(f"[{lang.name}] {key}: placeholders differ — en={sorted(a)} vs {sorted(b)}")
+            print(f"[{lang.name}] {problem}")
 
     if failures:
         print(f"FAIL: {failures} catalogue problem(s)")
