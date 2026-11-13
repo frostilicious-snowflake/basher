@@ -27,6 +27,7 @@ use ratatui::Terminal;
 
 use crate::brand;
 use crate::error::AppError;
+use crate::i18n::{t, ta};
 use crate::input::{self, InputAction};
 use crate::terminal::liveness;
 use crate::theme;
@@ -56,8 +57,6 @@ const TAGLINE_END_MS: u64 = 2000;
 /// handoff is seamless — the wordmark never disappears.
 const MOVE_START_MS: u64 = 2500;
 const MOVE_END_MS: u64 = 3300;
-/// The line under the wordmark.
-const TAGLINE: &str = "your terminal, with an AI in your corner.";
 
 const ASCII_GLYPHS: &[u8] = b"*+xo=~-\\|/.#%@";
 
@@ -138,7 +137,7 @@ fn marker_path_named(name: &str) -> Option<std::path::PathBuf> {
 fn write_marker(name: &str) {
     if let Some(dir) = config_dir() {
         if std::fs::create_dir_all(&dir).is_ok() {
-            let _ = std::fs::write(dir.join(name), "basher seen\n");
+            let _ = std::fs::write(dir.join(name), "basher seen\n"); // i18n-exempt: marker-file bytes, not user copy
         }
     }
 }
@@ -206,7 +205,16 @@ pub fn run(ending: Ending) -> Result<Vec<u8>, AppError> {
     if plain_mode() {
         // No tty / dumb terminal / CI: one honest plain line, no escape codes,
         // no alternate screen.
-        println!("Basher v{}", env!("CARGO_PKG_VERSION"));
+        println!(
+            "{}",
+            ta(
+                "splash-plain-version",
+                &[
+                    ("name", t("app-name")),
+                    ("version", env!("CARGO_PKG_VERSION").to_string()),
+                ],
+            )
+        );
         return Ok(Vec::new());
     }
 
@@ -609,13 +617,14 @@ fn draw_tagline(
     if alpha <= 0.0 {
         return;
     }
-    let len = TAGLINE.chars().count() as u16;
+    let tagline = t("splash-tagline");
+    let len = tagline.chars().count() as u16;
     if len + 2 > width {
         return;
     }
     let x0 = (width - len) / 2;
     let rgb = brand::lerp(theme::bg_rgb(), theme::fg_rgb(), alpha);
-    for (i, ch) in TAGLINE.chars().enumerate() {
+    for (i, ch) in tagline.chars().enumerate() {
         let x = x0 + i as u16;
         if x >= width {
             break;

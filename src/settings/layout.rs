@@ -228,6 +228,30 @@ pub enum HitTarget {
     None,
 }
 
+/// The x where the value column starts: clear of the model's longest label.
+///
+/// Derived from the model's own labels, so a longer catalogue (Swedish labels
+/// run longer than English) moves the column right instead of colliding with
+/// it — and a locale-neutral test does not need to know the longest string.
+/// Clamped so the value/hint column keeps room on a narrow terminal (the label
+/// is then the thing that clips, never the value).
+fn value_column_x(rows: &[SettingsRow], width: u16) -> u16 {
+    /// The label column starts here (after the focus marker and a space).
+    const LABEL_X: u16 = 4;
+    /// The gap between the longest label and the value column.
+    const LABEL_GAP: u16 = 1;
+    /// Columns kept for the value + hint on the right of the label column.
+    const VALUE_RESERVE: u16 = 24;
+    let longest = rows
+        .iter()
+        .map(|row| row.label.chars().count() as u16)
+        .max()
+        .unwrap_or(0);
+    (LABEL_X + longest + LABEL_GAP)
+        .min(width.saturating_sub(VALUE_RESERVE))
+        .max(LABEL_X + 1)
+}
+
 /// Compute the panel geometry. Pure: same model + size + scroll, same
 /// layout — consumed by the renderer, the hit-test, and the focus logic.
 #[must_use]
@@ -285,10 +309,9 @@ pub fn layout(width: u16, height: u16, model: &PanelModel, scroll: u16) -> Panel
     PanelLayout {
         item_y,
         scroll,
-        // The label column runs x4..(value_x-2). value_x must clear the
-        // longest label ("Set up page fetching…", 21 cells) with a gap, so the
-        // value/hint column never overwrites it.
-        value_x: 26,
+        // The label column runs x4..(value_x-2); value_x clears the model's
+        // longest label (derived, so it adapts to the language) with a gap.
+        value_x: value_column_x(&rows, width),
         test_rects,
         save_rect,
         cancel_rect,
@@ -530,6 +553,48 @@ mod tests {
         assert!(
             visible_bottom.iter().any(|r| *r >= 3),
             "bottom scroll should reveal later rows: {visible_bottom:?}"
+        );
+    }
+
+    /// The test model with one row's label replaced — lets a test simulate a
+    /// longer catalogue without needing the translated strings.
+    fn model_with_label(label: &str) -> PanelModel {
+        let mut m = model();
+        m.sections[0].rows[0].label = label.to_owned();
+        m
+    }
+
+    #[test]
+    fn value_x_clears_the_longest_label_whatever_the_language() {
+        // Swedish labels run longer than English, so the value column must move
+        // right rather than collide with the label. (The `sv` catalogue itself
+        // arrives with the translation pass; this pins the mechanism.)
+        let label = "Översiktlig inställningsetikett som är längre";
+        let lay = layout(140, 24, &model_with_label(label), 0);
+        assert_eq!(lay.value_x, 4 + label.chars().count() as u16 + 1);
+    }
+
+    #[test]
+    fn value_x_keeps_the_historical_width_for_a_short_catalogue() {
+        // A 21-cell label ("Set up page fetching…", the longest English label)
+        // lands on the historical column 26 — no visual change for English.
+        let rows = model_with_label(&"x".repeat(21)).flat_rows();
+        assert_eq!(value_column_x(&rows, 80), 26);
+    }
+
+    #[test]
+    fn value_x_is_clamped_so_the_value_column_survives() {
+        // A very long label on a narrow terminal must not push the value off
+        // the right edge: the label clips, the value does not.
+        let lay = layout(40, 24, &model_with_label(&"x".repeat(80)), 0);
+        assert!(
+            lay.value_x <= 40 - 24,
+            "value_x {} is too wide",
+            lay.value_x
+        );
+        assert!(
+            lay.value_x >= 5,
+            "value_x must stay right of the label start"
         );
     }
 }
