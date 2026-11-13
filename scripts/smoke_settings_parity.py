@@ -345,16 +345,11 @@ def main():
             ("B2: the chooser leads to the connect screen", on_connect, session.text()[-200:])
         )
 
-        # Type the stub's address and port.
+        # Type the stub's address — one field, the whole URL.
         clear_field(session, 30)
-        session.send("http://127.0.0.1")
+        session.send(base)
         session.pump(0.3)
-        session.send(ENTER)  # address -> port
-        session.pump(0.3)
-        clear_field(session, 12)
-        session.send(str(stub.port))
-        session.pump(0.3)
-        session.send(ENTER)  # port -> API key
+        session.send(ENTER)  # address -> API key
         session.pump(0.3)
 
         # ---- C: the connect test runs the real POST /md. ----

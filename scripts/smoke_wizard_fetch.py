@@ -12,8 +12,9 @@ network, no installs):
      phantom toggle with an arrow affordance;
   3. Enter on it opens the sub-flow, which offers both routes: Basher's own
      fetcher **and** a crawl4ai server;
-  4. the connect screen has Address / Port / **API key** rows (a token is what
-     a real deployment wants), Ctrl+T tests the real contract (`POST /md`, not
+  4. the connect screen has an **Address** row (the whole URL — scheme, port,
+     path — in one field) plus the **API key** row (a token is what a real
+     deployment wants), Ctrl+T tests the real contract (`POST /md`, not
      `/health` — a server that answers only /health must not read as ready),
      and the token is forwarded;
   5. "Use this server" saves `tools.fetch = {enabled: true, managed: false,
@@ -238,15 +239,15 @@ def main():
             lambda s: "Address" in s.text() and "API key" in s.text(), timeout=10
         )
         checks.append(
-            ("the connect screen has Address / Port / API key rows",
-             connect, session.text()[-500:])
+            ("the connect screen has Address / API key rows and no Port row",
+             connect and "Port" not in session.text(), session.text()[-500:])
         )
-        # The screen opens on the crawl4ai default (`http://localhost`, port
-        # 11235): for a local stub only the port needs changing, and the
-        # prefill must be cleared (typing appends to it).
+        # The screen opens on the crawl4ai default as ONE address
+        # (`http://localhost:11235`): for a local stub the whole address is
+        # retyped, and typing appends to it rather than replacing it.
         checks.append(
             ("the connect screen prefills the crawl4ai default",
-             "http://localhost" in session.text() and "11235" in session.text(),
+             "http://localhost:11235" in session.text(),
              session.text()[-400:])
         )
         caret_rows = [r for r in session.rows() if r.strip().startswith(">")]
@@ -255,15 +256,16 @@ def main():
              caret_rows and caret_rows[0].count("▊") == 1,
              caret_rows[0] if caret_rows else "no focused row")
         )
-        session.send("\r")  # Address → Port (the focus starts on the address)
-        session.pump(0.3)
-        for _ in range(5):  # clear the default port
+        # The prefilled default points at localhost:11235, but the stub
+        # listens on a random port: clear the one address field and retype
+        # the stub's full URL (typing appends, so the prefill goes first).
+        for _ in range(30):
             session.send("\x7f")
         session.pump(0.3)
-        for char in str(stub.port):
+        for char in f"http://127.0.0.1:{stub.port}":
             session.send(char)
         session.pump(0.3)
-        session.send("\r")  # Port → API key
+        session.send("\r")  # Address → API key
         session.pump(0.2)
         for char in TOKEN:
             session.send(char)
