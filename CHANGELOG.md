@@ -124,6 +124,17 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **A turn's prompt is never printed twice, and a running turn keeps owning
+  the input (task 070, DC-060).** The AI-mode path echoed the submitted line
+  into the terminal grid as well as adding it to the transcript, so after the
+  turn the scrollback showed the user's words twice (`PROMPT> line`, then
+  `> line`). `submit_ai_line` no longer echoes; the commit writes the
+  transcript over the prompt row exactly as the shell-prompt path does. And
+  while a turn runs, only the wheel is forwarded to a mouse-tracking app's
+  PTY — clicks and motion are dropped again, because forwarding them was a new
+  way to interfere with the very app the turn is driving (DC-019); Basher's
+  own surfaces (topbar, side panel, the `> Reasoning…` marker) stay live.
+
 - **The web-search and page-fetching sub-flows stop garbling the screen
   (task 071).** The owner reported, several times over: "Settingen för page
   fetcher är garbled och svårt att navigera i". The layout gave every line
