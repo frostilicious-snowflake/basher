@@ -38,6 +38,7 @@ use ratatui::Terminal;
 
 use crate::config::{BannerMode, Config, LlmMode};
 use crate::error::AppError;
+use crate::i18n::{t, ta};
 use crate::llm::Model;
 use crate::setup::fetch::{self, FetchSetup};
 use crate::setup::llm as llm_probe;
@@ -295,30 +296,23 @@ impl SettingsPanel {
     fn model(&self) -> PanelModel {
         let ai_on = self.draft.llm.mode != LlmMode::Disabled;
         let masked = "●".repeat(self.draft.llm.api_key.len().min(16));
-        let key_hint = self
-            .env_api_key
-            .is_some()
-            .then(|| "(env: BASHER_LLM_API_KEY)".to_owned());
+        let key_hint = self.env_api_key.is_some().then(|| t("settings-env-key"));
         let context_value = if self.context_text.is_empty() {
-            "unset".to_owned()
+            t("settings-context-unset")
         } else {
             self.context_text.clone()
         };
         let text_width_value = {
             let trimmed = self.text_width_text.trim();
             if trimmed.is_empty() || trimmed == "0" {
-                "0 (full width)".to_owned()
+                t("settings-text-width-full")
             } else {
                 self.text_width_text.clone()
             }
         };
         let open_terminal_note = match self.terminal_status {
-            Some(port) => format!(
-                "Open Terminal is always available to the AI (its shell tools need it) · running on port {port}"
-            ),
-            None => {
-                "Open Terminal is always available to the AI (its shell tools need it)".to_owned()
-            }
+            Some(port) => ta("settings-open-terminal-port", &[("port", port.to_string())]),
+            None => t("settings-open-terminal"),
         };
 
         // The AI section (task 075, DC-064): ONE mode row that is both the
@@ -327,7 +321,7 @@ impl SettingsPanel {
         // assistant is off there are none, so the section stays one line instead
         // of listing settings that cannot do anything.
         let mut ai_rows = vec![SettingsRow::new(
-            "AI mode",
+            t("settings-ai-mode"),
             RowKind::Toggle,
             Some(RowAction::ToggleAi),
             if ai_on {
@@ -344,7 +338,7 @@ impl SettingsPanel {
                 // one row for the curated model (Enter/←/→ cycles) and the
                 // shared context limit.
                 ai_rows.push(SettingsRow::new(
-                    "Local model",
+                    t("settings-local-model"),
                     RowKind::Text,
                     Some(RowAction::CycleLocalModel),
                     self.local_model_value(),
@@ -352,7 +346,7 @@ impl SettingsPanel {
                     false,
                 ));
                 ai_rows.push(SettingsRow::new(
-                    "Context window",
+                    t("settings-context-window"),
                     RowKind::Text,
                     Some(RowAction::EditContext),
                     context_value,
@@ -363,17 +357,17 @@ impl SettingsPanel {
             LlmMode::OpenAiCompatible => {
                 ai_rows.push(
                     SettingsRow::new(
-                        "Endpoint URL",
+                        t("settings-endpoint-url"),
                         RowKind::Text,
                         Some(RowAction::EditEndpoint),
                         self.draft.llm.base_url.clone(),
-                        Some("the server's /v1 address".to_owned()),
+                        Some(t("settings-endpoint-hint")),
                         false,
                     )
                     .testing(),
                 );
                 ai_rows.push(SettingsRow::new(
-                    "API key",
+                    t("settings-api-key"),
                     RowKind::Text,
                     Some(RowAction::EditApiKey),
                     masked,
@@ -381,7 +375,7 @@ impl SettingsPanel {
                     false,
                 ));
                 ai_rows.push(SettingsRow::new(
-                    "Model",
+                    t("settings-model"),
                     RowKind::Text,
                     Some(RowAction::EditModel),
                     self.draft.llm.model.clone(),
@@ -389,7 +383,7 @@ impl SettingsPanel {
                     false,
                 ));
                 ai_rows.push(SettingsRow::new(
-                    "Context window",
+                    t("settings-context-window"),
                     RowKind::Text,
                     Some(RowAction::EditContext),
                     context_value,
@@ -419,7 +413,7 @@ impl SettingsPanel {
         // not a row (it cannot be configured from here at all).
         let search_on = self.draft.tools.searxng.enabled;
         let search_value = if self.draft.tools.searxng.managed {
-            "Basher's own instance".to_owned()
+            t("settings-search-managed")
         } else {
             self.draft
                 .tools
@@ -429,31 +423,28 @@ impl SettingsPanel {
                 .unwrap_or_default()
         };
         let search_hint = if search_on {
-            Some("Enter changes it".to_owned())
+            Some(t("settings-search-hint-on"))
         } else {
-            Some("the AI answers from its own knowledge".to_owned())
+            Some(t("settings-search-hint-off"))
         };
         let fetch_cfg = &self.draft.tools.fetch;
         let (fetch_value, fetch_hint) = if !fetch_cfg.enabled {
-            (
-                String::new(),
-                Some("reads the pages a search finds".to_owned()),
-            )
+            (String::new(), Some(t("settings-fetch-hint-off")))
         } else if fetch_cfg.managed {
             (
-                "Basher's own fetcher".to_owned(),
-                Some("trafilatura · Enter changes it".to_owned()),
+                t("settings-fetch-managed"),
+                Some(t("settings-fetch-managed-hint")),
             )
         } else {
             (
-                "connected".to_owned(),
+                t("settings-fetch-connected"),
                 Some(fetch_cfg.base_url.clone().unwrap_or_default()),
             )
         };
         let mut tools_rows = vec![
             SettingsRow::new("", RowKind::Info, None, open_terminal_note, None, false),
             SettingsRow::new(
-                "Web search",
+                t("settings-web-search"),
                 RowKind::Toggle,
                 Some(RowAction::ToggleSearch),
                 search_value,
@@ -475,7 +466,7 @@ impl SettingsPanel {
         // The page-fetching [Test] only makes sense against a crawl4ai server
         // (a managed trafilatura has nothing to probe).
         let mut fetch_row = SettingsRow::new(
-            "Page fetching",
+            t("settings-page-fetching"),
             RowKind::Toggle,
             Some(RowAction::ToggleFetch),
             fetch_value,
@@ -498,49 +489,49 @@ impl SettingsPanel {
             ));
         }
         tools_rows.push(SettingsRow::new(
-            "Journal",
+            t("settings-journal"),
             RowKind::Toggle,
             Some(RowAction::ToggleJournal),
             "",
-            Some("audit log + file snapshots".to_owned()),
+            Some(t("settings-journal-hint")),
             self.draft.tools.journal.enabled,
         ));
         tools_rows.push(SettingsRow::new(
-            "Notes",
+            t("settings-notes"),
             RowKind::Toggle,
             Some(RowAction::ToggleNotes),
             "",
-            Some("a notebook the AI keeps across sessions".to_owned()),
+            Some(t("settings-notes-hint")),
             self.draft.tools.notes.enabled,
         ));
         tools_rows.push(SettingsRow::new(
-            "Memory cwd scoping",
+            t("settings-memory-cwd"),
             RowKind::Toggle,
             Some(RowAction::ToggleMemory),
             "",
-            Some("recall memory only in the current directory".to_owned()),
+            Some(t("settings-memory-hint")),
             self.draft.tools.memory.same_cwd_only,
         ));
 
         let mut model = PanelModel {
             sections: vec![
                 Section {
-                    title: "AI".to_owned(),
+                    title: t("settings-section-ai"),
                     rows: ai_rows,
                 },
                 Section {
-                    title: "Tools".to_owned(),
+                    title: t("settings-section-tools"),
                     rows: tools_rows,
                 },
                 Section {
-                    title: "Appearance".to_owned(),
+                    title: t("settings-section-appearance"),
                     rows: vec![
                         SettingsRow::new(
-                            "Theme",
+                            t("settings-theme"),
                             RowKind::Action,
                             Some(RowAction::CycleTheme),
                             crate::theme::current().name,
-                            Some(crate::theme::current().description.to_owned()),
+                            Some(theme_hint()),
                             false,
                         ),
                         SettingsRow::new(
@@ -552,46 +543,46 @@ impl SettingsPanel {
                             false,
                         ),
                         SettingsRow::new(
-                            "Splash intro",
+                            t("settings-splash"),
                             RowKind::Toggle,
                             Some(RowAction::ToggleSplash),
                             "",
-                            Some("the wordmark reveal at startup".to_owned()),
+                            Some(t("settings-splash-hint")),
                             self.draft.ui.splash,
                         ),
                         SettingsRow::new(
-                            "Startup banner",
+                            t("settings-startup-banner"),
                             RowKind::Action,
                             Some(RowAction::CycleBanner),
                             banner_label(self.draft.ui.banner),
-                            Some("the wordmark above the first prompt".to_owned()),
+                            Some(t("settings-banner-hint")),
                             false,
                         ),
                         SettingsRow::new(
-                            "Text width",
+                            t("settings-text-width"),
                             RowKind::Text,
                             Some(RowAction::EditTextWidth),
                             text_width_value,
-                            Some("0 = full width".to_owned()),
+                            Some(t("settings-text-width-hint")),
                             false,
                         ),
                     ],
                 },
                 Section {
-                    title: "General".to_owned(),
+                    title: t("settings-section-general"),
                     rows: vec![SettingsRow::new(
-                        "Read-only",
+                        t("settings-read-only"),
                         RowKind::Toggle,
                         Some(RowAction::ToggleReadOnly),
                         "",
-                        Some("the AI answers, but never runs a command".to_owned()),
+                        Some(t("settings-read-only-hint")),
                         self.read_only,
                     )],
                 },
             ],
             buttons: vec![
                 SettingsRow::new(
-                    "Save",
+                    t("settings-save"),
                     RowKind::Action,
                     Some(RowAction::Save),
                     "",
@@ -599,7 +590,7 @@ impl SettingsPanel {
                     false,
                 ),
                 SettingsRow::new(
-                    "Cancel",
+                    t("settings-cancel"),
                     RowKind::Action,
                     Some(RowAction::Cancel),
                     "",
@@ -635,17 +626,16 @@ impl SettingsPanel {
 
     /// The one-word state that follows a section title in its heading (task
     /// 075, DC-064: it used to be a separate bar that duplicated the titles).
-    fn section_state(&self, si: usize, title: &str) -> Option<String> {
-        match title {
-            "AI" => Some(
-                match self.draft.llm.mode {
-                    LlmMode::OpenAiCompatible => "endpoint",
-                    LlmMode::Native => "local",
-                    LlmMode::Disabled => "off",
-                }
-                .to_owned(),
-            ),
-            "Tools" => {
+    /// The section is identified by its fixed index (0 AI, 1 Tools, 2
+    /// Appearance, 3 General) so the titles stay localizable.
+    fn section_state(&self, si: usize) -> Option<String> {
+        match si {
+            0 => Some(match self.draft.llm.mode {
+                LlmMode::OpenAiCompatible => t("settings-state-endpoint"),
+                LlmMode::Native => t("settings-state-local"),
+                LlmMode::Disabled => t("settings-state-off"),
+            }),
+            1 => {
                 let mut on = 0;
                 if self.draft.tools.searxng.enabled {
                     on += 1;
@@ -659,21 +649,15 @@ impl SettingsPanel {
                 if self.draft.tools.notes.enabled {
                     on += 1;
                 }
-                Some(format!("{on} on"))
+                Some(ta("settings-state-tools-on", &[("count", on.to_string())]))
             }
-            "Appearance" => Some(crate::theme::current().name.to_owned()),
-            "General" => Some(
-                if self.read_only {
-                    "read-only"
-                } else {
-                    "read-write"
-                }
-                .to_owned(),
-            ),
-            _ => {
-                let _ = si;
-                None
-            }
+            2 => Some(crate::theme::current().name.to_owned()),
+            3 => Some(if self.read_only {
+                t("settings-state-read-only")
+            } else {
+                t("settings-state-read-write")
+            }),
+            _ => None,
         }
     }
 
@@ -685,7 +669,10 @@ impl SettingsPanel {
         }
         let pct = used * 100 / total;
         let ring = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "▕"][pct / 12];
-        Some(format!("{ring}▏ {pct}% used"))
+        Some(ta(
+            "settings-usage",
+            &[("ring", ring.to_string()), ("pct", pct.to_string())],
+        ))
     }
 
     /// The footer legend: the keys that apply to the focused row (task 075).
@@ -693,56 +680,43 @@ impl SettingsPanel {
     /// the tool setups — the keys existed but nothing advertised them.
     fn footer_hint(&self) -> String {
         match self.focused_action() {
-            Some(RowAction::EditModel) => {
-                "type to filter · d picks · Enter writes · Ctrl+T test · ↑/↓ move · Esc cancel"
-                    .to_owned()
-            }
-            Some(RowAction::EditEndpoint) => {
-                "Enter edits · Ctrl+T tests it · ↑/↓ move · Tab section · Esc cancel".to_owned()
-            }
-            Some(RowAction::ToggleSearch | RowAction::ToggleFetch) => {
-                "←/→ on/off · Enter sets it up · Ctrl+T test · ↑/↓ move · Esc cancel".to_owned()
-            }
-            Some(RowAction::ToggleAi) => {
-                "←/→ on/off · Enter changes the kind · ↑/↓ move · Tab section · Esc cancel"
-                    .to_owned()
-            }
-            Some(RowAction::CycleLocalModel) => {
-                "←/→ or Enter picks another model · ↑/↓ move · Esc cancel".to_owned()
-            }
+            Some(RowAction::EditModel) => t("settings-footer-model"),
+            Some(RowAction::EditEndpoint) => t("settings-footer-endpoint"),
+            Some(RowAction::ToggleSearch | RowAction::ToggleFetch) => t("settings-footer-tool"),
+            Some(RowAction::ToggleAi) => t("settings-footer-ai"),
+            Some(RowAction::CycleLocalModel) => t("settings-footer-local-model"),
             Some(RowAction::CycleTheme | RowAction::CycleBanner | RowAction::CycleLanguage) => {
-                "←/→ or Enter changes it · ↑/↓ move · Tab section · Esc cancel".to_owned()
+                t("settings-footer-cycle")
             }
             Some(RowAction::ToggleSplash)
             | Some(RowAction::ToggleJournal)
             | Some(RowAction::ToggleNotes)
             | Some(RowAction::ToggleMemory)
-            | Some(RowAction::ToggleReadOnly) => {
-                "←/→ or Enter flips it · ↑/↓ move · Tab section · Esc cancel".to_owned()
-            }
+            | Some(RowAction::ToggleReadOnly) => t("settings-footer-flip"),
             Some(RowAction::EditApiKey | RowAction::EditContext | RowAction::EditTextWidth) => {
-                "Enter edits · ↑/↓ move · Tab section · Esc cancel".to_owned()
+                t("settings-footer-edit")
             }
-            Some(RowAction::Save) => "Enter saves · Esc cancels".to_owned(),
-            Some(RowAction::Cancel) => "Enter cancels (nothing is saved)".to_owned(),
-            None => {
-                "↑/↓ move · ←/→ change · Enter opens · Tab section · / search · ? keys · Esc cancel"
-                    .to_owned()
-            }
+            Some(RowAction::Save) => t("settings-footer-save"),
+            Some(RowAction::Cancel) => t("settings-footer-cancel"),
+            None => t("settings-footer-default"),
         }
     }
 
     /// The status line under the Web search row (the [Test] probe report).
     fn search_status_line(&self) -> String {
         if self.search_probe.is_some() {
-            return "↳ ⟳ probing…".to_owned();
+            return t("settings-status-probing");
         }
         match &self.search_status {
-            Some((_, ProbeOutcome::Up { sample })) => format!("↳ ✓ {sample}"),
-            Some((_, ProbeOutcome::JsonBlocked { fix })) => {
-                format!("↳ ⚠ JSON API blocked (403) — {fix}")
+            Some((_, ProbeOutcome::Up { sample })) => {
+                ta("settings-search-up", &[("sample", sample.to_string())])
             }
-            Some((_, ProbeOutcome::Down { reason })) => format!("↳ ✗ {reason}"),
+            Some((_, ProbeOutcome::JsonBlocked { fix })) => {
+                ta("settings-search-blocked", &[("fix", fix.to_string())])
+            }
+            Some((_, ProbeOutcome::Down { reason })) => {
+                ta("settings-search-down", &[("reason", reason.to_string())])
+            }
             None => String::new(),
         }
     }
@@ -752,23 +726,26 @@ impl SettingsPanel {
     /// (typing), instead of the cryptic `d pick`.
     fn model_hint(&self) -> Option<String> {
         if self.model_fetch.running().is_some() {
-            return Some("listing models…".to_owned());
+            return Some(t("settings-model-listing"));
         }
         if let Some(err) = &self.model_error {
-            return Some(format!("⚠ {err} · Enter writes one"));
+            return Some(ta("settings-model-error", &[("error", err.to_string())]));
         }
         if self.models_ready() {
-            return Some(format!("{} found · type to filter", self.models.len()));
+            return Some(ta(
+                "settings-model-found",
+                &[("count", self.models.len().to_string())],
+            ));
         }
-        Some("type to filter · Enter writes one".to_owned())
+        Some(t("settings-model-filter"))
     }
 
     /// The mode chip's value: which of the three honest modes is active.
     fn mode_label(&self) -> String {
         match self.draft.llm.mode {
-            LlmMode::OpenAiCompatible => "OpenAI-compatible".to_owned(),
-            LlmMode::Native => "Local (managed)".to_owned(),
-            LlmMode::Disabled => "Off".to_owned(),
+            LlmMode::OpenAiCompatible => t("settings-mode-openai"),
+            LlmMode::Native => t("settings-mode-local"),
+            LlmMode::Disabled => t("settings-mode-off"),
         }
     }
 
@@ -776,15 +753,21 @@ impl SettingsPanel {
     /// the value never stands unexplained.
     fn mode_hint(&self) -> Option<String> {
         Some(match self.draft.llm.mode {
-            LlmMode::OpenAiCompatible => "any OpenAI-compatible server".to_owned(),
+            LlmMode::OpenAiCompatible => t("settings-mode-openai-hint"),
             // Card 073: the row that says "Basher runs it for you" is also
             // where the backend belongs — and, once the runtime is installed,
             // the device the *server itself* reports (its own verdict, cached).
             LlmMode::Native => match gpu::runtime_devices().first() {
-                Some(device) => format!("Basher runs it for you · {device}"),
-                None => format!("Basher runs it for you · {}", gpu::detection().summary()),
+                Some(device) => ta(
+                    "settings-mode-local-hint",
+                    &[("device", device.to_string())],
+                ),
+                None => ta(
+                    "settings-mode-local-hint",
+                    &[("device", gpu::detection().summary())],
+                ),
             },
-            LlmMode::Disabled => "off — ←/→ turns the assistant on".to_owned(),
+            LlmMode::Disabled => t("settings-mode-off-hint"),
         })
     }
 
@@ -796,12 +779,14 @@ impl SettingsPanel {
             .as_deref()
             .and_then(llamacpp::model)
             .map_or_else(
-                || "pick a model".to_owned(),
+                || t("settings-model-pick"),
                 |model| {
-                    format!(
-                        "{} ({})",
-                        model.label,
-                        llamacpp::display_size(model.download_bytes)
+                    ta(
+                        "settings-local-model-value",
+                        &[
+                            ("label", model.label.to_string()),
+                            ("size", llamacpp::display_size(model.download_bytes)),
+                        ],
                     )
                 },
             )
@@ -828,15 +813,20 @@ impl SettingsPanel {
                 // the "no runtime yet" out of the row (the hint is clipped to
                 // the space the value leaves; the mode row above names the
                 // backend).
-                format!(
-                    "{} · ~{} RAM · {}",
-                    runtime,
-                    llamacpp::display_size(model.ram_bytes_8k),
-                    if model.tool_calling {
-                        "tools"
-                    } else {
-                        "no tools"
-                    },
+                ta(
+                    "settings-local-model-hint",
+                    &[
+                        ("runtime", runtime),
+                        ("size", llamacpp::display_size(model.ram_bytes_8k)),
+                        (
+                            "tools",
+                            if model.tool_calling {
+                                t("settings-tools-yes")
+                            } else {
+                                t("settings-tools-no")
+                            },
+                        ),
+                    ],
                 )
             })
     }
@@ -860,15 +850,19 @@ impl SettingsPanel {
     /// The status line under the Endpoint row (the connection test).
     fn llm_status_line(&self) -> String {
         if let Some(in_flight) = self.llm_test.running() {
-            return format!(
-                "↳ ⟳ testing {} … {}s",
-                in_flight.target,
-                in_flight.elapsed().as_secs()
+            return ta(
+                "settings-llm-testing",
+                &[
+                    ("target", in_flight.target.to_string()),
+                    ("secs", in_flight.elapsed().as_secs().to_string()),
+                ],
             );
         }
         match self.llm_test.last() {
-            Some(line) if line.ok => format!("↳ ✓ {}", line.message),
-            Some(line) => format!("↳ ✗ {}", line.message),
+            Some(line) if line.ok => {
+                ta("settings-llm-ok", &[("message", line.message.to_string())])
+            }
+            Some(line) => ta("settings-llm-err", &[("message", line.message.to_string())]),
             None => String::new(),
         }
     }
@@ -876,9 +870,9 @@ impl SettingsPanel {
     /// Whether the official runtime for `flavor` is installed, as the row's copy.
     fn runtime_state(flavor: gpu::Flavor) -> String {
         if Self::llama_runtime_installed(flavor) {
-            return "runtime ready".to_owned();
+            return t("settings-runtime-ready");
         }
-        "runtime missing".to_owned()
+        t("settings-runtime-missing")
     }
 
     fn llama_runtime_installed(flavor: gpu::Flavor) -> bool {
@@ -889,11 +883,14 @@ impl SettingsPanel {
     /// The status line under the Page fetching row (the [Test] probe report).
     fn fetch_status_line(&self) -> String {
         if let Some(in_flight) = self.fetch_probe.running() {
-            return format!("↳ ⟳ testing {} …", in_flight.target);
+            return ta(
+                "settings-fetch-testing",
+                &[("target", in_flight.target.to_string())],
+            );
         }
         match &self.fetch_status {
-            Some(Ok(message)) => format!("↳ ✓ {message}"),
-            Some(Err(message)) => format!("↳ ✗ {message}"),
+            Some(Ok(message)) => ta("settings-fetch-ok", &[("message", message.to_string())]),
+            Some(Err(message)) => ta("settings-fetch-err", &[("message", message.to_string())]),
             None => String::new(),
         }
     }
@@ -1645,16 +1642,14 @@ impl SettingsPanel {
                             setup.progress = Some(progress);
                             setup.phase = SetupPhase::Installing {
                                 stage: None,
-                                detail: "starting…".to_owned(),
+                                detail: t("settings-starting"),
                             };
                         }
                     }
                     None => {
                         if let Some(Subflow::Searxng(setup)) = self.subflow.as_mut() {
                             setup.phase = SetupPhase::Failed {
-                                message: "no home directory: the private instance cannot be \
-                                          installed"
-                                    .to_owned(),
+                                message: t("settings-no-home"),
                                 dir: dir.display().to_string(),
                             };
                         }
@@ -1799,13 +1794,13 @@ impl SettingsPanel {
         if self.draft.llm.mode == LlmMode::Disabled {
             self.llm_tested_for = Some(url);
             self.llm_test
-                .set(TestLine::failed("no AI is configured — nothing to test"));
+                .set(TestLine::failed(t("settings-no-ai-to-test")));
             return;
         }
         if url.is_empty() {
             self.llm_tested_for = Some(String::new());
             self.llm_test
-                .set(TestLine::failed("set the endpoint first"));
+                .set(TestLine::failed(t("settings-set-endpoint-first")));
             return;
         }
         let key = self.api_key_for_request();
@@ -1823,7 +1818,7 @@ impl SettingsPanel {
     fn open_model_picker(&mut self) {
         let url = self.draft.llm.base_url.trim().to_owned();
         if url.is_empty() {
-            self.model_error = Some("set the endpoint first".to_owned());
+            self.model_error = Some(t("settings-set-endpoint-first"));
             return;
         }
         if self.models_ready() {
@@ -1847,7 +1842,7 @@ impl SettingsPanel {
     fn type_into_model_picker(&mut self, c: char) {
         let url = self.draft.llm.base_url.trim().to_owned();
         if url.is_empty() {
-            self.model_error = Some("set the endpoint first".to_owned());
+            self.model_error = Some(t("settings-set-endpoint-first"));
             self.editing = Some(EditTarget::Model);
             self.edit_push(EditTarget::Model, c);
             return;
@@ -1878,7 +1873,7 @@ impl SettingsPanel {
     fn start_model_fetch(&mut self) {
         let url = self.draft.llm.base_url.trim().to_owned();
         if url.is_empty() {
-            self.model_error = Some("set the endpoint first".to_owned());
+            self.model_error = Some(t("settings-set-endpoint-first"));
             return;
         }
         let key = self.api_key_for_request();
@@ -2219,16 +2214,16 @@ impl SettingsPanel {
             f,
             2,
             0,
-            "basher — settings",
+            &t("settings-title"),
             Style::default().fg(theme::ansi(15)).bold(),
         );
         if self.dirty() {
-            let marker = "● unsaved";
+            let marker = t("settings-unsaved");
             draw(
                 f,
-                area.width.saturating_sub(marker.len() as u16 + 2),
+                area.width.saturating_sub(marker.chars().count() as u16 + 2),
                 0,
-                marker,
+                &marker,
                 Style::default().fg(theme::ansi(3)).bold(),
             );
         }
@@ -2244,8 +2239,11 @@ impl SettingsPanel {
                     // highlighted the "active" one, which read as a stray
                     // selection whenever the focus sat on a button.
                     let title = &model.sections[*si].title;
-                    let text = match self.section_state(*si, title) {
-                        Some(state) => format!("{title} — {state}"),
+                    let text = match self.section_state(*si) {
+                        Some(state) => ta(
+                            "settings-heading",
+                            &[("title", title.clone()), ("state", state)],
+                        ),
                         None => title.clone(),
                     };
                     draw(f, 2, y, &text, Style::default().fg(theme::ansi(15)).bold());
@@ -2283,12 +2281,18 @@ impl SettingsPanel {
             } else {
                 Style::default().fg(theme::ansi(15)).bold()
             };
-            draw(f, lay.save_rect.x, lay.save_rect.y, "[ Save ]", save_style);
+            draw(
+                f,
+                lay.save_rect.x,
+                lay.save_rect.y,
+                &t("settings-save-button"),
+                save_style,
+            );
             draw(
                 f,
                 lay.cancel_rect.x,
                 lay.cancel_rect.y,
-                "[ Cancel ]",
+                &t("settings-cancel-button"),
                 cancel_style,
             );
         }
@@ -2297,7 +2301,7 @@ impl SettingsPanel {
                 f,
                 2,
                 lay.hint_y,
-                &format!("filter: {}▌   (Enter keep · Esc clear)", self.filter),
+                &ta("settings-filter-open", &[("text", self.filter.clone())]),
                 Style::default().fg(theme::ansi(15)),
             );
         } else if !self.filter.is_empty() {
@@ -2305,7 +2309,7 @@ impl SettingsPanel {
                 f,
                 2,
                 lay.hint_y,
-                &format!("filter: {}   (/ edit · Esc clear)", self.filter),
+                &ta("settings-filter-closed", &[("text", self.filter.clone())]),
                 Style::default().fg(theme::ansi(15)),
             );
         } else {
@@ -2342,7 +2346,11 @@ impl SettingsPanel {
             .map_or(f.area().width, |rect| rect.x.saturating_sub(2));
         match row.kind {
             RowKind::Toggle => {
-                let chip = if row.on { "[ ON ]" } else { "[ OFF ]" };
+                let chip = if row.on {
+                    t("settings-toggle-on")
+                } else {
+                    t("settings-toggle-off")
+                };
                 let mut chip_style = if row.on {
                     Style::default().fg(theme::ansi(2))
                 } else {
@@ -2351,7 +2359,7 @@ impl SettingsPanel {
                 if focused || is_hovered {
                     chip_style = chip_style.add_modifier(Modifier::REVERSED);
                 }
-                draw(f, lay.value_x, y, chip, chip_style);
+                draw(f, lay.value_x, y, &chip, chip_style);
                 let mut value_end = lay.value_x + 8;
                 if !row.value.is_empty() {
                     let max = text_right.saturating_sub(value_end) as usize;
@@ -2411,7 +2419,7 @@ impl SettingsPanel {
                 f,
                 rect.x,
                 rect.y,
-                "[Test]",
+                &t("settings-test-button"),
                 Style::default().fg(theme::ansi(6)).bold(),
             );
         }
@@ -2482,16 +2490,16 @@ pub fn run_modal(
 fn render_help(f: &mut Frame) {
     let area = f.area();
     let lines = [
-        "↑ / ↓       move between rows",
-        "Tab / ⇧Tab  next / previous section",
-        "← / →       change the focused value (on/off, next theme …)",
-        "Enter       edit a field, open a tool's setup, save",
-        "type        on the Model row: filter the endpoint's models",
-        "d           on the Model row: open the model picker",
-        "/           search the rows",
-        "Ctrl+T      test the endpoint (or the row's [Test])",
-        "Ctrl+S      save the draft",
-        "Esc         cancel — nothing is saved",
+        t("settings-help-move"),
+        t("settings-help-tab"),
+        t("settings-help-change"),
+        t("settings-help-enter"),
+        t("settings-help-type"),
+        t("settings-help-d"),
+        t("settings-help-search"),
+        t("settings-help-test"),
+        t("settings-help-save"),
+        t("settings-help-esc"),
     ];
     let width = 50u16.min(area.width);
     let height = lines.len() as u16 + 4;
@@ -2515,13 +2523,19 @@ fn render_help(f: &mut Frame) {
         f,
         x + 2,
         y + 1,
-        "basher — settings · keys",
+        &t("settings-help-title"),
         Style::default().fg(theme::ansi(15)).bold(),
     );
     for (i, line) in lines.iter().enumerate() {
         draw(f, x + 2, y + 2 + i as u16, line, plain_style());
     }
-    draw(f, x + 2, y + height - 2, "any key closes", dim_style());
+    draw(
+        f,
+        x + 2,
+        y + height - 2,
+        &t("settings-help-any-key"),
+        dim_style(),
+    );
 }
 
 fn paint_background(f: &mut Frame) {
@@ -2567,10 +2581,16 @@ fn dim_style() -> Style {
 /// The label of a startup-banner mode (the Appearance row's value).
 fn banner_label(mode: BannerMode) -> String {
     match mode {
-        BannerMode::Always => "always".to_owned(),
-        BannerMode::FirstLaunch => "first launch".to_owned(),
-        BannerMode::Never => "never".to_owned(),
+        BannerMode::Always => t("settings-banner-always"),
+        BannerMode::FirstLaunch => t("settings-banner-first-launch"),
+        BannerMode::Never => t("settings-banner-never"),
     }
+}
+
+/// The Theme row's hint (localized; the theme's own `description` is English).
+fn theme_hint() -> String {
+    let name = crate::theme::current().name;
+    t(&format!("settings-theme-desc-{name}"))
 }
 
 /// The label of a `ui.language` word (the Language row's value; the config
@@ -3452,7 +3472,7 @@ mod tests {
             .enumerate()
             .map(|(si, section)| {
                 let state = p
-                    .section_state(si, &section.title)
+                    .section_state(si)
                     .unwrap_or_else(|| panic!("no state for {}", section.title));
                 (section.title.clone(), state)
             })

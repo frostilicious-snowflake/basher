@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use fluent_templates::{langid, static_loader, LanguageIdentifier, Loader};
 
-/// The embedded catalogues (`locales/`), English as the fallback language.
+// The embedded catalogues (`locales/`), English as the fallback language.
 static_loader! {
     static LOCALES = {
         locales: "./locales",

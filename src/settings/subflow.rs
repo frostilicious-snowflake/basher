@@ -12,9 +12,9 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 
+use crate::i18n::{t, ta};
 use crate::setup::fetch::{self, FetchSetup};
 use crate::setup::searxng::{self, ProbeOutcome, SearxngSetup, SetupPhase};
-use crate::sidecar::searxng::SearxngStage;
 use crate::theme;
 
 /// Which sub-flow is open in the panel. Owned by the panel (not the state
@@ -127,14 +127,10 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
     let mut lines = Vec::new();
     match &setup.phase {
         SetupPhase::Detecting => {
-            lines.push(SubflowLine::Meta(
-                "scanning for a running instance…".to_owned(),
-            ));
+            lines.push(SubflowLine::Meta(t("settings-sub-scanning")));
         }
         SetupPhase::Mode { found, warning, .. } => {
-            lines.push(SubflowLine::Header(
-                "where should web search come from?".to_owned(),
-            ));
+            lines.push(SubflowLine::Header(t("settings-sub-search-title")));
             for (index, option) in searxng::mode_options(found.as_ref()).iter().enumerate() {
                 let (label, note) = searxng::mode_line(option);
                 lines.push(SubflowLine::Option { index, label, note });
@@ -154,30 +150,31 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
             testing,
             ..
         } => {
-            lines.push(SubflowLine::Header(
-                "connect to a SearXNG instance".to_owned(),
-            ));
+            lines.push(SubflowLine::Header(t("settings-sub-connect-searxng")));
             // One address field: the whole URL (scheme, port and path
             // prefix) lives here.
             lines.push(SubflowLine::Field {
                 index: 0,
-                label: "Address".to_owned(),
+                label: t("settings-sub-address"),
                 value: address.clone(),
                 focused: true,
             });
             if *testing {
                 lines.push(SubflowLine::Status {
-                    text: "testing…".to_owned(),
+                    text: t("settings-sub-testing"),
                     kind: StatusKind::Busy,
                 });
             } else {
                 match test {
                     Some(ProbeOutcome::Up { sample }) => {
                         lines.push(SubflowLine::Status {
-                            text: "✓ connected — it answered a test search".to_owned(),
+                            text: t("settings-sub-connected"),
                             kind: StatusKind::Ok,
                         });
-                        for line in searxng::wrap_detail(&format!("test search: {sample}")) {
+                        for line in searxng::wrap_detail(&ta(
+                            "settings-sub-test-search",
+                            &[("sample", sample.to_string())],
+                        )) {
                             lines.push(SubflowLine::Status {
                                 text: line,
                                 kind: StatusKind::Busy,
@@ -186,10 +183,13 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
                     }
                     Some(ProbeOutcome::JsonBlocked { fix }) => {
                         lines.push(SubflowLine::Status {
-                            text: "⚠ reachable, but search is blocked (403)".to_owned(),
+                            text: t("settings-sub-blocked"),
                             kind: StatusKind::Err,
                         });
-                        for line in searxng::wrap_detail(&format!("fix: {fix}")) {
+                        for line in searxng::wrap_detail(&ta(
+                            "settings-sub-fix",
+                            &[("fix", fix.to_string())],
+                        )) {
                             lines.push(SubflowLine::Status {
                                 text: line,
                                 kind: StatusKind::Busy,
@@ -198,12 +198,12 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
                     }
                     Some(ProbeOutcome::Down { reason }) => {
                         lines.push(SubflowLine::Status {
-                            text: format!("✗ {reason}"),
+                            text: ta("settings-sub-down", &[("reason", reason.to_string())]),
                             kind: StatusKind::Err,
                         });
                     }
                     None => lines.push(SubflowLine::Status {
-                        text: "— not tested yet (Ctrl+T)".to_owned(),
+                        text: t("settings-sub-untested"),
                         kind: StatusKind::Busy,
                     }),
                 }
@@ -211,16 +211,13 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
             lines.push(SubflowLine::Skip);
         }
         SetupPhase::Consent { dir } => {
-            lines.push(SubflowLine::Header(
-                "install Basher's private SearXNG".to_owned(),
-            ));
-            lines.push(SubflowLine::Meta(
-                "uv + a private Python environment, run by granian".to_owned(),
-            ));
-            lines.push(SubflowLine::Meta(format!("install dir: {dir}")));
-            lines.push(SubflowLine::Meta(
-                "≈450 MB on disk · starts and stops with Basher".to_owned(),
-            ));
+            lines.push(SubflowLine::Header(t("settings-sub-install-searxng")));
+            lines.push(SubflowLine::Meta(t("settings-sub-searxng-deps")));
+            lines.push(SubflowLine::Meta(ta(
+                "settings-sub-install-dir",
+                &[("dir", dir.to_string())],
+            )));
+            lines.push(SubflowLine::Meta(t("settings-sub-searxng-size")));
             if let Some(paths) = crate::sidecar::searxng::SearxngPaths::default_dirs() {
                 let uv = crate::sidecar::uv::uv_binary(&paths.uv_dir);
                 for step in crate::sidecar::searxng::install_steps(&uv, &paths.install_root) {
@@ -230,9 +227,9 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
             lines.push(SubflowLine::Skip);
         }
         SetupPhase::Installing { stage, detail } => {
-            let label = stage.map_or("preparing", SearxngStage::label);
+            let label = stage.map_or_else(|| t("settings-sub-preparing"), |s| s.label().to_owned());
             lines.push(SubflowLine::Status {
-                text: format!("installing SearXNG — {label}"),
+                text: ta("settings-sub-installing-searxng", &[("label", label)]),
                 kind: StatusKind::Busy,
             });
             if !detail.is_empty() {
@@ -247,23 +244,24 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
         } => {
             lines.push(SubflowLine::Status {
                 text: if *managed {
-                    "✓ Basher's private SearXNG is running".to_owned()
+                    t("settings-sub-searxng-running")
                 } else {
-                    "✓ web search is connected".to_owned()
+                    t("settings-sub-search-connected")
                 },
                 kind: StatusKind::Ok,
             });
             lines.push(SubflowLine::Meta(base_url.clone()));
-            for line in searxng::wrap_detail(&format!("test search: {sample}")) {
+            for line in searxng::wrap_detail(&ta(
+                "settings-sub-test-search",
+                &[("sample", sample.to_string())],
+            )) {
                 lines.push(SubflowLine::Meta(line));
             }
-            lines.push(SubflowLine::Meta(
-                "enabled — saved with this panel".to_owned(),
-            ));
+            lines.push(SubflowLine::Meta(t("settings-sub-enabled")));
         }
         SetupPhase::Failed { message, dir } => {
             lines.push(SubflowLine::Status {
-                text: "✗ SearXNG could not be installed".to_owned(),
+                text: t("settings-sub-searxng-failed"),
                 kind: StatusKind::Err,
             });
             for line in searxng::wrap_detail(message) {
@@ -272,9 +270,12 @@ fn build_searxng_lines(setup: &SearxngSetup) -> Vec<SubflowLine> {
                     kind: StatusKind::Err,
                 });
             }
-            lines.push(SubflowLine::Meta(format!("install dir: {dir}")));
+            lines.push(SubflowLine::Meta(ta(
+                "settings-sub-install-dir",
+                &[("dir", dir.to_string())],
+            )));
             lines.push(SubflowLine::Status {
-                text: "your draft was not changed".to_owned(),
+                text: t("settings-sub-draft-unchanged"),
                 kind: StatusKind::Busy,
             });
             lines.push(SubflowLine::Skip);
@@ -291,9 +292,7 @@ fn build_fetch_lines(setup: &FetchSetup) -> Vec<SubflowLine> {
     let mut lines = Vec::new();
     match &setup.phase {
         Phase::Choosing { .. } => {
-            lines.push(SubflowLine::Header(
-                "how should Basher fetch pages?".to_owned(),
-            ));
+            lines.push(SubflowLine::Header(t("settings-sub-fetch-title")));
             for (index, mode) in fetch::MODES.iter().enumerate() {
                 let (label, note) = fetch::mode_line(*mode);
                 lines.push(SubflowLine::Option {
@@ -309,60 +308,58 @@ fn build_fetch_lines(setup: &FetchSetup) -> Vec<SubflowLine> {
             focus,
             state,
         } => {
-            lines.push(SubflowLine::Header(
-                "connect to a crawl4ai server".to_owned(),
-            ));
+            lines.push(SubflowLine::Header(t("settings-sub-connect-crawl4ai")));
             // One address field (the whole URL) plus the API key.
             lines.push(SubflowLine::Field {
                 index: 0,
-                label: "Address".to_owned(),
+                label: t("settings-sub-address"),
                 value: address.clone(),
                 focused: *focus == Field::Address,
             });
             lines.push(SubflowLine::Field {
                 index: 1,
-                label: "API key".to_owned(),
+                label: t("settings-api-key"),
                 value: "*".repeat(setup.token.len()),
                 focused: *focus == Field::Token,
             });
             match state {
                 ConnectState::Untested => lines.push(SubflowLine::Status {
-                    text: "— not tested yet (Ctrl+T)".to_owned(),
+                    text: t("settings-sub-untested"),
                     kind: StatusKind::Busy,
                 }),
                 ConnectState::Testing => lines.push(SubflowLine::Status {
-                    text: format!("testing {} …", fetch::base_url(address)),
+                    text: ta(
+                        "settings-sub-testing-url",
+                        &[("url", fetch::base_url(address))],
+                    ),
                     kind: StatusKind::Busy,
                 }),
                 ConnectState::Ok(message) => lines.push(SubflowLine::Status {
-                    text: format!("✓ {message}"),
+                    text: ta("settings-sub-ok", &[("message", message.to_string())]),
                     kind: StatusKind::Ok,
                 }),
                 ConnectState::Failed(message) => lines.push(SubflowLine::Status {
-                    text: format!("✗ {message}"),
+                    text: ta("settings-sub-err", &[("message", message.to_string())]),
                     kind: StatusKind::Err,
                 }),
             }
             // Not an action row: while the fields own the keyboard `s` types,
             // and Esc goes back to the chooser (where `s` turns it off).
-            lines.push(SubflowLine::Meta(
-                "Enter uses this server — only once it tested".to_owned(),
-            ));
+            lines.push(SubflowLine::Meta(t("settings-sub-fetch-enter")));
         }
         Phase::Consent { dir } => {
-            lines.push(SubflowLine::Header(
-                "install Basher's page fetcher".to_owned(),
-            ));
-            lines.push(SubflowLine::Meta(
-                "trafilatura in a private uv environment · run on demand".to_owned(),
-            ));
-            lines.push(SubflowLine::Meta(format!("install dir: {dir}")));
-            lines.push(SubflowLine::Meta("≈20 MB on disk".to_owned()));
+            lines.push(SubflowLine::Header(t("settings-sub-install-fetcher")));
+            lines.push(SubflowLine::Meta(t("settings-sub-fetcher-deps")));
+            lines.push(SubflowLine::Meta(ta(
+                "settings-sub-install-dir",
+                &[("dir", dir.to_string())],
+            )));
+            lines.push(SubflowLine::Meta(t("settings-sub-fetcher-size")));
             lines.push(SubflowLine::Skip);
         }
         Phase::Installing { detail } => {
             lines.push(SubflowLine::Status {
-                text: "installing the page fetcher".to_owned(),
+                text: t("settings-sub-installing-fetcher"),
                 kind: StatusKind::Busy,
             });
             if !detail.is_empty() {
@@ -372,17 +369,15 @@ fn build_fetch_lines(setup: &FetchSetup) -> Vec<SubflowLine> {
         }
         Phase::Success { detail } => {
             lines.push(SubflowLine::Status {
-                text: "✓ page fetching is ready".to_owned(),
+                text: t("settings-sub-fetch-ready"),
                 kind: StatusKind::Ok,
             });
             lines.push(SubflowLine::Meta(detail.clone()));
-            lines.push(SubflowLine::Meta(
-                "enabled — saved with this panel".to_owned(),
-            ));
+            lines.push(SubflowLine::Meta(t("settings-sub-enabled")));
         }
         Phase::Failed { message } => {
             lines.push(SubflowLine::Status {
-                text: "✗ the page fetcher could not be installed".to_owned(),
+                text: t("settings-sub-fetch-failed"),
                 kind: StatusKind::Err,
             });
             for line in searxng::wrap_detail(message) {
@@ -391,7 +386,7 @@ fn build_fetch_lines(setup: &FetchSetup) -> Vec<SubflowLine> {
                     kind: StatusKind::Err,
                 });
             }
-            lines.push(SubflowLine::Meta("your draft was not changed".to_owned()));
+            lines.push(SubflowLine::Meta(t("settings-sub-draft-unchanged")));
             lines.push(SubflowLine::Skip);
         }
     }
@@ -482,21 +477,13 @@ pub fn hint_line(subflow: &Subflow) -> String {
 #[must_use]
 fn searxng_hint_line(phase: &SetupPhase) -> String {
     match phase {
-        SetupPhase::Detecting => "s — skip web search · Esc — back".to_owned(),
-        SetupPhase::Mode { .. } => {
-            "↑/↓ — option · Enter — choose · s — skip web search · Esc — back".to_owned()
-        }
-        SetupPhase::Connect { .. } => {
-            "Ctrl+T — test · Enter — use (only once tested) · Esc — back".to_owned()
-        }
-        SetupPhase::Consent { .. } => "Enter — install now · s — skip · Esc — back".to_owned(),
-        SetupPhase::Installing { .. } => {
-            "s — skip · Esc — back (the install keeps running)".to_owned()
-        }
-        SetupPhase::Success { .. } => "Enter — done · s — skip · Esc — back".to_owned(),
-        SetupPhase::Failed { .. } => {
-            "Enter — retry · c — connect instead · s — skip · Esc — back".to_owned()
-        }
+        SetupPhase::Detecting => t("settings-sub-hint-searxng-detecting"),
+        SetupPhase::Mode { .. } => t("settings-sub-hint-searxng-mode"),
+        SetupPhase::Connect { .. } => t("settings-sub-hint-connect"),
+        SetupPhase::Consent { .. } => t("settings-sub-hint-consent"),
+        SetupPhase::Installing { .. } => t("settings-sub-hint-installing"),
+        SetupPhase::Success { .. } => t("settings-sub-hint-success"),
+        SetupPhase::Failed { .. } => t("settings-sub-hint-failed"),
     }
 }
 
@@ -504,20 +491,12 @@ fn searxng_hint_line(phase: &SetupPhase) -> String {
 #[must_use]
 fn fetch_hint_line(phase: &fetch::Phase) -> String {
     match phase {
-        fetch::Phase::Choosing { .. } => {
-            "↑/↓ — option · Enter — choose · s — skip page fetching · Esc — back".to_owned()
-        }
-        fetch::Phase::Connect { .. } => {
-            "↑/↓ — field · Ctrl+T — test · Enter — use (only once tested) · Esc — back".to_owned()
-        }
-        fetch::Phase::Consent { .. } => "Enter — install now · s — skip · Esc — back".to_owned(),
-        fetch::Phase::Installing { .. } => {
-            "s — skip · Esc — back (the install keeps running)".to_owned()
-        }
-        fetch::Phase::Success { .. } => "Enter — done · s — skip · Esc — back".to_owned(),
-        fetch::Phase::Failed { .. } => {
-            "Enter — retry · c — connect instead · s — skip · Esc — back".to_owned()
-        }
+        fetch::Phase::Choosing { .. } => t("settings-sub-hint-fetch-mode"),
+        fetch::Phase::Connect { .. } => t("settings-sub-hint-fetch-connect"),
+        fetch::Phase::Consent { .. } => t("settings-sub-hint-consent"),
+        fetch::Phase::Installing { .. } => t("settings-sub-hint-installing"),
+        fetch::Phase::Success { .. } => t("settings-sub-hint-success"),
+        fetch::Phase::Failed { .. } => t("settings-sub-hint-failed"),
     }
 }
 
@@ -533,25 +512,25 @@ pub fn render_subflow(
     let title = Style::default().fg(theme::ansi(15)).bold();
     let (title_text, is_success, focused_option, skip_label) = match subflow {
         Subflow::Searxng(setup) => (
-            "basher — web search",
+            t("settings-sub-title-search"),
             matches!(setup.phase, SetupPhase::Success { .. }),
             match &setup.phase {
                 SetupPhase::Mode { focus, .. } => Some(*focus),
                 _ => None,
             },
-            "  Skip — no web search (s)",
+            t("settings-sub-skip-search"),
         ),
         Subflow::Fetch(setup) => (
-            "basher — page fetching",
+            t("settings-sub-title-fetch"),
             matches!(setup.phase, fetch::Phase::Success { .. }),
             match &setup.phase {
                 fetch::Phase::Choosing { focus } => Some(*focus),
                 _ => None,
             },
-            "  Skip — no page fetching (s)",
+            t("settings-sub-skip-fetch"),
         ),
     };
-    draw(f, 2, 0, title_text, title);
+    draw(f, 2, 0, &title_text, title);
 
     for (i, line) in lines.iter().enumerate() {
         let Some(y) = layout.line_y[i] else {
@@ -605,7 +584,7 @@ pub fn render_subflow(
                 );
             }
             SubflowLine::Skip => {
-                draw(f, 2, y, skip_label, Style::default().fg(theme::fg()));
+                draw(f, 2, y, &skip_label, Style::default().fg(theme::fg()));
             }
             SubflowLine::Status { text, kind } => {
                 let style = match kind {
@@ -619,12 +598,16 @@ pub fn render_subflow(
     }
 
     // The [Cancel]/[Done] button.
-    let label = if is_success { "[ Done ]" } else { "[ Cancel ]" };
+    let label = if is_success {
+        t("settings-sub-done")
+    } else {
+        t("settings-sub-cancel")
+    };
     draw(
         f,
         layout.cancel_rect.x,
         layout.cancel_rect.y,
-        label,
+        &label,
         Style::default().fg(theme::ansi(15)).bold(),
     );
     draw(
@@ -657,6 +640,7 @@ fn focused_style() -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sidecar::searxng::SearxngStage;
     use std::path::PathBuf;
 
     fn setup(phase: SetupPhase) -> Subflow {
