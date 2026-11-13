@@ -114,10 +114,13 @@ Acceptance criteria:
   `BASHER_LLAMA_SERVER`.
 - A PTY probe (`probe_native_settings.py`, in the session's temp dir) opens
   `:settings` with `llm.mode: native` and shows the real copy: `AI mode — Local
-  (managed) · MTL0: Apple M2 (12124 MiB, 12123 MiB free)` (the device the
-  server itself reports) and `Local model — Gemma 4 E2B (QAT Q4) (2.6 GB) · ~4.3
-  GB RAM · tools · Metal build not installed` (the runtime is installed in this
-  session only with the Metal archive, not the GGUF). Six checks, all passing.
+  (managed) · Apple M2 (Metal)` and `Local model — Gemma 4 E2B (QAT Q4) (2.6 GB)
+  · ~4.3 GB RAM · tools · Metal build not installed`. The probe isolates
+  `XDG_STATE_HOME`, so it cannot see the runtime installed in the real state
+  directory and falls back to the detection summary; in a normal run the mode row
+  shows the *server's own* device line instead (the same
+  `--list-devices` call the verification above produced, cached per process:
+  `MTL0: Apple M2 (12124 MiB, 12123 MiB free)`). Six checks, all passing.
 - Smokes re-run after the change: `smoke_settings_parity` 13/13,
   `smoke_app_mode` 15/15, `smoke_ai_output` 5/5, `smoke_wizard_fetch` 11/11,
   `smoke_wizard_searxng` 14/14, `smoke_splash` 9/9, `smoke_chrome` 4/4.
