@@ -73,7 +73,7 @@ Acceptance criteria (implemented later, not now):
   distinct from `untracked`, so "some of this line's targets are unknowable"
   can be *recorded* — but see the open question: 076 deliberately dropped the
   extra list surface at the owner's request, so this needs a decision, and it
-  may belong in a DC-066 rather than in this card.
+  may belong in a DC-067 rather than in this card.
 
 ## Requirements
 
@@ -107,7 +107,7 @@ Acceptance criteria (implemented later, not now):
    device check there is cheaper and keeps `plan` pure).
 5. **Uncertainty**: decide the `untracked` vs `uncertain` question (open
    question 1), then make `xargs`-like shapes report honestly.
-6. Docs: amend `DC-065` (or add DC-066) with the wrapper policy table, update
+6. Docs: amend `DC-065` (or add DC-067) with the wrapper policy table, update
    the module header's known-gaps list, CHANGELOG `### Fixed`.
 
 Explicitly deferred (its own card if wanted): reading a `patch` **diff** to find
@@ -141,7 +141,7 @@ classifier into a filesystem reader for that one case.
 - [ ] All affected tests pass
 - [ ] CONVENTIONS.md rules respected
 - [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] ADR written (amend DC-065, or DC-066 for the wrapper/uncertainty policy)
+- [ ] ADR written (amend DC-065, or DC-067 for the wrapper/uncertainty policy)
 - [ ] Task card moved to `tasks/done/`
 
 ## References
