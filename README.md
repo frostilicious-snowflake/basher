@@ -59,6 +59,7 @@ The shell remains the default executor and the old `command not found` seam rema
 ### Shell experience
 
 - **🎨 Bash-like TUI** — your real shell (`$SHELL -i -l`) in a real terminal: native rendering, 10k-line scrollback, mouse wheel + `Ctrl+Alt+↑/↓`, full-screen apps.
+- **🎬 Splash + startup banner** — a large, legible `BASHER` wordmark (ANSI Shadow) revealed by a diagonal-gradient wipe with a shimmer and a fading tagline; its last beat glides the wordmark up to sit as a banner above the first prompt on every launch, then scrolls away with output (a MOTD, not fixed chrome). Skippable after 300 ms, and it degrades cleanly: `NO_COLOR` / reduced motion render it static, `tmux`/`screen` skip the shimmer, narrow or non-UTF-8 terminals fall back to ASCII art, and a non-tty / `TERM=dumb` / `CI` run prints one plain line and skips the alternate screen (cards 040/066, DC-055).
 - **⌨️ App-mode keyboard** — when a full-screen app owns the alternate screen every key is the app's: `Ctrl+X` exits nano, `Ctrl+Q` is the app's own, `F1` is its help, and Alt/Meta arrives as an `ESC` prefix. Basher does not start a turn, run a `:`-command, suggest ghost text, or journal the app's keystrokes.
 - **🧩 AI side panel** — `Ctrl+Alt+B` (or the topbar's `Panel(Ctrl+Alt+B)`) splits the terminal beside the app. Off by default, app-mode only; the normal shell keeps its inline transcript.
 - **⚡ Ghost-text** — type natural language at the real prompt and Basher suggests a shell command as a dim ghost suffix (`Tab`/`→` accepts, any other key dismisses). Accepted pairs are **remembered locally**: similar phrases get an instant `· remembered` suggestion with no model call.
@@ -77,6 +78,7 @@ The shell remains the default executor and the old `command not found` seam rema
 
 ### AI-mode and conversations
 
+- **🧠 Local model, no API key** — `llm.mode: native` makes Basher **download and run its own llama.cpp server** with a curated model: Gemma 4 E2B (~2.6 GB), Gemma 4 E4B (~4.2 GB, the default) or a Qwen 3.5 9B (`:settings` only). Basher builds `llama-server` from a pinned upstream commit (no prebuilt bundle) and embeds/bundles it; the server speaks the OpenAI API, so streaming, native tool calling, ghost text and compaction are unchanged. Downloads are resumable and verified against the pinned size (a partial file never counts as installed), the server is pre-warmed with Basher and stopped on exit, and `base_url`/`api_key`/`model` are resolved from the live instance. Pick it in the wizard's AI step or `:settings` (DC-053).
 - **🤖 AI-mode** (`Ctrl+Space`) — Basher owns the prompt row (`(AI active)`), every line goes to the agent (real commands run through its tools, results stream as transcript steps), the conversation never expires, and the shell lines you ran between turns are injected as context. `Esc`/`Ctrl+Space` returns to the shell.
 - **🧠 Line routing** — the first word decides, before the shell runs: a command (or a path, or a shell built-in) to the shell; anything else straight to the assistant. A command-shaped sentence or an unterminated quote asks first, with the shell as the default answer.
 - **📐 Answers rendered as Markdown** — headings keep their markers and level colours, lists are numbered/nested (with `[ ]`/`[x]` task boxes), code blocks are labelled and barred with their indentation intact, tables align in screen columns, quotes and rules render, and prose reflows instead of breaking where the model wrapped.
@@ -178,6 +180,7 @@ Every setting below is also editable in `:settings` after setup — parity with 
   "ui": {
     "theme": "tokyo-night",
     "splash": "first_launch",
+    "banner": "always",
     "text_width": 100
   }
 }
@@ -207,6 +210,7 @@ journal/commands.jsonl command audit (human + AI)
 journal/memory.jsonl   ghost-text memory (phrase → command)
 notes.jsonl            AI notes (durable facts; `:notes`)
 snapshots/             content-addressed pre-change backups
+llama.json             managed local-model state (pid · port · model · ctx)
 ```
 
 ## Getting Started
@@ -215,7 +219,8 @@ snapshots/             content-addressed pre-change backups
 
 - Rust toolchain (latest stable)
 - A working shell (`bash`, `zsh`, etc.)
-- An OpenAI API key (or compatible endpoint) — optional, AI can be disabled
+- An OpenAI API key (or compatible endpoint) — optional: you can also run a **local model** with no key (see Building), or disable AI entirely
+- CMake + a C++ toolchain — only to build the bundled local model (`scripts/build-llama.sh`)
 
 ### Building
 
@@ -224,6 +229,15 @@ git clone <repo-url>
 cd basher
 cargo build --release
 ```
+
+To use the **local model** (`llm.mode: native`) the binary needs Basher's own `llama-server`. Build it once and it is embedded into the binary:
+
+```bash
+./scripts/build-llama.sh        # Linux/macOS (scripts/build-llama.ps1 on Windows)
+cargo build --release
+```
+
+A plain `cargo build --release` still works without it (an empty stub is embedded), so every other mode is unaffected — only `native` reports the server as unavailable. Release packaging (DMG/deb/MSI) bundles a `llama-server` next to the executable instead of embedding it, so the embed can be replaced without touching the sidecar.
 
 ### Running
 
@@ -237,7 +251,7 @@ One command — `basher.sh` handles the toolchain PATH, builds if the binary is 
 
 ### First Launch
 
-On first launch (no config file yet), Basher runs an onboarding wizard with five steps:
+On first launch (no config file yet), a short splash plays, the `BASHER` wordmark settles into a startup banner above your prompt (every launch by default; `ui.banner`), and Basher runs an onboarding wizard with five steps:
 
 1. Welcome
 2. LLM — mode, endpoint, API key, model, context size
@@ -297,6 +311,8 @@ Reproduce the slowness for a minute or two, quit, and send that file (plus `unam
 - [x] AI notes (`remember` / `recall` / `forget`, `:notes` / `:note`)
 - [x] Single self-contained binary distribution (`scripts/dist.sh`)
 - [x] Native local model mode (`llm.mode: native` runs Basher's own llama.cpp; DC-053)
+- [x] Settings/wizard navigation: section-bar overview, `/` search, `?` help, free step walking (DC-054)
+- [x] Gradient splash wordmark that settles into a startup banner above the prompt (DC-055)
 - [ ] MCP tool server protocol support
 - [ ] Shell integration for human exit codes (journal + explain)
 - [ ] macOS and Windows support (portable core in place; see DC-025)
