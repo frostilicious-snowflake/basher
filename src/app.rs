@@ -1721,6 +1721,10 @@ struct App {
     /// the same keys as the quote choice. `y` sets [`App::quit_requested`],
     /// which the event loop turns into Ctrl+Q's teardown.
     exit_choice: Option<ExitChoice>,
+    /// An assistant `basher` request parked while a full-screen app owns the
+    /// screen (task 085, DC-072): applied the moment the app exits, so the
+    /// request is never painted over the app.
+    deferred_action: Option<AppAction>,
     /// The last line submitted to the shell (sticky-conversation
     /// bookkeeping, DC-016).
     pending: PendingLine,
@@ -2014,6 +2018,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         turn: None,
         quote_choice: None,
         exit_choice: None,
+        deferred_action: None,
         pending: PendingLine::new(),
         sidecar: None,
         sidecar_info: None,
@@ -2175,18 +2180,28 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             if let Some(at) = app.pty.take_write_at() {
                 crate::trace::slow("write→echo", at.elapsed(), Duration::from_millis(10));
             }
-            let seam_hit = app.seam.feed(&chunk);
-            if let Some(command) = &seam_hit {
-                app.on_command_not_found(command);
-            }
-            // The filter returns the display bytes (the 127 line, if any,
-            // removed).
-            let display = app.filter.feed(&chunk);
-            if !display.is_empty() {
-                app.state.feed(&display);
-                // Task 017: the capture shares the grid's tap — it sees
-                // exactly what the user saw (never the filtered 127 lines).
-                app.capture.feed(&display);
+            // Task 085 (DC-072): a full-screen app owns the byte stream.
+            // Basher's two taps into it are for the *shell's* output: an app's
+            // own `command not found` line is a screen the app printed (never
+            // filtered away, never a turn's trigger), and its cursor-addressed
+            // frames are not the rolling capture `explain` reads (the side
+            // panel takes a grid snapshot instead, task 058).
+            if app.app_owns_screen {
+                app.state.feed(&chunk);
+            } else {
+                let seam_hit = app.seam.feed(&chunk);
+                if let Some(command) = &seam_hit {
+                    app.on_command_not_found(command);
+                }
+                // The filter returns the display bytes (the 127 line, if any,
+                // removed).
+                let display = app.filter.feed(&chunk);
+                if !display.is_empty() {
+                    app.state.feed(&display);
+                    // Task 017: the capture shares the grid's tap — it sees
+                    // exactly what the user saw (never the filtered 127 lines).
+                    app.capture.feed(&display);
+                }
             }
             app.dirty = true;
         }
@@ -3381,6 +3396,17 @@ impl App {
         self.app_owns_screen = now;
         if now {
             self.watcher.disarm();
+            // Task 085 (DC-072): a turn already running (the app was launched
+            // during its startup window, or the app took the screen from the
+            // shell) keeps running, but its transcript can no longer paint
+            // over the app. It is kept for the side panel — say so once.
+            if self.turn.is_some() && !self.panel_open {
+                self.notice = Some((
+                    "a full-screen app took the screen — the assistant's answer goes to the side panel (Ctrl+Alt+B)"
+                        .to_owned(),
+                    Instant::now(),
+                ));
+            }
         } else {
             self.watcher.rearm_at_prompt();
             // Task 058: the app left. With no turn running, collapse the panel
@@ -3390,6 +3416,19 @@ impl App {
             if self.panel_open && self.turn.is_none() {
                 if let Err(err) = self.collapse_panel() {
                     eprintln!("warning: could not restore the full-width shell: {err}");
+                }
+            }
+            // Task 085 (DC-072): an assistant request parked while the app
+            // owned the screen is applied now, at the prompt it was meant for.
+            if let Some(action) = self.deferred_action.take() {
+                match action {
+                    AppAction::Quit => self.confirm_exit(Some("the assistant")),
+                    AppAction::Settings => {
+                        if self.open_settings() {
+                            self.quit_requested = true;
+                        }
+                    }
+                    AppAction::Commands => self.open_palette(),
                 }
             }
         }
@@ -3486,6 +3525,19 @@ impl App {
                 }
             }
             TopbarAction::ToggleAi => {
+                // Task 085 (DC-072): AI mode owns the prompt row *and*
+                // writes a kill-line to the shell — while a full-screen app
+                // owns the PTY that byte is the app's input (Ctrl+U in
+                // opencode), and the AI row would paint over its screen. The
+                // keyboard chord is already the app's; the click refuses too.
+                if self.app_owns_screen {
+                    self.notice = Some((
+                        "AI mode stays off while a full-screen app owns the screen".to_owned(),
+                        Instant::now(),
+                    ));
+                    self.dirty = true;
+                    return Ok(TopbarOutcome::None);
+                }
                 self.toggle_ai_mode()?;
                 Ok(TopbarOutcome::None)
             }
@@ -4419,6 +4471,14 @@ impl App {
     /// stays visible (the filter is a pass-through). The sticky conversation is
     /// reused when one is active.
     fn on_command_not_found(&mut self, command: &str) {
+        // Task 085 (DC-072): a full-screen app owns the screen and the byte
+        // stream. `command not found` in its output is the *app's* text, not
+        // the shell's failure — a turn started here would react to a log line
+        // and paint over the app (the reported chaos). The 127 line is not
+        // filtered either (see the drain loop), so the app keeps its screen.
+        if self.app_owns_screen {
+            return;
+        }
         // Task 017: the seam now *knows* an exit code (127) — the explain
         // input carries it until the next line is submitted.
         self.last_exit = Some(127);
@@ -6091,6 +6151,20 @@ impl App {
         if self.turn.is_some() {
             return;
         }
+        // Task 085 (DC-072): a full-screen app owns the screen, so only the
+        // side panel's own submit may start a turn here — an inline turn would
+        // have nowhere to paint but the app's grid. Every other source is
+        // already gated (the keyboard goes to the app, the 127 seam refuses,
+        // explain refuses); this is the backstop.
+        if self.app_owns_screen && panel_prompt.is_none() {
+            self.notice = Some((
+                "a full-screen app owns the screen — press Ctrl+Alt+B to ask in the side panel"
+                    .to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
         // A turn owns the keyboard (task 018): no suggestions while it runs.
         self.ghost.abort();
         self.ghost_input_at = None;
@@ -7050,15 +7124,41 @@ impl App {
         // command list take the screen here, where the app already owns it.
         if let Some(action) = turn.pending_app_action {
             match action {
-                AppAction::Quit => self.confirm_exit(Some("the assistant")),
+                AppAction::Quit => {
+                    // Task 085 (DC-072): a full-screen app owns the screen, so
+                    // the gate may not be painted over it (and its keys must
+                    // stay the app's). Park the request; the confirmation
+                    // appears the moment the app exits.
+                    if self.app_owns_screen {
+                        self.deferred_action = Some(AppAction::Quit);
+                        self.notice = Some((
+                            "the assistant asked to quit — confirm when the full-screen app exits"
+                                .to_owned(),
+                            Instant::now(),
+                        ));
+                    } else {
+                        self.confirm_exit(Some("the assistant"));
+                    }
+                }
                 AppAction::Settings => {
-                    if self.open_settings() {
+                    // The settings pane is a blocking modal: over a full-screen
+                    // app the request is refused, not queued (an unexplained
+                    // modal later would be worse than a notice now).
+                    if self.app_owns_screen {
+                        self.notice = Some((
+                            "the assistant asked to open settings — exit the full-screen app first"
+                                .to_owned(),
+                            Instant::now(),
+                        ));
+                    } else if self.open_settings() {
                         // The settings pane itself asked to quit Basher (its
                         // own Quit): the same flag every other quit source
                         // uses.
                         self.quit_requested = true;
                     }
                 }
+                // The command list is Basher's own information surface and
+                // opens over an app by design (task 046/056).
                 AppAction::Commands => self.open_palette(),
             }
         }
@@ -7894,6 +7994,16 @@ impl App {
                 lines,
                 reasoning_row: None,
             });
+        }
+
+        // Task 085 (DC-072): a full-screen app owns the grid. Basher's own
+        // modal surfaces above may still paint over it — they are the user's
+        // deliberate detour (task 046/056/058) — but nothing the *assistant*
+        // produces may: no live transcript, no spinner, no streamed answer, no
+        // choice. A running turn keeps its transcript for the side panel
+        // (`record_panel_turn`) and the strip/notice says where it went.
+        if self.app_owns_screen {
+            return None;
         }
 
         // Task 058: while the side panel is open it renders the running turn.

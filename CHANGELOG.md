@@ -97,13 +97,14 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
-- **Basher 0.2.1.** The crate version moves from `0.1.0` to `0.2.1` (the HUD,
+- **Basher 0.2.2.** The crate version moves from `0.1.0` to `0.2.2` (the HUD,
   the splash, the CLI and the `basher/…` user agent all read it from
   `CARGO_PKG_VERSION`, so nothing else changes). `0.2.0` carried the
   cursor-aware line mirror, `0.2.1` the quit gate and the assistant's `basher`
-  tool. These are the first bumps since the terminal backbone landed;
-  everything below — the assistant, the intent router, the journal and memory,
-  the local llama.cpp path, localization — is part of this version.
+  tool, `0.2.2` the app-mode paint guard (DC-072). These are the first bumps
+  since the terminal backbone landed; everything below — the assistant, the
+  intent router, the journal and memory, the local llama.cpp path,
+  localization — is part of this version.
 
 - **The splash and Welcome use one legible wordmark with a first-launch reveal
   (card 040).** `BASHER` in ANSI Shadow — the previous attempt transcribed the
@@ -216,6 +217,24 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **A full-screen app keeps its screen: the assistant never paints over it
+  (task 085, DC-072).** An `Ctrl+X` explain fired while opencode was starting
+  up (opencode probes for a while before it enters the alternate screen) had
+  Basher's live transcript fighting the app's own drawing. The keyboard half
+  was already solved (DC-047); the painting half was not: `compose_overlay`
+  guarded only on `panel_open`, the 127 seam was unfiltered — so a `command not
+  found` line printed by the *app* started an AI turn that painted over it —
+  the display filter dropped that same line out of the app's screen, the
+  rolling capture collected the app's cursor-addressed frames, and the
+  topbar's `AI(A)` click toggled AI mode (whose kill-line is the app's input).
+  Now, while a full-screen app owns the screen, no model output, spinner,
+  choice or ghost text is painted; a turn already running finishes into the
+  side panel (the notice says so); the app's output is neither filtered nor
+  captured nor a turn's trigger; and the assistant's `basher` requests that
+  need the screen wait for the app to exit (a quit) or are refused with a
+  notice (settings, AI mode). Basher's own surfaces — topbar, notices, the
+  palette, settings and the panel — still open over an app by design.
 
 - **Prose survives a cursor key: the intent router no longer loses the line
   (task 083, DC-070).** Composing a sentence at the prompt and then pressing
@@ -2639,3 +2658,63 @@ nothing — and the stale flag could quit Basher on a later AI-mode or panel key
 Version bumped `0.2.0` → `0.2.1`
 (`AGENTS.md` gains the standing rule: bump after every change — a fix is a
 patch bump — and `CONVENTIONS.md`'s definition of done names it).
+
+### Session — 2026-11-14 (task 085: a full-screen app keeps its screen; 0.2.2)
+
+The owner reported screen chaos after an explain fired while `opencode` owned
+the alternate screen:
+
+> En gång råkade jag aktivera en "explain" när hade opencode uppe (alltså en
+> helskärmsapp). Och det blev "bråk" på skärmen om vem som renderade. Såg helt
+> kaosigt ut. Jag trodde att vi hade en lösning där basher överlät allting åt en
+> app om den var i helskärm. Är det inte så? Vi ska förstås INTE någonsin låta
+> bashers AI skriva på skärmen när det finns en helskärm (men gärna i panelen
+> som vi har byggt).
+
+The keyboard half *was* solved (task 057/DC-047) — and opencode is detected
+correctly: a PTY probe of the real binary shows `ESC[?1049h` after its
+capability queries, so app mode does turn on. Verified first: the app's own
+saved session (`conv-…`) and the report's timing line up with the **startup
+window** — opencode spends seconds probing (`ESC]10;?`, `ESC[6n` DSR, `ESC[c`
+DA, kitty/graphics queries) before it enters the alternate screen, and until
+then Basher's keys and surfaces are still its own. That is how an explain got
+fired "while opencode was up". The painting half was never solved, though, and
+the audit found five holes: `compose_overlay` guarded only on `panel_open`, so
+a running turn's transcript painted onto the app's grid; the 127 seam had no
+app-mode guard, so a `command not found` line in the *app's own* output started
+a turn (which then painted over it); the 127-line display filter dropped that
+same line out of the app's screen; the rolling capture collected the app's
+cursor-addressed frames (a later explain would attach a garbled app frame as
+"the last output"); and the topbar's clickable `AI(A)` segment toggled AI mode
+over the app — whose `KILL_LINE` write is the app's input (Ctrl+U in opencode).
+
+Fixed per DC-072. Method: the evidence came first — `scripts/smoke_app_mode.py`
+gained a second session (a mock alt-screen app that can print its own `command
+not found` line and can delay its `ESC[?1049h`, plus a stub held open with
+`pause_before_done` so the turn is still streaming when the app takes the
+screen), and **against the previous release binary five checks failed**: the
+app's line vanished, the app's output started a turn (one LLM call, the
+transcript painted over the app), an explain started in the startup window
+painted over the app, the answer never reached the panel, and the app was not
+intact after the panel closed. Then the fix: in app mode `compose_overlay`
+returns `None` (no transcript, spinner, answer, choice or ghost text; Basher's
+own surfaces — topbar, notices, palette, settings, panel — still open by
+design); the drain loop bypasses the seam, the 127 filter and the capture (the
+app's bytes are not the shell's output); `on_command_not_found`,
+`start_turn_inner` (non-panel) and the topbar's `AI(A)` refuse; a turn already
+running when the app takes the screen keeps running, is recorded to the side
+panel by `end_turn`, and a notice says where it went; the assistant's `basher`
+requests that need the screen are parked (`App::deferred_action`, applied the
+moment the app exits) or refused with a notice (settings). One residual is
+documented in the loop: the single chunk carrying the alt-screen escape is
+inspected by the filter once, because the mode is derived from what the state
+machine consumed.
+
+Verified: `scripts/smoke_app_mode.py` **20/20 ALL PASSED** (the five above plus
+the task-057 keyboard invariants), `smoke_split_panel.py` 16/16,
+`smoke_ai_output.py` 5/5, `smoke_zsh.py` 8/8, `smoke_quit.py` 5/5, `cargo test`
+**1268 passed** / 0 failed / 3 ignored, `cargo fmt --check` clean.
+`smoke_intent_routing.py` is unchanged: 9 checks, the same 3 environmental
+sidecar failures as before the change. Version bumped `0.2.1` → `0.2.2`
+(`Cargo.toml`/`Cargo.lock`; `basher --version` prints `basher 0.2.2`), and the
+release binary the smokes ran against is that build.

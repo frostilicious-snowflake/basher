@@ -26,6 +26,19 @@ Checks:
      and `:help` open the palette again, and `Ctrl+Q` quits Basher.
   7. The app's keys never reached the journal as shell lines.
 
+Task 085 (DC-072) adds a second session. The defect: the assistant's surfaces
+did not know about app mode, so an app's own output could start a turn and a
+turn's transcript could paint over the app.
+
+  8. The app's own `command not found` line stays visible on its screen — the
+     127-output filter must not eat a full-screen app's output.
+  9. The app's output starts no assistant turn (zero new LLM calls, no
+     `Reasoning`/answer over the app).
+ 10. An explain started in the app's startup window — before `ESC[?1049h`
+     arrives — never paints over the app once it takes the screen.
+ 11. The deferred answer is in the side panel (Ctrl+Alt+B), and the app is
+     intact when the panel closes.
+
 Stub LLM only: no real calls.
 """
 import json
@@ -61,12 +74,26 @@ import termios
 import time
 import tty
 
+# An optional startup delay (seconds) before the alternate screen: this is the
+# window opencode spends probing capabilities, during which Basher is still at
+# its own prompt (task 085).
+delay = float(sys.argv[1]) if len(sys.argv) > 1 else 0.0
+
 fd = 0
 saved = termios.tcgetattr(fd)
 tty.setraw(fd)
+if delay:
+    # A little pre-alt-screen output, like a TUI's capability queries.
+    sys.stdout.write("\x1b[?25l\x1b[?2031h")
+    sys.stdout.flush()
+    time.sleep(delay)
 sys.stdout.write("\x1b[?1049h")
 sys.stdout.flush()
 log = []
+
+# The app's own error line: a full-screen app may print anything, including a
+# phrase the 127 filter looks for. `!` asks the mock to print it (task 085).
+NEEDLE = "\x1b[20;1Hbash: frobnicate: command not found\r\n"
 
 def paint():
     out = ["\x1b[?25l", "\x1b[2J", "\x1b[H", "MOCK-APP-READY"]
@@ -83,6 +110,9 @@ try:
             break
         log.append(data.hex())
         paint()
+        if b"!" in data:
+            sys.stdout.write(NEEDLE)
+            sys.stdout.flush()
         if b"\x18" in data:
             # Give the harness a moment to observe the report before the alt
             # screen is left (the grid switches back and the row is gone).
@@ -98,7 +128,7 @@ finally:
 class CountingStub:
     """The smoke stub server, plus a request counter (zero is the assertion)."""
 
-    def __init__(self, chunks):
+    def __init__(self, chunks, **overrides):
         calls = []
         self.calls = calls
 
@@ -107,11 +137,9 @@ class CountingStub:
                 calls.append(1)
                 super().do_POST()
 
-        handler = type(
-            "H",
-            (Handler,),
-            {"chunks": chunks, "delay": 0.0, "pause_before_done": 0.0},
-        )
+        attrs = {"chunks": chunks, "delay": 0.0, "pause_before_done": 0.0}
+        attrs.update(overrides)
+        handler = type("H", (Handler,), attrs)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -334,6 +362,119 @@ def main():
                 "basher still running" if not quit_ok else "",
             )
         )
+
+        # ---- Task 085 (DC-072): the AI never paints over a full-screen app. ----
+        # A fresh session: its own stub, held open (`pause_before_done`) so the
+        # turn is still streaming when the app takes the screen.
+        stub2 = CountingStub([ANSWER], pause_before_done=8.0)
+        session2 = Session(
+            os.path.join(root, "p2"),
+            120,
+            40,
+            {
+                "mode": "openai_compatible",
+                "base_url": stub2.base_url(),
+                "api_key": "sk-stub",
+                "model": "stub",
+                "context_size": 5_000,
+            },
+        )
+        try:
+            session2.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
+            # Something for the capture, so Ctrl+X has output to explain.
+            session2.send("printf 'line one\\nline two\\n'\r")
+            session2.wait_for(lambda s: "line two" in s.text(), timeout=10)
+
+            # (a) The app's own output — no turn anywhere near. Its
+            # `command not found` line must survive the 127 filter and must
+            # not start a turn of its own.
+            session2.send("python3 %s\r" % mock_path)
+            session2.wait_for(lambda s: APP_MARKER in s.text(), timeout=20)
+            session2.send("!")
+            session2.wait_for(lambda s: "command not found" in s.text(), timeout=8)
+            session2.pump(1.5)
+            text = session2.text()
+            checks.append(
+                (
+                    "the app's own `command not found` line stays visible",
+                    "command not found" in text and APP_MARKER in text,
+                    text[-400:],
+                )
+            )
+            checks.append(
+                (
+                    "the app's output starts no turn (zero LLM calls, no paint)",
+                    not stub2.calls
+                    and ANSWER not in text
+                    and "Reasoning" not in text,
+                    f"llm calls: {len(stub2.calls)}; {text[-400:]}",
+                )
+            )
+            # Ctrl+X is still the app's key: it exits the mock (0x18).
+            session2.send(CTRL_X)
+            session2.wait_for(
+                lambda s: "PROMPT>" in s.text() and APP_MARKER not in s.text(),
+                timeout=10,
+            )
+            session2.pump(0.5)
+
+            # (b) The startup window: the app spends `delay` seconds probing
+            # before `ESC[?1049h`, and an explain fired in that window must not
+            # paint over the app once it takes the screen (the owner's report).
+            session2.send("python3 %s 4.0\r" % mock_path)
+            session2.pump(0.7)
+            session2.send(CTRL_X)
+            session2.pump(0.5)
+            started = session2.wait_for(
+                lambda s: "Reasoning" in s.text() or "> explain" in s.text(),
+                timeout=5,
+            )
+            # Now the app takes the alternate screen while the turn streams.
+            session2.wait_for(lambda s: APP_MARKER in s.text(), timeout=20)
+            session2.pump(1.5)
+            text = session2.text()
+            checks.append(
+                (
+                    "an explain started in the app's startup window never paints over the app",
+                    started
+                    and APP_MARKER in text
+                    and ANSWER not in text
+                    and "Reasoning" not in text,
+                    text[-500:],
+                )
+            )
+
+            # The answer the app hid is in the side panel (task 058, DC-072).
+            # Wait for the turn to finish first (the strip shows a token count
+            # once the outcome landed), so the panel shows a recorded turn.
+            session2.wait_for(lambda s: " tok" in s.text(), timeout=25)
+            session2.send(CTRL_ALT_B)
+            session2.wait_for(lambda s: "AI · app mode" in s.text(), timeout=8)
+            session2.pump(1.0)
+            panel_text = session2.text()
+            checks.append(
+                (
+                    "the deferred answer is in the side panel",
+                    ANSWER in panel_text and APP_MARKER in panel_text,
+                    panel_text[-500:],
+                )
+            )
+            session2.send(CTRL_ALT_B)
+            session2.wait_for(lambda s: "AI · app mode" not in s.text(), timeout=5)
+            session2.pump(0.5)
+            checks.append(
+                (
+                    "closing the panel leaves the app intact and focused",
+                    APP_MARKER in session2.text(),
+                    session2.text()[-300:],
+                )
+            )
+        finally:
+            try:
+                session2.quit()
+            except OSError:
+                pass
+            stub2.stop()
     finally:
         try:
             session.quit()
