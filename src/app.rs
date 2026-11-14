@@ -275,6 +275,13 @@ fn install_abnormal_exit_guard() {
     {
         install_signal_handler(libc::SIGINT, sigint_handler);
         install_signal_handler(libc::SIGTERM, sigterm_handler);
+        // Task 088 (DC-075): the two signals a dying terminal actually sends.
+        // The default dispositions terminate; handling them keeps the restore
+        // (cursor, colors, mouse capture, alt screen, termios) on that path
+        // too, so a closed window or `kill -HUP` never leaves the host unable
+        // to select text.
+        install_signal_handler(libc::SIGHUP, sighup_handler);
+        install_signal_handler(libc::SIGQUIT, sigquit_handler);
     }
 }
 
@@ -309,6 +316,30 @@ extern "C" fn sigterm_handler(_signal: i32) {
     restore_terminal();
     unsafe {
         libc::_exit(143);
+    }
+}
+
+/// SIGHUP handler (task 088, DC-075): the terminal went away (the window was
+/// closed, `kill -HUP`, a dropped SSH session). Restore the terminal and exit
+/// 128+SIGHUP — without this the host could be left in raw mode with the
+/// mouse capture on, which is what makes "I cannot select text any more"
+/// sticky for the rest of the session (and inside tmux, for the pane).
+#[cfg(unix)]
+extern "C" fn sighup_handler(_signal: i32) {
+    restore_terminal();
+    unsafe {
+        libc::_exit(129);
+    }
+}
+
+/// SIGQUIT handler (task 088, DC-075): the same restore-then-exit as SIGHUP
+/// (128+SIGQUIT). Raw mode disables ISIG, so an in-terminal Ctrl+\ is a key
+/// event, not this signal — only an external `kill -QUIT` reaches it.
+#[cfg(unix)]
+extern "C" fn sigquit_handler(_signal: i32) {
+    restore_terminal();
+    unsafe {
+        libc::_exit(131);
     }
 }
 
@@ -1304,6 +1335,28 @@ fn error_of(reason: Option<&FinishReason>) -> Option<&str> {
     }
 }
 
+/// Write `text` to the host clipboard through OSC 52 (task 088, DC-075) — the
+/// same payload `:export clip` has always used, so Basher needs no `pbcopy`
+/// and copy works over SSH and in terminals that only accept the escape.
+///
+/// The escape goes to the app's own stdout (the terminal that owns the
+/// clipboard) — never to the PTY master (that is the shell's stdin). `Err`
+/// carries the reason: an oversized payload, or a failed write.
+fn write_clipboard(text: &str) -> Result<(), String> {
+    let Some(payload) = crate::export::osc52_clipboard(text) else {
+        return Err(format!(
+            "too large for the clipboard ({} KB) — use :export file",
+            text.len() / 1024
+        ));
+    };
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout();
+    stdout
+        .write_all(payload.as_bytes())
+        .and_then(|_| stdout.flush())
+        .map_err(|err| format!("clipboard write failed: {err}"))
+}
+
 /// The last `n` raw lines of `text` (cut at a newline). Wrapping plain text
 /// is line-independent, so the tail of the wrap equals the wrap of the tail —
 /// bounding the per-frame cost of the uncollapsed reasoning view while the
@@ -1739,6 +1792,12 @@ struct App {
     /// screen (task 085, DC-072): applied the moment the app exits, so the
     /// request is never painted over the app.
     deferred_action: Option<AppAction>,
+    /// Whether a left-button drag is currently making a text selection (task
+    /// 088, DC-075). The selection itself lives in the alacritty `Term`.
+    selection_dragging: bool,
+    /// Whether the drag moved since the press: a release copies only then, so
+    /// a stray click never overwrites the clipboard.
+    selection_moved: bool,
     /// The last line submitted to the shell (sticky-conversation
     /// bookkeeping, DC-016).
     pending: PendingLine,
@@ -2033,6 +2092,8 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         quote_choice: None,
         exit_choice: None,
         deferred_action: None,
+        selection_dragging: false,
+        selection_moved: false,
         pending: PendingLine::new(),
         sidecar: None,
         sidecar_info: None,
@@ -2451,6 +2512,14 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             }
                             input::AppKeyAction::None => {}
                         }
+                    } else if input::is_copy_key(&key) {
+                        // Task 088 (DC-075): the selection's keyboard path —
+                        // the drag already copies on release, but a later click
+                        // (or a scroll) can drop the selection, so the key must
+                        // work whenever the prompt is Basher's: at the prompt,
+                        // in AI mode, and while a turn runs. In app mode the
+                        // app owns every key (DC-047), and the mouse covers it.
+                        app.copy_selection();
                     } else if app.turn.is_some()
                         && (input::is_palette_key(&key)
                             || input::topbar_action(&key) == Some(TopbarAction::Settings))
@@ -2815,31 +2884,43 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 _ => {}
                             },
                             MouseRoute::Forward => {
-                                // DC-060: while a turn runs the wheel is
-                                // still forwarded (scrolling an app the AI
-                                // drives is harmless and useful), but a click
-                                // or motion is not — it would be a new way to
-                                // interfere with the very app the turn is
-                                // driving (DC-019: the turn owns the input).
-                                let wheel = forwards_to_a_running_turn(mouse.kind);
-                                if app.turn.is_none() || wheel {
-                                    // Translate the pointer into the app
-                                    // pane's coordinates (the panel's origin
-                                    // and the chrome rows are subtracted) and
-                                    // clamp to the pane's size.
-                                    let x = mouse
-                                        .column
-                                        .saturating_sub(main.x)
-                                        .min(main.width.saturating_sub(1));
-                                    let y = mouse
-                                        .row
-                                        .saturating_sub(main.y)
-                                        .min(main.height.saturating_sub(1));
-                                    let sgr = mode.contains(TermMode::SGR_MOUSE);
-                                    if let Some(bytes) =
-                                        input::encode_mouse_report(mouse, sgr, (x, y))
-                                    {
-                                        writer.write(&bytes)?;
+                                // Task 088 (DC-075): `Shift` is the same
+                                // escape hatch the wheel already has — with
+                                // it held, the gesture is Basher's, so a
+                                // `Shift`+drag selects with Basher's own
+                                // renderer (and copies on release) even over
+                                // an app that tracks the mouse.
+                                if mouse.modifiers.contains(KeyModifiers::SHIFT)
+                                    && is_selection_gesture(mouse.kind)
+                                {
+                                    app.handle_selection_mouse(&mouse, main);
+                                } else {
+                                    // DC-060: while a turn runs the wheel is
+                                    // still forwarded (scrolling an app the AI
+                                    // drives is harmless and useful), but a click
+                                    // or motion is not — it would be a new way to
+                                    // interfere with the very app the turn is
+                                    // driving (DC-019: the turn owns the input).
+                                    let wheel = forwards_to_a_running_turn(mouse.kind);
+                                    if app.turn.is_none() || wheel {
+                                        // Translate the pointer into the app
+                                        // pane's coordinates (the panel's origin
+                                        // and the chrome rows are subtracted) and
+                                        // clamp to the pane's size.
+                                        let x = mouse
+                                            .column
+                                            .saturating_sub(main.x)
+                                            .min(main.width.saturating_sub(1));
+                                        let y = mouse
+                                            .row
+                                            .saturating_sub(main.y)
+                                            .min(main.height.saturating_sub(1));
+                                        let sgr = mode.contains(TermMode::SGR_MOUSE);
+                                        if let Some(bytes) =
+                                            input::encode_mouse_report(mouse, sgr, (x, y))
+                                        {
+                                            writer.write(&bytes)?;
+                                        }
                                     }
                                 }
                             }
@@ -2849,16 +2930,24 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 // marker toggles the streamed reasoning (the
                                 // marker's row is composed and stored by
                                 // `draw`).
-                                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-                                    && app.turn.is_some()
-                                    && app
-                                        .overlay_reasoning_row
-                                        .is_some_and(|row| row == mouse.row)
-                                {
+                                let marker =
+                                    matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                                        && app.turn.is_some()
+                                        && app
+                                            .overlay_reasoning_row
+                                            .is_some_and(|row| row == mouse.row);
+                                if marker {
                                     if let Some(turn) = app.turn.as_mut() {
                                         turn.reasoning_expanded = !turn.reasoning_expanded;
                                     }
                                     app.dirty = true;
+                                } else if is_selection_gesture(mouse.kind) {
+                                    // Task 088 (DC-075): nothing else wants
+                                    // this gesture — no app tracks the mouse,
+                                    // it is not the wheel, and it is not a
+                                    // transcript marker — so it selects the
+                                    // grid (and a release copies).
+                                    app.handle_selection_mouse(&mouse, main);
                                 }
                             }
                         }
@@ -3188,6 +3277,35 @@ fn route_mouse(mode: TermMode, event: &MouseEvent, height: u16) -> MouseRoute {
     } else {
         MouseRoute::Ignore
     }
+}
+
+/// Whether a pointer event is part of a text-selection gesture (task 088,
+/// DC-075): the left button's press, drag and release.
+#[must_use]
+fn is_selection_gesture(kind: MouseEventKind) -> bool {
+    matches!(
+        kind,
+        MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::Drag(MouseButton::Left)
+            | MouseEventKind::Up(MouseButton::Left)
+    )
+}
+
+/// The *viewport* cell a pointer event points at — `(row, column)` inside
+/// `area` — or `None` when the pointer is outside it (task 088, DC-075).
+#[must_use]
+fn grid_point(area: Rect, mouse: &MouseEvent) -> Option<(usize, usize)> {
+    if mouse.column < area.x
+        || mouse.column >= area.x.saturating_add(area.width)
+        || mouse.row < area.y
+        || mouse.row >= area.y.saturating_add(area.height)
+    {
+        return None;
+    }
+    Some((
+        usize::from(mouse.row - area.y),
+        usize::from(mouse.column - area.x),
+    ))
 }
 
 /// Whether this pointer event may still reach the shell app's PTY while a
@@ -3607,6 +3725,77 @@ impl App {
         }
     }
 
+    /// Begin, extend or finish a grid text selection (task 088, DC-075).
+    ///
+    /// The selection itself lives in the alacritty `Term`, so the same state
+    /// machine that owns the grid also rotates and clears it (new output drops
+    /// it, exactly like a real terminal) — and the highlight and the copied
+    /// text can never disagree. A release copies only after a real drag, so a
+    /// stray click never clobbers the clipboard.
+    fn handle_selection_mouse(&mut self, mouse: &MouseEvent, area: Rect) {
+        let Some((line, column)) = grid_point(area, mouse) else {
+            // Outside the pane: a press clears an old selection (like every
+            // terminal), a release just ends the drag — the selection itself
+            // stays, so the pointer may come back and keep extending it.
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if self.state.has_selection() {
+                        self.state.clear_selection();
+                        self.dirty = true;
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) => self.selection_dragging = false,
+                _ => {}
+            }
+            return;
+        };
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.state.start_selection(line, column);
+                self.selection_dragging = true;
+                self.selection_moved = false;
+                self.dirty = true;
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.selection_dragging => {
+                self.state.extend_selection(line, column);
+                self.selection_moved = true;
+                self.dirty = true;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let dragged = self.selection_dragging && self.selection_moved;
+                self.selection_dragging = false;
+                if dragged {
+                    self.copy_selection();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Copy the current selection to the host clipboard (task 088, DC-075).
+    /// The one copy path shared by the drag's release, `:copy` and
+    /// `Ctrl+Shift+C`; without a selection it says so and copies nothing.
+    fn copy_selection(&mut self) -> bool {
+        let Some(text) = self.state.selection_text().filter(|text| !text.is_empty()) else {
+            self.notice = Some((
+                "nothing is selected — drag over the text with the mouse".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return false;
+        };
+        let chars = text.chars().count();
+        let lines = text.lines().count().max(1);
+        let notice = match write_clipboard(&text) {
+            Ok(()) if lines == 1 => format!("copied {chars} chars · 1 line"),
+            Ok(()) => format!("copied {chars} chars · {lines} lines"),
+            Err(err) => err,
+        };
+        self.notice = Some((notice, Instant::now()));
+        self.dirty = true;
+        true
+    }
+
     /// Toggle AI mode (DC-021, the Ctrl+Space path). The echo is event-driven
     /// (task 063), so the caller need not track PTY writes.
     fn toggle_ai_mode(&mut self) -> Result<(), AppError> {
@@ -3887,6 +4076,12 @@ impl App {
                 builtins::Builtin::Kill { target, force } => {
                     let line = self.kill_commands(target.as_deref(), force);
                     self.notice = Some((line, Instant::now()));
+                }
+                // Task 088: `:copy` reads the selection and writes the
+                // clipboard — the app pane is exactly where the text to copy
+                // usually is, so the panel must not refuse it.
+                builtins::Builtin::Copy => {
+                    self.copy_selection();
                 }
                 builtins::Builtin::Unknown(name) => {
                     self.notice = Some((
@@ -5539,6 +5734,12 @@ impl App {
                 let line = self.kill_commands(target.as_deref(), force);
                 self.notice = Some((line, Instant::now()));
                 self.dirty = true;
+            }
+            builtins::Builtin::Copy => {
+                // `:copy` (task 088, DC-075): the mouse selection, through the
+                // same OSC 52 path the drag's release uses. `copy_selection`
+                // sets its own notice (including "nothing is selected").
+                self.copy_selection();
             }
             builtins::Builtin::Unknown(name) => {
                 self.notice = Some((
@@ -7651,34 +7852,16 @@ impl App {
         let markdown = crate::export::transcript_markdown(&source, &journal);
 
         if clip {
-            match crate::export::osc52_clipboard(&markdown) {
-                Some(payload) => {
-                    // The OSC 52 escape goes to the app's own stdout (the
-                    // terminal that owns the clipboard) — never to the PTY
-                    // master (that is the shell's stdin).
-                    use std::io::Write as _;
-                    let mut stdout = std::io::stdout();
-                    let written = stdout
-                        .write_all(payload.as_bytes())
-                        .and_then(|_| stdout.flush());
-                    self.notice = Some((
-                        match written {
-                            Ok(()) => format!(
-                                "exported {} line(s) to the clipboard",
-                                markdown.lines().count()
-                            ),
-                            Err(err) => format!("clipboard write failed: {err}"),
-                        },
-                        Instant::now(),
-                    ));
-                }
-                None => {
-                    self.notice = Some((
-                        "too large for the clipboard — use :export file".to_owned(),
-                        Instant::now(),
-                    ));
-                }
-            }
+            self.notice = Some((
+                match write_clipboard(&markdown) {
+                    Ok(()) => format!(
+                        "exported {} line(s) to the clipboard",
+                        markdown.lines().count()
+                    ),
+                    Err(err) => err,
+                },
+                Instant::now(),
+            ));
         } else {
             let Some(path) = crate::export::export_path(chrono::Local::now()) else {
                 self.notice = Some((
@@ -8756,6 +8939,50 @@ mod tests {
             ),
             MouseRoute::Forward
         );
+    }
+
+    #[test]
+    fn grid_point_maps_only_inside_the_pane() {
+        // Task 088 (DC-075): the pointer is translated relative to the pane
+        // (the chrome rows and the panel's origin are subtracted by the
+        // caller); anything outside is not a grid cell at all.
+        let area = Rect::new(0, 3, 10, 5);
+        let at = |column: u16, row: u16| MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(grid_point(area, &at(0, 3)), Some((0, 0)), "top-left cell");
+        assert_eq!(
+            grid_point(area, &at(9, 7)),
+            Some((4, 9)),
+            "bottom-right cell"
+        );
+        assert_eq!(
+            grid_point(area, &at(10, 7)),
+            None,
+            "one past the right edge"
+        );
+        assert_eq!(grid_point(area, &at(0, 2)), None, "the row above");
+        assert_eq!(grid_point(area, &at(0, 8)), None, "the row below");
+    }
+
+    #[test]
+    fn only_the_left_buttons_three_events_are_a_selection_gesture() {
+        assert!(is_selection_gesture(MouseEventKind::Down(
+            MouseButton::Left
+        )));
+        assert!(is_selection_gesture(MouseEventKind::Drag(
+            MouseButton::Left
+        )));
+        assert!(is_selection_gesture(MouseEventKind::Up(MouseButton::Left)));
+        assert!(!is_selection_gesture(MouseEventKind::Down(
+            MouseButton::Right
+        )));
+        assert!(!is_selection_gesture(MouseEventKind::Moved));
+        assert!(!is_selection_gesture(MouseEventKind::ScrollUp));
+        assert!(!is_selection_gesture(MouseEventKind::ScrollDown));
     }
 
     fn ai_row_text(spans: &[Span<'static>]) -> String {

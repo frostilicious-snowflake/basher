@@ -9,6 +9,24 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Basher selects and copies text itself (task 088, DC-075).** Selecting text
+  used to be the *hosting* terminal's job, and Basher keeps the terminal's mouse
+  reporting on for the whole session — so a drag only selected anything while
+  the host's bypass modifier was held (`⌥` in Terminal.app and iTerm2, `Shift`
+  in kitty/WezTerm/Ghostty), which is why it worked "sometimes". Now a drag over
+  the grid is Basher's own selection (alacritty's `Term` does the range math),
+  the cells invert like in any terminal, and releasing copies the text to the
+  host clipboard through OSC 52 — the same payload `:export clip` uses, so it
+  works over SSH and needs no `pbcopy`. A plain drag is enough at the shell
+  prompt; over an app that tracks the mouse, `Shift`+drag is Basher's (the same
+  escape hatch the wheel already has) and a plain drag stays the app's. A
+  stray click never overwrites the clipboard: only a real drag copies.
+  `:copy` and `Ctrl+Shift+C` copy the current selection again (a later click or
+  a scroll can drop it), the palette has a `:copy` row, and the notice reports
+  what was copied. SIGHUP and SIGQUIT are guarded on the way out, so a closed
+  window can no longer leave the host in raw mode with the mouse capture on —
+  the "I cannot select anything any more" state.
+
 - **The assistant can stop, feed and watch the commands it starts (task 087,
   DC-074).** Three new tools on the same sidecar seam: `kill_command`
   (SIGTERM — `force` for SIGKILL), `send_input` (answer a prompt a command is
@@ -112,14 +130,15 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
-- **Basher 0.3.0.** The crate version moves to `0.3.0` — the first *feature*
-  bump under the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, a feature
-  bumps `y` and resets `z`). The HUD, the splash, the CLI and the `basher/…`
-  user agent read it from `CARGO_PKG_VERSION`, so one edit is the whole bump.
-  `0.2.0` carried the cursor-aware line mirror, `0.2.1` the quit gate and the
+- **Basher 0.4.0.** The crate version moves to `0.4.0` — a *feature* bump under
+  the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, a feature bumps `y`
+  and resets `z`). The HUD, the splash, the CLI and the `basher/…` user agent
+  read it from `CARGO_PKG_VERSION`, so one edit is the whole bump. `0.2.0`
+  carried the cursor-aware line mirror, `0.2.1` the quit gate and the
   assistant's `basher` tool, `0.2.2` the app-mode paint guard (DC-072), `0.2.3`
-  the stoppable turn and the one-surface rules (DC-073), and `0.3.0` the
-  assistant's control of the terminal it drives (DC-074).
+  the stoppable turn and the one-surface rules (DC-073), `0.3.0` the
+  assistant's control of the terminal it drives (DC-074), and `0.4.0` Basher's
+  own text selection (DC-075).
 
 - **The splash and Welcome use one legible wordmark with a first-launch reveal
   (card 040).** `BASHER` in ANSI Shadow — the previous attempt transcribed the
@@ -2888,3 +2907,58 @@ never started; the line now ends in `?` (a punctuated sentence goes straight to
 the assistant), with a comment saying why. Version bumped `0.2.3` → **`0.3.0`**
 — the first *feature* bump under the new `AGENTS.md` § Versioning rule (a
 bugfix bumps `z`, a feature bumps `y` and resets `z`).
+
+### Session — 2026-11-14 (task 088: Basher selects and copies text itself; 0.4.0)
+
+The owner's third report of the evening (*"Ibland kan man inte markera i basher
+och kopiera text. Ibland kan man det. DEt är flaky. Det borde alltid gå."*) was
+two bugs wearing one coat, and the answer to "which terminal do you use?"
+settled the design: *"Detta ska inte spela någon roll. Det här är inte en
+skräddarsydd app för mig, utan en app som ska lanseras och folk kan ju använda
+vilken terminal de vill."*
+
+The audit found that Basher enables the hosting terminal's mouse reporting for
+the whole session and had **no selection of its own** — so selecting text was
+the *terminal's* job, and a terminal only selects while its bypass modifier is
+held (`⌥` on Terminal.app/iTerm2, `Shift` on kitty/WezTerm/Ghostty, and tmux
+does its own thing): "sometimes" was "sometimes I happened to hold the right
+modifier". The second mechanism is stickier: the abnormal-exit guard installed
+SIGINT and SIGTERM only, so a closed window, `kill -HUP` or a dropped SSH
+session could leave the host in raw mode with `?1000h` plus the alternate
+screen — the "I cannot select anything any more" state that survives inside a
+tmux pane. Both were reproduced and both are fixed (DC-075): the grid's
+selection is now alacritty's own `Term::selection` (driven from the mouse, with
+the viewport point converted through the display offset so a selection follows
+the text when the view scrolls), the renderer inverts exactly the cells the
+library says are selected, and releasing copies through OSC 52 — the same
+payload `:export clip` has always used, so no `pbcopy`, no platform fork and it
+works over SSH. A plain drag selects at the shell prompt; over an app that
+tracks the mouse, a plain drag stays the app's and `Shift`+drag is Basher's (the
+escape hatch the wheel already had). Only a real drag copies, so a stray click
+never overwrites the clipboard; `:copy` (with a palette row) and
+`Ctrl+Shift+C` re-copy the selection; a click on blank space clears it like any
+terminal; and SIGHUP/SIGQUIT now restore the terminal before exiting 129/131.
+
+Method: evidence first, again. `scripts/smoke_selection.py` drives real SGR
+mouse reports into Basher's PTY and reads both the drawn screen (pyte) and
+Basher's raw output (the OSC 52 payload is an escape, never a drawn cell) — it
+fails **8 of its 10 checks against the previous build** (no selection at all,
+hence no copy, no highlight, no `:copy`, no `Ctrl+Shift+C`, no `Shift`+drag, and
+SIGHUP leaving the terminal unrestored) and passes 10/10 after. Along the way
+the harness gained `Session.raw` (every byte Basher wrote to the outer
+terminal), and two of my own test-side bugs were found by it: an expected string
+that was off by one cell, and a `find_row` that matched the *echoed command
+line* instead of the output row.
+
+Verified: `cargo test` **1295 passed** / 0 failed / 3 ignored (+8: the
+selection text and its rotation with the scrollback, the highlight's extent,
+the pointer→cell mapping, the gesture predicate, the copy-key chord, `:copy`
+parsing), `cargo fmt --check` clean, `smoke_selection.py` 10/10, and the
+regression suite on the same build — `smoke_app_mode.py` 20/20 (app mode's
+keyboard is untouched), `smoke_split_panel.py` 16/16, `smoke_turn_control.py`
+7/7, `smoke_terminal_control.py` 7/7, `smoke_palette.py` 7/7, `smoke_quit.py`
+5/5, `smoke_ai_output.py` 5/5, `smoke_zsh.py` 8/8; `scripts/i18n_check.py`
+reports 2 locales, 486 keys, placeholders match. Version bumped `0.3.0` →
+`0.4.0` (`Cargo.toml`/`Cargo.lock`; `basher --version` prints `basher 0.4.0`)
+according to the AGENTS.md rule — a feature bumps `y` and resets `z` — and the
+release binary the smokes ran against is that build.

@@ -14,6 +14,7 @@ palette-undo = ångralista: förhandsgranska och återställ
 palette-explain = förklara den senaste utskriften
 palette-export = skriv transkriptet som Markdown
 palette-export-clip = kopiera transkriptet till urklipp
+palette-copy = kopiera texten du markerade med musen
 palette-ro = växla skrivskyddat läge
 palette-afk = växla AFK-läge
 palette-trust = lista sessionens förtroenderegler

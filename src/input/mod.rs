@@ -296,6 +296,23 @@ pub fn is_palette_key(key: &KeyEvent) -> bool {
     key.kind == KeyEventKind::Press && matches!(key.code, KeyCode::F(1))
 }
 
+/// The copy key (task 088, DC-075): `Ctrl+Shift+C` copies the current text
+/// selection. It is Basher's at the prompt, in AI mode and while a turn runs
+/// (the drag already copies on release, so this is the keyboard path for a
+/// selection that a later click would replace) — but never in app mode, where
+/// every key is the app's (DC-047).
+///
+/// Both cases are accepted: a terminal that forwards the chord at all may
+/// report it as `c` or `C` with Control+Shift, and many terminals (iTerm2,
+/// GNOME Terminal) keep it for their own copy instead.
+#[must_use]
+pub fn is_copy_key(key: &KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && matches!(key.code, KeyCode::Char('c' | 'C'))
+        && key
+            .modifiers
+            .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+}
 /// The compaction key's routing gate (task 022): the key is taken at the
 /// prompt in shell mode AND AI mode alike (both have a conversation to
 /// compact); a running turn owns the keyboard before this point in the
@@ -868,6 +885,37 @@ mod tests {
             KeyCode::Char('k'),
             KeyModifiers::ALT
         )));
+    }
+
+    #[test]
+    fn the_copy_key_needs_control_and_shift() {
+        // Task 088 (DC-075): Ctrl+Shift+C, either case (wide terminals report
+        // the shifted code point).
+        for code in [KeyCode::Char('c'), KeyCode::Char('C')] {
+            assert!(is_copy_key(&KeyEvent::new(
+                code,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )));
+        }
+        for modifiers in [
+            KeyModifiers::NONE,
+            KeyModifiers::CONTROL,
+            KeyModifiers::SHIFT,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ] {
+            assert!(
+                !is_copy_key(&KeyEvent::new(KeyCode::Char('c'), modifiers)),
+                "{modifiers:?} alone is not the copy key"
+            );
+        }
+        // A release is not a press (crossterm sends both).
+        let mut release = KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        release.kind = KeyEventKind::Release;
+        assert!(!is_copy_key(&release));
     }
 
     #[test]

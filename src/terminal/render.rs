@@ -147,9 +147,21 @@ fn cell_style(cell: &Cell) -> (ratatui::style::Color, ratatui::style::Color, Sty
 /// `area` are skipped (a grid/state desync must never panic the main
 /// thread — task 010).
 pub fn draw(buf: &mut ratatui::buffer::Buffer, term: &Term<VoidListener>, area: Rect) {
-    let display_offset = term.grid().display_offset();
+    // One content snapshot per frame (task 088, DC-075): the display iterator
+    // and the selection range come from the same borrow, and the range is
+    // what the terminal itself computed (`Selection::to_range`), so the
+    // highlight can never disagree with the copied text.
+    let content = term.renderable_content();
+    let display_offset = content.display_offset;
+    let selection = content.selection;
+    let cursor_shape = content.cursor.shape;
+    // `contains_cell`'s second argument is the *cursor's* point, not the
+    // cell's: the library uses it to leave a block cursor at a selection
+    // boundary un-inverted (the cursor is drawn inverted anyway, so inverting
+    // it again would cancel the highlight out).
+    let cursor_point = content.cursor.point;
 
-    for indexed in term.renderable_content().display_iter {
+    for indexed in content.display_iter {
         let point = indexed.point;
         let cell = indexed.cell;
 
@@ -169,7 +181,13 @@ pub fn draw(buf: &mut ratatui::buffer::Buffer, term: &Term<VoidListener>, area: 
             continue;
         }
 
-        let (fg, bg, style) = cell_style(cell);
+        let (fg, bg, mut style) = cell_style(cell);
+        // Selected cells invert, the convention every terminal uses (and it
+        // composes with whatever colors the app painted).
+        if selection.is_some_and(|range| range.contains_cell(&indexed, cursor_point, cursor_shape))
+        {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
         let x = area.x + viewport.column.0 as u16;
         let y = area.y + viewport.line as u16;
 
@@ -216,6 +234,34 @@ mod tests {
     #[test]
     fn fg_and_bg_differ() {
         assert_ne!(theme::fg(), theme::bg());
+    }
+
+    /// Task 088 (DC-075): a selection is drawn by inverting exactly the cells
+    /// the terminal says are selected — no cell outside it is touched, and the
+    /// text of the row is unchanged.
+    #[test]
+    fn the_selection_is_highlighted_and_nothing_else_is() {
+        use crate::terminal::state::TerminalState;
+
+        let mut state = TerminalState::new(4, 20);
+        state.feed(b"hello world");
+        state.start_selection(0, 0);
+        state.extend_selection(0, 4);
+        let area = Rect::new(0, 0, 20, 4);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        draw(&mut buf, state.term(), area);
+
+        let highlighted = |x: u16| buf[(x, 0)].modifier.contains(Modifier::REVERSED);
+        for x in 0..5 {
+            assert!(highlighted(x), "column {x} is inside the selection");
+        }
+        for x in 5..11 {
+            assert!(!highlighted(x), "column {x} is outside the selection");
+        }
+        let row: String = (0..11)
+            .map(|x| buf[(x, 0)].symbol().chars().next().unwrap_or(' '))
+            .collect();
+        assert_eq!(row, "hello world");
     }
 
     /// Task 010 regression: a grid larger than the draw area (a resize that

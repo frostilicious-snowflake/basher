@@ -14,6 +14,7 @@ palette-undo = undo list: preview and restore
 palette-explain = explain the last output
 palette-export = write the transcript as Markdown
 palette-export-clip = copy the transcript to the clipboard
+palette-copy = copy the text you selected with the mouse
 palette-ro = toggle read-only mode
 palette-afk = toggle AFK mode
 palette-trust = list the session's trust rules

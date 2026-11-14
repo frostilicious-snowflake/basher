@@ -72,6 +72,13 @@ pub const ENTRIES: &[Entry] = &[
         command: Some(":export clip"),
     },
     Entry {
+        keys: ":copy",
+        // Task 088 (DC-075): the text the mouse selected — `:copy` and
+        // `Ctrl+Shift+C` are the same path (the drag copies on release).
+        help_key: "palette-copy",
+        command: Some(":copy"),
+    },
+    Entry {
         keys: ":ro",
         help_key: "palette-ro",
         command: Some(":ro"),
@@ -384,6 +391,7 @@ mod tests {
                         | Some(crate::input::builtins::Builtin::Compress { .. })
                         | Some(crate::input::builtins::Builtin::Exit)
                         | Some(crate::input::builtins::Builtin::Kill { .. })
+                        | Some(crate::input::builtins::Builtin::Copy)
                 ),
                 "palette row {command:?} is not a known built-in"
             );

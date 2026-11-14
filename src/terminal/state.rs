@@ -3,7 +3,9 @@
 
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::{viewport_to_point, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 
 /// Maximum scrollback lines kept in the grid history.
@@ -107,6 +109,53 @@ impl TerminalState {
     #[must_use]
     pub fn term(&mut self) -> &mut Term<VoidListener> {
         &mut self.term
+    }
+
+    /// Start a simple text selection at a *viewport* point (task 088,
+    /// DC-075): `line`/`column` are grid cells relative to what is on screen,
+    /// and the display offset is applied here so a selection survives
+    /// scrolling into the history.
+    ///
+    /// The selection itself lives in the alacritty `Term` (it already clears
+    /// and rotates a selection when the grid changes), so there is one source
+    /// of truth for what is selected and how it is rendered.
+    pub fn start_selection(&mut self, line: usize, column: usize) {
+        let point = self.viewport_point(line, column);
+        self.term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
+    }
+
+    /// Extend the active selection to a *viewport* point (the drag).
+    pub fn extend_selection(&mut self, line: usize, column: usize) {
+        let point = self.viewport_point(line, column);
+        if let Some(selection) = self.term.selection.as_mut() {
+            selection.update(point, Side::Right);
+        }
+    }
+
+    /// The selected text, or `None` when nothing is selected.
+    #[must_use]
+    pub fn selection_text(&self) -> Option<String> {
+        self.term.selection_to_string()
+    }
+
+    /// Whether a selection is active (the highlight and the copy key are only
+    /// meaningful then).
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        self.term.selection.is_some()
+    }
+
+    /// Drop the selection (a new click elsewhere, or after the user copied).
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    /// A viewport point as a grid point (the display offset applied).
+    fn viewport_point(&self, line: usize, column: usize) -> Point {
+        viewport_to_point(
+            self.term.grid().display_offset(),
+            Point::new(line, Column(column)),
+        )
     }
 }
 
@@ -235,5 +284,65 @@ mod tests {
         assert_eq!(pty_size(24, 80), (24, 80));
         // Nothing is clamped at the top end beyond the `u16` ceiling.
         assert_eq!(pty_size(usize::MAX, usize::MAX), (u16::MAX, u16::MAX));
+    }
+
+    #[test]
+    fn a_selection_carries_the_text_it_covered() {
+        // Task 088 (DC-075): the selection lives in the alacritty Term, so the
+        // copied text is exactly what the terminal says is selected.
+        let mut state = TerminalState::new(24, 80);
+        state.feed(b"first line\r\nsecond line\r\n");
+        assert!(!state.has_selection());
+        assert_eq!(state.selection_text(), None);
+        state.start_selection(0, 0);
+        assert!(state.has_selection());
+        state.extend_selection(1, 5);
+        assert_eq!(
+            state.selection_text().as_deref(),
+            Some("first line\nsecond"),
+            "the drag covers rows 0..=1 up to column 5"
+        );
+        state.clear_selection();
+        assert!(!state.has_selection());
+        assert_eq!(state.selection_text(), None);
+    }
+
+    #[test]
+    fn a_selection_follows_the_text_when_the_view_scrolls() {
+        // The viewport point is converted with the display offset, and
+        // alacritty rotates the stored selection with the grid: scrolling into
+        // the history keeps the same *text* selected.
+        let mut state = TerminalState::new(4, 20);
+        for i in 0..12 {
+            state.feed(format!("line {i}\r\n").as_bytes());
+        }
+        state.start_selection(0, 0);
+        state.extend_selection(1, 3);
+        let before = state.selection_text();
+        assert!(before.is_some());
+        state
+            .term()
+            .scroll_display(alacritty_terminal::grid::Scroll::Delta(2));
+        assert_eq!(
+            state.selection_text(),
+            before,
+            "the selection moved with it"
+        );
+    }
+
+    #[test]
+    fn selection_methods_do_not_panic_on_degenerate_geometry() {
+        // A drag past the grid, and an extend with no selection, must be
+        // harmless (defensive: the app clamps, the seam never panics).
+        let mut state = TerminalState::new(3, 5);
+        state.feed(b"abcde\r\nfghij");
+        state.extend_selection(9, 9); // no selection yet: nothing to extend
+        assert!(!state.has_selection());
+        // A backwards drag (bottom-right to top-left): alacritty keeps the
+        // anchor's side with the anchor, so the range is the same cells a
+        // forward drag over them would cover, minus the anchor's own cell.
+        state.start_selection(2, 4);
+        state.extend_selection(0, 0);
+        assert_eq!(state.selection_text().as_deref(), Some("bcde\nfghij"));
     }
 }

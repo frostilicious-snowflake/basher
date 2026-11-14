@@ -80,6 +80,10 @@ pub enum Builtin {
     /// one — the id `run_command` reported, or an unambiguous fragment of it —
     /// or all of them. `force` sends SIGKILL instead of SIGTERM.
     Kill { target: Option<String>, force: bool },
+    /// `:copy` (task 088, DC-075) — copy the current text selection (the
+    /// mouse drag, or `Shift`+drag over an app that tracks the mouse) to the
+    /// host clipboard via OSC 52. The copy key `Ctrl+Shift+C` does the same.
+    Copy,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -366,6 +370,9 @@ impl LineWatcher {
                                 target: None,
                                 force: false,
                             })
+                        } else if rest == "copy" {
+                            // Copy the mouse selection (task 088, DC-075).
+                            Some(Builtin::Copy)
                         } else if let Some(args) = rest.strip_prefix("kill ") {
                             // `:kill <id|all> [force]`: stop one command (a
                             // unique fragment of its id is enough) or all of
@@ -638,6 +645,27 @@ mod tests {
             assert_eq!(watcher.take_submitted_line(), None, "{line} is intercepted");
         }
         for line in [":killer", ":killx 1"] {
+            let mut watcher = LineWatcher::new();
+            type_str(&mut watcher, line);
+            assert!(
+                matches!(
+                    watcher.observe(&press(KeyCode::Enter)),
+                    Some(Builtin::Unknown(_))
+                ),
+                "{line} must stay unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_command_is_intercepted() {
+        // Task 088 (DC-075): `:copy` copies the mouse selection; anything
+        // longer is not a built-in.
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":copy");
+        assert_eq!(watcher.observe(&press(KeyCode::Enter)), Some(Builtin::Copy));
+        assert_eq!(watcher.take_submitted_line(), None);
+        for line in [":copy all", ":copier"] {
             let mut watcher = LineWatcher::new();
             type_str(&mut watcher, line);
             assert!(

@@ -180,6 +180,10 @@ class Session:
         )
         os.close(slave)
         _LIVE_PROCS.append(self.proc)
+        # Everything Basher has written to the outer terminal, verbatim: pyte
+        # (the screen) cannot show escapes that are not drawn — the OSC 52
+        # clipboard payload of task 088 is the case that needs it.
+        self.raw = bytearray()
         self.pump(5.0)
 
     def pump(self, duration):
@@ -194,6 +198,7 @@ class Session:
                 return
             if not chunk:
                 return
+            self.raw.extend(chunk)
             self.stream.feed(chunk)
 
     def send(self, text):
