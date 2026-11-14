@@ -277,13 +277,28 @@ pub fn wrap_buffer(
 
 /// The full (unwindowed) row list of a greedy word wrap of `buf` into rows of
 /// at most `first_width` (row 0) / `cont_width` (later rows) display cells.
-/// Words are runs of non-space chars; whitespace between words takes one
-/// cell; a word wider than its row is hard-broken.
+/// Words are runs of non-space chars; the exact whitespace between words is
+/// preserved; a word wider than its row is hard-broken.
+///
+/// Trailing whitespace is part of the layout, not dropped: the caret must be
+/// able to sit *after* a typed space. Without this a trailing space rendered
+/// nothing and the caret stayed before it until the next word arrived, so
+/// typing looked like the cursor froze and then jumped two cells (the reported
+/// "two spaces / disappearing cursor"). An all-whitespace buffer is valid too
+/// (and used to panic by indexing the empty `words` list).
 fn wrap_rows(buf: &[char], first_width: usize, cont_width: usize) -> Vec<(usize, usize)> {
     let mut rows: Vec<(usize, usize)> = Vec::new();
     if buf.is_empty() {
         return rows;
     }
+    let cap_for = |row_index: usize| {
+        if row_index == 0 {
+            first_width
+        } else {
+            cont_width
+        }
+        .max(1)
+    };
 
     // Words as (start, end) char ranges, in order.
     let mut words: Vec<(usize, usize)> = Vec::new();
@@ -300,22 +315,24 @@ fn wrap_rows(buf: &[char], first_width: usize, cont_width: usize) -> Vec<(usize,
         words.push((start, i));
     }
 
+    // An all-whitespace buffer has no words: it is laid out as plain runs of
+    // spaces (each one cell), exactly like typing spaces into a full row.
+    if words.is_empty() {
+        push_space_rows(&mut rows, buf, 0, first_width, cont_width);
+        return rows;
+    }
+
     let mut word = 0usize;
     let mut row_start = 0usize;
-    let mut used = 0usize; // display cells used on the current row
     loop {
-        let cap = if rows.is_empty() {
-            first_width
-        } else {
-            cont_width
-        }
-        .max(1);
+        let cap = cap_for(rows.len());
         let (w_start, w_end) = words[word];
-        let w_width = str_width(&buf[w_start..w_end]);
-        let needed = used + usize::from(used > 0) + w_width;
+        // The exact cells from the row's start through this word — this counts
+        // every whitespace char between words and every wide glyph, unlike a
+        // fixed one-cell gap.
+        let needed = str_width(&buf[row_start..w_end]);
         if needed <= cap {
             // The whole word fits: place it and advance.
-            used = needed;
             word += 1;
             if word == words.len() {
                 rows.push((row_start, w_end));
@@ -323,7 +340,7 @@ fn wrap_rows(buf: &[char], first_width: usize, cont_width: usize) -> Vec<(usize,
             }
             continue;
         }
-        if used == 0 {
+        if row_start == w_start {
             // The word is wider than the row: hard-break. Take as many chars
             // as fit (at least one); the remainder becomes the next word.
             let mut take = 0usize;
@@ -338,17 +355,55 @@ fn wrap_rows(buf: &[char], first_width: usize, cont_width: usize) -> Vec<(usize,
             // remainder of the word.
             words[word] = (cut, w_end);
             row_start = cut;
-            used = 0;
             continue;
         }
         // The word does not fit next to what is already on the row: close
-        // the row (the row ends at the last placed char — no trailing space).
+        // the row (the row ends at the last placed char — the wrapping
+        // whitespace belongs to no row).
         let (_, prev_end) = words[word - 1];
         rows.push((row_start, prev_end));
         row_start = w_start;
-        used = 0;
+    }
+
+    // Trailing whitespace: extend the last row if it still has room, then lay
+    // any remainder out as its own space rows. Dropping it would hide the
+    // caret's true cell after a typed space.
+    let covered = rows.last().map_or(0, |&(_, end)| end);
+    if covered < buf.len() {
+        let last_cap = cap_for(rows.len().saturating_sub(1));
+        if let Some(last) = rows.last_mut() {
+            let used = str_width(&buf[last.0..last.1]);
+            let take = last_cap.saturating_sub(used).min(buf.len() - covered);
+            last.1 += take;
+        }
+        let start = rows.last().map_or(0, |&(_, end)| end);
+        push_space_rows(&mut rows, buf, start, first_width, cont_width);
     }
     rows
+}
+
+/// Append rows for the run of spaces in `buf[start..]`, splitting at the row
+/// widths (the first append follows the existing `rows`). Used for an
+/// all-whitespace buffer and for whitespace left after the last row.
+fn push_space_rows(
+    rows: &mut Vec<(usize, usize)>,
+    buf: &[char],
+    start: usize,
+    first_width: usize,
+    cont_width: usize,
+) {
+    let mut at = start;
+    while at < buf.len() {
+        let cap = if rows.is_empty() {
+            first_width
+        } else {
+            cont_width
+        }
+        .max(1);
+        let end = (at + cap).min(buf.len());
+        rows.push((at, end));
+        at = end;
+    }
 }
 
 /// The byte offset of the char at char index `index` (saturated to the
@@ -654,5 +709,50 @@ mod tests {
     /// The unwindowed rows of a wrap (test helper).
     fn w_full_rows(buf: &str, first: usize, cont: usize) -> Vec<(usize, usize)> {
         wrap_buffer(buf, 0, first, cont, usize::MAX).rows
+    }
+
+    // --- trailing whitespace (AI-mode "double space" / frozen caret) ---
+
+    #[test]
+    fn wrap_keeps_a_trailing_space_so_the_caret_advances() {
+        // The owner's report: after typing "hello " the row still read
+        // "hello" and the caret did not move, then the next char jumped two
+        // cells. The trailing space must be part of the last row and the
+        // caret must sit after it.
+        let w = wrap_buffer("hello ", 6, 10, 10, 4);
+        assert_eq!(w.rows, vec![(0, 6)]);
+        assert_eq!((w.cursor_row, w.cursor_col), (0, 6));
+
+        // Several trailing spaces keep advancing the caret one cell each.
+        let w = wrap_buffer("hello   ", 8, 10, 10, 4);
+        assert_eq!(w.rows, vec![(0, 8)]);
+        assert_eq!((w.cursor_row, w.cursor_col), (0, 8));
+
+        // A caret *between* trailing spaces still maps to the right cell.
+        let w = wrap_buffer("hello  ", 6, 10, 10, 4);
+        assert_eq!((w.cursor_row, w.cursor_col), (0, 6));
+    }
+
+    #[test]
+    fn wrap_lays_out_an_all_space_buffer_without_panicking() {
+        // Typing only spaces used to index the empty word list and panic.
+        let w = wrap_buffer("   ", 3, 10, 10, 4);
+        assert_eq!(w.rows, vec![(0, 3)]);
+        assert_eq!((w.cursor_row, w.cursor_col), (0, 3));
+
+        // More spaces than fit wrap like any other full row.
+        let w = wrap_buffer(&" ".repeat(25), 25, 10, 10, 10);
+        assert_eq!(w.rows, vec![(0, 10), (10, 20), (20, 25)]);
+        assert_eq!((w.cursor_row, w.cursor_col), (2, 5));
+    }
+
+    #[test]
+    fn wrap_counts_every_internal_space_toward_the_row_width() {
+        // "a  b" is four cells (two spaces), not three: the old fixed one-cell
+        // gap undercounted and could overflow a row.
+        let w = wrap_buffer("a  b", 4, 3, 3, 10);
+        assert_eq!(w.rows, vec![(0, 1), (3, 4)]);
+        let w = wrap_buffer("a  b", 0, 4, 4, 10);
+        assert_eq!(w.rows, vec![(0, 4)]);
     }
 }
