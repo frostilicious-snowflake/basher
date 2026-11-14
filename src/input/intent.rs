@@ -13,13 +13,19 @@
 //!   path) → **shell**;
 //! - the first word is not a command and the assistant is on → **assistant**
 //!   (no bash round trip, no error line);
-//! - the first word *is* a command but the line reads like a sentence
-//!   (`vi höll på att gå igenom kodbasen här`) → **ask**: run it in the shell,
-//!   or send it to the assistant. `y` sends it to the assistant; `n`/Enter
-//!   runs it in the shell — so the behaviour a command-shaped line had before
-//!   is one keypress away and never a surprise;
-//! - a line with an unterminated quote whose first word is a command → **ask**
-//!   (DC-020's case: bash would swallow the Enter into `PS2`);
+//! - the first word *is* a command but the line reads like prose **with
+//!   sentence punctuation** (`who wrote this?`, `find out what's wrong!`) →
+//!   **assistant**, immediately: a question mark, an exclamation, a comma, an
+//!   apostrophe or parentheses are prose signals, never command signals
+//!   (DC-068);
+//! - the first word *is* a command and the line is a plain run of words with
+//!   no sentence punctuation (`vi höll på att gå igenom kodbasen här`) →
+//!   **ask**: run it in the shell, or send it to the assistant. `y` sends it
+//!   to the assistant; `n`/Enter runs it in the shell — so the behaviour a
+//!   command-shaped line had before is one keypress away and never a surprise;
+//! - a line with an unterminated quote whose first word is a command (and that
+//!   is not prose) → **ask** (DC-020's case: bash would swallow the Enter into
+//!   `PS2`);
 //! - the assistant is off → **shell**, always (plain terminal behaviour).
 //!
 //! The module is pure. `is_command` is the caller's knowledge (Basher's PATH
@@ -46,8 +52,15 @@ pub enum Route {
     Ask(AskReason),
 }
 
-/// How many words before a command-shaped line is treated as prose.
+/// How many words a plain statement needs before it is treated as prose.
+/// A punctuated sentence (a question, an exclamation, a comma) needs one fewer.
 const SENTENCE_WORDS: usize = 4;
+
+/// Punctuation that marks prose. These never change what a command does, so
+/// their presence must not disqualify a sentence: `who wrote this?` is prose,
+/// not a request to run `who`. Shell operators (`|&;<>$`*[]{}#=`) are still
+/// hard command signals.
+const SENTENCE_PUNCT: &str = "?!.,;:";
 
 /// Words that prefix a command and are skipped when finding the real one.
 const PREFIXES: [&str; 9] = [
@@ -108,12 +121,23 @@ pub fn first_word(line: &str) -> Option<&str> {
 }
 
 /// Whether a line reads like prose rather than a command: several words, no
-/// shell punctuation, no assignments or quotes, and no flag-, path- or
-/// hyphen-shaped argument (those mean a real command with arguments).
+/// shell operator or assignment, and no flag-, path-, dot- or hyphen-shaped
+/// argument (those mean a real command with arguments).
+///
+/// Sentence punctuation (questions, exclamations, commas, parentheses,
+/// apostrophes) is *prose*, not a command signal. A quote at a token boundary,
+/// however, is shell quoting (`echo "a b c"`), and a `.` inside a word is a
+/// file name — both stay commands.
 #[must_use]
 pub fn looks_like_a_sentence(line: &str) -> bool {
+    // A genuine shell operator or assignment means a command line, never prose.
+    if line.chars().any(|c| "|&;<>$`*[]{}#=".contains(c)) {
+        return false;
+    }
     let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.len() < SENTENCE_WORDS {
+    let punctuated = line.chars().any(|c| matches!(c, '?' | '!' | '.' | ','));
+    let min_words = if punctuated { 3 } else { SENTENCE_WORDS };
+    if tokens.len() < min_words {
         return false;
     }
     // An invocation by path (`./deploy.sh a b c`) is a command, never prose.
@@ -122,17 +146,39 @@ pub fn looks_like_a_sentence(line: &str) -> bool {
             return false;
         }
     }
-    if line.chars().any(|c| "|&;<>()$`*?[]{}#\"'=".contains(c)) {
+    tokens.iter().skip(1).all(|token| is_plain_word(token))
+}
+
+/// Whether `token` reads as a prose word. A quote at either boundary is shell
+/// quoting, not prose; an apostrophe *inside* a word (`what's`) is prose. After
+/// any trailing sentence punctuation is set aside, the word must carry no
+/// flag, path, dot, hyphen or underscore.
+fn is_plain_word(token: &str) -> bool {
+    if token.starts_with('\'')
+        || token.starts_with('"')
+        || token.ends_with('\'')
+        || token.ends_with('"')
+    {
         return false;
     }
-    tokens.iter().skip(1).all(|token| {
-        !token.starts_with('-')
-            && !token.contains('/')
-            && !token.contains('.')
-            && !token.contains('-')
-            && !token.contains('_')
-            && !token.starts_with('~')
-    })
+    let core = token.trim_end_matches(|c: char| SENTENCE_PUNCT.contains(c));
+    if core.is_empty() {
+        return false;
+    }
+    !core.starts_with('-')
+        && !core.contains('/')
+        && !core.contains('.')
+        && !core.contains('-')
+        && !core.contains('_')
+        && !core.starts_with('~')
+}
+
+/// Whether the (already prose-classified) line carries punctuation that makes
+/// it unmistakably a sentence rather than a bare run of command-shaped words.
+/// Such a line goes straight to the assistant; a plain run still asks.
+#[must_use]
+fn has_sentence_punctuation(line: &str) -> bool {
+    line.chars().any(|c| matches!(c, '?' | '!' | '.' | ','))
 }
 
 /// Decide where `line` goes. `is_command` is the caller's PATH index (plus
@@ -156,11 +202,17 @@ pub fn route(line: &str, is_command: &dyn Fn(&str) -> bool, ai_enabled: bool) ->
     let command = is_command(word) || is_shell_builtin(word) || looks_like_a_path(word);
     let quoted = crate::input::has_unbalanced_quote(trimmed);
     if command {
+        // Prose wins over the quote check: a question with an apostrophe
+        // (`find out what's wrong?`) is a sentence, not a shell line that
+        // happens to open a quote (DC-068).
+        if ai_enabled && looks_like_a_sentence(trimmed) {
+            if has_sentence_punctuation(trimmed) {
+                return Route::Ai;
+            }
+            return Route::Ask(AskReason::Sentence);
+        }
         if quoted {
             return Route::Ask(AskReason::Quote);
-        }
-        if ai_enabled && looks_like_a_sentence(trimmed) {
-            return Route::Ask(AskReason::Sentence);
         }
         return Route::Shell;
     }
@@ -202,6 +254,12 @@ mod tests {
             "grep",
             "apt",
             "systemctl",
+            // Words that are also commands but are common at the start of a
+            // prose question (DC-068).
+            "who",
+            "find",
+            "make",
+            "echo",
         ]
         .contains(&word)
     }
@@ -312,6 +370,47 @@ mod tests {
         // A quoted phrase with no command first word is prose: straight to
         // the assistant (the stopping the owner complained about).
         assert_eq!(route("explain \"the widget", &known, true), Route::Ai);
+    }
+
+    #[test]
+    fn a_punctuated_sentence_goes_straight_to_the_assistant() {
+        // The owner's report (DC-068): a `?` used to disqualify the sentence
+        // heuristic, so a question whose first word is a command (`who`,
+        // `find`, `make`) ran in the shell instead of reaching the AI.
+        assert_eq!(route("who wrote this?", &known, true), Route::Ai);
+        assert_eq!(route("find out what's wrong!", &known, true), Route::Ai);
+        assert_eq!(route("make sense of this, please", &known, true), Route::Ai);
+        // Parentheses and apostrophes are prose signals too.
+        assert_eq!(
+            route("find this (the one in src) confusing?", &known, true),
+            Route::Ai
+        );
+    }
+
+    #[test]
+    fn a_question_with_an_apostrophe_is_prose_not_a_quote_stop() {
+        // `what's` opens an unbalanced shell quote, but the sentence test now
+        // runs first, so the line is prose rather than a quote stop.
+        assert_eq!(route("find out what's wrong?", &known, true), Route::Ai);
+    }
+
+    #[test]
+    fn shell_quoting_and_operators_are_still_commands() {
+        // A quote at a token boundary is shell quoting, not prose.
+        assert_eq!(
+            route("echo \"hello world again\"", &known, true),
+            Route::Shell
+        );
+        assert_eq!(route("echo 'a b c'", &known, true), Route::Shell);
+        // Real operators and globs keep a line in the shell.
+        assert_eq!(route("find . -name '*.rs'", &known, true), Route::Shell);
+        assert_eq!(route("ls vi har filer | wc -l", &known, true), Route::Shell);
+        // A real command with arguments that happen to be plain words still
+        // asks (Enter = the shell) unless it carries sentence punctuation.
+        assert_eq!(
+            route("sudo systemctl restart nginx", &known, true),
+            Route::Ask(AskReason::Sentence)
+        );
     }
 
     #[test]
