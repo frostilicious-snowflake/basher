@@ -214,6 +214,16 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_alias_goes_to_the_shell() {
+        // DC-067: the caller's set includes the names the shell defines, so
+        // `ll` (an alias) must not be mistaken for prose.
+        let with_aliases = |word: &str| known(word) || ["ll", "gs"].contains(&word);
+        assert_eq!(route("ll", &with_aliases, true), Route::Shell);
+        assert_eq!(route("ll -la", &with_aliases, true), Route::Shell);
+        assert_eq!(route("gs main", &with_aliases, true), Route::Shell);
+    }
+
+    #[test]
     fn a_builtin_goes_to_the_shell() {
         assert_eq!(route("cd ..", &known, true), Route::Shell);
         assert_eq!(route("export FOO=bar", &known, true), Route::Shell);

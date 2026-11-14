@@ -5,6 +5,7 @@ pub mod editor;
 pub mod ghost;
 pub mod intent;
 pub mod palette;
+pub mod shell_defs;
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,

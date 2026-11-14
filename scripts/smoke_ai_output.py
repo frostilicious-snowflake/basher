@@ -136,10 +136,14 @@ class StubServer:
         self.httpd.shutdown()
 
 
-def make_clean_shell(root):
+def make_clean_shell(root, source_home=None):
     rc = os.path.join(root, "clean.rc")
     with open(rc, "w") as f:
         f.write("PS1='PROMPT> '\nunset PROMPT_COMMAND\n")
+        if source_home is not None:
+            # A harness home: the app reads its rc files for aliases/functions
+            # (DC-067) and the shell must define the same ones.
+            f.write('. "$HOME/.bashrc"\n')
     wrapper = os.path.join(root, "clean.sh")
     with open(wrapper, "w") as f:
         f.write(f"#!/bin/bash\nexec /bin/bash --noprofile --rcfile {rc} -i\n")
@@ -148,10 +152,12 @@ def make_clean_shell(root):
 
 
 class Session:
-    def __init__(self, root, width, height, llm, text_width=None):
+    def __init__(self, root, width, height, llm, text_width=None, home=None):
         self.width, self.height = width, height
         self.screen = pyte.Screen(width, height)
         self.stream = pyte.ByteStream(self.screen)
+        if home is not None:
+            os.makedirs(home, exist_ok=True)
         config_home = os.path.join(root, "config")
         os.makedirs(os.path.join(config_home, "basher"), exist_ok=True)
         ui = {"splash": "never"}
@@ -160,7 +166,9 @@ class Session:
         with open(os.path.join(config_home, "basher", "config.json"), "w") as f:
             f.write(json.dumps({"llm": llm, "ui": ui}))
         env = dict(os.environ)
-        env["SHELL"] = make_clean_shell(root)
+        env["SHELL"] = make_clean_shell(root, source_home=home)
+        if home is not None:
+            env["HOME"] = home
         env["XDG_CONFIG_HOME"] = config_home
         env["XDG_STATE_HOME"] = os.path.join(root, "state")
         env["XDG_DATA_HOME"] = os.path.join(root, "data")

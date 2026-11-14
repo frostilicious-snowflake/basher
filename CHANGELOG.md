@@ -198,6 +198,20 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Aliases and functions from your shell's rc files work again (task 081,
+  DC-067).** With the assistant enabled, typing an alias (`ll`, `gs`, …) sent
+  the line to the model instead of the shell: the pre-shell router knew the
+  PATH executables and bash's built-ins, but not the names *your* shell
+  defines. Basher now reads the rc files at startup (`.bashrc`,
+  `.bash_aliases`, `.profile`; the zsh and fish equivalents) and adds every
+  `alias` and function name to the router's command set, so those lines reach
+  the real shell exactly like any other command. Defining an alias in the
+  session is picked up too, and the ghost-text trigger uses the same set (it no
+  longer asks the model to "translate" an alias). Parsing, not spawning: the
+  startup path stays fast and your rc never runs outside the PTY. Covered by
+  `scripts/smoke_intent_routing.py`, which proves an alias and a function run
+  in the shell while a phrase still goes straight to the assistant.
+
 - **The F1 command palette and the topbar speak Swedish (task 080).** The
   command palette's overlay chrome, its 25 help lines, and the topbar labels
   (`Commands`, `Settings`, `AI`, `RO`, `Panel`, `(AI active)`) now come from the

@@ -1798,9 +1798,10 @@ struct App {
     /// Ghost text (task 018): when the in-flight suggestion was requested
     /// (the spinner frame clock).
     ghost_pending_at: Option<Instant>,
-    /// Ghost text (task 018): the file names of the PATH directories,
-    /// collected once at startup — the trigger's set of known commands.
-    executable_names: HashSet<String>,
+    /// The command names the router (DC-044) and the ghost trigger (task 018)
+    /// can trust: the PATH executables plus the user's shell aliases and
+    /// functions, read once at startup (DC-067).
+    known_commands: HashSet<String>,
     /// NL→command memory (task 023): the remembered phrase→command pairs
     /// (`journal/memory.jsonl`); `disabled` when journaling is off.
     memory: journal::memory::Memory,
@@ -1969,7 +1970,16 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     // Compaction (task 022): the result channel of the in-flight manual
     // summary call (the same pattern).
     let (compact_tx, compact_rx) = channel();
-    let executable_names = ghost::path_executable_names(&std::env::var("PATH").unwrap_or_default());
+    let mut known_commands =
+        ghost::path_executable_names(&std::env::var("PATH").unwrap_or_default());
+    // The user's aliases and functions live in the rc files, not on the PATH;
+    // without them the router sends `ll` to the assistant instead of the shell
+    // (DC-067).
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    known_commands.extend(input::shell_defs::names(
+        &shell,
+        dirs::home_dir().as_deref(),
+    ));
 
     let mut app = App {
         terminal,
@@ -2021,7 +2031,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         ghost_rx,
         ghost_input_at: None,
         ghost_pending_at: None,
-        executable_names,
+        known_commands,
         memory: journal::get()
             .map(|j| journal::memory::Memory::load(j.journal_dir()))
             .unwrap_or_else(journal::memory::Memory::disabled),
@@ -2518,6 +2528,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         let mut submitted: Option<String> = None;
                         if let Some(line) = app.watcher.take_submitted_line() {
                             app.pending.submit(&line);
+                            // A definition typed at the prompt changes the
+                            // shell's command set: keep the router in step for
+                            // the next line (DC-067).
+                            input::shell_defs::learn(&line, &mut app.known_commands);
                             // Intent routing (task 051): decide where the
                             // line goes *before* the shell sees it. A phrase
                             // never costs a bash round trip (or a
@@ -2528,7 +2542,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             let ai_on = AiAvailability::from_config(&app.config).is_enabled();
                             let route = input::intent::route(
                                 &line,
-                                &|word| app.executable_names.contains(word),
+                                &|word| app.known_commands.contains(word),
                                 ai_on,
                             );
                             let enter = match input::from_key(key) {
@@ -4031,7 +4045,7 @@ impl App {
             || self.ghost.is_ready()
             || self.ghost.is_pending()
             || !self.watcher.armed()
-            || !ghost::should_request(self.watcher.line(), &self.executable_names)
+            || !ghost::should_request(self.watcher.line(), &self.known_commands)
         {
             return;
         }

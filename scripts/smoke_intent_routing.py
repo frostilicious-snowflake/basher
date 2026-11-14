@@ -7,10 +7,12 @@ and flashed `command not found`. Now:
   1. a phrase (first word not a command) goes **straight to the assistant** —
      no shell error line, no round trip;
   2. a real command runs in the shell and starts no turn;
-  3. a command-shaped *sentence* (`ls vi har många filer här`) **asks**:
+  3. an **alias and a function from the shell's rc file** run in the shell,
+     not the assistant (DC-067: those names are part of the router's set);
+  4. a command-shaped *sentence* (`ls vi har många filer här`) **asks**:
      `y` sends it to the assistant, `n`/Enter runs it in the shell;
-  4. an unterminated quote with a command first word still asks (DC-020);
-  5. a **bracketed paste** reaches the assistant as the whole line, not just
+  5. an unterminated quote with a command first word still asks (DC-020);
+  6. a **bracketed paste** reaches the assistant as the whole line, not just
      its first word (task 064: the paste must feed the line mirror, or the
      pre-shell router never sees the line and the 127 seam sends the bare
      command name).
@@ -42,9 +44,20 @@ def main():
     root = tempfile.mkdtemp(prefix="basher-smoke-intent-")
     checks = []
     try:
+        # A harness home: the app parses these rc files for the router's
+        # command set (DC-067), and the clean shell sources the same file.
+        home = os.path.join(root, "home")
+        os.makedirs(home, exist_ok=True)
+        with open(os.path.join(home, ".bashrc"), "w") as f:
+            f.write(
+                "alias zzalias='echo ALIAS_RAN'\n"
+                "zzfunc() { echo FUNC_RAN; }\n"
+            )
         # ---- The typed-input routing cases (task 051). ----
         stub = StubServer([ANSWER], 0.0)
-        session = Session(os.path.join(root, "p"), 100, 30, llm_config(stub.base_url()))
+        session = Session(
+            os.path.join(root, "p"), 100, 30, llm_config(stub.base_url()), home=home
+        )
         try:
             session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
 
@@ -72,7 +85,37 @@ def main():
                 )
             )
 
-            # 3. A command-shaped sentence asks; `n` gives it to the shell.
+            # 3. An alias from the rc file runs in the shell (DC-067). Before
+            # the fix, `zzalias` was an unknown first word and went straight
+            # to the assistant, so no alias from .bashrc was ever honored.
+            session.send("zzalias\r")
+            alias_ran = session.wait_for(
+                lambda s: "ALIAS_RAN" in s.text(), timeout=10
+            )
+            session.pump(0.5)
+            checks.append(
+                (
+                    "an alias from .bashrc runs in the shell, not the assistant",
+                    alias_ran
+                    and ANSWER not in session.text().split("zzalias")[-1],
+                    session.text()[-300:],
+                )
+            )
+
+            # 4. A function from the rc file runs in the shell too.
+            session.send("zzfunc\r")
+            func_ran = session.wait_for(lambda s: "FUNC_RAN" in s.text(), timeout=10)
+            session.pump(0.5)
+            checks.append(
+                (
+                    "a function from .bashrc runs in the shell, not the assistant",
+                    func_ran
+                    and ANSWER not in session.text().split("zzfunc")[-1],
+                    session.text()[-300:],
+                )
+            )
+
+            # 5. A command-shaped sentence asks; `n` gives it to the shell.
             session.send("ls vi har många filer här\r")
             asked = session.wait_for(
                 lambda s: "reads like a sentence" in s.text(), timeout=10
@@ -91,7 +134,7 @@ def main():
                 )
             )
 
-            # 4. The same sentence with `y`: the assistant gets it.
+            # 6. The same sentence with `y`: the assistant gets it.
             session.send("ls vi har många filer här\r")
             session.wait_for(lambda s: "reads like a sentence" in s.text(), timeout=10)
             session.send("y")
@@ -101,7 +144,7 @@ def main():
                  session.text()[-300:])
             )
 
-            # 5. An unterminated quote with a command first word still asks.
+            # 7. An unterminated quote with a command first word still asks.
             session.send("echo \"hello\r")
             quoted = session.wait_for(
                 lambda s: "unterminated quote" in s.text(), timeout=10
@@ -116,7 +159,7 @@ def main():
             session.quit()
             stub.stop()
 
-        # ---- 6. A bracketed paste reaches the assistant as the whole line
+        # ---- 8. A bracketed paste reaches the assistant as the whole line
         # (task 064). The stub echoes the user message back, so the assertion
         # is about *what the model received*, not just that a turn started.
         echo_stub = StubServer([], 0.0, echo=True)
