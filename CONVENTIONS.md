@@ -38,6 +38,7 @@
 - [ ] Relevant `scripts/smoke_*.py` harnesses run for the touched surfaces
 - [ ] `CONVENTIONS.md` rules respected (no unwrap, single LLM client, etc.)
 - [ ] New config options are reachable from `:settings` (configuration parity, DC-050)
+- [ ] Crate version bumped (`AGENTS.md` § Versioning — a fix is a patch bump)
 - [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
 - [ ] ADR written if a decision was made or changed
 - [ ] Task card moved to `tasks/done/`

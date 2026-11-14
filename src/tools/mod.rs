@@ -11,8 +11,11 @@
 //! filesystem via the sidecar), `web_search` (SearXNG), `subagent`
 //! (offloading a sub-task; the real runner arrives with the agent loop),
 //! `load_skill` (skill recipes, DC-023; registered only when skills
-//! exist), `notes` (the model-written fact store, DC-049).
+//! exist), `notes` (the model-written fact store, DC-049), `basher` (the
+//! app's own surface: quit, settings, the command list — task 084; registered
+//! on the agent thread, which owns the event sender it needs).
 
+pub mod basher;
 pub mod fetch_url;
 pub mod load_skill;
 pub mod notes;

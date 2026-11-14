@@ -57,6 +57,7 @@ The shell remains the default executor and the old `command not found` seam rema
 | **undo** | List and restore journaled destructive operations (see Undo below) |
 | **remember** / **recall** / **forget** | The AI's durable notes about this machine and project (`notes.jsonl`) |
 | **spawn_subagent** | Offloads a self-contained sub-task to a fresh-context agent run |
+| **basher** | Basher's own surface: `quit` (always asks `quit Basher? [y/N]` first), `settings`, `commands` — the panel and the command list, opened for you when the turn ends |
 
 ## Features
 
@@ -158,7 +159,7 @@ Exit the app and every Basher key returns immediately. `Ctrl+Q` resumes meaning 
 | `Tab` (in a turn) | Expand/collapse reasoning |
 | `Esc` | Stop a running turn / dismiss pickers (in the side panel: return focus to the app) |
 | `Alt+S` / `Alt+A` / `Alt+R` | Settings / AI toggle / read-only |
-| `:ro` `:undo` `:resume` `:export` `:memory` `:notes` `:note` `:skills` `:trust` `:journal` `:afk` `:new` `:compress` `:help` | Built-in commands (they work in AI mode too; `F1` lists them all) |
+| `:ro` `:undo` `:resume` `:export` `:memory` `:notes` `:note` `:skills` `:trust` `:journal` `:afk` `:new` `:compress` `:help` `:exit` | Built-in commands (they work in AI mode too; `F1` lists them all). `:exit`/`:quit`/`:q` ask `quit Basher? [y/N]` — as do the bare words in AI mode |
 | `Ctrl+Q` | Quit Basher (at the shell prompt; inside a full-screen app it is the app's key) |
 | `Ctrl+Alt+B` | While a full-screen app owns the screen: open/close the AI side panel (also clickable as `Panel(Ctrl+Alt+B)` in the topbar) — the one key the app never receives |
 | `PageUp` / `PageDown` (panel) | Scroll the side panel's conversation |
@@ -351,6 +352,7 @@ Reproduce the slowness for a minute or two, quit, and send that file (plus `unam
 - [x] Page fetching: managed trafilatura and external crawl4ai
 - [x] Full-screen app keyboard ownership + the AI side panel (DC-047/DC-048)
 - [x] AI notes (`remember` / `recall` / `forget`, `:notes` / `:note`)
+- [x] The assistant can ask Basher to open its own surfaces, and `exit`/`:quit` confirm before quitting (DC-071)
 - [x] Single self-contained binary distribution (`scripts/dist.sh`)
 - [x] Native local model mode (`llm.mode: native` detects the GPU and runs the official llama.cpp build for it; DC-062, DC-063)
 - [x] Settings/wizard navigation: section-bar overview, `/` search, `?` help, free step walking (DC-054)

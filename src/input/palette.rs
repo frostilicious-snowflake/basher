@@ -117,6 +117,13 @@ pub const ENTRIES: &[Entry] = &[
         command: Some(":help"),
     },
     Entry {
+        keys: ":exit",
+        // Task 084: the same help text as the Ctrl+Q row — `:exit`/`:quit`
+        // and Ctrl+Q are the same gate.
+        help_key: "palette-quit",
+        command: Some(":exit"),
+    },
+    Entry {
         keys: "F1",
         help_key: "palette-help",
         command: None,
@@ -368,6 +375,7 @@ mod tests {
                         | Some(crate::input::builtins::Builtin::Afk)
                         | Some(crate::input::builtins::Builtin::New)
                         | Some(crate::input::builtins::Builtin::Compress { .. })
+                        | Some(crate::input::builtins::Builtin::Exit)
                 ),
                 "palette row {command:?} is not a known built-in"
             );

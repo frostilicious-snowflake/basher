@@ -16,7 +16,7 @@
 
 | File / Directory | Purpose |
 |---|---|
-| `AGENTS.md` | This entry point — reading order, file map, portability, tokens |
+| `AGENTS.md` | This entry point — reading order, file map, portability, versioning, tokens |
 | `README.md` | Project vision, architecture, features, full configuration reference |
 | `CONVENTIONS.md` | Workflow, hard rules, token tracking, definition of done |
 | `DECISIONS.md` | Binding architectural decisions with steelman reasoning |
@@ -39,6 +39,20 @@ Basher targets Linux as tier 1, macOS as tier 2, and Windows as tier 3 (ConPTY p
 - **Shell-agnostic output parsing**: seams that read shell output must match substrings that hold across shells (bash and zsh at minimum), not exact bash strings. Per-shell quirks stay inside the seam.
 - **zsh matters**: macOS defaults to zsh; changes to PTY spawn, cwd tracking, prompt capture, or quote/echo handling must at least not assume bash-only behavior. Add zsh to the E2E matrix when touching these.
 - When a change adds a new OS dependency (syscall, path convention, shell behavior), put it behind the existing seam or create one, and note the portability impact in the commit message.
+
+## Versioning
+
+> **Bump the crate version after every change — never leave it untouched.** A
+> fix is a patch bump (`0.2.0` → `0.2.1`); a new feature set is a minor bump
+> (`0.2.x` → `0.3.0`); a breaking change of the config/CLI surface is a major
+> bump. The version lives in `Cargo.toml` (and `Cargo.lock`) only: the HUD, the
+> splash, the CLI and the `basher/…` user agent all read it from
+> `CARGO_PKG_VERSION`, so one edit is the whole bump.
+
+Record the bump in `CHANGELOG.md` (`### Changed`, first bullet: "**Basher
+x.y.z.**" with one sentence on why) and state the new version in the session
+summary. `dist/` artifacts and an installed copy are rebuilt/refreshed by hand
+after the bump; the release binary is what the smoke harnesses run.
 
 ## Decision Rule
 

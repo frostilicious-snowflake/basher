@@ -9,6 +9,17 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Basher's own surface is now the assistant's to ask for, and `exit` asks
+  before it quits (task 084, DC-071).** A new `basher` tool (`quit`,
+  `settings`, `commands`) is the model's first lever on the app instead of the
+  machine: it requests the action and the app applies it once the turn has
+  finished — and a quit still has to be confirmed. The same confirmation covers
+  the user's own words: `exit`/`quit`/`logout` typed in AI mode, where every
+  line otherwise goes to the assistant as chat, and the new
+  `:exit`/`:quit`/`:q` built-in (shell prompt, AI mode and the F1 list). `y`
+  quits through the same teardown Ctrl+Q uses; anything else — including a bare
+  Enter — keeps Basher running.
+
 - **Basher speaks Swedish (tasks 078/079, DC-066).** A new **Language** row in
   `:settings` → Appearance cycles **Auto (system)** / **English** / **Svenska`.
   `ui.language` defaults to `auto`, so a Swedish machine shows the settings
@@ -86,12 +97,13 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
-- **Basher 0.2.0.** The crate version moves from `0.1.0` to `0.2.0` (the HUD,
-  the splash and the `basher/…` user agent all read it from
-  `CARGO_PKG_VERSION`, so nothing else changes). This is the first bump since
-  the terminal backbone landed; everything below — the assistant, the intent
-  router, the journal and memory, the local llama.cpp path, localization — is
-  part of this version.
+- **Basher 0.2.1.** The crate version moves from `0.1.0` to `0.2.1` (the HUD,
+  the splash, the CLI and the `basher/…` user agent all read it from
+  `CARGO_PKG_VERSION`, so nothing else changes). `0.2.0` carried the
+  cursor-aware line mirror, `0.2.1` the quit gate and the assistant's `basher`
+  tool. These are the first bumps since the terminal backbone landed;
+  everything below — the assistant, the intent router, the journal and memory,
+  the local llama.cpp path, localization — is part of this version.
 
 - **The splash and Welcome use one legible wordmark with a first-launch reveal
   (card 040).** `BASHER` in ANSI Shadow — the previous attempt transcribed the
@@ -2572,3 +2584,58 @@ Version bumped `0.1.0` → `0.2.0` (`Cargo.toml`/`Cargo.lock`; the HUD, splash
 and user agent read `CARGO_PKG_VERSION`, so `basher --version` now prints
 `basher 0.2.0`). The release binary was rebuilt and both smokes above ran
 against it.
+
+### Session — 2026-11-14 (task 084: the assistant can control Basher; 0.2.1)
+
+The owner asked whether Basher has tool calls that control *itself* — open the
+settings, the command list, quit — and reported that `exit`, typed while AI
+mode owns the input line, neither asked nor quit:
+
+> Har basher tillgång till tool calls för att kontrollera sig själv? Alltså
+> öppna settings och kommandolistan, avsluta etc? För om jag skriver "exit" när
+> AI är igång för allt (ctrl + space är tryckt) då borde den fråga om jag vill
+> avsluta basher och helt enkelt avsluta sig själv om jag vill det.
+
+Both halves were missing. `exit` in AI mode went to the model as chat (DC-021
+hands every AI-mode line to the assistant); the same word at the shell prompt
+belonged to the shell, and Basher offered no gate of its own; and every tool in
+the registry (`run_command`, `read_file`, … `remember`, `spawn_subagent`) acted
+on the machine, none on the app.
+
+Fixed in one design (DC-071). **One quit gate, two sources**: a new
+`quit Basher? [y/N]` confirmation (`app::ExitChoice`) reuses the `QuoteChoice`
+key set verbatim — an explicit `y` accepts, `n`/`N`/`Esc`/`Enter` declines, any
+other key keeps it open — and is raised by `exit`/`quit`/`logout` typed in AI
+mode (echoed to the grid like a built-in, then intercepted before any turn),
+by the new `:exit`/`:quit`/`:q` built-in (so the shell prompt and the F1 list
+work too), and by the assistant's new `basher` tool. Accepting quits through
+the flag Ctrl+Q already uses; the event loop checks it once per iteration, so
+every source lands in the same teardown (the gate joins every `quote_choice`
+guard: ghost text, the AI row, the overlay, the 127 seam, the mouse and the
+paste path). **The assistant may only ask**: `tools::basher::BasherTool`
+(`quit`, `settings`, `commands`) sends `AgentEvent::AppActionRequested` on the
+event channel the agent thread already owns, the UI records it as
+`ActiveTurn::pending_app_action`, and `end_turn` applies it — when the overlay
+is gone and the app owns the screen, because the settings pane is a blocking
+modal and the palette takes the keyboard. A model-issued `quit` therefore
+raises the same confirmation, with a line that names who asked, so an
+instruction read off a web page still cannot close the terminal. The tool is
+registered on the agent thread (it needs that thread's sender, and a sub-agent
+has no business quitting the app) and named in the honest prompt list.
+
+Verified: `cargo test` **1268 passed** / 0 failed / 3 ignored (16 new tests:
+the built-in and its aliases, the tool's five action mappings, its unknown
+action and dead-UI results, `display_for_tool`, `is_exit_word`, the gate's key
+set and prompt, and the event landing on the turn instead of the transcript),
+`cargo fmt --check` clean. A new PTY harness, `scripts/smoke_quit.py`, is
+**5/5 ALL PASSED**: `exit` in AI mode asks and starts no turn, `n` declines and
+Basher keeps running, Ctrl+Q answers the open gate and exits with status 0,
+`:quit` at the shell prompt asks and `y` quits, and a stub model calling
+`basher {"action":"quit"}` reaches the confirmation through the real agent
+loop (then `y` quits). The loop's single `quit_requested`
+check also repairs an older hole: the F1 list's `:settings` row followed by
+the panel's Quit set the flag with nothing to consume it, so the Quit did
+nothing — and the stale flag could quit Basher on a later AI-mode or panel key.
+Version bumped `0.2.0` → `0.2.1`
+(`AGENTS.md` gains the standing rule: bump after every change — a fix is a
+patch bump — and `CONVENTIONS.md`'s definition of done names it).

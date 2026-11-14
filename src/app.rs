@@ -41,8 +41,8 @@ use ratatui::Terminal;
 use crate::agent::{
     prompt::{system_prompt, system_prompt_with_skills_and_notes},
     subagent::LoopRunner,
-    Agent, AgentConfig, AgentDeps, AgentEvent, AgentThread, ApprovalDecision, ApprovalPolicy,
-    ChannelGate, ConversationState, FinishReason, LlmTransport,
+    Agent, AgentConfig, AgentDeps, AgentEvent, AgentThread, AppAction, ApprovalDecision,
+    ApprovalPolicy, ChannelGate, ConversationState, FinishReason, LlmTransport,
 };
 use crate::ai::capture::{format_explain_input, OutputCapture};
 use crate::ai::filter::LineFilter;
@@ -1032,6 +1032,9 @@ fn apply_event_to_turn(
             });
         }
         AgentEvent::ApprovalRequested { .. } | AgentEvent::Finished { .. } => {}
+        // The UI action (task 084) is the turn's, not the transcript's: it is
+        // recorded in `apply_turn_event` and applied in `end_turn`.
+        AgentEvent::AppActionRequested { .. } => {}
     }
 }
 
@@ -1595,6 +1598,10 @@ struct ActiveTurn {
     /// a finish with a known non-zero exit marks the remembered pair
     /// failed (`memory.record_failure`).
     running_commands: std::collections::HashMap<String, String>,
+    /// A UI action the assistant's `basher` tool asked for (task 084), applied
+    /// once the turn has finished: `end_turn` reads it and quits, opens the
+    /// settings, or opens the command list. Never applied mid-turn.
+    pending_app_action: Option<AppAction>,
 }
 
 /// Which pane owns the keyboard while the side panel is open (task 058,
@@ -1709,6 +1716,11 @@ struct App {
     /// detected `command not found` no longer opens a choice — it starts the
     /// turn directly.
     quote_choice: Option<QuoteChoice>,
+    /// The open `quit Basher?` confirmation (task 084): raised by the user's
+    /// `exit`/`:exit` or by the assistant's `basher` tool, and answered with
+    /// the same keys as the quote choice. `y` sets [`App::quit_requested`],
+    /// which the event loop turns into Ctrl+Q's teardown.
+    exit_choice: Option<ExitChoice>,
     /// The last line submitted to the shell (sticky-conversation
     /// bookkeeping, DC-016).
     pending: PendingLine,
@@ -2001,6 +2013,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         context_usage: None,
         turn: None,
         quote_choice: None,
+        exit_choice: None,
         pending: PendingLine::new(),
         sidecar: None,
         sidecar_info: None,
@@ -2353,6 +2366,12 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // the shell (the line was killed when the picker
                         // opened).
                         app.handle_resume_key(key);
+                    } else if app.exit_choice.is_some() {
+                        // The quit confirmation (task 084) owns the keyboard
+                        // before everything else, including a running turn:
+                        // the assistant's `basher` request and the user's
+                        // typed `exit` share this gate.
+                        app.handle_exit_choice_key(key);
                     } else if app.quote_choice.is_some() {
                         app.handle_quote_choice_key(key);
                     } else if app.palette.is_some() {
@@ -2625,7 +2644,11 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                     }
                 }
                 Event::Paste(text) => {
-                    if app.turn.is_none() {
+                    if app.exit_choice.is_some() || app.quote_choice.is_some() {
+                        // An open choice owns the keyboard (DC-020, task 084):
+                        // text pasted under it must not land in the shell line
+                        // or the AI editor the choice is holding.
+                    } else if app.turn.is_none() {
                         if app.panel_open && app.panel_focus == PaneFocus::Panel {
                             // The panel has focus (task 058): the paste goes
                             // into its prompt, never into the app's PTY.
@@ -2793,6 +2816,16 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             }
         }
 
+        // A quit the user confirmed (the `exit`/`:exit` choice, or the
+        // assistant's `basher` tool — task 084) tears down exactly like
+        // Ctrl+Q. Checked here so every source lands in one place: the key
+        // handler, `end_turn` (a deferred tool request), or a mouse click on
+        // the topbar's quit.
+        if app.quit_requested {
+            app.cleanup();
+            return Ok(());
+        }
+
         // If the shell exited, show a message and quit on the next key.
         if app.shell_exited() {
             app.show_shell_exited()?;
@@ -2824,6 +2857,55 @@ pub struct QuoteChoice {
 #[must_use]
 pub fn quote_choice_line(line: &str) -> String {
     format!("unterminated quote: {line} — talk to the assistant? [y/N]")
+}
+
+/// The words that ask Basher to quit when they are typed in AI mode (task
+/// 084), where every line would otherwise go to the model as chat. Trimmed and
+/// case-insensitive; `:`-commands (`:exit`, `:quit`, `:q`) are the built-in
+/// path and never reach here.
+#[must_use]
+pub fn is_exit_word(line: &str) -> bool {
+    let word = line.trim();
+    ["exit", "quit", "logout"]
+        .iter()
+        .any(|candidate| word.eq_ignore_ascii_case(candidate))
+}
+
+/// An open "quit Basher?" confirmation (task 084).
+///
+/// One gate serves both sources: the user's own words (`exit` in AI mode,
+/// `:exit`/`:quit`/`:q` anywhere) and the assistant's `basher` tool. Nothing
+/// that asks Basher to disappear acts before this is accepted — the app's
+/// teardown is Ctrl+Q's, and it only runs on `y`.
+#[derive(Debug, Clone)]
+pub struct ExitChoice {
+    /// The full confirmation line (shown reverse-video).
+    pub prompt: String,
+}
+
+/// The confirmation line. `source` names who asked, so the gate can never be
+/// mistaken for something the user typed when the assistant asked instead.
+#[must_use]
+pub fn exit_choice_line(source: Option<&str>) -> String {
+    match source {
+        Some(who) => format!("{who} asked to quit Basher — quit? [y/N]"),
+        None => "quit Basher? [y/N]".to_owned(),
+    }
+}
+
+/// What a key press does to the open quit confirmation: `y`/`Y` accepts,
+/// `n`/`N`/`Esc`/`Enter` declines, anything else keeps it waiting (task 084).
+///
+/// Deliberately the same key set as [`quote_choice_decision`] — and
+/// deliberately an explicit `y`: the safe default for a destructive choice is
+/// that a stray Enter declines. The one addition is Ctrl+Q, the app's own quit
+/// chord: with the gate already open it is an unambiguous yes.
+#[must_use]
+pub fn exit_choice_decision(key: &KeyEvent) -> ChoiceDecision {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
+        return ChoiceDecision::Accept;
+    }
+    quote_choice_decision(key)
 }
 
 /// What a key press does to the open quote choice (DC-020): `y` accepts,
@@ -3078,6 +3160,14 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
         }
         AgentEvent::Finished { reason } => {
             turn.reason = Some(reason.clone());
+        }
+        AgentEvent::AppActionRequested { action } => {
+            // Task 084: the assistant's `basher` tool asked for a UI action.
+            // It is recorded on the turn and applied in `end_turn`, when the
+            // overlay is gone and the app can hand the screen to the settings
+            // pane or the command list — or raise the quit confirmation over a
+            // fresh prompt.
+            turn.pending_app_action = Some(*action);
         }
         _ => {}
     }
@@ -3342,9 +3432,13 @@ impl App {
     /// the terminal grid are no-ops. Returns `true` when the user asked to
     /// quit (Ctrl+Q in the settings panel opened from a click).
     fn handle_topbar_mouse(&mut self, mouse: &MouseEvent) -> bool {
-        if self.quote_choice.is_some() || self.undo_view.is_some() || self.resume_view.is_some() {
-            // The choice (DC-020), the undo list (DC-024), or the session
-            // picker (task 020) owns the keyboard; ignore the pointer.
+        if self.exit_choice.is_some()
+            || self.quote_choice.is_some()
+            || self.undo_view.is_some()
+            || self.resume_view.is_some()
+        {
+            // A choice (DC-020, task 084), the undo list (DC-024), or the
+            // session picker (task 020) owns the keyboard; ignore the pointer.
             return false;
         }
         let action = if mouse.row == 0 {
@@ -3985,6 +4079,7 @@ impl App {
             self.turn.is_some(),
             self.ai_mode,
             self.quote_choice.is_some()
+                || self.exit_choice.is_some()
                 || self.undo_view.is_some()
                 || self.history_view.is_some()
                 || self.resume_view.is_some(),
@@ -4330,9 +4425,10 @@ impl App {
         if !AiAvailability::from_config(&self.config).is_enabled() || self.turn.is_some() {
             return;
         }
-        if self.quote_choice.is_some() {
+        if self.quote_choice.is_some() || self.exit_choice.is_some() {
             // A quote choice is open: its intercepted Enter never reached the
-            // shell, so this 127 cannot belong to it — leave it alone.
+            // shell, so this 127 cannot belong to it — leave it alone. The
+            // quit confirmation (task 084) holds the keyboard the same way.
             return;
         }
         // The AI input is the full pending line when this 127 is for it
@@ -4384,6 +4480,42 @@ impl App {
             // Keep waiting: the choice stays open.
             ChoiceDecision::Keep => self.quote_choice = Some(choice),
         }
+    }
+
+    /// Resolve the open quit confirmation with a key press (task 084): `y`
+    /// accepts — the app asks the event loop to tear down exactly like Ctrl+Q
+    /// (`quit_requested`); `n`/`N`/`Esc`/`Enter` (and anything else that
+    /// declines) cancels with a notice; any other key keeps it waiting.
+    fn handle_exit_choice_key(&mut self, key: KeyEvent) {
+        let Some(choice) = self.exit_choice.take() else {
+            return;
+        };
+        match exit_choice_decision(&key) {
+            ChoiceDecision::Accept => {
+                // The gate is consumed (the `take` above) and the teardown
+                // itself happens in the event loop, which owns the "leave the
+                // loop" decision for every quit source.
+                self.quit_requested = true;
+                self.dirty = true;
+            }
+            ChoiceDecision::Decline => {
+                self.notice = Some(("quit cancelled".to_owned(), Instant::now()));
+                self.dirty = true;
+            }
+            // Keep waiting: the confirmation stays open.
+            ChoiceDecision::Keep => self.exit_choice = Some(choice),
+        }
+    }
+
+    /// Raise the quit confirmation (task 084), `source` naming who asked
+    /// (`None` = the user's own typed word, `Some("the assistant")` = the
+    /// model's `basher` tool). Nothing else about the app changes: quitting
+    /// happens only if the user answers `y`.
+    fn confirm_exit(&mut self, source: Option<&str>) {
+        self.exit_choice = Some(ExitChoice {
+            prompt: exit_choice_line(source),
+        });
+        self.dirty = true;
     }
 
     /// Open the undo list (`:undo`, DC-024): the recent destructive ops
@@ -4886,12 +5018,17 @@ impl App {
         // Rotate the current conversation to disk before it is replaced.
         self.persist_conversation();
         // The honest tool list (the same one a fresh turn gets): the
-        // default registry for the current config plus `spawn_subagent`.
+        // default registry for the current config plus `spawn_subagent` and
+        // `basher` (task 084).
         let registry = build_default_registry(&self.config, self.sidecar_info.as_ref());
         let mut tools = registry.list();
         tools.push((
             "spawn_subagent".to_owned(),
             crate::tools::subagent::DESCRIPTION.to_owned(),
+        ));
+        tools.push((
+            "basher".to_owned(),
+            crate::tools::basher::DESCRIPTION.to_owned(),
         ));
         let prompt = system_prompt(&self.config, &tools);
         let state = crate::ai::persistence::state_from_record(
@@ -5257,10 +5394,17 @@ impl App {
                 // `:help` / `:commands` (task 046): the same list F1 opens.
                 self.open_palette();
             }
+            builtins::Builtin::Exit => {
+                // `:exit` / `:quit` / `:q` (task 084): ask first. The built-in
+                // path intercepts the Enter (the shell never sees the line),
+                // and the teardown is the same one Ctrl+Q uses — via
+                // `quit_requested` when the confirmation is accepted.
+                self.confirm_exit(None);
+            }
             builtins::Builtin::Unknown(name) => {
                 self.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :notes, :trust, :afk, :new, :compress"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :notes, :trust, :afk, :new, :compress, :exit"
                                     ),
                                     Instant::now(),
                                 ));
@@ -5294,6 +5438,16 @@ impl App {
                     }
                 }
             }
+            return;
+        }
+        // `exit`/`quit`/`logout` typed in AI mode (task 084): here the words
+        // mean what they mean in a shell, and sending them to the model as
+        // chat (the old behaviour) answered nothing. The line is echoed like a
+        // built-in — the grid keeps the user's own words — and Basher asks
+        // before it tears anything down.
+        if is_exit_word(&line) {
+            self.state.feed(format!("{line}\r\n").as_bytes());
+            self.confirm_exit(None);
             return;
         }
         // DC-060: the turn's transcript carries the prompt as its first line,
@@ -5360,6 +5514,7 @@ impl App {
         if !self.ai_mode
             || self.turn.is_some()
             || self.quote_choice.is_some()
+            || self.exit_choice.is_some()
             || self.app_owns_screen
         {
             // The row is not painted: stop forcing settle frames (the last
@@ -5975,6 +6130,13 @@ impl App {
                 "spawn_subagent".to_owned(),
                 crate::tools::subagent::DESCRIPTION.to_owned(),
             ));
+            // The `basher` tool is registered on the agent thread (it needs
+            // that thread's event sender, task 084): named here so the honest
+            // tool list matches what the turn will actually have.
+            tools.push((
+                "basher".to_owned(),
+                crate::tools::basher::DESCRIPTION.to_owned(),
+            ));
             let prompt = system_prompt(&self.config, &tools);
             // The context size is captured at creation (it travels with the
             // state across turns); 0 = unset → no compression, no ring.
@@ -6286,6 +6448,13 @@ impl App {
                 move || build_default_registry(&subagent_config, subagent_info.as_ref());
 
             let mut registry = (make_registry)();
+            // Basher's own surface (task 084): the `basher` tool asks the app
+            // to quit, open the settings, or open the command list. It is
+            // registered here — not in `build_default_registry` — because it
+            // needs this thread's event sender, and because a sub-agent has no
+            // business quitting the app. The UI-side prompt list names it, so
+            // the tool list stays honest.
+            registry.register(Box::new(crate::tools::basher::BasherTool::new(tx.clone())));
             // Skills (DC-023, task 012): user-editable recipes, re-read
             // every turn so a new file is picked up without a restart.
             // Invalid files degrade to a notice, never a crash. This runs
@@ -6395,6 +6564,7 @@ impl App {
             afk,
             afk_windows,
             running_commands: std::collections::HashMap::new(),
+            pending_app_action: None,
         });
         self.gate_sender = Some(gate_sender);
         self.dirty = true;
@@ -6874,6 +7044,25 @@ impl App {
         // Persist the conversation (phase I): best-effort, never fatal.
         self.persist_conversation();
 
+        // The assistant's `basher` request (task 084): applied now that the
+        // turn is over and the overlay is gone — never mid-turn. A quit still
+        // goes through the user's confirmation; the settings pane and the
+        // command list take the screen here, where the app already owns it.
+        if let Some(action) = turn.pending_app_action {
+            match action {
+                AppAction::Quit => self.confirm_exit(Some("the assistant")),
+                AppAction::Settings => {
+                    if self.open_settings() {
+                        // The settings pane itself asked to quit Basher (its
+                        // own Quit): the same flag every other quit source
+                        // uses.
+                        self.quit_requested = true;
+                    }
+                }
+                AppAction::Commands => self.open_palette(),
+            }
+        }
+
         // A failed turn leaves a persistent `> error: …` line in the
         // committed transcript (replacing the old one-line notice flash).
         self.dirty = true;
@@ -7331,6 +7520,7 @@ impl App {
         let topbar_state = self.topbar_state();
         let topbar_hover = if self.turn.is_none()
             && self.quote_choice.is_none()
+            && self.exit_choice.is_none()
             && self.undo_view.is_none()
             && self.history_view.is_none()
         {
@@ -7545,6 +7735,7 @@ impl App {
             || self.app_owns_screen
             || self.turn.is_some()
             || self.quote_choice.is_some()
+            || self.exit_choice.is_some()
             || self.undo_view.is_some()
             || self.history_view.is_some()
             || self.palette.is_some()
@@ -7608,6 +7799,7 @@ impl App {
     fn compose_overlay(&mut self, term_area: Rect, editor_extra_rows: usize) -> Option<Overlay> {
         if self.turn.is_none()
             && self.quote_choice.is_none()
+            && self.exit_choice.is_none()
             && self.undo_view.is_none()
             && self.history_view.is_none()
             && self.resume_view.is_none()
@@ -7714,10 +7906,16 @@ impl App {
 
         // No turn running: the overlay is the quote choice alone — the
         // reverse-video prompt below the fresh prompt (DC-020), wrapped so
-        // the `[y/N]` answer stays visible at narrow widths (~44 cols).
+        // the `[y/N]` answer stays visible at narrow widths (~44 cols). The
+        // quit confirmation (task 084) is the same shape and wins the slot
+        // when both are open (it is the one that can end the session).
         let Some(turn) = self.turn.as_ref() else {
-            let choice = self.quote_choice.as_ref()?;
-            let lines = wrapped_reasoning_lines(&choice.prompt, term_area.width as usize)
+            let prompt = self
+                .exit_choice
+                .as_ref()
+                .map(|choice| &choice.prompt)
+                .or_else(|| self.quote_choice.as_ref().map(|choice| &choice.prompt))?;
+            let lines = wrapped_reasoning_lines(prompt, term_area.width as usize)
                 .into_iter()
                 .map(|text| Line::styled(text, style_for(TKind::Approval)))
                 .collect();
@@ -10533,8 +10731,123 @@ mod tests {
         assert!(lines[1].to_string().contains("no matching sessions"));
     }
 
-    // ── Task 021: trust prefixes, describe, danger highlighting ──────────
+    // ── Task 084: the quit confirmation and the `basher` tool ────────────
 
+    #[test]
+    fn the_exit_confirmation_names_who_asked() {
+        assert_eq!(exit_choice_line(None), "quit Basher? [y/N]");
+        let asked = exit_choice_line(Some("the assistant"));
+        assert!(asked.contains("the assistant asked to quit Basher"));
+        assert!(asked.contains("[y/N]"));
+    }
+
+    #[test]
+    fn the_exit_confirmation_shares_the_quote_choice_keys() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        // Accepting is the only way to quit, and it takes an explicit `y`.
+        assert_eq!(
+            exit_choice_decision(&key(KeyCode::Char('y'))),
+            ChoiceDecision::Accept
+        );
+        assert_eq!(
+            exit_choice_decision(&KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+            ChoiceDecision::Accept
+        );
+        // A stray Enter (or Esc, or `n`) declines — the destructive choice
+        // must never be the default.
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Char('n'),
+            KeyCode::Char('N'),
+        ] {
+            assert_eq!(
+                exit_choice_decision(&key(code)),
+                ChoiceDecision::Decline,
+                "{code:?} must decline"
+            );
+        }
+        // Anything else keeps the gate open, and a modified key is never an
+        // acceptance (`Ctrl+Y` is a shell binding) — except Ctrl+Q, the app's
+        // own quit chord, which an already-open gate reads as a yes.
+        assert_eq!(
+            exit_choice_decision(&key(KeyCode::Char('x'))),
+            ChoiceDecision::Keep
+        );
+        assert_eq!(
+            exit_choice_decision(&KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            ChoiceDecision::Keep
+        );
+        assert_eq!(
+            exit_choice_decision(&KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            ChoiceDecision::Accept
+        );
+    }
+
+    #[test]
+    fn only_the_bare_exit_words_are_intercepted_in_ai_mode() {
+        for word in ["exit", "quit", "logout", "EXIT", "  Quit  "] {
+            assert!(is_exit_word(word), "{word:?} must ask");
+        }
+        // Prose that merely contains the word is the assistant's: the app must
+        // not quit on "how do I exit vim" or on a command that starts with it.
+        for word in [
+            "",
+            "exits",
+            "exit vim",
+            "how do I exit vim",
+            "quitter",
+            "reboot",
+        ] {
+            assert!(!is_exit_word(word), "{word:?} must reach the assistant");
+        }
+    }
+
+    #[test]
+    fn the_assistant_action_lands_on_the_turn_and_not_the_transcript() {
+        let (_gate_tx, _gate_rx) = channel::<ApprovalDecision>();
+        let (_describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![AgentEvent::AppActionRequested {
+            action: AppAction::Quit,
+        }]);
+        ready.recv().expect("thread ran");
+        let (reason, _dirty) = drain_events(
+            &mut turn,
+            None,
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
+        assert!(reason.is_none(), "an app action is not a turn end");
+        assert_eq!(turn.pending_app_action, Some(AppAction::Quit));
+        // It adds no transcript step of its own: the `basher` tool call is
+        // already the visible step.
+        assert!(turn.activity.is_empty());
+        assert!(turn.notes.is_empty());
+    }
+
+    #[test]
+    fn a_second_action_replaces_the_first() {
+        let (_gate_tx, _gate_rx) = channel::<ApprovalDecision>();
+        let (_describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![
+            AgentEvent::AppActionRequested {
+                action: AppAction::Commands,
+            },
+            AgentEvent::AppActionRequested {
+                action: AppAction::Settings,
+            },
+        ]);
+        ready.recv().expect("thread ran");
+        let _ = drain_events(
+            &mut turn,
+            None,
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
+        assert_eq!(turn.pending_app_action, Some(AppAction::Settings));
+    }
+
+    // ── Task 021: trust prefixes, describe, danger highlighting ──────────
     /// A turn with a scripted agent thread: the events are queued, then the
     /// ready channel is signaled, so a drain can be tested deterministically.
     fn scripted_turn(events: Vec<AgentEvent>) -> (ActiveTurn, Receiver<()>) {
@@ -10577,6 +10890,7 @@ mod tests {
                 afk: false,
                 afk_windows: Vec::new(),
                 running_commands: std::collections::HashMap::new(),
+                pending_app_action: None,
             },
             ready_rx,
         )

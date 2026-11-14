@@ -71,6 +71,10 @@ pub enum Builtin {
     /// `:help` (task 046) — open the command palette: every built-in and key
     /// binding in one searchable list (the same list `F1` opens).
     Help,
+    /// `:exit` (aliases `:quit`, `:q`) — quit Basher (task 084): asks
+    /// `quit Basher? [y/N]` first, so the command and the same words typed in
+    /// AI mode share one gate. The teardown is Ctrl+Q's.
+    Exit,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -345,6 +349,11 @@ impl LineWatcher {
                         } else if rest == "help" || rest == "commands" {
                             // The command palette (task 046).
                             Some(Builtin::Help)
+                        } else if rest == "exit" || rest == "quit" || rest == "q" {
+                            // Quit Basher (task 084): `:exit` is canonical,
+                            // `:quit`/`:q` are aliases. The app asks first —
+                            // the Enter is swallowed here like any built-in's.
+                            Some(Builtin::Exit)
                         } else if rest == "compress" {
                             // Compact the conversation now (task 046).
                             Some(Builtin::Compress { focus: None })
@@ -546,6 +555,35 @@ mod tests {
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Settings)
         );
+    }
+
+    #[test]
+    fn exit_command_and_its_aliases_are_intercepted() {
+        // Task 084: `:exit` is canonical, `:quit` and `:q` are aliases. The
+        // Enter is swallowed (the app asks before it tears anything down), so
+        // the line is not a submission.
+        for line in [":exit", ":quit", ":q"] {
+            let mut watcher = LineWatcher::new();
+            type_str(&mut watcher, line);
+            assert_eq!(
+                watcher.observe(&press(KeyCode::Enter)),
+                Some(Builtin::Exit),
+                "{line} must be the exit built-in"
+            );
+            assert_eq!(watcher.take_submitted_line(), None);
+        }
+        // A longer word that merely starts with it is not a match.
+        for line in [":quitter", ":exit now", ":quiet"] {
+            let mut watcher = LineWatcher::new();
+            type_str(&mut watcher, line);
+            assert!(
+                matches!(
+                    watcher.observe(&press(KeyCode::Enter)),
+                    Some(Builtin::Unknown(_))
+                ),
+                "{line} must stay unknown"
+            );
+        }
     }
 
     #[test]

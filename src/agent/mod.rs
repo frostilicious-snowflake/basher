@@ -50,7 +50,7 @@ pub use transport::{EventSource, LlmTransport};
 #[cfg(test)]
 pub use transport::MockTransport;
 
-pub use events::{display_for_tool, AgentEvent, FinishReason};
+pub use events::{display_for_tool, AgentEvent, AppAction, FinishReason};
 
 /// The default round ceiling for an agent run. Deliberately high: real
 /// conversations usually need a handful of rounds; the ceiling exists to
@@ -1056,6 +1056,7 @@ mod tests {
                 AgentEvent::ApprovalRequested { id, command } => {
                     format!("approval:{id}:{command}")
                 }
+                AgentEvent::AppActionRequested { action } => format!("app:{action:?}"),
                 AgentEvent::Notice(t) => format!("notice:{t}"),
                 AgentEvent::ContentDelta(t) => format!("content:{t}"),
                 AgentEvent::Compacted {
