@@ -24,7 +24,8 @@ Basher routes each submitted line **before** the shell sees it (DC-044). The fir
 
 - a command (a PATH executable, a shell built-in, a path-shaped token, or a name your shell defines — an alias or function from `.bashrc`/`.zshrc`) → the real shell;
 - anything else → the assistant, immediately, with no `command not found` round trip;
-- a command-shaped sentence (`vi höll på att gå igenom kodbasen här`) or an unterminated quote → **ask first**: `y` sends it to the assistant, `n`/Enter keeps it in the shell.
+- a question or a punctuated sentence whose first word happens to be a command (`who wrote this?`, `find out what's wrong!`) → the assistant too: `?`, `!`, `,`, `.`, parentheses and apostrophes are prose signals, not command signals (DC-068);
+- a plain command-shaped run with no sentence punctuation (`vi höll på att gå igenom kodbasen här`, `sudo systemctl restart nginx`) or an unterminated quote → **ask first**: `y` sends it to the assistant, `n`/Enter keeps it in the shell.
 
 The shell remains the default executor and the old `command not found` seam remains as a safety net. With AI off, every path is plain shell behavior. When you want full AI control, **AI-mode** (`Ctrl+Space`) sends every line to the agent instead.
 
@@ -32,6 +33,8 @@ The shell remains the default executor and the old `command not found` seam rema
 - `ll` → your own alias from `.bashrc`, run by the real shell
 - `git status` → runs natively, full git output
 - `what's the weather in Reykjavik?` → not a command → the assistant answers
+- `who wrote this?` / `find out what's wrong!` → a question (first word is a command, but the punctuation and shape are prose) → the assistant
+- `sudo systemctl restart nginx` → a plain command-shaped run → *ask: shell (Enter) or assistant?*
 - `what's the current folder` → unterminated quote → *ask the assistant?*
 - `Ctrl+Space` → AI-mode: everything goes to the agent, which runs real commands through its tools
 
@@ -93,7 +96,7 @@ The shell remains the default executor and the old `command not found` seam rema
   freeing the VRAM — when the mode changes or Basher exits. Pick it in the
   wizard's AI step or `:settings` (DC-062, DC-063).
 - **🤖 AI-mode** (`Ctrl+Space`) — Basher owns the prompt row (`(AI active)`), every line goes to the agent (real commands run through its tools, results stream as transcript steps), the conversation never expires, and the shell lines you ran between turns are injected as context. `Esc`/`Ctrl+Space` returns to the shell.
-- **🧠 Line routing** — the first word decides, before the shell runs: a command (or a path, a shell built-in, or an alias/function from your shell's rc files) to the shell; anything else straight to the assistant. A command-shaped sentence or an unterminated quote asks first, with the shell as the default answer.
+- **🧠 Line routing** — the first word decides, before the shell runs: a command (or a path, a shell built-in, or an alias/function from your shell's rc files) to the shell; anything else straight to the assistant. A question or punctuated sentence goes to the assistant even when its first word is a command (`who wrote this?`); a plain command-shaped run or an unterminated quote asks first, with the shell as the default answer.
 - **📐 Answers rendered as Markdown** — headings keep their markers and level colours, lists are numbered/nested (with `[ ]`/`[x]` task boxes), code blocks are labelled and barred with their indentation intact, tables align in screen columns, quotes and rules render, and prose reflows instead of breaking where the model wrapped.
 - **💰 Visible context meter** — the bottom status strip shows mode, context usage (amber >70%, red >90%), token totals, and cwd. The ring renders there only, and only when a context size is configured.
 - **🧠 Whole-stack memory badge** — the topbar's memory figure sums Basher, the shell it drives, and every service it started, not just Basher's own RSS.

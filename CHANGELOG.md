@@ -198,6 +198,35 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Questions and punctuated sentences reach the assistant, not the shell
+  (task 082, DC-068).** The router only asked its sentence question when the
+  first word was a command, and the sentence test disqualified any line with
+  `?`, `'`, `"`, `(`, `)`, `,` or `.` — so `who wrote this?` ran `who`,
+  `find out what's wrong!` ran `find`, and `make sense of this, please` ran
+  `make`. Sentence punctuation is now a prose signal (only real shell
+  operators disqualify a sentence), an apostrophe inside a word no longer
+  trips the unterminated-quote stop, and a punctuated sentence goes straight
+  to the assistant while a plain ≥4-word command-shaped run still asks (Enter =
+  the shell). `echo "a b c"` and `grep "foo` are still shell lines.
+
+- **Typing spaces in AI-mode no longer freezes the caret or shows a double
+  gap (task 082, DC-069).** The AI-mode editor's word wrap dropped trailing
+  whitespace, so a typed space rendered nothing and the caret stayed put —
+  then jumped two cells when the next word appeared. The wrap now keeps
+  trailing and internal whitespace and advances the caret one cell per space.
+  The same path **panicked** on an all-whitespace buffer (it indexed an empty
+  word list); that is fixed too, with regression tests.
+
+- **Streaming an AI answer stays fast as it grows (task 082, DC-069).** The
+  live overlay's `overlay_tail` scanned the whole answer on every frame and
+  fell back to the *entire* text whenever the visible window had no blank line
+  (a dense paragraph list or code fence), so frame time grew with the answer
+  (measured 40–54 ms/frame at ~24 k characters). It now scans backwards to a
+  bounded window and returns that window, so the per-frame cost is flat. The
+  AI-mode prompt capture also compares the cursor's cell column with the
+  prompt's display width (wide glyphs, any number of trailing spaces), which
+  stops a needless 60 fps redraw loop after entering AI mode.
+
 - **Aliases and functions from your shell's rc files work again (task 081,
   DC-067).** With the assistant enabled, typing an alias (`ll`, `gs`, …) sent
   the line to the model instead of the shell: the pre-shell router knew the
@@ -2421,3 +2450,35 @@ passed / 0 failed / 3 ignored, `cargo fmt --check` clean, and
 `scripts/i18n_check.py` reports 2 locales, 484 keys, placeholders match. The
 `:undo` / `:sessions` / `:resume` overlays remain English; they are tracked as a
 separate pass.
+
+### Session — 2026-11-14 (task 082: routing, AI-mode input, streaming cost)
+
+Three owner reports, investigated end to end. (1) **Routing**: a question
+mark (and `!`, `,`, `.`, quotes, parentheses) disqualified the prose test, so a
+question whose first word is a command ran in the shell (`who`, `find`,
+`make`). Fixed in `src/input/intent.rs` (DC-068): only real shell operators
+disqualify a sentence, quoted tokens are distinguished from apostrophes inside
+words, prose is checked before the quote stop, and a punctuated sentence goes
+straight to the assistant while a plain ≥4-word run still asks. (2) **AI-mode
+typing**: `wrap_rows` dropped trailing whitespace (the caret froze, then jumped
+two cells) and **panicked** on an all-spaces buffer by indexing an empty word
+list. Fixed in `src/input/editor.rs` (DC-069): trailing/internal whitespace is
+part of the layout, all-space buffers are laid out, and word fit uses the exact
+display width. (3) **Streaming cost**: `overlay_tail` scanned the whole answer
+per frame and fell back to the whole text when the window had no blank line
+(40–54 ms frames at ~24 k chars). It now scans backwards to a bounded window;
+the AI-mode prompt-capture plausibility also uses display width (`column >=
+width`), removing a needless redraw loop on wide-glyph or trailing-space
+prompts.
+
+Measured, not assumed: a PTY probe shows the AI-mode caret advancing one cell
+per space (previously it stayed put for one keystroke); a lean latency probe
+shows key→visible-change p50 ~1 ms in shell mode and ~0.5–0.7 ms in AI mode; and
+`BASHER_TRACE=1` on a 23 k-char streaming turn shows no frame over 25 ms once
+the host keeps reading. The one large delay found was the Open Terminal
+sidecar's `ensure_running()` at turn start when its uv/open-terminal install is
+cold (~9 s in the isolated harness, which uses a fresh config dir each run); a
+warm instance reuses in ~1 s. `cargo test` 1249 passed / 0 failed / 3 ignored,
+`cargo fmt --check` clean. `scripts/smoke_intent_routing.py` is 8/8 with the
+sidecar disabled; run unmodified in this environment it times out on the cold
+sidecar install before the first model call, not on routing.
