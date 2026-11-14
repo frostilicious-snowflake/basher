@@ -5460,11 +5460,18 @@ impl PromptCapture {
 }
 
 /// Whether a captured prompt row lines up with the grid cursor: the cursor
-/// sits at the trimmed row's end, or one column past it when the prompt ends
-/// with the space that `trim_end` removed.
+/// sits at or after the prompt's **display** end.
+///
+/// Display width (not char count) is the comparison that matters: a wide glyph
+/// is two cells, so a char count would report a prompt as ending left of the
+/// cursor. And a prompt may end in any number of trailing spaces, which
+/// `trim_end` removed from `text` but which still sit before the cursor — so
+/// the test is `column >= width`, not an exact match. A partial redraw with
+/// old text *beyond* the cursor still fails (the cursor is left of the trimmed
+/// end), which is the case this guard exists for.
 fn prompt_capture_plausible(text: &str, column: usize) -> bool {
-    let length = text.chars().count();
-    column == length || column == length + 1
+    let width: usize = text.chars().map(crate::input::editor::char_width).sum();
+    column >= width
 }
 
 /// The composed AI-mode editor (DC-021, task 011): the screen row the
@@ -9677,12 +9684,17 @@ mod tests {
         assert!(!capture.settling());
     }
 
-    /// A capture is plausible only when the grid cursor ends the trimmed row
-    /// (or one column past a prompt's trailing space).
+    /// A capture is plausible when the grid cursor sits at or after the
+    /// prompt's display end (trailing spaces and wide glyphs included).
     #[test]
     fn the_prompt_capture_plausibility_follows_the_cursor() {
         assert!(prompt_capture_plausible("PROMPT>", 8));
         assert!(prompt_capture_plausible("prompt $", 9));
+        // A prompt ending in several trailing spaces (trimmed from `text`):
+        // the cursor is well past the trimmed width but still correct.
+        assert!(prompt_capture_plausible("PROMPT>", 10));
+        // A wide glyph is two cells: the char count would have rejected this.
+        assert!(prompt_capture_plausible("中> ", 5));
         // A partially redrawn row: the cursor is mid-row, old text beyond it.
         assert!(!prompt_capture_plausible("PROMPT> old-prompt", 8));
     }

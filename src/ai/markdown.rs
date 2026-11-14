@@ -191,34 +191,50 @@ pub fn parse_with_width(markdown: &str, width: usize) -> Vec<MdLine> {
 /// while the answer grows (a full re-parse of a long answer per draw is what
 /// made streaming painting lag grow with the answer size).
 ///
-/// Returns the whole text when it has at most `min_lines` lines, or when no
-/// blank-line boundary exists in the window (a single giant block such as one
-/// long code fence): the caller then pays the full cost, as before.
+/// Returns the whole text when it has at most `min_lines` lines. When the
+/// window has no blank-line boundary (a single giant block such as a dense
+/// list or one long code fence), returns the bounded window itself — never
+/// the whole text: that fallback made the streaming cost grow with the answer.
+///
+/// The scan runs **backwards** and stops after `min_lines` newlines, so its
+/// cost is bounded by the window, not by the answer's total length. Scanning
+/// forward from the start (the previous implementation) was O(answer) on every
+/// frame — the per-frame cost that this function exists to bound.
 #[must_use]
 pub fn overlay_tail(text: &str, min_lines: usize) -> &str {
-    let line_count = text.bytes().filter(|&b| b == b'\n').count() + 1;
-    if line_count <= min_lines {
+    if min_lines == 0 {
         return text;
     }
-    // The start of 0-based line `line_count - min_lines`: the earliest line
-    // that can still leave `min_lines` lines behind.
-    let target = line_count - min_lines;
+    // The last `min_lines` lines start just after the `min_lines`-th newline
+    // counted from the end (there are exactly `min_lines - 1` newlines after
+    // it). Fewer than that many newlines means the whole text fits.
+    let bytes = text.as_bytes();
     let mut seen = 0usize;
-    let mut start = 0usize;
-    for (i, b) in text.bytes().enumerate() {
-        if b == b'\n' {
+    let mut start = None;
+    for i in (0..bytes.len()).rev() {
+        if bytes[i] == b'\n' {
             seen += 1;
-            if seen == target {
-                start = i + 1;
+            if seen == min_lines {
+                start = Some(i + 1);
                 break;
             }
         }
     }
+    let Some(start) = start else {
+        return text;
+    };
     // Advance to the next blank-line boundary at/after `start`; the suffix
-    // begins on the line after the blank one.
+    // begins on the line after the blank one. When the window has no blank
+    // line (a dense paragraph/list/code block), still return the bounded
+    // window: returning the whole answer here made every streaming frame
+    // re-parse the entire text, so frame time grew with the answer (measured
+    // 40–54 ms per frame at ~24k chars). The cut is on a line boundary; a
+    // markdown construct that opened before it renders as plain text in the
+    // *live* overlay for a moment, and the committed transcript (which parses
+    // the full answer) is always correct.
     match text[start..].find("\n\n") {
         Some(p) => &text[start + p + 2..],
-        None => text,
+        None => &text[start..],
     }
 }
 
@@ -1510,13 +1526,18 @@ mod tests {
     }
 
     #[test]
-    fn overlay_tail_without_boundaries_falls_back_to_the_whole_text() {
-        // A single giant block (no blank lines): no clean cut exists.
+    fn overlay_tail_without_boundaries_still_bounds_the_window() {
+        // A single giant block (no blank lines): no clean cut exists, but the
+        // window must still be bounded — the old whole-text fallback made the
+        // live overlay re-parse the entire answer on every streaming frame.
         let text = (0..100)
             .map(|i| format!("line{i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(overlay_tail(&text, 10), text);
+        let tail = overlay_tail(&text, 10);
+        assert!(raw_lines(tail) <= 10, "window too large: {tail:?}");
+        assert!(text.ends_with(tail), "the tail must keep the answer end");
+        assert!(tail.starts_with("line90"), "{tail:?}");
     }
 
     #[test]
