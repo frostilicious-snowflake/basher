@@ -86,6 +86,13 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.2.0.** The crate version moves from `0.1.0` to `0.2.0` (the HUD,
+  the splash and the `basher/…` user agent all read it from
+  `CARGO_PKG_VERSION`, so nothing else changes). This is the first bump since
+  the terminal backbone landed; everything below — the assistant, the intent
+  router, the journal and memory, the local llama.cpp path, localization — is
+  part of this version.
+
 - **The splash and Welcome use one legible wordmark with a first-launch reveal
   (card 040).** `BASHER` in ANSI Shadow — the previous attempt transcribed the
   `B` with `R`'s lower half and read *"RASHER"* (now pinned by a test). The
@@ -197,6 +204,19 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **Prose survives a cursor key: the intent router no longer loses the line
+  (task 083, DC-070).** Composing a sentence at the prompt and then pressing
+  `Left`/`Right`/`Home`/`End`/`Delete` or `Ctrl+A`/`Ctrl+B`/`Ctrl+E`/`Ctrl+F`
+  before Enter disarmed the line mirror, so the line was never routed: the
+  Enter went to the shell and the prose ran as a command. Under zsh that
+  surfaced as `zsh: unknown file attribute:` (an unquoted `(...)` is a glob
+  qualifier, exit 1 — the 127 seam, which would have caught a bash typo, never
+  fired), and under bash the assistant received only the first word. The mirror
+  now follows the cursor: it tracks those edits — identical in bash's and zsh's
+  emacs mode — and inserts where readline would. History recall, completion and
+  the kill bindings the two shells disagree on (`Ctrl+U`, `Ctrl+W`) still
+  disarm it, where a miss stays harmless.
 
 - **Questions and punctuated sentences reach the assistant, not the shell
   (task 082, DC-068).** The router only asked its sentence question when the
@@ -2482,3 +2502,73 @@ warm instance reuses in ~1 s. `cargo test` 1249 passed / 0 failed / 3 ignored,
 `cargo fmt --check` clean. `scripts/smoke_intent_routing.py` is 8/8 with the
 sidecar disabled; run unmodified in this environment it times out on the cold
 sidecar install before the first model call, not on routing.
+
+### Session — 2026-11-14 (task 083: the line mirror follows the cursor; 0.2.0)
+
+The owner reported that prose at the prompt *still* failed — with a screenshot
+of the strip ending in `zsh: unknown file attribute:`, the assistant never
+seeing the line:
+
+> kan du kolla min .zshrc. Jag har en färgad prompt men du vore nice att ha
+> färgad output när jag t ex kör ls -lh också. Och några aliases som är vettiga
+> (som ll för ls -lh) osv. Avgör du vad som är användbart. Rapportera sen vad du
+> har lagt till!
+
+The router (DC-044/DC-068) was not at fault: a prose line whose first word is
+not a command goes to the assistant whenever the assistant is on, and a
+near-identical, earlier attempt *did* reach the assistant (it is in the saved
+session). The line never reached the router at all. `input::builtins::
+LineWatcher` mirrors the shell's readline line from the keys Basher forwards,
+and it disarmed on every key it could not model — including keys that do not
+change the line: composing the sentence and then tapping `Left`, `Right`,
+`Home`, `End` or `Ctrl+A` cleared the mirror, so `take_submitted_line()`
+returned `None`, the Enter went straight to the shell, and the prose ran as a
+command. The symptom is zsh-specific because an unquoted `(...)` is a *glob
+qualifier*: zsh dies inside expansion with `unknown file attribute:` (exit 1),
+where bash prints `command not found` (exit 127) and the AI seam rescues it. The
+failing line is absent from the journal and from `~/.zsh_history` — it never
+left the shell. Reproduced end to end with a PTY (`pyte`), a real `/bin/zsh`
+and the owner's exact line: typed and Entered it works; after any one of
+`Left`/`Right`/`Home`/`End`/`Ctrl+A` the grid shows the prose followed by
+`zsh: unknown file attribute:` — byte for byte the screenshot. `Backspace`
+still worked (the mirror pops).
+
+Fixed in `src/input/builtins.rs` (DC-070): the mirror is now **cursor-aware**. It
+tracks a byte cursor and follows the edits whose meaning is the *same* in bash's
+and zsh's emacs mode — verified on this machine against `bind -p` and `bindkey`:
+plain characters insert at the cursor, and Backspace, Delete, `Left`/`Right`,
+`Home`/`End` plus the readline twins `Ctrl+A`/`Ctrl+B`/`Ctrl+E`/`Ctrl+F` update
+line and cursor exactly where readline puts them. History recall (`Up`/`Down`),
+completion (`Tab`), `Esc`, `Insert`/`PageUp`/`PageDown`/F-keys and the kill
+bindings the two shells disagree on (`Ctrl+U` is unix-line-discard in bash but
+kill-whole-line in zsh; `Ctrl+W` is unix-word-rubout vs backward-kill-word)
+still disarm — a miss stays a miss, never a false fire. `sync` puts the cursor
+at the end, `observe_paste` inserts at the cursor, and Enter/disarm reset it. An
+armed mirror can now hold a mid-line cursor, so the three ghost-text paths
+(`ghost_key_action`, the request gate, `compose_ghost_view`) additionally
+require `cursor_at_end()`: the ghost text is appended after the whole line,
+which readline only does at the end.
+
+Verified: `cargo test` **1255 passed** / 0 failed / 3 ignored (7 new tests —
+`left_arrow_inserts_at_the_mirrored_cursor`,
+`home_right_and_delete_edit_the_mirrored_line`,
+`ctrl_twins_move_the_mirrored_cursor`,
+`cursor_moves_keep_multibyte_edits_intact`,
+`pasted_text_lands_at_the_mirrored_cursor`, `cursor_at_end_tracks_the_mirrored_cursor`,
+`ctrl_w_and_ctrl_u_disarm` — and the retained-miss tests
+`history_and_completion_keys_disarm`/`ctrl_key_mid_line_disarms`, which replace
+the old `arrow_keys_disarm`/`esc_tab_and_edit_keys_disarm`), `cargo fmt --check`
+clean. `scripts/smoke_zsh.py` is **8/8 ALL PASSED**, including the new check
+`prose + a cursor key is routed, not run (DC-070)`: with real zsh the same
+prose, edited with `Left`, starts a turn and prints no `unknown file attribute`.
+`scripts/smoke_intent_routing.py` is 9 checks, 5 pass / 4 fail, with the new
+check `prose edited with the arrows still reaches the assistant as the whole
+line` passing. Failures are data: the same 4 checks fail on the *unmodified*
+script in this environment (run alone: 8 checks, 4/4), all stalling at
+`· starting the terminal service…` — the cold Open Terminal sidecar install in
+the isolated harness, not routing.
+
+Version bumped `0.1.0` → `0.2.0` (`Cargo.toml`/`Cargo.lock`; the HUD, splash
+and user agent read `CARGO_PKG_VERSION`, so `basher --version` now prints
+`basher 0.2.0`). The release binary was rebuilt and both smokes above ran
+against it.

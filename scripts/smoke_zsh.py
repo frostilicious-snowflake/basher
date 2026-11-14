@@ -4,8 +4,11 @@
 macOS defaults to zsh, so the PTY seam is exercised with a real zsh:
 `$SHELL` is honored, `-i -l` starts, the prompt is rendered, `cwd()` tracks
 `cd` through libproc, a full-screen app (vim) enters and leaves the
-alternate screen, a resize keeps the session alive, and the shell's
-`zsh: command not found: x` line is detected and filtered when a turn starts.
+alternate screen, a resize keeps the session alive, the shell's
+`zsh: command not found: x` line is detected and filtered when a turn starts,
+and prose composed with a cursor move is *routed* rather than executed (task
+083, DC-070: the mirror must survive the arrows, or zsh answers with its
+glob-qualifier error).
 
 No network: the LLM endpoint is dead (http://127.0.0.1:9). The turn the
 seam starts may fail or stop at the sidecar-consent screen; the assertion
@@ -108,6 +111,40 @@ def set_size(fd, rows, cols):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
+def spawn(config_home, zdotdir, rows=40, cols=160):
+    """Start a fresh Basher driven by the harness zsh (task 061)."""
+    env = dict(os.environ)
+    env["SHELL"] = "/bin/zsh"
+    env["ZDOTDIR"] = zdotdir
+    env["XDG_CONFIG_HOME"] = config_home
+    master, slave = pty.openpty()
+    os.set_blocking(master, False)
+    set_size(slave, rows, cols)
+    proc = subprocess.Popen(
+        [BIN, "--splash"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave)
+    return master, proc
+
+
+def stop(master, proc):
+    send(master, "exit 0\r")
+    read_available(master, 0.8)
+    send(master, "\x11")
+    time.sleep(0.4)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    os.close(master)
+
+
 def prompt_ready():
     line = SCREEN.display[SCREEN.cursor.y]
     return line.startswith("PROMPT>") and not line[len("PROMPT> "):].strip()
@@ -118,23 +155,7 @@ def main():
     zdotdir = make_zsh_rc(config_home)
     seed_config(config_home)
 
-    env = dict(os.environ)
-    env["SHELL"] = "/bin/zsh"
-    env["ZDOTDIR"] = zdotdir
-    env["XDG_CONFIG_HOME"] = config_home
-
-    master, slave = pty.openpty()
-    os.set_blocking(master, False)
-    set_size(slave, 40, 160)
-    proc = subprocess.Popen(
-        [BIN, "--splash"],
-        stdin=slave,
-        stdout=slave,
-        stderr=slave,
-        env=env,
-        close_fds=True,
-    )
-    os.close(slave)
+    master, proc = spawn(config_home, zdotdir)
 
     checks = {}
     try:
@@ -185,17 +206,47 @@ def main():
             marker in seam
             for marker in ("Reasoning", "thinking", "install", "error", "Error", "failed")
         )
-    finally:
-        send(master, "exit 0\r")
-        read_available(master, 0.8)
-        send(master, "\x11")
-        time.sleep(0.4)
+
+        # ---- Prose composed with a cursor move is routed, not executed
+        # (task 083, DC-070). The line mirror used to disarm on any key it did
+        # not model — including a *pure* cursor move — so the Enter ran the
+        # prose in zsh, which read the unquoted `(...)` as a glob qualifier and
+        # answered `zsh: unknown file attribute:` (exit 1, so the 127 seam
+        # never fired). A fresh process: a running turn owns the keyboard.
+        SCREEN.reset()
+        master2, proc2 = spawn(config_home, zdotdir)
         try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-        os.close(master)
+            read_available(master2, 4.5)
+            ready = wait_for(master2, prompt_ready, total=15.0)
+            prose = (
+                "kan du kolla min .zshrc. Jag har en färgad prompt men du vore "
+                "nice att ha färgad output när jag t ex kör ls -lh också. Och "
+                "några aliases som är vettiga (som ll för ls -lh) osv. Avgör du "
+                "vad som är användbart. Rapportera sen vad du har lagt till!"
+            )
+            type_slow(master2, prose, settle=0.01)
+            send(master2, "\x1b[D")  # Left: move the cursor back one cell
+            read_available(master2, 0.3)
+            send(master2, "\r")
+            detected = wait_for(
+                master2,
+                lambda: any(
+                    marker in screen_text()
+                    for marker in ("Reasoning", "thinking", "install", "error", "Error", "failed")
+                ),
+                total=15.0,
+            )
+            after = screen_text()
+            checks["prose + a cursor key is routed, not run (DC-070)"] = (
+                ready
+                and detected
+                and "unknown file attribute" not in after
+                and "no matches found" not in after
+            )
+        finally:
+            stop(master2, proc2)
+    finally:
+        stop(master, proc)
         shutil.rmtree(config_home, ignore_errors=True)
 
     print()

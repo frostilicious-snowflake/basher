@@ -3930,7 +3930,13 @@ impl App {
                 self.dirty = true;
                 Some(GhostKeyAction::Dismiss)
             }
-            KeyCode::Tab | KeyCode::Right if self.ghost.is_ready() && self.watcher.armed() => {
+            KeyCode::Tab | KeyCode::Right
+                if self.ghost.is_ready()
+                    && self.watcher.armed()
+                    // The acceptance appends bytes computed from the whole
+                    // line, which readline only does at the end (DC-070).
+                    && self.watcher.cursor_at_end() =>
+            {
                 let typed = self.watcher.line().to_owned();
                 let (new_line, bytes) = self.ghost.take_accept(&typed)?;
                 // The acceptance writes real bytes the key mirror did not
@@ -4045,6 +4051,9 @@ impl App {
             || self.ghost.is_ready()
             || self.ghost.is_pending()
             || !self.watcher.armed()
+            // A suggestion appends after the whole line; with the cursor
+            // mid-line (DC-070) that is not what readline would do.
+            || !self.watcher.cursor_at_end()
             || !ghost::should_request(self.watcher.line(), &self.known_commands)
         {
             return;
@@ -7543,6 +7552,11 @@ impl App {
             return None;
         }
         if !self.watcher.armed() {
+            return None;
+        }
+        // The ghost text is appended after the whole line: it is only true at
+        // the end of the line (DC-070).
+        if !self.watcher.cursor_at_end() {
             return None;
         }
         let term = self.state.term();

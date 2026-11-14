@@ -181,6 +181,41 @@ def main():
                 ("a pasted line reaches the assistant as the whole line, not its first word",
                  echoed, echo_session.text()[-300:])
             )
+
+            # ---- 9. Composing prose and then moving the cursor must not drop
+            # the line mirror (DC-070). The mirror used to disarm on every key
+            # it could not model — including a *pure* cursor move — so the
+            # Enter forwarded the prose to the shell instead of routing it:
+            # under zsh that surfaced as the cryptic `unknown file attribute:`
+            # (an unquoted `(...)` is a glob qualifier, exit 1, so the 127
+            # seam never saw it), and even under bash the assistant received
+            # only the first word (the seam's bare-command fallback).
+            prose = (
+                "kan du kolla min .zshrc. Jag har en färgad prompt men du vore "
+                "nice att ha färgad output när jag t ex kör ls -lh också. Och "
+                "några aliases som är vettiga (som ll för ls -lh) osv. Avgör du "
+                "vad som är användbart. Rapportera sen vad du har lagt till!"
+            )
+            echo_session.send(prose)
+            echo_session.pump(0.4)
+            echo_session.send("\x1b[D")  # Left: move the cursor back one cell
+            echo_session.pump(0.2)
+            echo_session.send("\x1b[C")  # Right: and forward again
+            echo_session.pump(0.2)
+            echo_session.send("\r")
+            edited = echo_session.wait_for(
+                lambda s: "".join(("ECHO:" + prose).split()) in "".join(s.text().split()),
+                timeout=20,
+            )
+            flat = "".join(echo_session.text().split())
+            checks.append(
+                (
+                    "prose edited with the arrows still reaches the assistant as "
+                    "the whole line",
+                    edited and "commandnotfound" not in flat,
+                    echo_session.text()[-300:],
+                )
+            )
         finally:
             echo_session.quit()
             echo_stub.stop()
