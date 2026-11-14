@@ -348,7 +348,10 @@ def main():
 
         # ---- Turn 2: the auto-index and recall. ----
         SCENARIO.update(name="recall", recalls=0)
-        turn(first, "what did you note about the os")
+        # The trailing `?` matters on macOS: `/usr/bin/what` exists, so an
+        # unpunctuated line starting with it is asked about by the intent
+        # router (DC-068) instead of going straight to the assistant.
+        turn(first, "what did you note about the os?")
         recalled = first.wait_for(lambda s: ANSWER_RECALLED in s.text(), timeout=20)
         recall_requests = requests_for("recall")
         checks.append(
@@ -407,7 +410,7 @@ def main():
     try:
         second.wait_for(lambda s: "user@host" in s.text(), timeout=10)
 
-        turn(second, "what did you note about the os")
+        turn(second, "what did you note about the os?")
         persisted = second.wait_for(lambda s: ANSWER_RECALLED in s.text(), timeout=20)
         after_restart = requests_for("recall")
         checks.append(
@@ -431,7 +434,7 @@ def main():
 
         # ---- Turn 4: the next turn cannot recall it. ----
         SCENARIO.update(name="recall", recalls=1)
-        turn(second, "what did you note about the os now")
+        turn(second, "what did you note about the os now?")
         second.wait_for(lambda s: ANSWER_ABSENT in s.text(), timeout=20)
         final_requests = requests_for("recall")[len(after_restart):]
         checks.append(

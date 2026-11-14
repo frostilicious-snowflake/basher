@@ -238,7 +238,7 @@ of Basher's own wheel-scrollback and topbar clicks).
 |---|---|---|
 | 1 | A: approval priority, visible+immediate stop (`Esc stops`, `> stopped`, mid-stream cancel), modal status line, hover/click agreement | **done** — task 086, DC-073, 0.2.3 |
 | 2 | A: the panel as the AI's general surface (available at the prompt), auto-park on modal open, the slide animation | one session |
-| 3 | B: `kill_command`, `send_input`, `:kill`, the stopped-turn notice | one session |
+| 3 | B: `kill_command`, `send_input`, `:kill`, the stopped-turn notice, and `wait_seconds` as the total wait — **done** (task 087, DC-074, 0.3.0) | one session |
 | 4 | C: Basher-native selection + OSC 52 copy + SIGHUP/SIGQUIT guards + docs | one session |
 | 5 | C: selection inside the panel/overlay transcripts | follow-up |
 

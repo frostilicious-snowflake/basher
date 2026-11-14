@@ -9,6 +9,21 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **The assistant can stop, feed and watch the commands it starts (task 087,
+  DC-074).** Three new tools on the same sidecar seam: `kill_command`
+  (SIGTERM — `force` for SIGKILL), `send_input` (answer a prompt a command is
+  waiting on, or send `\u0003` as Ctrl+C) and `list_commands` (what is still
+  running, with ids); each reports what actually happened (the kill's exit
+  status, the new output after input). `run_command`'s `wait_seconds` is now
+  the *total* wait (default 30 s, at most 300 s) — a slow command comes back as
+  `running` with its process id and log path instead of blocking the turn for
+  up to ten minutes, so the model can decide to stop or keep waiting rather
+  than being stuck inside the call. You get the same control: `:kill` lists the
+  assistant's running commands, `:kill <id|all> [force]` stops them (a unique
+  fragment of the id resolves — an ambiguous one never kills), the palette has
+  a `:kill` row, and a stopped turn that had run something points at it. No
+  timeout ever kills a command.
+
 - **Basher's own surface is now the assistant's to ask for, and `exit` asks
   before it quits (task 084, DC-071).** A new `basher` tool (`quit`,
   `settings`, `commands`) is the model's first lever on the app instead of the
@@ -97,15 +112,14 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
-- **Basher 0.2.3.** The crate version moves from `0.1.0` to `0.2.3` (the HUD,
-  the splash, the CLI and the `basher/…` user agent all read it from
-  `CARGO_PKG_VERSION`, so nothing else changes). `0.2.0` carried the
-  cursor-aware line mirror, `0.2.1` the quit gate and the assistant's `basher`
-  tool, `0.2.2` the app-mode paint guard (DC-072), `0.2.3` the stoppable turn
-  and the one-surface rules (DC-073). These are the first bumps since the
-  terminal backbone landed; everything below — the assistant, the intent
-  router, the journal and memory, the local llama.cpp path, localization — is
-  part of this version.
+- **Basher 0.3.0.** The crate version moves to `0.3.0` — the first *feature*
+  bump under the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, a feature
+  bumps `y` and resets `z`). The HUD, the splash, the CLI and the `basher/…`
+  user agent read it from `CARGO_PKG_VERSION`, so one edit is the whole bump.
+  `0.2.0` carried the cursor-aware line mirror, `0.2.1` the quit gate and the
+  assistant's `basher` tool, `0.2.2` the app-mode paint guard (DC-072), `0.2.3`
+  the stoppable turn and the one-surface rules (DC-073), and `0.3.0` the
+  assistant's control of the terminal it drives (DC-074).
 
 - **The splash and Welcome use one legible wordmark with a first-launch reveal
   (card 040).** `BASHER` in ANSI Shadow — the previous attempt transcribed the
@@ -2806,3 +2820,71 @@ The versioning rule in `AGENTS.md` § Versioning was also made explicit at the
 owner's request: the version is `x.y.z` and the digit says what moved — a
 bugfix bumps `z`, a feature bumps `y` and resets `z`, a breaking config/CLI
 change bumps `x` (`CONVENTIONS.md`'s definition of done points at it).
+
+### Session — 2026-11-14 (task 087: the assistant controls the terminal; 0.3.0)
+
+The owner's question, which turned out to be about a dead end rather than a
+timeout:
+
+> Vi verkar ha en timeout för när AI:n anropar open-terminal. Har vi det? Det
+> är inte bra i så fall. AI:n ska själv kunna kontrollera terminalen. Avbryta
+> osv när den tar för lång tid.
+
+The audit (part B of `plans/086-ai-surfaces-and-terminal-control.md`) found no
+timeout that kills anything — and something worse. `run_command` waited 5 s
+inline and then kept polling for `POLL_BUDGET = 600 s`, so a slow command held
+the *tool call* for up to ten minutes; `wait_seconds` was only the inline
+slice. The model could never reach a decision about a long command — it was
+inside the tool — and its description advised "re-run with the same command",
+which starts a *second* process. Meanwhile the pinned service
+(`OPEN_TERMINAL_PIN = 0.16.1`, checked live against `/openapi.json` on the
+running instance) had always exposed `DELETE /execute/{process_id}?force=`
+("Kill a running command"), `POST /execute/{process_id}/input` (stdin; Ctrl+C
+is `"\u0003"`) and `GET /execute` ("List running commands") — and Basher's
+tools used none of them. The user had no control either: `Esc` stopped the turn
+and left the process running, and there was no `:kill`. A live probe pinned the
+wire shapes before any code: `DELETE` → `{"status":"killed"}` with the status
+afterwards reading `killed` / `exit_code -15`, `POST …/input` → `{"status":
+"ok"}` with the process answering (`GOT:hello`), `GET /execute` → an array
+scoped by the `X-Session-Id` header.
+
+Fixed per DC-074. `wait_seconds` is now the *whole* budget (default 30 s, at
+most 300 s, spent as one inline request capped at 15 s plus status polls); a
+command still running comes back as `running` with its process id, its
+`log_path` and the output so far, and the model decides from there: follow the
+log with `read_file`, see what else runs with `list_commands`, stop it with
+`kill_command` (SIGTERM, or SIGKILL with `force`), or answer the prompt it is
+stuck on with `send_input` (`\u0003` is Ctrl+C). Each of those reads its own
+result back from the status endpoint, so the model never acts blind: a kill
+reports `killed (exit -15)`, input reports the new output. The old
+"re-run with the same command" advice is gone — a duplicate process is never
+the answer. The user got the same lever: `:kill` lists the assistant's running
+commands, `:kill <id|all> [force]` stops them (a unique fragment of the id
+resolves; an ambiguous one is a message, never a guess), the palette lists it,
+the side panel can run it (it never touches the app's PTY), and a stopped turn
+that had run something says `turn stopped — :kill lists anything still
+running`. Every call carries the conversation's `X-Session-Id`, so one
+conversation can never see or stop another's work, and nothing is ever killed
+by a timeout.
+
+Verified end to end against the **real** sidecar by the new
+`scripts/smoke_terminal_control.py` (a scripted model drives the real tools):
+the three steps are on screen (`ran: sleep 40`, `list_commands`,
+`kill_command`), the wire shows `still running` + a process id, then
+`running: 1`, then `killed (exit -15)` — SIGTERM really reached the process —
+and `:kill` at the prompt afterwards says `no commands are running`: 7/7.
+`cargo test` **1287 passed** / 0 failed / 3 ignored (+19: the three tools'
+arguments and results, the running-only list parsing, the id resolution and the
+one-line notice, the tool schemas, and an HTTP stub that pins the exact wire
+shapes — `DELETE /execute/{id}?force=true`, `POST /execute/{id}/input`,
+`GET /execute`, all with the session header). `cargo fmt --check` clean,
+`scripts/i18n_check.py` 2 locales / 485 keys, and the regression smokes:
+`smoke_palette` 7/7, `smoke_notes` 15/15, `smoke_ai_output` 5/5,
+`smoke_memory` pass. One stale smoke was found and fixed on the way:
+`scripts/smoke_notes.py` asked `what did you note about the os` — on macOS
+`/usr/bin/what` exists, so since DC-068 (task 082) the intent router *asks*
+about that line instead of sending it to the assistant, and turn 2 of the smoke
+never started; the line now ends in `?` (a punctuated sentence goes straight to
+the assistant), with a comment saying why. Version bumped `0.2.3` → **`0.3.0`**
+— the first *feature* bump under the new `AGENTS.md` § Versioning rule (a
+bugfix bumps `z`, a feature bumps `y` and resets `z`).

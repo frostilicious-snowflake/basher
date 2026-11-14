@@ -74,7 +74,7 @@ use crate::terminal::render;
 use crate::terminal::state::{pty_size, TerminalState};
 use crate::theme;
 use crate::tools::build_default_registry;
-use crate::tools::open_terminal::OpenTerminalClient;
+use crate::tools::open_terminal::{OpenTerminalApi, OpenTerminalClient};
 use crate::tools::subagent::SpawnSubagentTool;
 
 /// Idle poll cadence of the main loop: the fallback timeout when neither a key
@@ -3881,6 +3881,13 @@ impl App {
                         self.quit_requested = true;
                     }
                 }
+                // Task 087: `:kill` talks to the terminal service, not to the
+                // app's PTY — killing a command that is stuck behind a
+                // full-screen app without leaving the app is the point.
+                builtins::Builtin::Kill { target, force } => {
+                    let line = self.kill_commands(target.as_deref(), force);
+                    self.notice = Some((line, Instant::now()));
+                }
                 builtins::Builtin::Unknown(name) => {
                     self.notice = Some((
                         format!(
@@ -5526,10 +5533,17 @@ impl App {
                 // `quit_requested` when the confirmation is accepted.
                 self.confirm_exit(None);
             }
+            builtins::Builtin::Kill { target, force } => {
+                // `:kill` (task 087): the terminal service's running commands
+                // — one line, never a silent no-op.
+                let line = self.kill_commands(target.as_deref(), force);
+                self.notice = Some((line, Instant::now()));
+                self.dirty = true;
+            }
             builtins::Builtin::Unknown(name) => {
                 self.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :notes, :trust, :afk, :new, :compress, :exit"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :notes, :trust, :afk, :new, :compress, :kill, :exit"
                                     ),
                                     Instant::now(),
                                 ));
@@ -5537,6 +5551,67 @@ impl App {
             }
         }
         false
+    }
+
+    /// `:kill` (task 087): the terminal service's running commands — list
+    /// them, or stop one (`force` = SIGKILL) or all of them. One line for the
+    /// notice; every failure is stated, never a silent no-op.
+    ///
+    /// The processes are scoped by the conversation's session id (the same one
+    /// the tools use), so this can never touch another session's work.
+    fn kill_commands(&self, target: Option<&str>, force: bool) -> String {
+        let Some(info) = self.sidecar_info.as_ref() else {
+            return "kill: the terminal service is not running — nothing to kill".to_owned();
+        };
+        let Some(session_id) = self
+            .ai
+            .as_ref()
+            .map(|session| session.state.session_id.clone())
+        else {
+            return "kill: no commands (nothing has been run in this session)".to_owned();
+        };
+        let client = OpenTerminalClient::new(
+            format!("http://127.0.0.1:{}", info.port),
+            info.api_key.clone(),
+        );
+        let processes = match client.running_processes(&session_id) {
+            Ok(processes) => processes,
+            Err(err) => return format!("kill: {err}"),
+        };
+        let Some(target) = target else {
+            return crate::tools::open_terminal::format_process_notice(&processes);
+        };
+        if target == "all" {
+            if processes.is_empty() {
+                return "kill: no commands are running".to_owned();
+            }
+            let mut stopped = 0usize;
+            let mut failed: Vec<String> = Vec::new();
+            for (id, _) in &processes {
+                match client.kill_process(&session_id, id, force) {
+                    Ok(_) => stopped += 1,
+                    Err(err) => failed.push(format!("{id}: {err}")),
+                }
+            }
+            let mut line = format!(
+                "kill: stopped {stopped} command(s){}",
+                if force { " (SIGKILL)" } else { "" }
+            );
+            if !failed.is_empty() {
+                line.push_str(&format!(" — failed: {}", failed.join("; ")));
+            }
+            return line;
+        }
+        match crate::tools::open_terminal::resolve_process(&processes, target) {
+            Ok(id) => match client.kill_process(&session_id, id, force) {
+                Ok(_) => format!(
+                    "kill: stopped {id}{}",
+                    if force { " (SIGKILL)" } else { "" }
+                ),
+                Err(err) => format!("kill: {err}"),
+            },
+            Err(message) => format!("kill: {message}"),
+        }
     }
 
     fn submit_ai_line(&mut self, line: String) {
@@ -7160,6 +7235,22 @@ impl App {
                 }
             }
             self.commit_transcript(&turn, reason.as_ref());
+        }
+
+        // Task 087: a turn the user stopped may have left commands behind —
+        // they stopped the *thinking*, not the work — so point at `:kill`
+        // instead of quietly leaving a process running. Only when the turn
+        // actually ran something (no I/O on the UI thread, no guess).
+        if matches!(reason, Some(FinishReason::Stopped))
+            && turn
+                .activity
+                .iter()
+                .any(|entry| entry.display.starts_with("ran: "))
+        {
+            self.notice = Some((
+                "turn stopped — :kill lists anything still running".to_owned(),
+                Instant::now(),
+            ));
         }
 
         let (state, sidecar_info) = match turn.state_rx.recv_timeout(TURN_OUTCOME_TIMEOUT) {

@@ -22,6 +22,7 @@ palette-notes = list the AI notes (:notes rm <id> to remove one)
 palette-note = save a note by hand: :note <text>
 palette-journal = journal and snapshot stats
 palette-skills = list the skill recipes
+palette-kill = stop a command the assistant started (:kill lists them)
 palette-help = this list
 palette-ai = toggle AI mode
 palette-compact = compact the conversation (steering prompt)

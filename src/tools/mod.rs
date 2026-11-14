@@ -213,6 +213,9 @@ pub fn build_default_registry(cfg: &Config, sidecar: Option<&SidecarInfo>) -> To
                 )) as Box<dyn open_terminal::OpenTerminalApi>
             };
             registry.register(Box::new(open_terminal::RunCommandTool::new(client())));
+            registry.register(Box::new(open_terminal::KillCommandTool::new(client())));
+            registry.register(Box::new(open_terminal::SendInputTool::new(client())));
+            registry.register(Box::new(open_terminal::ListCommandsTool::new(client())));
             registry.register(Box::new(open_terminal::ReadFileTool::new(client())));
             registry.register(Box::new(open_terminal::WriteFileTool::new(client())));
             registry.register(Box::new(open_terminal::ListDirTool::new(client())));
@@ -447,6 +450,9 @@ mod tests {
             names,
             vec![
                 "run_command",
+                "kill_command",
+                "send_input",
+                "list_commands",
                 "read_file",
                 "write_file",
                 "list_dir",

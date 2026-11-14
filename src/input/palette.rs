@@ -117,6 +117,13 @@ pub const ENTRIES: &[Entry] = &[
         command: Some(":help"),
     },
     Entry {
+        keys: ":kill",
+        // Task 087: the assistant's running commands; Enter lists them, and
+        // the notice explains `:kill <id|all> [force]`.
+        help_key: "palette-kill",
+        command: Some(":kill"),
+    },
+    Entry {
         keys: ":exit",
         // Task 084: the same help text as the Ctrl+Q row — `:exit`/`:quit`
         // and Ctrl+Q are the same gate.
@@ -376,6 +383,7 @@ mod tests {
                         | Some(crate::input::builtins::Builtin::New)
                         | Some(crate::input::builtins::Builtin::Compress { .. })
                         | Some(crate::input::builtins::Builtin::Exit)
+                        | Some(crate::input::builtins::Builtin::Kill { .. })
                 ),
                 "palette row {command:?} is not a known built-in"
             );

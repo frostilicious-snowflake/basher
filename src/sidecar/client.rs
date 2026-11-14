@@ -63,6 +63,21 @@ impl SidecarHttpClient {
         self.send(request, session_id)
     }
 
+    /// DELETE `path` (query string included) and parse the JSON response body.
+    ///
+    /// The sidecar uses `DELETE` for its one destructive control verb —
+    /// killing a running command (`DELETE /execute/{id}`) — so this is the
+    /// same seam as [`get_json`](Self::get_json): one client, one set of
+    /// timeouts, one error shape.
+    pub fn delete_json(
+        &self,
+        path: &str,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, AppError> {
+        let request = self.http.delete(self.url(path));
+        self.send(request, session_id)
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
     }

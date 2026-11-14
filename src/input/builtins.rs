@@ -75,6 +75,11 @@ pub enum Builtin {
     /// `quit Basher? [y/N]` first, so the command and the same words typed in
     /// AI mode share one gate. The teardown is Ctrl+Q's.
     Exit,
+    /// `:kill` (task 087) — the terminal service's running commands. A bare
+    /// `:kill` lists them (a one-line notice); `:kill <id|all> [force]` stops
+    /// one — the id `run_command` reported, or an unambiguous fragment of it —
+    /// or all of them. `force` sends SIGKILL instead of SIGTERM.
+    Kill { target: Option<String>, force: bool },
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -354,6 +359,28 @@ impl LineWatcher {
                             // `:quit`/`:q` are aliases. The app asks first —
                             // the Enter is swallowed here like any built-in's.
                             Some(Builtin::Exit)
+                        } else if rest == "kill" {
+                            // The running commands of this conversation
+                            // (task 087): a one-line listing, like `:memory`.
+                            Some(Builtin::Kill {
+                                target: None,
+                                force: false,
+                            })
+                        } else if let Some(args) = rest.strip_prefix("kill ") {
+                            // `:kill <id|all> [force]`: stop one command (a
+                            // unique fragment of its id is enough) or all of
+                            // them; `force` is SIGKILL. A bare `:kill force`
+                            // lists, like `:kill`.
+                            let mut force = false;
+                            let mut target: Option<String> = None;
+                            for word in args.split_whitespace() {
+                                if word == "force" {
+                                    force = true;
+                                } else if target.is_none() {
+                                    target = Some(word.to_owned());
+                                }
+                            }
+                            Some(Builtin::Kill { target, force })
                         } else if rest == "compress" {
                             // Compact the conversation now (task 046).
                             Some(Builtin::Compress { focus: None })
@@ -574,6 +601,43 @@ mod tests {
         }
         // A longer word that merely starts with it is not a match.
         for line in [":quitter", ":exit now", ":quiet"] {
+            let mut watcher = LineWatcher::new();
+            type_str(&mut watcher, line);
+            assert!(
+                matches!(
+                    watcher.observe(&press(KeyCode::Enter)),
+                    Some(Builtin::Unknown(_))
+                ),
+                "{line} must stay unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn kill_command_lists_and_stops_by_id() {
+        // Task 087: `:kill` lists the terminal service's running commands; a
+        // target (with an optional `force`, in either order) asks to stop one;
+        // the Enter is swallowed like any built-in's.
+        for (line, target, force) in [
+            (":kill", None, false),
+            (":kill all", Some("all"), false),
+            (":kill abc123", Some("abc123"), false),
+            (":kill abc123 force", Some("abc123"), true),
+            (":kill force abc123", Some("abc123"), true),
+        ] {
+            let mut watcher = LineWatcher::new();
+            type_str(&mut watcher, line);
+            assert_eq!(
+                watcher.observe(&press(KeyCode::Enter)),
+                Some(Builtin::Kill {
+                    target: target.map(str::to_owned),
+                    force,
+                }),
+                "{line} must parse"
+            );
+            assert_eq!(watcher.take_submitted_line(), None, "{line} is intercepted");
+        }
+        for line in [":killer", ":killx 1"] {
             let mut watcher = LineWatcher::new();
             type_str(&mut watcher, line);
             assert!(

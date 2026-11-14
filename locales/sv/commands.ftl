@@ -22,6 +22,7 @@ palette-notes = lista AI-anteckningarna (:notes rm <id> för att ta bort en)
 palette-note = spara en anteckning för hand: :note <text>
 palette-journal = journal- och ögonblicksbildsstatistik
 palette-skills = lista skill-recepten
+palette-kill = stoppa ett kommando assistenten startade (:kill listar dem)
 palette-help = den här listan
 palette-ai = växla AI-läge
 palette-compact = komprimera samtalet (styrprompt)

@@ -16,17 +16,29 @@ use crate::error::AppError;
 use crate::sidecar::client::{percent_encode, SidecarHttpClient};
 use crate::tools::{Tool, ToolContext, ToolResult};
 
-/// Inline wait (seconds) passed to `POST /execute`: give short commands a
-/// chance to finish in the request, then keep polling in the background
-/// (DC-015: no hard command-duration limit).
-const DEFAULT_INLINE_WAIT: f64 = 5.0;
+/// The total wait (seconds) `run_command` gives a command before returning a
+/// `running` outcome to the model, when the model did not say (task 087).
+///
+/// This used to be an inline 5 s plus a *ten-minute* background poll, so the
+/// model was stuck inside the tool for up to ten minutes and could never
+/// decide to stop a slow command — the one thing the waiter exists for. Now
+/// `wait_seconds` is the whole budget: the command keeps running in the
+/// service, the model gets its id, its log path and the output so far, and
+/// decides (read the log, `list_commands`, `kill_command`, `send_input`).
+const DEFAULT_WAIT_SECONDS: f64 = 30.0;
+/// The most one request may wait inline (seconds): the client's per-request
+/// timeout is 30 s, so a long budget must be spent in status polls.
+const MAX_INLINE_WAIT: f64 = 15.0;
+/// The largest total wait a caller may ask for (seconds).
+const MAX_WAIT_SECONDS: f64 = 300.0;
 /// How many tail lines to request from `POST /execute`.
 const DEFAULT_TAIL: u32 = 200;
-/// Overall budget for the post-inline polling loop.
-const POLL_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
 /// `wait` value for each status poll (seconds; kept under the client's
 /// per-request timeout).
 const STATUS_POLL_WAIT: u32 = 15;
+/// `wait` for the status read after `send_input` (task 087): long enough for
+/// a prompt answer to take effect, short enough not to stall the turn.
+const INPUT_SETTLE_WAIT: u32 = 2;
 /// Maximum grep matches to fetch.
 const SEARCH_MAX_RESULTS: u32 = 50;
 
@@ -56,10 +68,12 @@ impl ExecuteOutcome {
 
 /// The Open Terminal service API the tools depend on.
 pub trait OpenTerminalApi {
-    /// Run `command`, waiting inline up to `wait_seconds` (default
-    /// [`DEFAULT_INLINE_WAIT`]) and then polling in the background for up to
-    /// [`POLL_BUDGET`]. A command still running at the budget's end comes
-    /// back with `status == "running"` — the caller may poll again later.
+    /// Run `command`, waiting up to `wait_seconds` (default
+    /// [`DEFAULT_WAIT_SECONDS`]) — the *total* budget, inline plus status
+    /// polls. A command still running at the budget's end comes back with
+    /// `status == "running"` and its process id: the caller decides what
+    /// happens next (read its log, kill it, feed it input). No timeout ever
+    /// kills a command (DC-015).
     fn execute(
         &mut self,
         session_id: &str,
@@ -79,6 +93,29 @@ pub trait OpenTerminalApi {
 
     /// Search file contents (grep), returning human-readable matches.
     fn search(&self, session_id: &str, query: &str, path: &str) -> Result<String, AppError>;
+
+    /// Stop a running command (`DELETE /execute/{id}`): SIGTERM, or SIGKILL
+    /// when `force` is set. Returns the outcome text (the final status, the
+    /// exit code and a tail of the output), so the caller can report what
+    /// actually happened.
+    fn kill_process(
+        &self,
+        session_id: &str,
+        process_id: &str,
+        force: bool,
+    ) -> Result<String, AppError>;
+
+    /// Send `input` to a running command's stdin — answering a prompt, or
+    /// `\u{3}` (Ctrl+C) to interrupt it. Returns the outcome a moment later.
+    fn send_input(
+        &self,
+        session_id: &str,
+        process_id: &str,
+        input: &str,
+    ) -> Result<String, AppError>;
+
+    /// The commands still running in this session: `(id, command)` pairs.
+    fn running_processes(&self, session_id: &str) -> Result<Vec<(String, String)>, AppError>;
 }
 
 /// The HTTP implementation of [`OpenTerminalApi`].
@@ -122,17 +159,21 @@ impl OpenTerminalApi for OpenTerminalClient {
         command: &str,
         wait_seconds: Option<f64>,
     ) -> Result<ExecuteOutcome, AppError> {
-        let wait = wait_seconds.unwrap_or(DEFAULT_INLINE_WAIT);
+        let budget = wait_seconds
+            .unwrap_or(DEFAULT_WAIT_SECONDS)
+            .clamp(0.0, MAX_WAIT_SECONDS);
         let body = serde_json::json!({
             "command": command,
             "cwd": null,
             "env": null,
         });
-        let path = format!("/execute?wait={wait}&tail={DEFAULT_TAIL}");
+        let inline = budget.min(MAX_INLINE_WAIT);
+        let path = format!("/execute?wait={inline}&tail={DEFAULT_TAIL}");
         let value = self.http.post_json(&path, &body, Some(session_id))?;
         let mut outcome = parse_execute_response(&value.to_string())?;
         if !outcome.is_finished() {
-            outcome = poll_to_completion(&self.http, &outcome, session_id)?;
+            let budget = std::time::Duration::from_secs_f64(budget.max(0.0));
+            outcome = poll_to_completion(&self.http, &outcome, session_id, budget)?;
         }
         Ok(outcome)
     }
@@ -171,20 +212,180 @@ impl OpenTerminalApi for OpenTerminalClient {
         )?;
         Ok(format_search(&value))
     }
+
+    fn kill_process(
+        &self,
+        session_id: &str,
+        process_id: &str,
+        force: bool,
+    ) -> Result<String, AppError> {
+        // The service answers `DELETE /execute/{id}` with `{"status":
+        // "killed"}` and nothing else, so the outcome (final status, exit
+        // code, output tail) is read back from the status endpoint — the
+        // caller should see what its kill actually did.
+        self.http.delete_json(
+            &format!("/execute/{}?force={force}", percent_encode(process_id)),
+            Some(session_id),
+        )?;
+        let outcome = self.status(session_id, process_id, 0, STATUS_POLL_WAIT)?;
+        Ok(format!(
+            "kill sent ({})\n{}",
+            if force { "SIGKILL" } else { "SIGTERM" },
+            format_outcome(&outcome)
+        ))
+    }
+
+    fn send_input(
+        &self,
+        session_id: &str,
+        process_id: &str,
+        input: &str,
+    ) -> Result<String, AppError> {
+        let body = serde_json::json!({ "input": input });
+        self.http.post_json(
+            &format!("/execute/{}/input", percent_encode(process_id)),
+            &body,
+            Some(session_id),
+        )?;
+        // A short wait lets a prompt answer take effect before the caller
+        // sees the result; the status endpoint's own `wait` does the pacing.
+        let outcome = self.status(session_id, process_id, 0, INPUT_SETTLE_WAIT)?;
+        Ok(format!("input sent\n{}", format_outcome(&outcome)))
+    }
+
+    fn running_processes(&self, session_id: &str) -> Result<Vec<(String, String)>, AppError> {
+        let value = self.http.get_json("/execute", Some(session_id))?;
+        Ok(parse_process_list(&value))
+    }
 }
 
-/// Poll `GET /execute/{id}/status` until the command finishes or
-/// [`POLL_BUDGET`] elapses, tailing new output by offset. Returning a
-/// `running` outcome at the budget's end is *not* an error: long commands
-/// simply keep running (DC-015).
+impl OpenTerminalClient {
+    /// Read a process's status (and its output tail) from
+    /// `GET /execute/{id}/status`.
+    fn status(
+        &self,
+        session_id: &str,
+        process_id: &str,
+        offset: u64,
+        wait: u32,
+    ) -> Result<ExecuteOutcome, AppError> {
+        let path = format!(
+            "/execute/{}/status?offset={offset}&wait={wait}&tail={DEFAULT_TAIL}",
+            percent_encode(process_id)
+        );
+        let value = self.http.get_json(&path, Some(session_id))?;
+        parse_execute_response(&value.to_string())
+    }
+}
+
+/// The `running: N` + `id  command` listing the model (and `:kill`) sees for
+/// the commands still running in a session.
+#[must_use]
+pub fn format_process_list(processes: &[(String, String)]) -> String {
+    if processes.is_empty() {
+        return "no commands are running".to_owned();
+    }
+    let mut out = format!("running: {}\n", processes.len());
+    for (id, command) in processes {
+        out.push_str(&format!("{id}  {}\n", truncate_command(command, 160)));
+    }
+    out
+}
+
+/// The one-line `:kill` notice: the running ids (the notice box is a single
+/// row, so the full listing is for the model, not for the user).
+#[must_use]
+pub fn format_process_notice(processes: &[(String, String)]) -> String {
+    match processes {
+        [] => "kill: no commands are running".to_owned(),
+        [(id, command)] => format!("kill: 1 running — {id} ({})", truncate_command(command, 40)),
+        many => {
+            let ids: Vec<&str> = many.iter().map(|(id, _)| id.as_str()).collect();
+            format!(
+                "kill: {} running — {} (:kill <id|all> [force])",
+                many.len(),
+                ids.join(" · ")
+            )
+        }
+    }
+}
+
+/// Resolve a `:kill <target>` argument against the running ids: an exact id
+/// wins, otherwise a unique case-insensitive substring does (`:kill e2cdfd`
+/// for `20261114-224933-e2cdfd`). An ambiguous or unknown target is an error
+/// message for the user, never a guess.
+///
+/// # Errors
+/// Returns the message to show when nothing matches or several do.
+pub fn resolve_process<'a>(
+    processes: &'a [(String, String)],
+    target: &str,
+) -> Result<&'a str, String> {
+    if let Some((id, _)) = processes.iter().find(|(id, _)| id == target) {
+        return Ok(id.as_str());
+    }
+    let needle = target.to_lowercase();
+    let matches: Vec<&str> = processes
+        .iter()
+        .filter(|(id, _)| id.to_lowercase().contains(&needle))
+        .map(|(id, _)| id.as_str())
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => Err(format!("no running command matches '{target}'")),
+        n => Err(format!(
+            "'{target}' matches {n} running commands: {}",
+            matches.join(", ")
+        )),
+    }
+}
+
+/// `s`, shortened to `max` characters with an ellipsis (the process list's
+/// one-line format).
+fn truncate_command(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if s.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+/// Parse a `GET /execute` body (an array of process objects) into the
+/// `(id, command)` pairs that are still running.
+fn parse_process_list(value: &Value) -> Vec<(String, String)> {
+    value
+        .as_array()
+        .map(|array| {
+            array
+                .iter()
+                .filter(|p| p.get("status").and_then(Value::as_str) == Some("running"))
+                .filter_map(|p| {
+                    let id = p.get("id").and_then(Value::as_str)?.to_owned();
+                    let command = p
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    Some((id, command))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Poll `GET /execute/{id}/status` until the command finishes or `budget`
+/// elapses, tailing new output by offset. Returning a `running` outcome at the
+/// budget's end is *not* an error: the command keeps running (DC-015) and the
+/// caller decides what happens next (task 087).
 fn poll_to_completion(
     http: &SidecarHttpClient,
     outcome: &ExecuteOutcome,
     session_id: &str,
+    budget: std::time::Duration,
 ) -> Result<ExecuteOutcome, AppError> {
     use std::time::Instant;
 
-    let deadline = Instant::now() + POLL_BUDGET;
+    let deadline = Instant::now() + budget;
     let mut current = outcome.clone();
     while !current.is_finished() {
         if Instant::now() >= deadline {
@@ -410,9 +611,13 @@ impl Tool for RunCommandTool {
     }
     fn description(&self) -> &str {
         "Run a shell command in the user's working directory and return its output. \
-         Short commands finish inline; long ones report status 'running' with the \
-         output so far — re-run with the same command or check the files to see \
-         progress. The command runs with the user's permissions."
+         Waits `wait_seconds` (default 30) for it to finish — in total, not per \
+         round. A command still running then returns its process id, its log path \
+         and the output so far with status 'running': it keeps running, so read its \
+         log (read_file), list what is running (list_commands), stop it \
+         (kill_command), feed it input (send_input), or run it again with a larger \
+         wait_seconds — never start the same command twice. The command runs with \
+         the user's permissions."
     }
     fn parameters(&self) -> Value {
         serde_json::json!({
@@ -424,7 +629,7 @@ impl Tool for RunCommandTool {
                 },
                 "wait_seconds": {
                     "type": "number",
-                    "description": "How long (seconds) to wait inline before reporting a running command. Defaults to 5."
+                    "description": "How long (seconds) to wait for the command before reporting it as running. Defaults to 30; at most 300."
                 }
             },
             "required": ["command"]
@@ -440,7 +645,7 @@ impl Tool for RunCommandTool {
         let wait = args
             .get("wait_seconds")
             .and_then(Value::as_f64)
-            .filter(|w| *w >= 0.0 && *w <= 300.0);
+            .filter(|w| *w >= 0.0 && *w <= MAX_WAIT_SECONDS);
         // Journal + snapshots (DC-024): the pre-command snapshot is taken
         // *synchronously* (bounded: files over 1 MiB are skipped) *before*
         // the command runs — that is the only moment the pre-change state
@@ -460,6 +665,140 @@ impl Tool for RunCommandTool {
         crate::journal::spawn_fingerprint_previous();
         let outcome = outcome?;
         Ok(ToolResult::ok(format_outcome(&outcome)))
+    }
+}
+
+/// `kill_command` — stop a running command (task 087).
+pub struct KillCommandTool {
+    api: Box<dyn OpenTerminalApi>,
+}
+
+impl KillCommandTool {
+    #[must_use]
+    pub fn new(api: Box<dyn OpenTerminalApi>) -> Self {
+        Self { api }
+    }
+}
+
+impl Tool for KillCommandTool {
+    fn name(&self) -> &str {
+        "kill_command"
+    }
+    fn description(&self) -> &str {
+        "Stop a command that is still running, by process id. Sends SIGTERM; set \
+         `force` for SIGKILL when the command ignores it. Use this when a command \
+         takes too long, waits for input you cannot answer, or is no longer \
+         needed — `list_commands` shows what is running."
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "process_id": {
+                    "type": "string",
+                    "description": "The process id `run_command` reported."
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Send SIGKILL instead of SIGTERM. Defaults to false."
+                }
+            },
+            "required": ["process_id"]
+        })
+    }
+    fn execute(&mut self, args: &Value, ctx: &ToolContext) -> Result<ToolResult, AppError> {
+        let Some(process_id) = arg_str(args, "process_id") else {
+            return Ok(ToolResult::fail("missing required argument 'process_id'"));
+        };
+        if process_id.trim().is_empty() {
+            return Ok(ToolResult::fail("argument 'process_id' must not be empty"));
+        }
+        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let text = self.api.kill_process(&ctx.session_id, process_id, force)?;
+        Ok(ToolResult::ok(text))
+    }
+}
+
+/// `send_input` — write to a running command's stdin (task 087).
+pub struct SendInputTool {
+    api: Box<dyn OpenTerminalApi>,
+}
+
+impl SendInputTool {
+    #[must_use]
+    pub fn new(api: Box<dyn OpenTerminalApi>) -> Self {
+        Self { api }
+    }
+}
+
+impl Tool for SendInputTool {
+    fn name(&self) -> &str {
+        "send_input"
+    }
+    fn description(&self) -> &str {
+        "Send text to the stdin of a command that is already running: answer a \
+         prompt (a password, `[y/N]`, a REPL), or interrupt it with `\\u0003` \
+         (Ctrl+C). Include the newline the program waits for. The result reports \
+         the command's status and new output."
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "process_id": {
+                    "type": "string",
+                    "description": "The process id `run_command` reported."
+                },
+                "input": {
+                    "type": "string",
+                    "description": "The text to write to stdin; `\\u0003` is Ctrl+C. Include a trailing newline when the program reads a line."
+                }
+            },
+            "required": ["process_id", "input"]
+        })
+    }
+    fn execute(&mut self, args: &Value, ctx: &ToolContext) -> Result<ToolResult, AppError> {
+        let Some(process_id) = arg_str(args, "process_id") else {
+            return Ok(ToolResult::fail("missing required argument 'process_id'"));
+        };
+        let Some(input) = arg_str(args, "input") else {
+            return Ok(ToolResult::fail("missing required argument 'input'"));
+        };
+        if process_id.trim().is_empty() {
+            return Ok(ToolResult::fail("argument 'process_id' must not be empty"));
+        }
+        let text = self.api.send_input(&ctx.session_id, process_id, input)?;
+        Ok(ToolResult::ok(text))
+    }
+}
+
+/// `list_commands` — what is still running (task 087).
+pub struct ListCommandsTool {
+    api: Box<dyn OpenTerminalApi>,
+}
+
+impl ListCommandsTool {
+    #[must_use]
+    pub fn new(api: Box<dyn OpenTerminalApi>) -> Self {
+        Self { api }
+    }
+}
+
+impl Tool for ListCommandsTool {
+    fn name(&self) -> &str {
+        "list_commands"
+    }
+    fn description(&self) -> &str {
+        "List the commands still running in this conversation's session, with \
+         their process ids. Pair it with `kill_command` and `send_input`; a \
+         command left running by an earlier turn shows up here."
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    fn execute(&mut self, _args: &Value, ctx: &ToolContext) -> Result<ToolResult, AppError> {
+        let processes = self.api.running_processes(&ctx.session_id)?;
+        Ok(ToolResult::ok(format_process_list(&processes)))
     }
 }
 
@@ -661,6 +1000,14 @@ mod tests {
         file_content: String,
         listing: Value,
         search_body: Value,
+        /// `kill_process` scripted result, plus the calls it received.
+        killed: Option<String>,
+        kill_calls: std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>>,
+        /// `send_input` scripted result, plus the calls it received.
+        sent: Option<String>,
+        input_calls: std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>,
+        /// `running_processes` scripted `(id, command)` pairs.
+        processes: Vec<(String, String)>,
     }
 
     impl OpenTerminalApi for MockApi {
@@ -690,6 +1037,35 @@ mod tests {
         }
         fn search(&self, _session_id: &str, _query: &str, _path: &str) -> Result<String, AppError> {
             Ok(format_search(&self.search_body))
+        }
+        fn kill_process(
+            &self,
+            _session_id: &str,
+            process_id: &str,
+            force: bool,
+        ) -> Result<String, AppError> {
+            self.kill_calls
+                .borrow_mut()
+                .push((process_id.to_owned(), force));
+            self.killed
+                .clone()
+                .ok_or_else(|| AppError::Tool("mock: no kill scripted".to_owned()))
+        }
+        fn send_input(
+            &self,
+            _session_id: &str,
+            process_id: &str,
+            input: &str,
+        ) -> Result<String, AppError> {
+            self.input_calls
+                .borrow_mut()
+                .push((process_id.to_owned(), input.to_owned()));
+            self.sent
+                .clone()
+                .ok_or_else(|| AppError::Tool("mock: no input scripted".to_owned()))
+        }
+        fn running_processes(&self, _session_id: &str) -> Result<Vec<(String, String)>, AppError> {
+            Ok(self.processes.clone())
         }
     }
 
@@ -721,6 +1097,98 @@ mod tests {
             }
         });
         port
+    }
+
+    /// An HTTP stub that answers the three terminal-control endpoints the
+    /// tasks depend on — `DELETE /execute/{id}`, `POST /execute/{id}/input`
+    /// and `GET /execute/{id}/status` / `GET /execute` — and records every
+    /// request line, so the client's exact wire shapes are pinned (task 087).
+    fn control_endpoint_stub() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().expect("stub addr").port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buffer = [0u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                recorder.lock().expect("lock").push(request.clone());
+                let first = request.lines().next().unwrap_or_default().to_owned();
+                let (status_line, body) = if first.starts_with("DELETE /execute/") {
+                    ("200 OK", r#"{"status":"killed"}"#.to_owned())
+                } else if first.starts_with("POST /execute/") && first.contains("/input") {
+                    ("200 OK", r#"{"status":"ok"}"#.to_owned())
+                } else if first.contains("/status") {
+                    (
+                        "200 OK",
+                        r#"{"id":"p-1","status":"killed","exit_code":-9,"output":["bye"],
+                            "next_offset":5}"#
+                            .to_owned(),
+                    )
+                } else {
+                    // `GET /execute`: one running, one finished.
+                    (
+                        "200 OK",
+                        r#"[{"id":"p-1","command":"sleep 45","status":"running"},
+                            {"id":"p-0","command":"ls","status":"done","exit_code":0}]"#
+                            .to_owned(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn terminal_control_hits_the_right_endpoints() {
+        let (port, seen) = control_endpoint_stub();
+        let client = OpenTerminalClient::new(format!("http://127.0.0.1:{port}"), "key");
+
+        let killed = client.kill_process("conv-1", "p-1", true).expect("kill");
+        assert!(killed.contains("killed (exit -9)"), "{killed}");
+        assert!(killed.contains("bye"), "{killed}");
+
+        let sent = client
+            .send_input("conv-1", "p-1", "hello\n")
+            .expect("send_input");
+        assert!(sent.starts_with("input sent"), "{sent}");
+
+        let running = client.running_processes("conv-1").expect("list");
+        assert_eq!(running, vec![("p-1".to_owned(), "sleep 45".to_owned())]);
+
+        let requests = seen.lock().expect("lock").clone();
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.starts_with("DELETE /execute/p-1?force=true ")),
+            "{requests:?}"
+        );
+        let input = requests
+            .iter()
+            .find(|r| r.starts_with("POST /execute/p-1/input "))
+            .expect("input request");
+        assert!(input.contains(r#"{"input":"hello\n"}"#), "{input}");
+        assert!(
+            requests.iter().any(|r| r.starts_with("GET /execute ")),
+            "{requests:?}"
+        );
+        // Every control call is scoped to the conversation (the service keys
+        // its processes by this header, so one session cannot touch another's).
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.contains("x-session-id: conv-1") || r.contains("X-Session-Id: conv-1")),
+            "{requests:?}"
+        );
     }
 
     #[test]
@@ -1112,5 +1580,202 @@ mod tests {
         let params = run[0].parameters();
         let required = params.get("required").and_then(Value::as_array);
         assert_eq!(required, Some(&vec![Value::String("command".to_owned())]));
+    }
+    // --- terminal control (task 087) ---
+
+    #[test]
+    fn kill_command_reports_the_outcome_and_forwards_force() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let api = MockApi {
+            killed: Some(
+                "kill sent (SIGKILL)\nprocess: p-1\nstatus: killed (exit -9)\n".to_owned(),
+            ),
+            kill_calls: calls.clone(),
+            ..Default::default()
+        };
+        let mut tool = KillCommandTool::new(Box::new(api));
+        let result = tool
+            .execute(
+                &serde_json::json!({ "process_id": "p-1", "force": true }),
+                &ctx(),
+            )
+            .expect("execute");
+        assert!(result.ok);
+        assert!(
+            result.output.contains("killed (exit -9)"),
+            "{}",
+            result.output
+        );
+        assert_eq!(calls.borrow().as_slice(), &[("p-1".to_owned(), true)]);
+    }
+
+    #[test]
+    fn kill_command_requires_an_id() {
+        let mut tool = KillCommandTool::new(Box::new(MockApi::default()));
+        let result = tool
+            .execute(&serde_json::json!({}), &ctx())
+            .expect("execute");
+        assert!(!result.ok);
+        assert!(result.output.contains("process_id"), "{}", result.output);
+        let result = tool
+            .execute(&serde_json::json!({ "process_id": "  " }), &ctx())
+            .expect("execute");
+        assert!(!result.ok);
+    }
+
+    #[test]
+    fn send_input_forwards_the_text_verbatim() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let api = MockApi {
+            sent: Some("input sent\nprocess: p-2\nstatus: done (exit 0)\nGOT:hello".to_owned()),
+            input_calls: calls.clone(),
+            ..Default::default()
+        };
+        let mut tool = SendInputTool::new(Box::new(api));
+        let result = tool
+            .execute(
+                &serde_json::json!({ "process_id": "p-2", "input": "hello\n" }),
+                &ctx(),
+            )
+            .expect("execute");
+        assert!(result.ok);
+        assert!(result.output.contains("GOT:hello"), "{}", result.output);
+        assert_eq!(
+            calls.borrow().as_slice(),
+            &[("p-2".to_owned(), "hello\n".to_owned())]
+        );
+        // Ctrl+C reaches the process unchanged (no escaping).
+        let result = tool
+            .execute(
+                &serde_json::json!({ "process_id": "p-2", "input": "\u{3}" }),
+                &ctx(),
+            )
+            .expect("execute");
+        assert!(result.ok);
+        assert_eq!(calls.borrow()[1].1, "\u{3}");
+    }
+
+    #[test]
+    fn send_input_requires_both_arguments() {
+        let mut tool = SendInputTool::new(Box::new(MockApi::default()));
+        let result = tool
+            .execute(&serde_json::json!({ "process_id": "p" }), &ctx())
+            .expect("execute");
+        assert!(!result.ok);
+        assert!(result.output.contains("input"), "{}", result.output);
+        let result = tool
+            .execute(&serde_json::json!({ "input": "x" }), &ctx())
+            .expect("execute");
+        assert!(!result.ok);
+    }
+
+    #[test]
+    fn list_commands_reports_what_is_running() {
+        let api = MockApi {
+            processes: vec![
+                ("20261114-224933-1c726f".to_owned(), "sleep 45".to_owned()),
+                (
+                    "20261114-224934-048035".to_owned(),
+                    "npm run dev".to_owned(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let mut tool = ListCommandsTool::new(Box::new(api));
+        let result = tool
+            .execute(&serde_json::json!({}), &ctx())
+            .expect("execute");
+        assert!(result.ok);
+        assert!(result.output.contains("running: 2"), "{}", result.output);
+        assert!(result.output.contains("sleep 45"));
+        assert!(result.output.contains("npm run dev"));
+    }
+
+    #[test]
+    fn list_commands_says_so_when_nothing_runs() {
+        let mut tool = ListCommandsTool::new(Box::new(MockApi::default()));
+        let result = tool
+            .execute(&serde_json::json!({}), &ctx())
+            .expect("execute");
+        assert_eq!(result.output, "no commands are running");
+    }
+
+    #[test]
+    fn parse_process_list_keeps_only_running_processes() {
+        let body = serde_json::json!([
+            { "id": "a", "command": "sleep 1", "status": "running" },
+            { "id": "b", "command": "ls", "status": "done", "exit_code": 0 },
+            { "id": "c", "command": "cat", "status": "killed", "exit_code": -15 },
+            { "id": "d", "command": "tail -f x", "status": "running" }
+        ]);
+        assert_eq!(
+            parse_process_list(&body),
+            vec![
+                ("a".to_owned(), "sleep 1".to_owned()),
+                ("d".to_owned(), "tail -f x".to_owned())
+            ]
+        );
+        assert!(parse_process_list(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn format_process_list_truncates_a_long_command() {
+        let long = "x".repeat(400);
+        let text = format_process_list(&[("id".to_owned(), long.clone())]);
+        assert!(text.contains("running: 1"));
+        assert!(text.contains('…'), "the command is shortened: {text}");
+        assert!(text.len() < 300, "one line per process: {text}");
+    }
+
+    #[test]
+    fn resolve_process_prefers_exact_then_a_unique_fragment() {
+        let processes = vec![
+            ("20261114-224933-1c726f".to_owned(), "sleep 45".to_owned()),
+            (
+                "20261114-224934-048035".to_owned(),
+                "npm run dev".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            resolve_process(&processes, "20261114-224934-048035"),
+            Ok("20261114-224934-048035")
+        );
+        assert_eq!(
+            resolve_process(&processes, "048035"),
+            Ok("20261114-224934-048035")
+        );
+        // `2249` appears in both ids: never a guess.
+        let err = resolve_process(&processes, "2249").expect_err("ambiguous");
+        assert!(err.contains("matches 2"), "{err}");
+        let err = resolve_process(&processes, "nope").expect_err("unknown");
+        assert!(err.contains("no running command matches"), "{err}");
+    }
+
+    #[test]
+    fn terminal_control_parameters_are_declared() {
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(KillCommandTool::new(Box::new(MockApi::default()))),
+            Box::new(SendInputTool::new(Box::new(MockApi::default()))),
+            Box::new(ListCommandsTool::new(Box::new(MockApi::default()))),
+        ];
+        let required: Vec<Vec<String>> = tools
+            .iter()
+            .map(|tool| {
+                tool.parameters()
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(required[0], vec!["process_id"]);
+        assert_eq!(required[1], vec!["process_id", "input"]);
+        assert!(required[2].is_empty(), "list_commands takes no arguments");
+        assert!(tools.iter().all(|t| !t.description().is_empty()));
     }
 }
