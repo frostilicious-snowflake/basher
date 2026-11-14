@@ -42,12 +42,22 @@ Basher targets Linux as tier 1, macOS as tier 2, and Windows as tier 3 (ConPTY p
 
 ## Versioning
 
-> **Bump the crate version after every change — never leave it untouched.** A
-> fix is a patch bump (`0.2.0` → `0.2.1`); a new feature set is a minor bump
-> (`0.2.x` → `0.3.0`); a breaking change of the config/CLI surface is a major
-> bump. The version lives in `Cargo.toml` (and `Cargo.lock`) only: the HUD, the
-> splash, the CLI and the `basher/…` user agent all read it from
-> `CARGO_PKG_VERSION`, so one edit is the whole bump.
+> **Bump the crate version after every change — never leave it untouched.** The
+> version is `x.y.z`, and *which digit moves* is the whole rule:
+>
+> - **A bugfix bumps `z`** — `0.2.3` → `0.2.4` (a fix, a typo fix, a hardening
+>   pass; nothing new to learn).
+> - **A feature bumps `y` and resets `z` to 0** — `0.2.4` → `0.3.0` (a new
+>   capability, a new surface, a new setting, a new tool).
+> - **A breaking change of the config or CLI surface bumps `x` and resets the
+>   rest to 0** — `0.3.0` → `1.0.0` (an old config or command line would stop
+>   working).
+>
+> When a change is both (a fix that arrives with a new capability), bump the
+> higher digit once — one commit gets one bump, not two. The version lives in
+> `Cargo.toml` (and `Cargo.lock`) only: the HUD, the splash, the CLI and the
+> `basher/…` user agent all read it from `CARGO_PKG_VERSION`, so one edit is the
+> whole bump.
 
 Record the bump in `CHANGELOG.md` (`### Changed`, first bullet: "**Basher
 x.y.z.**" with one sentence on why) and state the new version in the session

@@ -682,6 +682,20 @@ impl Agent {
             let mut tool_calls: Vec<(String, String, String)> = Vec::new();
             let mut round_usage: Option<Usage> = None;
             while let Some(event) = source.next_event() {
+                // Task 086 (DC-073): a stop must land *mid-stream*, not at the
+                // next round boundary. A plain answer is a single round, so the
+                // between-rounds check below never sees a stop that arrives
+                // while the model is still writing — Esc looked like a no-op.
+                // Checked per streamed event; the partial answer is kept (it is
+                // what the user already read) and nothing buffered from this
+                // round is recorded, so the history stays wire-valid.
+                if stop.load(Ordering::Relaxed) {
+                    if !content.trim().is_empty() {
+                        state.push_assistant(content);
+                    }
+                    emit(AgentEvent::finished(FinishReason::Stopped));
+                    return Ok(());
+                }
                 match event {
                     StreamEvent::Reasoning(text) => {
                         emit(AgentEvent::ReasoningDelta(text));
@@ -1432,6 +1446,147 @@ mod tests {
             h.events.last(),
             Some(&AgentEvent::finished(FinishReason::Stopped))
         );
+    }
+
+    /// A transport whose round trips the stop flag after `trip_after` events —
+    /// the mid-stream stop (task 086, DC-073).
+    struct TrippingTransport {
+        round: Vec<StreamEvent>,
+        stop: Arc<AtomicBool>,
+        trip_after: usize,
+    }
+
+    struct TrippingSource {
+        events: std::vec::IntoIter<StreamEvent>,
+        stop: Arc<AtomicBool>,
+        trip_after: usize,
+        seen: usize,
+    }
+
+    impl EventSource for TrippingSource {
+        fn next_event(&mut self) -> Option<StreamEvent> {
+            let event = self.events.next()?;
+            self.seen += 1;
+            if self.seen == self.trip_after {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            Some(event)
+        }
+    }
+
+    impl ChatTransport for TrippingTransport {
+        fn stream(
+            &mut self,
+            _messages: &[ChatMessage],
+            _tools: &[crate::llm::ToolSpec],
+            _tool_choice: Option<String>,
+        ) -> Result<Box<dyn EventSource + '_>, AppError> {
+            Ok(Box::new(TrippingSource {
+                events: self.round.clone().into_iter(),
+                stop: self.stop.clone(),
+                trip_after: self.trip_after,
+                seen: 0,
+            }))
+        }
+    }
+
+    /// Task 086 (DC-073): the stop is checked *inside* the streaming loop. A
+    /// plain answer is a single round, so before this the between-rounds (and
+    /// before-tool) checks never saw a stop that arrived mid-answer: the owner
+    /// pressed Esc and the answer kept streaming to the end.
+    #[test]
+    fn stop_mid_stream_ends_the_run_and_keeps_the_partial_answer() {
+        let stop = Arc::new(AtomicBool::new(false));
+        // Two events: the content delta is consumed, then the check before the
+        // `Done` marker sees the stop.
+        let mut transport = TrippingTransport {
+            round: round_content("the answer so far"),
+            stop: stop.clone(),
+            trip_after: 2,
+        };
+        let mut h = harness(MockTransport::new(Vec::new()), ToolRegistry::new(), &[]);
+        h.stop = stop;
+        let mut state = state();
+        let mut agent = final_answer();
+        agent
+            .run(
+                AgentDeps {
+                    transport: &mut transport,
+                    registry: &mut h.registry,
+                    approval: &mut h.gate,
+                },
+                AgentConfig::default(),
+                &mut state,
+                "go",
+                &h.stop,
+                &mut |event| h.events.push(event),
+            )
+            .expect("run");
+
+        // The run ended as a user stop, with only the streamed delta before it.
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::Stopped))
+        );
+        assert_eq!(
+            h.events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ContentDelta(_)))
+                .count(),
+            1,
+            "only the delta before the stop: {:?}",
+            h.events
+        );
+        // The partial answer is what the user already read: it is kept.
+        assert_eq!(state.messages().len(), 2);
+        assert_eq!(
+            state.messages()[1],
+            ChatMessage::assistant("the answer so far")
+        );
+    }
+
+    /// A stop mid-stream drops the round's buffered tool calls: recording them
+    /// would leave a dangling `tool_calls` message in a wire-invalid history.
+    #[test]
+    fn a_mid_stream_stop_drops_buffered_tool_calls() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut transport = TrippingTransport {
+            round: round_tool_call("c1", "noop", "{}"),
+            stop: stop.clone(),
+            trip_after: 2,
+        };
+        let mut h = harness(MockTransport::new(Vec::new()), ToolRegistry::new(), &[]);
+        h.stop = stop;
+        let mut state = state();
+        let mut agent = final_answer();
+        agent
+            .run(
+                AgentDeps {
+                    transport: &mut transport,
+                    registry: &mut h.registry,
+                    approval: &mut h.gate,
+                },
+                AgentConfig::default(),
+                &mut state,
+                "go",
+                &h.stop,
+                &mut |event| h.events.push(event),
+            )
+            .expect("run");
+
+        assert_eq!(
+            h.events.last(),
+            Some(&AgentEvent::finished(FinishReason::Stopped))
+        );
+        // No tool ever ran, and nothing was recorded from the dropped round.
+        assert!(
+            !h.events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ToolStarted { .. })),
+            "no tool ran: {:?}",
+            h.events
+        );
+        assert_eq!(state.messages().len(), 1, "only the user message");
     }
 
     #[test]

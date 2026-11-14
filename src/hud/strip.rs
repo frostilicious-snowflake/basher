@@ -39,6 +39,10 @@ pub struct StripState {
     /// AFK mode is on (task 025, DC-030): the dim-amber banner segment is
     /// shown after the mode item.
     pub afk: bool,
+    /// A turn is running: its tool-step count so far (task 086, DC-073). The
+    /// segment is the live affordance that the assistant is still working and
+    /// how to stop it — visible even while a modal covers the transcript.
+    pub turn_steps: Option<usize>,
 }
 
 /// The AFK banner label (task 025): what auto-runs and what still asks.
@@ -139,6 +143,23 @@ fn items(state: &StripState) -> Vec<StripItem> {
         mode,
     ];
 
+    // The live turn (task 086, DC-073): the assistant is still working, and
+    // this is where the user finds out how to stop it. It rides right after
+    // the mode — the transcript may be covered by a modal, the strip is not.
+    if let Some(steps) = state.turn_steps {
+        let label = if steps > 0 {
+            format!("assistant: working… · {steps} steps · Esc stops")
+        } else {
+            "assistant: working… · Esc stops".to_owned()
+        };
+        out.push(StripItem {
+            label,
+            style: dim(theme::ansi(6)),
+            start: 0,
+            end: 0,
+        });
+    }
+
     // The AFK banner (task 025, DC-030): dim-amber, right after the mode —
     // it tells what auto-runs and what still asks while AFK is on.
     if state.afk {
@@ -215,6 +236,10 @@ fn drop_rank(item: &StripItem) -> Option<u8> {
         Some(2) // then the AFK banner
     } else if item.label.starts_with("ctx ") {
         Some(3) // then the context gauge
+    } else if item.label.starts_with("assistant:") {
+        // The live turn segment (task 086) is the affordance for stopping:
+        // it drops after the cwd.
+        Some(5)
     } else {
         Some(4) // then the cwd
     }
@@ -285,6 +310,7 @@ mod tests {
             used_tokens: Some(12_400),
             cwd: Some("~/dev/basher".to_owned()),
             afk: false,
+            turn_steps: None,
         }
     }
 
@@ -583,5 +609,60 @@ mod tests {
         terminal
             .draw(|f| draw(f, Rect::new(0, 0, 80, 0), &state()))
             .expect("draw");
+    }
+
+    /// Task 086 (DC-073): a running turn shows its live status and the stop
+    /// affordance — the transcript may be covered by a modal, the strip is not.
+    #[test]
+    fn a_running_turn_shows_its_status_and_the_stop_key() {
+        let segs = segments(
+            120,
+            &StripState {
+                turn_steps: Some(0),
+                ..state()
+            },
+        );
+        let item = label(&segs, "assistant:").expect("turn segment present");
+        assert_eq!(item.label, "assistant: working… · Esc stops");
+        // With tool steps, they are counted.
+        let segs = segments(
+            120,
+            &StripState {
+                turn_steps: Some(3),
+                ..state()
+            },
+        );
+        assert_eq!(
+            label(&segs, "assistant:").expect("turn segment").label,
+            "assistant: working… · 3 steps · Esc stops"
+        );
+        // No turn, no segment.
+        assert!(label(&segments(120, &state()), "assistant:").is_none());
+    }
+
+    /// The turn segment survives the drops that cost, the AFK banner, the gauge
+    /// and the cwd do not: it is the only affordance for stopping the turn.
+    #[test]
+    fn the_turn_segment_drops_last() {
+        let st = StripState {
+            turn_steps: Some(1),
+            ..state()
+        };
+        let has = |w: usize, needle: &str| label(&segments(w, &st), needle).is_some();
+        let full = total_width(&items(&st)) as usize;
+        // The narrowest width each item survives at: the turn segment has to
+        // survive where everything else is already gone (only `basher` and the
+        // mode never drop).
+        let narrowest = |needle: &str| {
+            (0..=full)
+                .find(|w| has(*w, needle))
+                .unwrap_or_else(|| panic!("{needle} never fits"))
+        };
+        let turn = narrowest("assistant:");
+        assert!(turn < narrowest("~/dev/basher"), "cwd {turn}");
+        assert!(turn < narrowest("ctx "), "context");
+        assert!(turn < narrowest(" tok"), "cost");
+        // And the segment is there at the full width.
+        assert!(has(full, "assistant:"));
     }
 }

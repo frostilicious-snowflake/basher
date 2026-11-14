@@ -1338,6 +1338,17 @@ fn tail_line(error: Option<&str>) -> Option<TLine> {
     })
 }
 
+/// The transcript's closing line for a user stop (task 086, DC-073): dim, so a
+/// stopped answer is never mistaken for a finished one. Before this, a stop
+/// left no trace at all — the owner read that as "the AI was aborted".
+#[must_use]
+fn stopped_line(reason: Option<&FinishReason>) -> Option<TLine> {
+    matches!(reason, Some(FinishReason::Stopped)).then(|| TLine {
+        text: "> stopped".to_owned(),
+        kind: TKind::Notice,
+    })
+}
+
 /// The dim tag appended to a step that was auto-approved by a session trust
 /// rule (task 021); the overlay renders it as its own dim span.
 const AUTO_TAG: &str = " ⚙ auto-approved";
@@ -1634,6 +1645,9 @@ struct PanelTurn {
     notes: Vec<String>,
     /// The turn's final error, when it failed.
     error: Option<String>,
+    /// The user stopped this turn (task 086, DC-073): the panel shows the same
+    /// dim `> stopped` line as the inline transcript.
+    stopped: bool,
 }
 
 /// The side panel's composed frame for one draw (task 058).
@@ -2436,6 +2450,29 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 writer.write(&bytes)?;
                             }
                             input::AppKeyAction::None => {}
+                        }
+                    } else if app.turn.is_some()
+                        && (input::is_palette_key(&key)
+                            || input::topbar_action(&key) == Some(TopbarAction::Settings))
+                    {
+                        // Task 086 (DC-073): the two modal surfaces open during
+                        // a turn as well, so the keyboard and the mouse finally
+                        // agree (the topbar click already worked; `F1` and
+                        // `Alt+S` were silently swallowed by the turn branch).
+                        // The turn keeps running and the strip keeps saying so
+                        // (`assistant: working… · Esc stops`); the modal owns
+                        // the screen while it is open. `open_settings` refuses
+                        // on its own while a turn runs (it takes the whole
+                        // terminal), and both refuse while an approval is up.
+                        match input::topbar_action(&key) {
+                            Some(action) => match app.activate_topbar_action(action)? {
+                                TopbarOutcome::Quit => {
+                                    app.cleanup();
+                                    return Ok(());
+                                }
+                                TopbarOutcome::None => {}
+                            },
+                            None => app.open_palette(),
                         }
                     } else if app.turn.is_some() {
                         // During a turn the panel owns the keyboard: no key
@@ -3461,6 +3498,10 @@ impl App {
             // — on the sticky session between turns, on the turn while one
             // runs.
             afk: self.turn.as_ref().map(|turn| turn.afk).unwrap_or(self.afk),
+            // The live turn (task 086, DC-073): `Some(steps)` while a turn
+            // runs, so the strip can say the assistant is still working and
+            // that Esc stops it.
+            turn_steps: self.turn.as_ref().map(|turn| turn.activity.len()),
         }
     }
 
@@ -3533,6 +3574,17 @@ impl App {
                 if self.app_owns_screen {
                     self.notice = Some((
                         "AI mode stays off while a full-screen app owns the screen".to_owned(),
+                        Instant::now(),
+                    ));
+                    self.dirty = true;
+                    return Ok(TopbarOutcome::None);
+                }
+                // Task 086 (DC-073): the same rule during a turn — its branch
+                // swallows `Ctrl+Space`, so the click must not do what the key
+                // cannot.
+                if self.turn.is_some() {
+                    self.notice = Some((
+                        "a turn is running — Ctrl+Space toggles AI mode after it".to_owned(),
                         Instant::now(),
                     ));
                     self.dirty = true;
@@ -3899,6 +3951,7 @@ impl App {
             activity: turn.activity.clone(),
             notes: turn.notes.clone(),
             error: error_of(reason).map(str::to_owned),
+            stopped: matches!(reason, Some(FinishReason::Stopped)),
         });
         while self.panel_history.len() > PANEL_HISTORY_MAX {
             self.panel_history.remove(0);
@@ -4326,6 +4379,18 @@ impl App {
     /// config load, falling back to the startup config on error. Returns
     /// `true` when the user asked to quit (Ctrl+Q in the panel).
     fn open_settings(&mut self) -> bool {
+        // Task 086 (DC-073): the settings pane takes the whole terminal for as
+        // long as it is open, so a running turn would be invisible behind it
+        // (its transcript, its strip and its stop affordance). Refuse instead
+        // of hiding it; the turn keeps the screen and `Esc` stops it.
+        if self.turn.is_some() {
+            self.notice = Some((
+                "a turn is running — Esc stops it first, then settings opens".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return false;
+        }
         let prefill = match Config::load() {
             Ok(loaded) => loaded,
             Err(err) => {
@@ -5955,6 +6020,12 @@ fn push_panel_turn(lines: &mut Vec<Line<'static>>, turn: &PanelTurn, width: usiz
     push_panel_answer(lines, &turn.answer, width);
     if let Some(tail) = tail_line(turn.error.as_deref()) {
         lines.push(Line::styled(tail.text, style_for(tail.kind)));
+    } else if turn.stopped {
+        // Task 086 (DC-073): a stopped panel turn says so, like the inline one.
+        lines.push(Line::styled(
+            "> stopped".to_owned(),
+            style_for(TKind::Notice),
+        ));
     }
     lines.push(Line::default());
 }
@@ -7026,6 +7097,18 @@ impl App {
         if dirty {
             self.dirty = true;
         }
+        // Task 086 (DC-073): an approval owns the screen. If one arrived while
+        // the command list was open, close it — the `y/N` gate and the command
+        // it asks about must never be hidden behind a modal (and the palette
+        // would also take the decision keys for its filter).
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.approval_pending.is_some())
+            && self.palette.is_some()
+        {
+            self.palette = None;
+        }
         if finished.is_some() {
             self.end_turn(finished);
         }
@@ -7211,7 +7294,7 @@ impl App {
         let answer_wrapped: Vec<String> =
             crate::ai::markdown::to_ansi_lines_wrapped(&answer_md, render_width);
         body.extend(crate::ai::markdown::indent_ansi_lines(answer_wrapped));
-        if let Some(tail) = tail_line(error) {
+        if let Some(tail) = tail_line(error).or_else(|| stopped_line(reason)) {
             body.push(tail.text);
         }
         // Word-wrap every committed line at the *current* terminal width
@@ -7614,12 +7697,13 @@ impl App {
             .flatten();
 
         // The topbar's state and hover highlight, composed *before* the
-        // draw call so the closure never borrows `self` (as above). The
-        // hover only applies when the pointer may interact (no turn, no
-        // open choice).
+        // draw call so the closure never borrows `self` (as above). Task 086
+        // (DC-073): a running turn does *not* disable the hover — the click
+        // works during a turn (the modal surfaces stay reachable), so the
+        // affordance has to say so. Only a modal/gate that owns the screen
+        // (which already ignores the pointer) stops the highlight.
         let topbar_state = self.topbar_state();
-        let topbar_hover = if self.turn.is_none()
-            && self.quote_choice.is_none()
+        let topbar_hover = if self.quote_choice.is_none()
             && self.exit_choice.is_none()
             && self.undo_view.is_none()
             && self.history_view.is_none()
@@ -7760,6 +7844,23 @@ impl App {
     /// picker owns the overlay (they would fight for the same rows).
     fn open_palette(&mut self) {
         if self.history_view.is_some() || self.undo_view.is_some() || self.resume_view.is_some() {
+            return;
+        }
+        // Task 086 (DC-073): an open approval owns the screen — the palette
+        // paints over the transcript's last rows, where the `y/N` gate and its
+        // command are drawn, and a hidden gate must never be possible. A turn
+        // *without* an approval is fine: the palette opens above it, the turn
+        // keeps running, and the strip keeps saying so.
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.approval_pending.is_some())
+        {
+            self.notice = Some((
+                "answer the approval first (y/N/d/a)".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
             return;
         }
         self.palette = Some(crate::input::palette::Palette::new());
@@ -8113,7 +8214,7 @@ impl App {
         lines.extend(crate::ai::markdown::indent_ratatui_lines(
             crate::ai::markdown::to_ratatui_lines(&answer_md, render_width),
         ));
-        if let Some(tail) = tail_line(error) {
+        if let Some(tail) = tail_line(error).or_else(|| stopped_line(turn.reason.as_ref())) {
             lines.push(Line::styled(tail.text, style_for(tail.kind)));
         }
         // The inline approval prompt (always visible, at the bottom).
@@ -8884,6 +8985,7 @@ mod tests {
             activity: Vec::new(),
             notes: Vec::new(),
             error: None,
+            stopped: false,
         };
         let mut lines = Vec::new();
         push_panel_turn(&mut lines, &turn, 60);
@@ -8922,6 +9024,7 @@ mod tests {
             activity: Vec::new(),
             notes: Vec::new(),
             error: Some("boom".to_owned()),
+            stopped: false,
         };
         let mut lines = Vec::new();
         push_panel_turn(&mut lines, &turn, 40);
@@ -8937,6 +9040,36 @@ mod tests {
         assert!(
             text.iter().any(|line| line == "> error: boom"),
             "error line missing: {text:?}"
+        );
+    }
+
+    /// Task 086 (DC-073): a stopped panel turn says so too (the panel is where
+    /// a parked turn lands, so the marker has to survive there as well).
+    #[test]
+    fn the_panel_renders_a_stopped_line() {
+        let turn = PanelTurn {
+            input: "why".to_owned(),
+            answer: "half an answer".to_owned(),
+            reasoning: false,
+            activity: Vec::new(),
+            notes: Vec::new(),
+            error: None,
+            stopped: true,
+        };
+        let mut lines = Vec::new();
+        push_panel_turn(&mut lines, &turn, 40);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            text.iter().any(|line| line == "> stopped"),
+            "stopped line missing: {text:?}"
         );
     }
 
@@ -9203,9 +9336,9 @@ mod tests {
         activity: &[ActivityEntry],
         notes: &[String],
         answer: &str,
-        error: Option<&str>,
+        reason: Option<&FinishReason>,
     ) -> Vec<String> {
-        commit_body_at("", reasoning, activity, notes, answer, error, 80)
+        commit_body_at("", reasoning, activity, notes, answer, reason, 80)
     }
 
     /// The width-parameterized mirror of `commit_transcript`'s body assembly
@@ -9216,9 +9349,10 @@ mod tests {
         activity: &[ActivityEntry],
         notes: &[String],
         answer: &str,
-        error: Option<&str>,
+        reason: Option<&FinishReason>,
         width: usize,
     ) -> Vec<String> {
+        let error = error_of(reason);
         let mut body: Vec<String> = head_lines(prompt, reasoning, activity, notes)
             .into_iter()
             .map(|line| line.text)
@@ -9231,7 +9365,7 @@ mod tests {
         let answer_wrapped: Vec<String> =
             crate::ai::markdown::to_ansi_lines_wrapped(&md, render_width);
         body.extend(crate::ai::markdown::indent_ansi_lines(answer_wrapped));
-        if let Some(tail) = tail_line(error) {
+        if let Some(tail) = tail_line(error).or_else(|| stopped_line(reason)) {
             body.push(tail.text);
         }
         // The final width-driven pass (the commit does this too).
@@ -9332,7 +9466,13 @@ mod tests {
     fn the_error_line_is_last_on_a_failed_turn() {
         let steps = activity(&[("ran: ls", Some(true))]);
         let notes = vec!["(compressing: 3 messages)".to_owned()];
-        let lines = commit_body(true, &steps, &notes, "the answer", Some("boom"));
+        let lines = commit_body(
+            true,
+            &steps,
+            &notes,
+            "the answer",
+            Some(&FinishReason::Error("boom".to_owned())),
+        );
         // Task 011: only the answer line is indented.
         assert_eq!(
             lines,
@@ -9449,11 +9589,50 @@ mod tests {
         // so the commit text must be built from the threaded-through reason.
         // Mirrors `commit_transcript`'s byte assembly and derivation.
         let reason = FinishReason::Error("the model returned an empty response".to_owned());
-        let lines = commit_body(false, &[], &[], "partial answer", error_of(Some(&reason)));
+        let lines = commit_body(false, &[], &[], "partial answer", Some(&reason));
         assert_eq!(
             lines.last().map(String::as_str),
             Some("> error: the model returned an empty response")
         );
+    }
+
+    /// Task 086 (DC-073): a stopped turn says so. Before this, a stop left no
+    /// trace at all — the owner read the bare head that was committed as "the
+    /// AI was aborted".
+    #[test]
+    fn a_stopped_turn_commits_a_dim_stopped_line() {
+        let stopped = commit_body(
+            false,
+            &[],
+            &[],
+            "half an answer",
+            Some(&FinishReason::Stopped),
+        );
+        assert_eq!(stopped.last().map(String::as_str), Some("> stopped"));
+        // Only a real stop gets the line: a finished answer, a round-limit stop
+        // and no reason at all do not.
+        for reason in [
+            Some(&FinishReason::FinalAnswer),
+            Some(&FinishReason::MaxRounds),
+            None,
+        ] {
+            let body = commit_body(false, &[], &[], "done", reason);
+            assert!(
+                !body.iter().any(|line| line.contains("stopped")),
+                "no stop line for {reason:?}: {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stopped_line_is_only_for_a_user_stop() {
+        let line = stopped_line(Some(&FinishReason::Stopped)).expect("a stop line");
+        assert_eq!(line.text, "> stopped");
+        assert_eq!(line.kind, TKind::Notice);
+        assert!(stopped_line(Some(&FinishReason::FinalAnswer)).is_none());
+        assert!(stopped_line(Some(&FinishReason::MaxRounds)).is_none());
+        assert!(stopped_line(Some(&FinishReason::Error("boom".to_owned()))).is_none());
+        assert!(stopped_line(None).is_none());
     }
 
     #[test]

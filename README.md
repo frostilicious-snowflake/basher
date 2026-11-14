@@ -97,6 +97,7 @@ The shell remains the default executor and the old `command not found` seam rema
   freeing the VRAM — when the mode changes or Basher exits. Pick it in the
   wizard's AI step or `:settings` (DC-062, DC-063).
 - **🤖 AI-mode** (`Ctrl+Space`) — Basher owns the prompt row (`(AI active)`), every line goes to the agent (real commands run through its tools, results stream as transcript steps), the conversation never expires, and the shell lines you ran between turns are injected as context. `Esc`/`Ctrl+Space` returns to the shell.
+- **🛑 A turn you can see and stop** — while the assistant works the status strip carries `assistant: working… · N steps · Esc stops`, and `Esc` lands *while the answer is still streaming*: what already arrived stays, a dim `> stopped` marks it inline and in the panel, and nothing the stopped round had buffered is executed. Opening a modal mid-turn is allowed only where it cannot hide the work: the command palette opens above the running turn (`F1` and the topbar click agree again, and the strip keeps saying the turn runs), while the settings pane and the AI-mode toggle refuse with a notice — and an approval prompt always wins the screen, so no modal can cover a `y/N` gate (DC-073).
 - **🧠 Line routing** — the first word decides, before the shell runs: a command (or a path, a shell built-in, or an alias/function from your shell's rc files) to the shell; anything else straight to the assistant. A question or punctuated sentence goes to the assistant even when its first word is a command (`who wrote this?`); a plain command-shaped run or an unterminated quote asks first, with the shell as the default answer.
 - **📐 Answers rendered as Markdown** — headings keep their markers and level colours, lists are numbered/nested (with `[ ]`/`[x]` task boxes), code blocks are labelled and barred with their indentation intact, tables align in screen columns, quotes and rules render, and prose reflows instead of breaking where the model wrapped.
 - **💰 Visible context meter** — the bottom status strip shows mode, context usage (amber >70%, red >90%), token totals, and cwd. The ring renders there only, and only when a context size is configured.
@@ -159,7 +160,7 @@ Exit the app and every Basher key returns immediately. `Ctrl+Q` resumes meaning 
 | `Ctrl+K` | Compact the conversation now (steering prompt) |
 | `F1` | Command palette: every command and key binding, filterable (same as clicking `Commands(F1)` in the topbar) |
 | `Tab` (in a turn) | Expand/collapse reasoning |
-| `Esc` | Stop a running turn / dismiss pickers (in the side panel: return focus to the app) |
+| `Esc` | Stop a running turn — it lands mid-stream (what already arrived stays, and a dim `> stopped` marks it); with a modal open it closes the top surface; dismisses pickers. In the side panel it returns focus to the app |
 | `Alt+S` / `Alt+A` / `Alt+R` | Settings / AI toggle / read-only |
 | `:ro` `:undo` `:resume` `:export` `:memory` `:notes` `:note` `:skills` `:trust` `:journal` `:afk` `:new` `:compress` `:help` `:exit` | Built-in commands (they work in AI mode too; `F1` lists them all). `:exit`/`:quit`/`:q` ask `quit Basher? [y/N]` — as do the bare words in AI mode |
 | `Ctrl+Q` | Quit Basher (at the shell prompt; inside a full-screen app it is the app's key) |

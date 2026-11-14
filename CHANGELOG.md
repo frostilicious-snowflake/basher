@@ -97,14 +97,15 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
-- **Basher 0.2.2.** The crate version moves from `0.1.0` to `0.2.2` (the HUD,
+- **Basher 0.2.3.** The crate version moves from `0.1.0` to `0.2.3` (the HUD,
   the splash, the CLI and the `basher/…` user agent all read it from
   `CARGO_PKG_VERSION`, so nothing else changes). `0.2.0` carried the
   cursor-aware line mirror, `0.2.1` the quit gate and the assistant's `basher`
-  tool, `0.2.2` the app-mode paint guard (DC-072). These are the first bumps
-  since the terminal backbone landed; everything below — the assistant, the
-  intent router, the journal and memory, the local llama.cpp path,
-  localization — is part of this version.
+  tool, `0.2.2` the app-mode paint guard (DC-072), `0.2.3` the stoppable turn
+  and the one-surface rules (DC-073). These are the first bumps since the
+  terminal backbone landed; everything below — the assistant, the intent
+  router, the journal and memory, the local llama.cpp path, localization — is
+  part of this version.
 
 - **The splash and Welcome use one legible wordmark with a first-launch reveal
   (card 040).** `BASHER` in ANSI Shadow — the previous attempt transcribed the
@@ -217,6 +218,24 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **A turn can be stopped, and it is never invisible (task 086, DC-073).** The
+  owner opened `F1` while the assistant was working and saw the modal and the
+  turn fight over the screen; closing the modal left the impression that the
+  assistant had been aborted. Underneath, three real defects: `F1` on the
+  keyboard was a silent no-op during a turn while the topbar click opened the
+  palette *over* the turn's transcript; `Esc` set the stop flag, which the
+  agent honoured only between rounds and before each tool call — never inside a
+  streaming round — so a plain answer could not be cancelled at all; and a
+  stopped turn committed a bare head with no marker, which is the "aborted"
+  the owner saw. Now the stop is checked per streamed event (the partial answer
+  is kept, nothing buffered is recorded), a stopped turn commits a dim
+  `> stopped` line inline and in the panel, the status strip carries
+  `assistant: working… · N steps · Esc stops` for the whole turn, the palette
+  opens during a turn (`F1` and the click agree) while the settings pane and
+  the AI-mode toggle refuse with a notice (they would hide the turn), and an
+  approval always wins the screen — the palette refuses while one is up and
+  closes if one arrives.
 
 - **A full-screen app keeps its screen: the assistant never paints over it
   (task 085, DC-072).** An `Ctrl+X` explain fired while opencode was starting
@@ -2718,3 +2737,72 @@ the task-057 keyboard invariants), `smoke_split_panel.py` 16/16,
 sidecar failures as before the change. Version bumped `0.2.1` → `0.2.2`
 (`Cargo.toml`/`Cargo.lock`; `basher --version` prints `basher 0.2.2`), and the
 release binary the smokes ran against is that build.
+
+### Session — 2026-11-14 (task 086: a stoppable turn, and one surface at a time; 0.2.3)
+
+The owner's report:
+
+> Om AI:n har börjat arbeta och funderar över något och jag trycker på t ex F1
+> och får upp menyn, så blir det konstigt med rendering och vad som egentligen
+> pågår. När jag tar bort menyn så har AI:n avbrutits.
+
+Three reports arrived in one stretch (this one, a question about timeouts when
+the assistant drives open-terminal, and "ibland kan man inte markera i basher
+och kopiera text"), so the investigation went into
+`plans/086-ai-surfaces-and-terminal-control.md` — parts A (who owns the screen),
+B (the assistant must be able to kill/feed its own commands: the pinned service
+*does* expose `DELETE /execute/{id}`, `POST /execute/{id}/input` and
+`GET /execute`, and Basher uses none of them) and C (selection/copy: Basher has
+no selection of its own and captures the mouse for the session, so it depended
+on the hosting terminal's bypass modifier, and SIGINT/SIGTERM are guarded while
+SIGHUP/SIGQUIT are not). This session implemented **phase 1** of part A.
+
+Measured first, on a PTY with a stub model: `F1` was a silent no-op during a
+turn while the topbar *click* opened the palette **over** the running turn and
+hid its transcript; `Esc` set `turn.stop`, which the agent honours only between
+rounds (`src/agent/mod.rs:652`) and before each tool call (`:753`) — **never
+inside a streaming round** (`:684`) — so a plain answer could not be cancelled
+(the stub's tokens were still arriving 4 s after `Esc`); and a turn stopped
+before the answer ended as `Stopped` **without any marker**
+(`error_of(Stopped) == None`), committing a bare `> prompt` + `> Reasoning…` —
+which is exactly the "the AI was aborted" the owner described. Two more holes
+turned up: the settings pane is a *blocking* modal (its own event loop), so it
+hid the turn completely, and an approval arriving while the palette was open
+would have been invisible behind it (and the palette would have taken `y`/`n`
+as filter text).
+
+Fixed per DC-073. The stop check moved **inside the streaming loop** (per
+streamed event; the partial answer is kept because it is what the user already
+read, and nothing buffered from the dropped round is recorded, so the history
+stays wire-valid); a stopped turn commits a dim `> stopped` line inline and in
+the panel (`PanelTurn.stopped`); the status strip carries
+`assistant: working… · N steps · Esc stops` for the whole turn, so a modal can
+never hide what is happening; `F1` and the topbar click agree again (the palette
+opens during a turn, non-blocking) while the settings pane and the AI-mode
+toggle refuse with a notice (they would hide the turn — the toggle's keyboard
+chord was already swallowed, so the click must not do what the key cannot); the
+palette refuses while an approval is pending and closes if one arrives; and the
+topbar's hover is enabled exactly when its clicks work.
+
+Evidence before and after: `scripts/smoke_turn_control.py` is new — **7/7
+passes** against 0.2.3, and **5 of the same 7 checks fail** against the previous
+0.2.2 release binary (no palette on `F1`, no strip segment, `Alt+S` not refused,
+no mid-stream stop, no `> stopped` before the first token). `cargo test` **1275
+passed** / 0 failed / 3 ignored (+7: the mid-stream stop keeps the partial
+answer, a mid-stream stop drops buffered tool calls, `stopped_line` is only for
+a stop, the committed `> stopped` line, the panel's `> stopped`, the strip's
+turn segment, and its drop rank), `cargo fmt --check` clean, and
+`smoke_ai_output` 5/5, `smoke_palette` 7/7, `smoke_quit` 5/5, `smoke_app_mode`
+20/20, `smoke_split_panel` 16/16, `smoke_zsh` 8/8; `smoke_intent_routing` is
+unchanged (9 checks, the same 3 environmental sidecar failures as its
+baseline). Version bumped `0.2.2` → `0.2.3`, and the release binary the smokes
+ran against is that build.
+
+Known limit, documented in DC-073: a *silent* model (one that has not emitted
+anything yet) cannot be interrupted until it emits — the transports have no
+cancellation token; every streamed answer is stoppable today.
+
+The versioning rule in `AGENTS.md` § Versioning was also made explicit at the
+owner's request: the version is `x.y.z` and the digit says what moved — a
+bugfix bumps `z`, a feature bumps `y` and resets `z`, a breaking config/CLI
+change bumps `x` (`CONVENTIONS.md`'s definition of done points at it).
