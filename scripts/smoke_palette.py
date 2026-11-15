@@ -30,9 +30,18 @@ import shutil  # noqa: E402
 
 F1 = "\x1bOP"
 CTRL_SPACE = "\x00"
-# SGR mouse: left press + release on the topbar's first cell (1-based column
-# 1, row 1). `Commands(F1)` is the leftmost segment, so this lands inside it.
-CLICK_COMMANDS = "\x1b[<0;1;1M\x1b[<0;1;1m"
+
+
+def click_topbar_segment(session, label):
+    """Press+release on a topbar segment, at the column it is drawn at.
+
+    The bar's layout depends on the state (task 089 put the always-present
+    `Panel(Ctrl+Alt+B)` segment first), so the column is read from the rendered
+    row instead of being assumed.
+    """
+    column = session.screen.display[0].index(label) + 1  # SGR is 1-based
+    return f"\x1b[<0;{column};1M\x1b[<0;{column};1m"
+
 
 ANSWER = "I have answered your question."
 
@@ -57,10 +66,11 @@ def main():
         session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
 
         # ---- 1. The topbar's `Commands(F1)` segment opens it (task 056). ----
-        # The segment is the first left item, so a click on column 1 (1-based)
-        # is inside it. This is the click path; `F1` itself is checked next.
+        # The column comes from the rendered row (the bar's layout depends on
+        # the state), so the click lands inside the segment itself. This is the
+        # click path; `F1` itself is checked next.
         labelled = "Commands(F1)" in session.text()
-        session.send(CLICK_COMMANDS)
+        session.send(click_topbar_segment(session, "Commands(F1)"))
         clicked = session.wait_for(
             lambda s: "commands — type to filter" in s.text(), timeout=8
         )

@@ -1792,6 +1792,11 @@ struct App {
     /// screen (task 085, DC-072): applied the moment the app exits, so the
     /// request is never painted over the app.
     deferred_action: Option<AppAction>,
+    /// Whether the open side panel belongs to a *full-screen app's* split
+    /// (task 089, DC-076): an app-mode panel collapses when the app exits
+    /// mid-turn and the transcript commits inline (DC-048), while a panel
+    /// opened at the shell prompt is the conversation's own home and stays.
+    panel_app: bool,
     /// Whether a left-button drag is currently making a text selection (task
     /// 088, DC-075). The selection itself lives in the alacritty `Term`.
     selection_dragging: bool,
@@ -2092,6 +2097,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         quote_choice: None,
         exit_choice: None,
         deferred_action: None,
+        panel_app: false,
         selection_dragging: false,
         selection_moved: false,
         pending: PendingLine::new(),
@@ -2512,6 +2518,17 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             }
                             input::AppKeyAction::None => {}
                         }
+                    } else if input::is_app_menu_key(&key) {
+                        // Task 058 / task 089 (DC-076): the panel chord is
+                        // Basher's everywhere Basher's keyboard is — at the
+                        // prompt, in AI mode and while a turn runs (so the turn
+                        // can be watched in the panel). Handled in front of the
+                        // turn branch and the shell's line: the ALT-dropping
+                        // key mapper would otherwise type a bare `b` into the
+                        // shell line, and the turn branch swallows every key it
+                        // is not interested in. (In app mode the branch above
+                        // already took it, DC-047.)
+                        app.toggle_panel()?;
                     } else if input::is_copy_key(&key) {
                         // Task 088 (DC-075): the selection's keyboard path —
                         // the drag already copies on release, but a later click
@@ -2548,17 +2565,6 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // reaches the PTY (the shell would execute it behind
                         // the panel).
                         app.handle_turn_key(key);
-                    } else if input::is_app_menu_key(&key) {
-                        // Task 058: the panel chord is app-mode only. At the
-                        // shell prompt, swallow it with a pointer instead of
-                        // letting the ALT-dropping key mapper type a bare
-                        // `b` into the line.
-                        app.notice = Some((
-                            "the side panel opens over a full-screen app (nano, vim, less, htop)"
-                                .to_owned(),
-                            Instant::now(),
-                        ));
-                        app.dirty = true;
                     } else if app.compact_open {
                         // The compaction steering prompt owns the keyboard
                         // (task 022): nothing reaches the shell while it is
@@ -3523,11 +3529,9 @@ impl App {
             read_only: self.read_only,
             ai_active: self.turn.is_some() || self.ai_mode,
             ai_enabled: AiAvailability::from_config(&self.config).is_enabled(),
-            // Task 057/058: while an app owns the screen the topbar shows the
-            // persistent clickable `Panel(Ctrl+Alt+B)` segment, so the one
-            // escape gesture is visible for the whole time the app is up
-            // (including while the panel itself is open and focused).
-            app_owns_screen: self.app_owns_screen,
+            // Task 089 (DC-076): the panel is Basher's surface everywhere, so
+            // its clickable `Panel(Ctrl+Alt+B)` segment is always in the bar
+            // (first, so it is the last to be trimmed from a narrow row).
             panel_open: self.panel_open,
         }
     }
@@ -3551,6 +3555,13 @@ impl App {
         self.app_owns_screen = now;
         if now {
             self.watcher.disarm();
+            // Task 089 (DC-076): an app just took the screen with the panel
+            // already open (the user opened it at the prompt, then ran nano):
+            // the panel is now an app-mode split, so it collapses when that
+            // app exits (DC-048).
+            if self.panel_open {
+                self.panel_app = true;
+            }
             // Task 085 (DC-072): a turn already running (the app was launched
             // during its startup window, or the app took the screen from the
             // shell) keeps running, but its transcript can no longer paint
@@ -3862,22 +3873,14 @@ impl App {
         self.pty.resize(pr, pc)
     }
 
-    /// Open the side panel (task 058) and focus it. App mode only, and only
-    /// when the terminal can fit both panes; every refusal is a notice, never
-    /// a silent no-op. Opening resizes the PTY and the grid to the app pane,
-    /// so the app redraws into the narrower area (SIGWINCH).
+    /// Open the side panel (task 058, DC-048; available everywhere since
+    /// DC-076) and focus it. Only when the terminal can fit both panes; every
+    /// refusal is a notice, never a silent no-op. Opening resizes the PTY and
+    /// the grid to the app pane, so a full-screen app (or the shell's own
+    /// prompt) redraws into the narrower area (SIGWINCH).
     fn open_panel(&mut self) -> Result<(), AppError> {
         if self.panel_open {
             self.panel_focus = PaneFocus::Panel;
-            self.dirty = true;
-            return Ok(());
-        }
-        if !self.app_owns_screen {
-            self.notice = Some((
-                "the side panel opens over a full-screen app — run nano, vim, less or htop first"
-                    .to_owned(),
-                Instant::now(),
-            ));
             self.dirty = true;
             return Ok(());
         }
@@ -3899,6 +3902,10 @@ impl App {
         self.panel_open = true;
         self.panel_focus = PaneFocus::Panel;
         self.panel_scroll = 0;
+        // Task 089 (DC-076): remember what the panel was opened *for* — an
+        // app's split (collapsed when the app exits, DC-048) or the shell
+        // prompt's own surface (which stays).
+        self.panel_app = self.app_owns_screen;
         // Nothing has been captured yet: the header says `no screen` until
         // the first explicit submit (the screen is read only then).
         self.panel_screen_lines = 0;
@@ -3936,6 +3943,7 @@ impl App {
     fn collapse_panel(&mut self) -> Result<(), AppError> {
         self.panel_focus = PaneFocus::App;
         self.panel_scroll = 0;
+        self.panel_app = false;
         if !self.panel_open {
             self.dirty = true;
             return Ok(());
@@ -4184,7 +4192,14 @@ impl App {
             auto_tag_style()
         };
         let header = Line::from(vec![
-            Span::styled("AI · app mode", title_style),
+            Span::styled(
+                if self.app_owns_screen {
+                    "AI · app mode"
+                } else {
+                    "AI · side panel"
+                },
+                title_style,
+            ),
             Span::raw("  "),
             Span::styled(self.panel_context_label(), auto_tag_style()),
         ]);
@@ -7418,19 +7433,19 @@ impl App {
         // reason is threaded through explicitly because `drain_turn_events`
         // has already taken it out of the turn.
         //
-        // Task 058: a panel turn's transcript belongs to the panel, never to
-        // the app's PTY — injecting it there would type into nano/vim. While
-        // the app still owns the screen the panel keeps the turn; once the
-        // app has exited the shell is back, so the split closes, the PTY is
-        // full width again, and only then does the transcript commit inline
-        // (DC-019).
-        if self.app_owns_screen {
+        // Where the finished turn's transcript goes (DC-048, DC-073, DC-076):
+        // the panel when it is the turn's surface — open, and not a
+        // full-screen app's split — otherwise the inline scrollback. A turn is
+        // never injected into an app's PTY (DC-019/DC-072).
+        let panel_surface = self.panel_open && !self.panel_app;
+        if self.app_owns_screen || panel_surface {
             self.record_panel_turn(&turn, reason.as_ref());
         }
-        if self.app_owns_screen {
-            // Never inject into the app's PTY while it owns the screen.
-        } else {
+        if !self.app_owns_screen && !panel_surface {
             if self.panel_open {
+                // The app's split is still up although the app has gone (it
+                // exited mid-turn, DC-048): close it, give the shell its full
+                // width back, and only then commit inline.
                 if let Err(err) = self.collapse_panel() {
                     eprintln!("warning: could not restore the full-width shell: {err}");
                 }
@@ -8138,6 +8153,26 @@ impl App {
             return;
         }
         self.palette = Some(crate::input::palette::Palette::new());
+        // Task 089 (DC-076): the palette opens *over* a running turn, so the
+        // turn must not vanish from the screen with it. The turn moves to the
+        // side panel — opened here, but not focused (the palette owns the
+        // keyboard) — and stays there until it finishes (or the user closes
+        // the panel, which pops it back inline). A parked panel is not an
+        // app's split, so `end_turn` keeps the conversation in it.
+        if self.turn.is_some() && !self.panel_open {
+            match self.open_panel() {
+                Ok(()) => {
+                    self.panel_focus = PaneFocus::App;
+                    self.notice = Some((
+                        "the turn moved to the side panel — Ctrl+Alt+B brings it back".to_owned(),
+                        Instant::now(),
+                    ));
+                }
+                Err(err) => {
+                    eprintln!("warning: could not park the turn in the side panel: {err}");
+                }
+            }
+        }
         self.dirty = true;
     }
 

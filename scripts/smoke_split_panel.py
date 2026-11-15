@@ -26,6 +26,17 @@ Checks:
   7. `Ctrl+Alt+B` closes the panel and the app gets its full width back.
   8. No app key started an unintended AI turn (exactly one LLM call).
 
+Task 089 (DC-076) adds a second session at the *shell prompt* (no app at all):
+
+  9.  The `Panel(Ctrl+Alt+B)` topbar item is offered there too.
+ 10.  `Ctrl+Alt+B` opens the panel at the prompt; the shell keeps its pane.
+ 11.  A question asked in the panel is answered inside it, not in the grid.
+ 12.  `F1` during a running turn parks the turn in the panel (the palette opens
+      over it, the transcript stays visible beside it).
+ 13.  Closing the palette leaves the running turn in the panel.
+ 14.  The finished turn stays in the panel (one surface, DC-073).
+ 15.  `Ctrl+Alt+B` closes it and the shell is full width again.
+
 Stub LLM only: no real calls.
 """
 import json
@@ -41,8 +52,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from smoke_ai_output import Session, reap_children  # noqa: E402
 
 ANSWER = "PANEL-ANSWER-42"
+# Task 089: the parking turn gets its own answer, so "the finished turn is in
+# the panel" cannot be satisfied by the earlier panel turn.
+PARK_ANSWER = "PARK-ANSWER-77"
 APP_MARKER = "APP-SCREEN-MARKER"
 PANEL_TITLE = "AI · app mode"
+# Task 089 (DC-076): the panel's header at the shell prompt (no app involved).
+PANEL_TITLE_AT_PROMPT = "AI · side panel"
 PANEL_ITEM = "Panel(Ctrl+Alt+B)"
 CONTEXT_MARKER = (
     "The user is in a full-screen app. Visible screen "
@@ -50,6 +66,7 @@ CONTEXT_MARKER = (
 )
 
 CTRL_X = "\x18"
+F1 = "\x1bOP"
 # crossterm parses ESC + 0x02 as Ctrl+Alt+B (the ESC prefix sets ALT on the
 # control key it precedes), so this is the wire form of the reserved chord.
 CTRL_ALT_B = "\x1b\x02"
@@ -122,11 +139,21 @@ finally:
 
 
 class RecordingStub:
-    """Streams the answer and keeps every request body (the assertion)."""
+    """Streams the answer and keeps every request body (the assertion).
 
-    def __init__(self, answer):
+    `answer` is one string, or a list consumed one entry per streamed request
+    (the last entry repeats) — so a session that answers twice can be told
+    apart by the text.
+
+    `hold` keeps the *stream* open (the turn stays running) for that many
+    seconds after the answer has arrived — the parking checks need a turn that
+    is still working while a modal opens over it.
+    """
+
+    def __init__(self, answer, delay=0.03, hold=0.0):
         self.bodies = []
         bodies = self.bodies
+        self.hold = hold
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):  # noqa: A003
@@ -136,13 +163,18 @@ class RecordingStub:
                 length = int(self.headers.get("content-length", 0))
                 body = self.rfile.read(length).decode("utf-8", "replace")
                 if '"stream":true' in body or '"stream": true' in body:
+                    if isinstance(answer, str):
+                        text = answer
+                    else:
+                        index = min(len(bodies), len(answer) - 1)
+                        text = answer[index]
                     bodies.append(body)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
                     # Chunked so the answer visibly streams into the panel.
-                    for i in range(0, len(answer), 4):
-                        chunk = answer[i:i + 4]
+                    for i in range(0, len(text), 4):
+                        chunk = text[i:i + 4]
                         data = {
                             "choices": [
                                 {"delta": {"content": chunk}, "finish_reason": None}
@@ -150,7 +182,11 @@ class RecordingStub:
                         }
                         self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
                         self.wfile.flush()
-                        time.sleep(0.03)
+                        time.sleep(delay)
+                    if hold:
+                        # The answer is on screen but the turn is still running
+                        # (the parking checks need exactly that).
+                        time.sleep(hold)
                     final = {
                         "choices": [{"delta": {}, "finish_reason": "stop"}],
                         "usage": {
@@ -193,6 +229,25 @@ def read_events(path):
             if line:
                 data += bytes.fromhex(line)
     return data
+
+
+def in_panel(session, needle):
+    """Whether `needle` is drawn inside the panel's columns (task 089).
+
+    The panel's header marks its left edge, so this is self-calibrating: a
+    transcript that committed inline would sit left of it, in the grid.
+    """
+    column = None
+    for line in session.screen.display:
+        if PANEL_TITLE_AT_PROMPT in line:
+            column = line.index(PANEL_TITLE_AT_PROMPT)
+            break
+    if column is None:
+        return False
+    return any(
+        needle in line and line.index(needle) >= column
+        for line in session.screen.display
+    )
 
 
 def main():
@@ -381,13 +436,154 @@ def main():
             timeout=10,
         )
         session.pump(0.5)
+        text = session.text()
         checks.append(
             (
-                "after the app exits the shell prompt is back and the panel item is gone",
-                back and PANEL_ITEM not in session.text(),
-                session.text()[-400:],
+                "after the app exits the shell is back, the panel closed, and its item stays (DC-076)",
+                back
+                and PANEL_TITLE not in text
+                and PANEL_ITEM in text,
+                text[-400:],
             )
         )
+
+        # ---- Task 089 (DC-076): the panel is the assistant's surface at the
+        # shell prompt too — and a turn that is running when a modal opens
+        # moves into it instead of vanishing behind the modal. ----
+        stub2 = RecordingStub([ANSWER, PARK_ANSWER], hold=6.0)
+        session2 = Session(
+            os.path.join(root, "p2"),
+            120,
+            32,
+            {
+                "mode": "openai_compatible",
+                "base_url": stub2.base_url(),
+                "api_key": "sk-stub",
+                "model": "stub",
+                "context_size": 5_000,
+            },
+        )
+        try:
+            session2.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
+
+            # 10. The item is in the bar with no app anywhere.
+            text = session2.text()
+            checks.append(
+                (
+                    "the topbar offers `Panel(Ctrl+Alt+B)` at the shell prompt too",
+                    PANEL_ITEM in text and APP_MARKER not in text,
+                    text[:400],
+                )
+            )
+
+            # 11. The chord opens the panel at the prompt; the shell keeps its pane.
+            session2.send(CTRL_ALT_B)
+            opened = session2.wait_for(
+                lambda s: PANEL_TITLE_AT_PROMPT in s.text(), timeout=8
+            )
+            session2.pump(0.4)
+            checks.append(
+                (
+                    "Ctrl+Alt+B opens the panel at the shell prompt (the shell keeps its pane)",
+                    opened and "PROMPT>" in session2.text(),
+                    session2.text()[-400:],
+                )
+            )
+
+            # 12. A question asked in the panel is answered *there*.
+            session2.send("what is this?\r")
+            answered = session2.wait_for(lambda s: ANSWER in s.text(), timeout=20)
+            session2.pump(0.5)
+            checks.append(
+                (
+                    "a question asked in the panel is answered in the panel, not the grid",
+                    answered and in_panel(session2, ANSWER),
+                    session2.text()[-500:],
+                )
+            )
+            # Let that turn finish (the strip shows the token count once the
+            # outcome landed) so the parking turn below is a fresh one.
+            session2.wait_for(lambda s: " tok" in s.text(), timeout=30)
+
+            # 13. Close the panel, then start a turn at the prompt and open the
+            # palette over it: the turn parks in the panel instead of vanishing.
+            session2.send(CTRL_ALT_B)
+            session2.wait_for(
+                lambda s: PANEL_TITLE_AT_PROMPT not in s.text(), timeout=8
+            )
+            parking_prompt = "what is a parked turn?"
+            session2.send(parking_prompt + "\r")
+            running = session2.wait_for(
+                lambda s: "assistant: working" in s.text(), timeout=15
+            )
+            session2.send(F1)
+            palette = session2.wait_for(
+                lambda s: "commands — type to filter" in s.text(), timeout=8
+            )
+            parked = session2.wait_for(
+                lambda s: PANEL_TITLE_AT_PROMPT in s.text(), timeout=8
+            )
+            session2.pump(0.5)
+            checks.append(
+                (
+                    "F1 during a turn opens the palette and parks the turn in the panel",
+                    running and palette and parked,
+                    f"running={running} palette={palette} panel={parked}; "
+                    + session2.text()[-400:],
+                )
+            )
+            checks.append(
+                (
+                    "the parked turn's transcript is visible inside the panel",
+                    in_panel(session2, "parked turn"),
+                    session2.text()[-400:],
+                )
+            )
+
+            # 14. Closing the palette leaves the running turn in the panel.
+            session2.send("\x1b")
+            session2.wait_for(lambda s: "commands — " not in s.text(), timeout=5)
+            session2.pump(0.8)
+            checks.append(
+                (
+                    "closing the palette leaves the running turn in the panel",
+                    PANEL_TITLE_AT_PROMPT in session2.text()
+                    and in_panel(session2, "parked turn"),
+                    session2.text()[-500:],
+                )
+            )
+
+            # 15. The finished turn stays in the panel (one surface, DC-073).
+            session2.wait_for(lambda s: PARK_ANSWER in s.text(), timeout=30)
+            session2.pump(1.0)
+            checks.append(
+                (
+                    "the finished turn stays in the panel at the prompt",
+                    in_panel(session2, PARK_ANSWER)
+                    and PANEL_TITLE_AT_PROMPT in session2.text(),
+                    session2.text()[-500:],
+                )
+            )
+
+            # 16. Closing the panel gives the shell its width back.
+            session2.send(CTRL_ALT_B)
+            closed = session2.wait_for(
+                lambda s: PANEL_TITLE_AT_PROMPT not in s.text(), timeout=8
+            )
+            session2.pump(0.4)
+            checks.append(
+                (
+                    "Ctrl+Alt+B closes the prompt panel and the shell is full width again",
+                    closed and "PROMPT>" in session2.text(),
+                    session2.text()[-400:],
+                )
+            )
+        finally:
+            try:
+                session2.quit()
+            except OSError:
+                pass
+            stub2.stop()
     finally:
         try:
             session.quit()

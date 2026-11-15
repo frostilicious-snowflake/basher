@@ -62,10 +62,6 @@ pub struct TopbarState {
     pub ai_active: bool,
     /// The AI is configured: the `AI` segment is clickable only when true.
     pub ai_enabled: bool,
-    /// A full-screen app owns the alternate screen (task 057, DC-047): shows the
-    /// persistent clickable `Panel(Ctrl+Alt+B)` segment, so the one Basher
-    /// escape gesture is visible for the whole time the app is up (task 058).
-    pub app_owns_screen: bool,
     /// The side panel is open (task 058): the `Panel` segment wears the
     /// "active" accent.
     pub panel_open: bool,
@@ -131,29 +127,28 @@ fn left_segments(state: &TopbarState) -> Vec<Segment> {
             end: 0,
         },
     ];
-    if state.app_owns_screen {
-        // Task 058: the persistent, clickable panel switch. First in the left
-        // group while an app owns the screen, because that group is dropped
-        // from the right: this is the one segment an app-mode user must
-        // always find (F1 belongs to the app, the panel chord does not).
-        segments.insert(
-            0,
-            Segment {
-                label: crate::i18n::t("hud-panel"),
-                style: if state.panel_open {
-                    Style::default()
-                        .fg(theme::ansi(6))
-                        .bg(theme::bar_bg())
-                        .bold()
-                } else {
-                    Style::default().fg(theme::fg()).bg(theme::bar_bg())
-                },
-                action: Some(TopbarAction::TogglePanel),
-                start: 0,
-                end: 0,
+    // Task 058 / task 089 (DC-076): the persistent, clickable panel switch.
+    // First in the left group — that group is trimmed from the *end* when the
+    // terminal is narrow, so the first segment is the one that always survives
+    // — and always present, not only over a full-screen app: the panel is the
+    // assistant's surface at the shell prompt too.
+    segments.insert(
+        0,
+        Segment {
+            label: crate::i18n::t("hud-panel"),
+            style: if state.panel_open {
+                Style::default()
+                    .fg(theme::ansi(6))
+                    .bg(theme::bar_bg())
+                    .bold()
+            } else {
+                Style::default().fg(theme::fg()).bg(theme::bar_bg())
             },
-        );
-    }
+            action: Some(TopbarAction::TogglePanel),
+            start: 0,
+            end: 0,
+        },
+    );
     segments
 }
 
@@ -326,7 +321,6 @@ mod tests {
             read_only: false,
             ai_active: false,
             ai_enabled: true,
-            app_owns_screen: false,
             panel_open: false,
         }
     }
@@ -394,7 +388,6 @@ mod tests {
             read_only: true,
             ai_active: true,
             ai_enabled: true,
-            app_owns_screen: false,
             panel_open: false,
         };
         terminal
@@ -414,8 +407,15 @@ mod tests {
     #[test]
     fn segments_are_left_aligned_and_info_is_right_aligned() {
         let segs = layout(80, &full_state());
+        let panel = label_at(&segs, "Panel(Ctrl+Alt+B)").expect("panel present");
+        assert_eq!(panel.start, 0, "the panel segment leads the left group");
+        assert_eq!(panel.action, Some(TopbarAction::TogglePanel));
         let commands = label_at(&segs, "Commands(F1)").expect("commands present");
-        assert_eq!(commands.start, 0);
+        assert_eq!(
+            commands.start,
+            panel.end + 2,
+            "one separator after the panel"
+        );
         assert_eq!(commands.action, Some(TopbarAction::Commands));
         assert_eq!(
             commands.style,
@@ -431,16 +431,26 @@ mod tests {
     }
 
     #[test]
-    fn the_commands_segment_is_first_in_the_left_group() {
-        let segs = layout(80, &full_state());
+    fn the_left_group_has_its_menu_order() {
+        let segs = layout(140, &full_state());
         let labels: Vec<&str> = segs
             .iter()
             .filter(|s| s.action.is_some())
             .map(|s| s.label.as_str())
             .collect();
-        // Menu order: the discovery entry point leads, then the stateful
-        // toggles. This order is also what makes Commands survive longest.
-        assert_eq!(labels, ["Commands(F1)", "Settings(S)", "AI(A)", "RO(R)"]);
+        // Menu order (task 089, DC-076): the panel leads — it is the segment
+        // that must always be visible, and the left group is dropped from its
+        // right end, so the first entry is the last survivor.
+        assert_eq!(
+            labels,
+            [
+                "Panel(Ctrl+Alt+B)",
+                "Commands(F1)",
+                "Settings(S)",
+                "AI(A)",
+                "RO(R)"
+            ]
+        );
     }
 
     #[test]
@@ -458,7 +468,7 @@ mod tests {
     #[test]
     fn hit_maps_each_segment_to_its_action() {
         let segs = layout(80, &full_state());
-        assert_eq!(hit(&segs, 0), Some(TopbarAction::Commands));
+        assert_eq!(hit(&segs, 0), Some(TopbarAction::TogglePanel));
         for seg in &segs {
             if let Some(action) = seg.action {
                 assert_eq!(hit(&segs, seg.start), Some(action));
@@ -479,12 +489,19 @@ mod tests {
     }
 
     #[test]
-    fn the_commands_segment_is_the_last_left_survivor() {
+    fn the_panel_segment_is_the_last_left_survivor() {
         let state = full_state();
+        let panel = first_width_showing("Panel(Ctrl+Alt+B)", &state);
         let commands = first_width_showing("Commands(F1)", &state);
         let settings = first_width_showing("Settings(S)", &state);
         let ai = first_width_showing("AI(A)", &state);
         let ro = first_width_showing("RO(R)", &state);
+        // Task 089 (DC-076): the panel leads, so it outlives everything; the
+        // older drop order is unchanged behind it.
+        assert!(
+            panel <= commands,
+            "Panel({panel}) must outlive Commands({commands})"
+        );
         assert!(
             commands < settings,
             "Commands({commands}) must outlive Settings({settings})"
@@ -502,21 +519,27 @@ mod tests {
 
     #[test]
     fn narrow_rows_drop_segments_from_the_right() {
-        // Wide enough for all four.
-        let segs = layout(80, &full_state());
+        // Wide enough for all five.
+        let segs = layout(140, &full_state());
+        assert!(label_at(&segs, "Panel(Ctrl+Alt+B)").is_some());
         assert!(label_at(&segs, "Commands(F1)").is_some());
         assert!(label_at(&segs, "RO(R)").is_some());
         assert!(label_at(&segs, "AI(A)").is_some());
         assert!(label_at(&segs, "Settings(S)").is_some());
-        // Find the widths at which RO and then AI disappear (the info
-        // block alone is ~30 cols, so 30-40 drops RO, <30 drops AI too).
-        let at_40 = layout(40, &full_state());
+        // A narrow row keeps the panel (the segment that must always be
+        // visible, DC-076) and drops the stateful toggles from the right. At
+        // 60 columns the info block leaves room for the panel alone.
+        let at_60 = layout(60, &full_state());
         assert!(
-            label_at(&at_40, "RO(R)").is_none(),
-            "RO drops first at 40 cols"
+            label_at(&at_60, "Panel(Ctrl+Alt+B)").is_some(),
+            "the panel affordance is the last survivor: {:?}",
+            at_60.iter().map(|s| s.label.as_str()).collect::<Vec<_>>()
         );
-        let at_30 = layout(30, &full_state());
-        assert!(label_at(&at_30, "AI(A)").is_none() || label_at(&at_30, "RO(R)").is_none());
+        assert!(
+            label_at(&at_60, "RO(R)").is_none(),
+            "RO drops before the panel"
+        );
+        assert!(label_at(&at_60, "Commands(F1)").is_none());
         // The info block survives (it is the minimum).
         assert!(segs
             .last()
@@ -550,7 +573,7 @@ mod tests {
             ai_enabled: false,
             ..full_state()
         };
-        let segs = layout(80, &state);
+        let segs = layout(140, &state);
         let ai = label_at(&segs, "AI(A)").expect("ai present");
         assert_eq!(
             ai.action, None,
@@ -568,11 +591,11 @@ mod tests {
 
     #[test]
     fn the_ro_segment_shows_its_state() {
-        let off = layout(80, &full_state());
+        let off = layout(140, &full_state());
         let ro_off = label_at(&off, "RO(R)").expect("ro present");
         assert_eq!(ro_off.style.fg, Some(theme::ansi(8)));
         let on = layout(
-            80,
+            140,
             &TopbarState {
                 read_only: true,
                 ..full_state()
@@ -586,7 +609,7 @@ mod tests {
     #[test]
     fn the_ai_segment_is_active_styled_when_ai_mode_is_on() {
         let segs = layout(
-            80,
+            140,
             &TopbarState {
                 ai_active: true,
                 ..full_state()
@@ -629,20 +652,15 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_segment_advertises_the_escape_chord() {
-        // No panel segment at the shell prompt (the panel is app-mode only).
-        assert!(label_at(&layout(140, &full_state()), "Panel(Ctrl+Alt+B)").is_none());
-        let state = TopbarState {
-            app_owns_screen: true,
-            ..full_state()
-        };
-        // The chord is visible while the app owns the screen, and it is the
-        // *clickable* affordance (the mouse-only path into the panel) — not
-        // passive info.
+    fn the_panel_segment_is_always_in_the_bar() {
+        // Task 089 (DC-076): the panel is the assistant's surface at the shell
+        // prompt too, so the segment is always there — no app required — and it
+        // leads the left group (the last survivor of a narrow row).
+        let state = full_state();
         let segs = layout(140, &state);
         let panel = label_at(&segs, "Panel(Ctrl+Alt+B)").expect("panel segment present");
         assert_eq!(panel.action, Some(TopbarAction::TogglePanel));
-        assert_eq!(panel.start, 0, "the panel segment leads the app-mode bar");
+        assert_eq!(panel.start, 0, "the panel segment leads the bar");
         assert_eq!(hit(&segs, panel.start), Some(TopbarAction::TogglePanel));
         // The right block no longer repeats the chord (task 057's hint is
         // replaced, never duplicated).
@@ -662,10 +680,7 @@ mod tests {
     fn the_panel_segment_survives_the_narrowest_split_width() {
         // 80 columns is the smallest terminal that can host the split; the
         // panel segment must be laid out there (with the version block).
-        let state = TopbarState {
-            app_owns_screen: true,
-            ..full_state()
-        };
+        let state = full_state();
         let at_80 = layout(80, &state);
         assert!(
             label_at(&at_80, "Panel(Ctrl+Alt+B)").is_some(),
@@ -678,7 +693,7 @@ mod tests {
         let commands_first = first_width_showing("Commands(F1)", &state);
         assert!(
             panel_first <= commands_first,
-            "Panel({panel_first}) must outlive Commands({commands_first}) in app mode"
+            "Panel({panel_first}) must outlive Commands({commands_first})"
         );
     }
 
@@ -687,7 +702,6 @@ mod tests {
         let closed = layout(
             140,
             &TopbarState {
-                app_owns_screen: true,
                 panel_open: false,
                 ..full_state()
             },
@@ -696,7 +710,6 @@ mod tests {
         let open = layout(
             140,
             &TopbarState {
-                app_owns_screen: true,
                 panel_open: true,
                 ..full_state()
             },
@@ -717,7 +730,6 @@ mod tests {
                 read_only: true,
                 ai_active: true,
                 ai_enabled: true,
-                app_owns_screen: false,
                 panel_open: false,
             },
         ] {
@@ -750,7 +762,6 @@ mod tests {
                 read_only: true,
                 ai_active: true,
                 ai_enabled: true,
-                app_owns_screen: false,
                 panel_open: false,
             },
         ] {

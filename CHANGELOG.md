@@ -9,6 +9,23 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **The side panel works everywhere, and a running turn parks into it (task
+  089, DC-076).** The panel used to be app-mode only: at the shell prompt
+  `Ctrl+Alt+B` refused with a pointer, and its `Panel(Ctrl+Alt+B)` topbar
+  segment only existed while a full-screen app owned the screen. Now the
+  segment is always in the bar (first, so it survives a narrow row), the chord
+  opens and closes the panel at the prompt, in AI mode and *while a turn runs*,
+  and the header names where you are (`AI · side panel`, or `AI · app mode`
+  over an app). That closes the loop from the earlier report about `F1` during
+  a turn: the turn no longer disappears behind the modal — opening the command
+  palette (or the topbar's `Commands`) while a turn is running moves it into the
+  panel, says so (`the turn moved to the side panel — Ctrl+Alt+B brings it
+  back`), and the transcript stays visible beside the palette or scrolls in the
+  panel after it closes. A turn asked from the panel is answered *in* the panel
+  and stays there (one surface at a time), and closing the panel mid-turn pops
+  the transcript back inline. Off by default still: the panel only opens when
+  you ask for it (or when a turn needs it parked).
+
 - **Basher selects and copies text itself (task 088, DC-075).** Selecting text
   used to be the *hosting* terminal's job, and Basher keeps the terminal's mouse
   reporting on for the whole session — so a drag only selected anything while
@@ -130,15 +147,16 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
-- **Basher 0.4.0.** The crate version moves to `0.4.0` — a *feature* bump under
+- **Basher 0.5.0.** The crate version moves to `0.5.0` — a *feature* bump under
   the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, a feature bumps `y`
   and resets `z`). The HUD, the splash, the CLI and the `basher/…` user agent
   read it from `CARGO_PKG_VERSION`, so one edit is the whole bump. `0.2.0`
   carried the cursor-aware line mirror, `0.2.1` the quit gate and the
   assistant's `basher` tool, `0.2.2` the app-mode paint guard (DC-072), `0.2.3`
   the stoppable turn and the one-surface rules (DC-073), `0.3.0` the
-  assistant's control of the terminal it drives (DC-074), and `0.4.0` Basher's
-  own text selection (DC-075).
+  assistant's control of the terminal it drives (DC-074), `0.4.0` Basher's own
+  text selection (DC-075), and `0.5.0` the panel as the assistant's surface
+  everywhere (DC-076).
 
 - **The splash and Welcome use one legible wordmark with a first-launch reveal
   (card 040).** `BASHER` in ANSI Shadow — the previous attempt transcribed the
@@ -2962,3 +2980,66 @@ reports 2 locales, 486 keys, placeholders match. Version bumped `0.3.0` →
 `0.4.0` (`Cargo.toml`/`Cargo.lock`; `basher --version` prints `basher 0.4.0`)
 according to the AGENTS.md rule — a feature bumps `y` and resets `z` — and the
 release binary the smokes ran against is that build.
+
+### Session — 2026-11-15 (task 089: the panel everywhere, and parking a turn in it; 0.5.0)
+
+The owner's two follow-ups to plan 086: *"Kom ihåg att 'Panel (ctrl+alt+b)' måste
+synas även när inte en helskärmsapp visas. Med det sagt, bara fortsätt med fas 2
+och fas 5 också."* Phase 2 was the invasive one, because DC-048 had made the
+panel *app-mode only* on purpose ("off by default and app-mode only ... the shell
+path keeps the inline transcript") — so widening it is a design change, not a
+bug fix (DC-076).
+
+What the widening needed was less than expected, because the panel was already
+panel-shaped: `compose_overlay` returns `None` while the panel is open (so the
+panel is a turn's only surface), the panel renders the live turn plus its own
+history, and `apply_layout` resizes the app pane's PTY so the shell simply
+reflows into its half. Three things had to be decided. **Where the panel may
+open**: everywhere Basher's keyboard works — `open_panel` lost its app-mode
+refusal, and the chord is handled in front of the turn branch so a running turn
+can be watched in it (in app mode the app-mode branch still owns it, DC-047).
+**What the turn's surface is**: `end_turn` now routes by the panel, not by app
+mode — with the panel open the transcript is recorded there and never injected
+into the app's PTY; the new `panel_app` flag preserves DC-048's own dialogue
+exactly (a panel that belongs to an app's split still collapses when the app
+exits mid-turn, and only then commits inline). **What parking is**: `F1` (or
+`Alt+S`'s sibling, or the topbar's `Commands`, or the panel's own F1) funnels
+through `open_palette`, so that one function parks — it opens the panel when a
+turn is running and no panel is open, keeps the focus on the palette, and says
+`the turn moved to the side panel — Ctrl+Alt+B brings it back`. The settings
+pane is deliberately *not* parked (it is a blocking full-screen modal, so phase
+1's refusal with its notice stands), and the animation the owner floated
+("flyttas dit med en animation ... Jag vet inte") was not built: it needs a
+per-frame interpolated draw path between the inline anchor and the panel pane,
+and the notice plus the panel's header carry the same information. The owner's
+explicit ask — the always-visible item — is done: `Panel(Ctrl+Alt+B)` is the
+first segment in the bar, so it is also the last survivor of a narrow row, and
+the now-unused `TopbarState::app_owns_screen` field was removed.
+
+Evidence first, as usual: `scripts/smoke_split_panel.py` gained nine checks in a
+second session at the *shell prompt* (the item is in the bar, the chord opens
+the panel there, a question asked in the panel is answered *inside* it by column
+— the panel header marks the pane's left edge, so the assertion is
+self-calibrating — `F1` during a turn parks it with the palette over it, the
+parked transcript is visible beside the palette, closing the palette leaves the
+turn in the panel, the finished turn stays there, and the close gives the shell
+its width back). Against the previous build **7 of the 9 new checks fail**. The
+15 app-mode checks of that smoke are unchanged and still pass, which is the
+proof that DC-048's flow survived; `smoke_app_mode.py` 20/20 says the same for
+DC-047/DC-072. Two of my own test bugs were found and fixed on the way: the
+first parking attempt typed the second question while the *first* panel turn was
+still running (the stub now holds its stream open so parking is observable, and
+the smoke waits for the turn's outcome), and `smoke_palette.py`'s topbar click
+had assumed `Commands(F1)` was at column 0 — it now reads the segment's column
+from the rendered row. Also fixed: the HUD tests' layout/width expectations for
+the new first segment (at 80 columns the panel and the three toggles fit and
+`RO(R)` drops; the panel is the last survivor at 60).
+
+Verified on the 0.5.0 build: `scripts/smoke_split_panel.py` **24/24**,
+`smoke_app_mode.py` 20/20, `smoke_selection.py` 10/10, `smoke_turn_control.py`
+7/7, `smoke_terminal_control.py` 7/7, `smoke_palette.py` 7/7, `smoke_quit.py`
+5/5, `smoke_ai_output.py` 5/5, `smoke_zsh.py` 8/8, `smoke_notes.py` 15/15,
+`smoke_memory.py` pass, `cargo test` **1295 passed** / 0 failed / 3 ignored,
+`cargo fmt --check` clean. Version bumped `0.4.0` → `0.5.0` (a feature, per the
+AGENTS.md rule) and the release binary the smokes ran against is that build.
+Phase 5 (selection inside the panel's and the overlay's transcripts) is next.

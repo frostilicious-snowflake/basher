@@ -307,12 +307,12 @@ def main():
             timeout=10,
         )
         session.pump(0.5)
-        hint_gone = PANEL_ITEM not in session.text()
+        text = session.text()
         checks.append(
             (
-                "after exit the shell prompt is back and the panel item is gone",
-                back and hint_gone,
-                session.text()[-300:],
+                "after exit the shell is back, the panel closed, and its item stays (DC-076)",
+                back and "AI · app mode" not in text and PANEL_ITEM in text,
+                text[-300:],
             )
         )
         session.send(F1)
