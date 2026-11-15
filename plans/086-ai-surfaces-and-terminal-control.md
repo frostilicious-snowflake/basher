@@ -240,7 +240,7 @@ of Basher's own wheel-scrollback and topbar clicks).
 | 2 | A: the panel as the AI's general surface (available at the prompt), auto-park on modal open, the slide animation — **done** (task 089, DC-076, 0.5.0; the animation was dropped as decoration) | one session |
 | 3 | B: `kill_command`, `send_input`, `:kill`, the stopped-turn notice, and `wait_seconds` as the total wait — **done** (task 087, DC-074, 0.3.0) | one session |
 | 4 | C: Basher-native selection + OSC 52 copy + SIGHUP/SIGQUIT guards + docs — **done** (task 088, DC-075, 0.4.0) | one session |
-| 5 | C: selection inside the panel/overlay transcripts | follow-up |
+| 5 | C: selection inside the panel/overlay transcripts — **done** (task 090, DC-077, 0.6.0; the overlay's live text is covered by its inline commit) | follow-up |
 
 Owner's answers (2026-11-14): the terminal emulator **must not matter** (Basher
 owns selection itself — the host's bypass modifier is only a fallback); park the

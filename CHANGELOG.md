@@ -9,6 +9,18 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **The panel's transcript is selectable and copyable (task 090, DC-077).**
+  The grid already had Basher's own selection (DC-075), but the panel's
+  conversation is not grid content — it is composed lines — so a panel turn's
+  answer had no copy path (with the panel open, it is never injected into the
+  scrollback). Now a drag inside the panel selects the transcript exactly like a
+  drag in the grid: the cells invert, the release copies through OSC 52 (so it
+  works over SSH and in any terminal), `:copy` and `Ctrl+Shift+C` re-copy it, and
+  starting a drag on one surface clears the other's selection, so there is never
+  a doubt about which text is meant. The selection is addressed in *body* line
+  coordinates, so it survives scrolling the panel and the live turn's streaming
+  window, and the pointer→line mapping is the same function the composer uses.
+
 - **The side panel works everywhere, and a running turn parks into it (task
   089, DC-076).** The panel used to be app-mode only: at the shell prompt
   `Ctrl+Alt+B` refused with a pointer, and its `Panel(Ctrl+Alt+B)` topbar
@@ -147,7 +159,7 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
-- **Basher 0.5.0.** The crate version moves to `0.5.0` — a *feature* bump under
+- **Basher 0.6.0.** The crate version moves to `0.6.0` — a *feature* bump under
   the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, a feature bumps `y`
   and resets `z`). The HUD, the splash, the CLI and the `basher/…` user agent
   read it from `CARGO_PKG_VERSION`, so one edit is the whole bump. `0.2.0`
@@ -155,8 +167,9 @@ and this project adheres to semantic versioning.
   assistant's `basher` tool, `0.2.2` the app-mode paint guard (DC-072), `0.2.3`
   the stoppable turn and the one-surface rules (DC-073), `0.3.0` the
   assistant's control of the terminal it drives (DC-074), `0.4.0` Basher's own
-  text selection (DC-075), and `0.5.0` the panel as the assistant's surface
-  everywhere (DC-076).
+  text selection (DC-075), `0.5.0` the panel as the assistant's surface
+  everywhere (DC-076), and `0.6.0` selection inside the panel's transcript
+  (DC-077).
 
 - **The splash and Welcome use one legible wordmark with a first-launch reveal
   (card 040).** `BASHER` in ANSI Shadow — the previous attempt transcribed the
@@ -3043,3 +3056,51 @@ Verified on the 0.5.0 build: `scripts/smoke_split_panel.py` **24/24**,
 `cargo fmt --check` clean. Version bumped `0.4.0` → `0.5.0` (a feature, per the
 AGENTS.md rule) and the release binary the smokes ran against is that build.
 Phase 5 (selection inside the panel's and the overlay's transcripts) is next.
+
+### Session — 2026-11-15 (task 090: the panel's transcript is selectable; 0.6.0)
+
+The last phase of plan 086 (the owner: *"bara fortsätt med fas 2 och fas 5
+också"*). DC-075 had made the *grid* selectable through alacritty's own
+`Term::selection`, which covers the shell's output, a full-screen app's screen
+and every transcript that commits inline — but **not the panel's transcript**,
+which is Basher-composed `Line`s rendered into the panel pane. With DC-076
+(phase 2) the panel became the conversation's home whenever it is open, so a
+panel turn's answer never reaches the grid: it had no copy path at all.
+
+The model is the panel's *body* (DC-077): a selection is `(body line, character
+column)` for the anchor and the moving head, so it survives both scrolling the
+panel and the live turn's streaming window (a live turn appends lines at the
+end, so earlier indices never move). One helper, `panel_body_window`, maps the
+window for the composer, the mouse and the copy, so the three cannot disagree
+about which line a screen row holds — the same "one source of truth" move that
+made the app-mode keyboard policy testable. The paint re-styles the composed
+lines (`selected_line` splits the spans at the selection's character boundaries
+and adds `REVERSED`, so headings, tool markers and indents keep their styles),
+and the copy goes through the existing OSC 52 path, with `copy_selection`
+preferring the panel's text and each surface clearing the other's selection on a
+new press ("one selection at a time"). The inline overlay's live text is
+deliberately *not* a separate case: `end_turn` commits that transcript inline
+when the panel is closed (and into the panel when it is open, where this model
+covers it), so the gap is the live pixels, not the text.
+
+Evidence first, again: four new pure unit tests (the text across lines and in
+both drag directions, the span-splitting highlight, the window's arithmetic, the
+pointer→body mapping) and four new checks in `scripts/smoke_split_panel.py` — a
+drag over the panel's transcript copies it (the OSC 52 payload carries exactly
+the dragged twelve characters), the cells invert, `:copy` from the panel's own
+prompt re-copies it, and a grid drag replaces it. **3 of those 4 fail against
+the previous build.** Two test-side bugs of mine surfaced on the way and were
+fixed: the smoke typed its shell `printf` while the *panel* had focus (so it
+became a panel turn and held the keyboard for six seconds), and the turn-end
+wait used the strip's token count, which is not a reliable "the turn ended"
+signal here — the strip's `assistant: working…` segment (present exactly while a
+turn runs, DC-073) is, and the stub's `hold` is now per-request so only the turn
+that must stay observable is held open.
+
+Verified on the 0.6.0 build: `scripts/smoke_split_panel.py` **28/28**,
+`smoke_app_mode.py` 20/20, `smoke_selection.py` 10/10, `smoke_turn_control.py`
+7/7, `smoke_terminal_control.py` 7/7, `smoke_palette.py` 7/7, `smoke_quit.py`
+5/5, `smoke_ai_output.py` 5/5, `smoke_zsh.py` 8/8, `cargo test` **1299 passed**
+/ 0 failed / 3 ignored, `cargo fmt --check` clean. Version bumped `0.5.0` →
+`0.6.0` (a feature, per the AGENTS.md rule). Plan 086 is now complete: phases 1
+(DC-073), 2 (DC-076), 3 (DC-074), 4 (DC-075) and 5 (DC-077).

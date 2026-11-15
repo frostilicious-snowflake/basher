@@ -36,9 +36,13 @@ Task 089 (DC-076) adds a second session at the *shell prompt* (no app at all):
  13.  Closing the palette leaves the running turn in the panel.
  14.  The finished turn stays in the panel (one surface, DC-073).
  15.  `Ctrl+Alt+B` closes it and the shell is full width again.
+ 16.  A drag over the panel's *transcript* selects and copies it (OSC 52), the
+      cells invert, `:copy` re-copies it from the panel's own prompt, and a grid
+      drag replaces it (one selection at a time) — task 090, DC-077.
 
 Stub LLM only: no real calls.
 """
+import base64
 import json
 import os
 import shutil
@@ -147,7 +151,9 @@ class RecordingStub:
 
     `hold` keeps the *stream* open (the turn stays running) for that many
     seconds after the answer has arrived — the parking checks need a turn that
-    is still working while a modal opens over it.
+    is still working while a modal opens over it. Like `answer`, it may be a
+    list consumed per request, so only the turn that must be observable is
+    held open.
     """
 
     def __init__(self, answer, delay=0.03, hold=0.0):
@@ -168,6 +174,10 @@ class RecordingStub:
                     else:
                         index = min(len(bodies), len(answer) - 1)
                         text = answer[index]
+                    if isinstance(hold, (list, tuple)):
+                        pause = hold[min(len(bodies), len(hold) - 1)]
+                    else:
+                        pause = hold
                     bodies.append(body)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -183,10 +193,10 @@ class RecordingStub:
                         self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
                         self.wfile.flush()
                         time.sleep(delay)
-                    if hold:
+                    if pause:
                         # The answer is on screen but the turn is still running
                         # (the parking checks need exactly that).
-                        time.sleep(hold)
+                        time.sleep(pause)
                     final = {
                         "choices": [{"delta": {}, "finish_reason": "stop"}],
                         "usage": {
@@ -229,6 +239,47 @@ def read_events(path):
             if line:
                 data += bytes.fromhex(line)
     return data
+
+
+ESC = "\x1b"
+
+
+def press(x, y):
+    return f"{ESC}[<0;{x};{y}M"
+
+
+def drag(x, y):
+    return f"{ESC}[<32;{x};{y}M"
+
+
+def release(x, y):
+    return f"{ESC}[<0;{x};{y}m"
+
+
+def row_of(session, needle):
+    """The first screen row containing `needle`, or None."""
+    for index, line in enumerate(session.screen.display):
+        if needle in line:
+            return index
+    return None
+
+
+def clipped(session, text):
+    """Whether an OSC 52 payload for `text` reached the outer terminal."""
+    payload = ESC + "]52;c;" + base64.b64encode(text.encode()).decode() + "\x07"
+    return payload.encode() in session.raw
+
+
+def payload_count(session, text):
+    """How many OSC 52 payloads for `text` were written."""
+    encoded = base64.b64encode(text.encode())
+    return bytes(session.raw).count(encoded)
+
+
+def reversed_cells(session, row, first, last):
+    """Whether every cell between `first` and `last` (inclusive) inverts."""
+    line = session.screen.buffer[row]
+    return all(line[column].reverse for column in range(first, last + 1))
 
 
 def in_panel(session, needle):
@@ -450,7 +501,7 @@ def main():
         # ---- Task 089 (DC-076): the panel is the assistant's surface at the
         # shell prompt too — and a turn that is running when a modal opens
         # moves into it instead of vanishing behind the modal. ----
-        stub2 = RecordingStub([ANSWER, PARK_ANSWER], hold=6.0)
+        stub2 = RecordingStub([ANSWER, PARK_ANSWER], hold=[0.0, 6.0])
         session2 = Session(
             os.path.join(root, "p2"),
             120,
@@ -501,9 +552,79 @@ def main():
                     session2.text()[-500:],
                 )
             )
-            # Let that turn finish (the strip shows the token count once the
-            # outcome landed) so the parking turn below is a fresh one.
-            session2.wait_for(lambda s: " tok" in s.text(), timeout=30)
+            # Let that turn finish — the strip's `assistant: working…` segment
+            # is present exactly while a turn runs (DC-073) — so the next
+            # submit is a fresh turn and the `:copy` below is not refused by
+            # the panel's "a turn is already running" guard.
+            session2.wait_for(
+                lambda s: "assistant: working" not in s.text(), timeout=30
+            )
+
+            # 12b. Task 090 (DC-077): the panel's transcript is selectable too.
+            # Esc first gives the keyboard back to the shell (the panel keeps
+            # its transcript), so the line below is a *shell* command and not a
+            # new panel turn.
+            session2.send("\x1b")
+            session2.pump(0.3)
+            session2.send("printf 'grid copy target\\n'\r")
+            session2.wait_for(lambda s: "grid copy target" in s.text(), timeout=10)
+            session2.pump(0.5)
+            answer_row = row_of(session2, ANSWER)
+            assert answer_row is not None, session2.text()
+            answer_col = session2.screen.display[answer_row].index(ANSWER)
+            # Select the first twelve characters of the answer ("PANEL-ANSWER").
+            session2.send(press(answer_col + 1, answer_row + 1))
+            session2.pump(0.2)
+            session2.send(drag(answer_col + 12, answer_row + 1))
+            session2.pump(0.2)
+            session2.send(release(answer_col + 12, answer_row + 1))
+            copied = session2.wait_for(lambda s: "copied" in s.text(), timeout=5)
+            session2.pump(0.5)
+            checks.append(
+                (
+                    "a drag over the panel's transcript copies it (OSC 52)",
+                    copied and clipped(session2, "PANEL-ANSWER") and in_panel(session2, "PANEL-ANSWER"),
+                    session2.text()[-300:],
+                )
+            )
+            checks.append(
+                (
+                    "the panel's selected cells are highlighted",
+                    reversed_cells(session2, answer_row, answer_col, answer_col + 11),
+                    session2.text()[-200:],
+                )
+            )
+
+            # 12c. `:copy` from the panel's own prompt copies it again.
+            before = payload_count(session2, "PANEL-ANSWER")
+            session2.send(":copy\r")
+            session2.pump(1.0)
+            checks.append(
+                (
+                    "`:copy` in the panel copies the panel's selection",
+                    payload_count(session2, "PANEL-ANSWER") > before,
+                    f"payloads {before} -> {payload_count(session2, 'PANEL-ANSWER')}",
+                )
+            )
+
+            # 12d. A grid drag takes over: one selection at a time.
+            grid_row = row_of(session2, "grid copy target")
+            assert grid_row is not None, session2.text()
+            grid_col = session2.screen.display[grid_row].index("grid copy")
+            session2.send(press(grid_col + 1, grid_row + 1))
+            session2.pump(0.2)
+            session2.send(drag(grid_col + 9, grid_row + 1))
+            session2.pump(0.2)
+            session2.send(release(grid_col + 9, grid_row + 1))
+            session2.pump(0.8)
+            checks.append(
+                (
+                    "a grid drag replaces the panel selection (one at a time)",
+                    clipped(session2, "grid copy")
+                    and not reversed_cells(session2, answer_row, answer_col, answer_col + 11),
+                    session2.text()[-300:],
+                )
+            )
 
             # 13. Close the panel, then start a turn at the prompt and open the
             # palette over it: the turn parks in the panel instead of vanishing.

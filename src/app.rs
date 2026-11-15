@@ -1803,6 +1803,10 @@ struct App {
     /// Whether the drag moved since the press: a release copies only then, so
     /// a stray click never overwrites the clipboard.
     selection_moved: bool,
+    /// A selection inside the panel's transcript (task 090, DC-077), in body
+    /// coordinates. Starting a grid drag clears it and vice versa: one
+    /// selection at a time.
+    panel_selection: Option<LineSelection>,
     /// The last line submitted to the shell (sticky-conversation
     /// bookkeeping, DC-016).
     pending: PendingLine,
@@ -2100,6 +2104,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         panel_app: false,
         selection_dragging: false,
         selection_moved: false,
+        panel_selection: None,
         pending: PendingLine::new(),
         sidecar: None,
         sidecar_info: None,
@@ -2855,10 +2860,25 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                         turn.reasoning_expanded = !turn.reasoning_expanded;
                                     }
                                     app.dirty = true;
+                                } else if let Some(area) = panel {
+                                    // Task 090 (DC-077): anywhere else in the
+                                    // panel starts a transcript selection
+                                    // (a release copies after a real drag).
+                                    app.handle_panel_selection_mouse(&mouse, area);
                                 }
                                 if app.panel_focus != PaneFocus::Panel {
                                     app.panel_focus = PaneFocus::Panel;
                                     app.dirty = true;
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                if let Some(area) = panel {
+                                    app.handle_panel_selection_mouse(&mouse, area);
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                if let Some(area) = panel {
+                                    app.handle_panel_selection_mouse(&mouse, area);
                                 }
                             }
                             MouseEventKind::ScrollUp => {
@@ -3763,6 +3783,8 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.state.start_selection(line, column);
+                // One selection at a time (task 090): the panel's goes away.
+                self.panel_selection = None;
                 self.selection_dragging = true;
                 self.selection_moved = false;
                 self.dirty = true;
@@ -3783,11 +3805,78 @@ impl App {
         }
     }
 
-    /// Copy the current selection to the host clipboard (task 088, DC-075).
-    /// The one copy path shared by the drag's release, `:copy` and
-    /// `Ctrl+Shift+C`; without a selection it says so and copies nothing.
+    /// The body width the panel composes at for the current terminal size (task
+    /// 090): the same split `draw` uses, so a copy outside the draw loop agrees
+    /// with the painted lines.
+    fn panel_body_width(&self) -> Option<usize> {
+        let width = self.terminal.size().map(|size| size.width).unwrap_or(0);
+        panel_width(width).map(|panel| usize::from(panel.saturating_sub(2)).max(1))
+    }
+
+    /// The panel's transcript lines (the committed turns and the live one) at
+    /// the current width; empty when the panel cannot be laid out.
+    fn panel_lines(&self) -> Vec<Line<'static>> {
+        match self.panel_body_width() {
+            Some(width) => self.panel_body_lines(width).0,
+            None => Vec::new(),
+        }
+    }
+
+    /// The text the panel's transcript selection covers (task 090), if any.
+    fn panel_selection_text(&self) -> Option<String> {
+        let selection = self.panel_selection?;
+        line_selection_text(&self.panel_lines(), selection)
+    }
+
+    /// Begin, extend or finish a transcript selection inside the panel (task
+    /// 090, DC-077). A release copies only after a real drag, so a click that
+    /// merely focuses the panel never clobbers the clipboard.
+    fn handle_panel_selection_mouse(&mut self, mouse: &MouseEvent, area: Rect) {
+        let body_height = usize::from(area.height.saturating_sub(2));
+        let lines_len = self.panel_lines().len();
+        let window = panel_body_window(lines_len, body_height, self.panel_scroll);
+        let Some((line, column)) = panel_body_point(area, mouse, window) else {
+            if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
+                self.selection_dragging = false;
+            }
+            return;
+        };
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.panel_selection = Some(LineSelection::new(line, column));
+                self.selection_dragging = true;
+                self.selection_moved = false;
+                // One selection at a time: the grid's goes away, so `:copy`
+                // never has to guess which transcript is meant.
+                self.state.clear_selection();
+                self.dirty = true;
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.selection_dragging => {
+                if let Some(selection) = self.panel_selection.as_mut() {
+                    selection.drag_to(line, column);
+                }
+                self.selection_moved = true;
+                self.dirty = true;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let dragged = self.selection_dragging && self.selection_moved;
+                self.selection_dragging = false;
+                if dragged {
+                    self.copy_selection();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Copy the current selection (task 088, DC-075; the panel's transcript
+    /// since task 090). The one copy path shared by a drag's release, `:copy`
+    /// and `Ctrl+Shift+C`; without a selection it says so and copies nothing.
     fn copy_selection(&mut self) -> bool {
-        let Some(text) = self.state.selection_text().filter(|text| !text.is_empty()) else {
+        let text = self
+            .panel_selection_text()
+            .or_else(|| self.state.selection_text().filter(|text| !text.is_empty()));
+        let Some(text) = text else {
             self.notice = Some((
                 "nothing is selected — drag over the text with the mouse".to_owned(),
                 Instant::now(),
@@ -4206,6 +4295,9 @@ impl App {
 
         let (mut lines, marker_index) = self.panel_body_lines(width);
         let body_height = usize::from(area.height.saturating_sub(2));
+        // The window into the body, shared with the mouse (task 090).
+        let (window_start, window_count) =
+            panel_body_window(lines.len(), body_height, self.panel_scroll);
         // The marker's row within the visible body window (DC-060), tracked
         // through the tail windowing below.
         let mut reasoning_row = marker_index;
@@ -4213,11 +4305,23 @@ impl App {
             lines.clear();
             reasoning_row = None;
         } else if lines.len() > body_height {
-            let scroll = self.panel_scroll.min(lines.len() - body_height);
-            let start = lines.len() - body_height - scroll;
-            lines = lines.split_off(start);
+            lines = lines.split_off(window_start);
             lines.truncate(body_height);
-            reasoning_row = reasoning_row.and_then(|i| i.checked_sub(start));
+            reasoning_row = reasoning_row.and_then(|i| i.checked_sub(window_start));
+        }
+        // Task 090 (DC-077): paint the transcript selection on the visible
+        // lines, mapped through the same window the mouse used.
+        if let Some(selection) = self.panel_selection {
+            for (offset, line) in lines.iter_mut().enumerate() {
+                let index = window_start + offset;
+                if index >= window_start + window_count {
+                    break;
+                }
+                let count = line_char_count(line);
+                if let Some((from, to)) = selection.columns_on(index, count) {
+                    *line = selected_line(line, from, to);
+                }
+            }
         }
 
         let (input, cursor_col) = panel_input_line(
@@ -6305,6 +6409,170 @@ fn panel_prompt_style() -> Style {
 /// Append one finished panel turn to the transcript (task 058): the user's
 /// prompt, the head (reasoning marker, tool steps, notices), the answer as
 /// Markdown (the inline path's renderer), the error line, and a blank spacer.
+/// A text selection inside a Basher-drawn transcript (task 090, DC-077).
+///
+/// Coordinates are *body* lines and a character column within them — the lines
+/// a composer produced, not screen cells — so the selection survives the
+/// panel's scrolling and its streaming window, and the copied text is exactly
+/// what those lines contain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LineSelection {
+    /// Where the drag started.
+    anchor: (usize, usize),
+    /// Where the pointer is now.
+    head: (usize, usize),
+}
+
+impl LineSelection {
+    /// A fresh one-cell selection.
+    fn new(line: usize, column: usize) -> Self {
+        Self {
+            anchor: (line, column),
+            head: (line, column),
+        }
+    }
+
+    /// Move the moving end of the drag.
+    fn drag_to(&mut self, line: usize, column: usize) {
+        self.head = (line, column);
+    }
+
+    /// The selection in reading order, both ends inclusive.
+    fn range(&self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    /// The selected characters of `line` as `[from, to)`, or `None` when the
+    /// line is not part of the selection. `len` is the line's character count.
+    fn columns_on(&self, line: usize, len: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.range();
+        if line < start.0 || line > end.0 {
+            return None;
+        }
+        let from = if line == start.0 { start.1 } else { 0 };
+        let to = if line == end.0 {
+            end.1.saturating_add(1)
+        } else {
+            len
+        };
+        let from = from.min(len);
+        let to = to.min(len);
+        (from < to).then_some((from, to))
+    }
+}
+
+/// Every character of a transcript line (its spans, in order).
+fn line_chars<'a>(line: &'a Line<'a>) -> impl Iterator<Item = char> + 'a {
+    line.spans.iter().flat_map(|span| span.content.chars())
+}
+
+/// The number of characters a transcript line holds.
+fn line_char_count(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|span| span.content.chars().count())
+        .sum()
+}
+
+/// The text a line selection covers (task 090, DC-077), or `None` when it is
+/// empty (or only whitespace). Trailing blanks are trimmed — they are the
+/// renderer's padding, not something the user selected.
+#[must_use]
+fn line_selection_text(lines: &[Line<'_>], selection: LineSelection) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some((from, to)) = selection.columns_on(index, line_char_count(line)) else {
+            continue;
+        };
+        let piece: String = line_chars(line).skip(from).take(to - from).collect();
+        parts.push(piece.trim_end().to_owned());
+    }
+    let text = parts.join("\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// `line` with the character range `[from, to)` in reverse video (task 090):
+/// the spans are split at those character boundaries, so the highlight covers
+/// exactly the selected characters whatever spans the renderer produced.
+#[must_use]
+fn selected_line(line: &Line<'static>, from: usize, to: usize) -> Line<'static> {
+    if from >= to {
+        return line.clone();
+    }
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(line.spans.len() + 2);
+    let mut index = 0usize;
+    for span in &line.spans {
+        let content: &str = span.content.as_ref();
+        let chars = content.chars().count();
+        let span_start = index;
+        let span_end = index + chars;
+        index = span_end;
+        if span_end <= from || span_start >= to {
+            spans.push(span.clone());
+            continue;
+        }
+        let local = |column: usize| column.saturating_sub(span_start).min(chars);
+        let (local_from, local_to) = (local(from), local(to));
+        let slice = |a: usize, b: usize| -> String {
+            content.chars().skip(a).take(b.saturating_sub(a)).collect()
+        };
+        if local_from > 0 {
+            spans.push(Span::styled(slice(0, local_from), span.style));
+        }
+        spans.push(Span::styled(
+            slice(local_from, local_to),
+            span.style.add_modifier(Modifier::REVERSED),
+        ));
+        if local_to < chars {
+            spans.push(Span::styled(slice(local_to, chars), span.style));
+        }
+    }
+    let mut selected = Line::from(spans);
+    selected.style = line.style;
+    selected
+}
+
+/// The visible window of the panel's body (task 090): `(start, count)` into the
+/// body lines for a viewport of `body_height` rows and a scroll offset
+/// (`panel_scroll`, 0 = the newest lines). One function so the composer and the
+/// mouse agree on which body line a screen row holds.
+#[must_use]
+fn panel_body_window(lines_len: usize, body_height: usize, scroll: usize) -> (usize, usize) {
+    if body_height == 0 || lines_len == 0 {
+        return (lines_len, 0);
+    }
+    if lines_len <= body_height {
+        return (0, lines_len);
+    }
+    let scroll = scroll.min(lines_len - body_height);
+    (lines_len - body_height - scroll, body_height)
+}
+
+/// The body `(line, column)` a pointer position inside the panel points at
+/// (task 090), or `None` when it is outside the body rows.
+#[must_use]
+fn panel_body_point(
+    area: Rect,
+    mouse: &MouseEvent,
+    window: (usize, usize),
+) -> Option<(usize, usize)> {
+    let (start, count) = window;
+    let body_x = area.x.saturating_add(1);
+    let body_y = area.y.saturating_add(1);
+    if mouse.row < body_y || mouse.column < body_x {
+        return None;
+    }
+    let row = usize::from(mouse.row - body_y);
+    if row >= count {
+        return None;
+    }
+    Some((start + row, usize::from(mouse.column - body_x)))
+}
+
 fn push_panel_turn(lines: &mut Vec<Line<'static>>, turn: &PanelTurn, width: usize) {
     let head = head_lines(&turn.input, turn.reasoning, &turn.activity, &turn.notes);
     lines.extend(head.iter().map(head_line_to_line));
@@ -9363,6 +9631,142 @@ mod tests {
         assert!(
             text.iter().any(|line| line.starts_with("  body")),
             "answer indent missing: {text:?}"
+        );
+    }
+
+    /// Task 090 (DC-077): the panel's transcript selection — the model, the
+    /// window it is painted through, and the text it yields.
+    #[test]
+    fn a_line_selection_covers_exactly_its_characters() {
+        let lines = vec![
+            Line::from("alpha bravo"),
+            Line::from("charlie delta"),
+            Line::from("echo foxtrot"),
+        ];
+        // A backwards drag from the middle of the second line to the start of
+        // the first reads in the same order.
+        let mut selection = LineSelection::new(1, 4);
+        selection.drag_to(0, 2);
+        assert_eq!(selection.range(), ((0, 2), (1, 4)));
+        assert_eq!(
+            line_selection_text(&lines, selection).as_deref(),
+            Some("pha bravo\ncharl"),
+            "both ends are inclusive (column 4 is the fifth character)"
+        );
+        // One line, one range.
+        let mut single = LineSelection::new(0, 0);
+        single.drag_to(0, 4);
+        assert_eq!(
+            line_selection_text(&lines, single).as_deref(),
+            Some("alpha")
+        );
+        // Across all three.
+        let mut all = LineSelection::new(0, 0);
+        all.drag_to(2, 11);
+        assert_eq!(
+            line_selection_text(&lines, all).as_deref(),
+            Some("alpha bravo\ncharlie delta\necho foxtrot")
+        );
+        // A click that never moved is one character; a selection of nothing
+        // but blanks is "nothing selected", like the trailing padding it is.
+        let click = LineSelection::new(2, 5);
+        assert_eq!(line_selection_text(&lines, click).as_deref(), Some("f"));
+        let blank = LineSelection::new(0, 5);
+        assert_eq!(line_selection_text(&lines, blank), None, "a lone space");
+        let out_of_range = LineSelection::new(9, 0);
+        assert_eq!(line_selection_text(&lines, out_of_range), None);
+    }
+
+    /// The paint: only the selected characters invert, whatever spans the
+    /// renderer made.
+    #[test]
+    fn a_selected_line_inverts_exactly_its_range() {
+        let line = Line::from(vec![
+            Span::raw("ab"),
+            Span::styled("cd", Style::new().bold()),
+            Span::raw("ef"),
+        ]);
+        let selected = selected_line(&line, 1, 4);
+        let parts: Vec<(String, bool)> = selected
+            .spans
+            .iter()
+            .map(|span| {
+                (
+                    span.content.to_string(),
+                    span.style.add_modifier.contains(Modifier::REVERSED),
+                )
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            vec![
+                ("a".to_owned(), false),
+                ("b".to_owned(), true),
+                ("cd".to_owned(), true),
+                ("ef".to_owned(), false),
+            ],
+            "the spans split at the selection's character boundaries"
+        );
+        // The spanning middle part keeps its own style.
+        let styled = selected
+            .spans
+            .iter()
+            .find(|span| span.content == "cd")
+            .expect("the styled part survives");
+        assert!(styled.style.add_modifier.contains(Modifier::BOLD));
+        // An empty range is the line itself.
+        assert_eq!(selected_line(&line, 3, 3).spans.len(), line.spans.len());
+    }
+
+    /// The window the composer and the mouse share (task 090): the tail by
+    /// default, shifted by the scroll offset, and never out of range.
+    #[test]
+    fn the_panel_body_window_is_the_tail_shifted_by_the_scroll() {
+        assert_eq!(panel_body_window(10, 4, 0), (6, 4), "the newest four");
+        assert_eq!(panel_body_window(10, 4, 2), (4, 4), "scrolled up two");
+        assert_eq!(
+            panel_body_window(10, 4, 99),
+            (0, 4),
+            "the scroll clamps at the top"
+        );
+        assert_eq!(panel_body_window(3, 4, 0), (0, 3), "short bodies take all");
+        assert_eq!(panel_body_window(10, 0, 0), (10, 0), "no rows, no window");
+        assert_eq!(panel_body_window(0, 4, 0), (0, 0), "an empty body");
+    }
+
+    /// The pointer maps into the body through the same window (task 090).
+    #[test]
+    fn the_panel_pointer_maps_into_the_body() {
+        let area = Rect::new(74, 2, 46, 28);
+        let at = |column: u16, row: u16| MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        // The body starts one column and one row inside the panel's frame and
+        // holds `height - 2` rows.
+        assert_eq!(panel_body_point(area, &at(75, 3), (0, 26)), Some((0, 0)));
+        assert_eq!(panel_body_point(area, &at(80, 5), (0, 26)), Some((2, 5)));
+        assert_eq!(
+            panel_body_point(area, &at(80, 5), (6, 26)),
+            Some((8, 5)),
+            "the window's start shifts the body line"
+        );
+        assert_eq!(
+            panel_body_point(area, &at(74, 5), (0, 26)),
+            None,
+            "the border"
+        );
+        assert_eq!(
+            panel_body_point(area, &at(80, 2), (0, 26)),
+            None,
+            "the header"
+        );
+        assert_eq!(
+            panel_body_point(area, &at(80, 29), (0, 26)),
+            None,
+            "past the body rows"
         );
     }
 
