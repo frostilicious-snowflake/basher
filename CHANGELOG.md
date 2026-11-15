@@ -3097,6 +3097,11 @@ signal here — the strip's `assistant: working…` segment (present exactly whi
 turn runs, DC-073) is, and the stub's `hold` is now per-request so only the turn
 that must stay observable is held open.
 
+The README was given a final pass over everything this stretch added (the
+stoppable turn, terminal control, selection and copy, the panel everywhere and
+its selectable transcript), including the roadmap entries and the in-place
+`install -m 755` line for replacing an installed binary.
+
 Verified on the 0.6.0 build: `scripts/smoke_split_panel.py` **28/28**,
 `smoke_app_mode.py` 20/20, `smoke_selection.py` 10/10, `smoke_turn_control.py`
 7/7, `smoke_terminal_control.py` 7/7, `smoke_palette.py` 7/7, `smoke_quit.py`
