@@ -20,8 +20,8 @@
 //! and never asked to paint.
 //!
 //! The effect cards fill in each module's paint: 098 the panel, 099 the
-//! transcript hand-off, 100 the `clear` vacuum, 101 the output cascade, 102 the
-//! modals, 103 the prompt accent.
+//! transcript hand-off, 100 the `clear` vacuum and 101 the output cascade have
+//! landed; 102 the modals and 103 the prompt accent are still to come.
 
 use std::time::Instant;
 

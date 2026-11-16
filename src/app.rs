@@ -2334,9 +2334,11 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
 
         // A full-screen app owns the screen (DC-072): its frames are not ours
         // to animate, so a vacuum that started on the entering frame is
-        // dropped (task 100).
+        // dropped (task 100) — and so is a cascade (task 101), whose mask
+        // would sit over the app's screen.
         if app.app_owns_screen {
             app.animations.cancel(crate::anim::EffectId::Clear);
+            app.animations.cancel(crate::anim::EffectId::Output);
         }
 
         // Drain the agent turn's events (non-blocking).
@@ -2499,6 +2501,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         app.collapse_panel()?;
                     }
                     app.apply_layout()?;
+                    // Task 101 (DC-088): the cascade's recorded pane was
+                    // computed for the old size, so it reveals everything
+                    // instead of masking a stale region.
+                    app.animations.cancel(crate::anim::EffectId::Output);
                     app.dirty = true;
                 }
                 Event::Key(key) => {
@@ -4062,13 +4068,16 @@ impl App {
     }
 
     /// Feed the grid, starting the `clear` vacuum first when these bytes erase
-    /// the display (task 100, DC-084).
+    /// the display (task 100, DC-084) and the output cascade when these bytes
+    /// are a multi-line burst (task 101, DC-088).
     ///
     /// The snapshot must be taken *before* the erase reaches the state machine,
-    /// so the order here is load-bearing: sample, feed, start. A full-screen app
-    /// owns its screen (DC-072), so an app's erase is never animated; and the
-    /// effect is only sampled when it is switched on, so a disabled effect costs
-    /// nothing.
+    /// and the cascade's intent must be sampled *before* the feed, so the order
+    /// here is load-bearing: sample, feed, start. A full-screen app owns its
+    /// screen (DC-072), so an app's erase and output are never animated; a
+    /// turn's overlay owns the pane, so a turn's output is never cascaded
+    /// either; and an effect is only sampled when it is switched on, so a
+    /// disabled effect costs nothing.
     fn feed_grid(&mut self, bytes: &[u8]) {
         let mut snapshot = None;
         if !self.app_owns_screen
@@ -4077,11 +4086,32 @@ impl App {
         {
             snapshot = Some(self.snapshot_grid());
         }
+        // The cascade's gates are the feature (DC-088): only a burst of
+        // newline-*terminated* lines (a chunk with no trailing break — a
+        // progress bar, `read -p`, a fresh prompt — never qualifies), at the
+        // prompt, and never over a turn's overlay.
+        let cascade = !self.app_owns_screen
+            && self.turn.is_none()
+            && self.animations.wants(crate::anim::EffectId::Output)
+            && crate::anim::output::burst_lines(bytes) >= crate::anim::output::BURST;
         self.state.feed(bytes);
         if let Some(snapshot) = snapshot {
             self.animations.start(
                 crate::anim::EffectId::Clear,
                 crate::anim::Goal::Clear { snapshot },
+                Instant::now(),
+            );
+        }
+        if cascade {
+            // A second burst restarts the cascade; a non-burst chunk (the
+            // prompt, a partial line) never cancels it, so the prompt chunk
+            // that follows a burst cannot kill the effect.
+            self.animations.start(
+                crate::anim::EffectId::Output,
+                crate::anim::Goal::Output {
+                    area: self.app_pane(),
+                    rows: crate::anim::output::burst_lines(bytes),
+                },
                 Instant::now(),
             );
         }

@@ -9,6 +9,24 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **New output drops in line by line (task 101, DC-088).**
+  When a burst of output arrives at the prompt — three or more
+  newline-terminated lines in a single drain (`ls -lh`, a long `find`, a build
+  log) — the new rows are revealed top-to-bottom over ~140 ms instead of
+  appearing all at once. The gates are the feature: the cascade runs only
+  while the shell owns the screen (never over a full-screen app, DC-072), only
+  while no turn owns the pane, and only for a burst of *completed* lines — a
+  chunk with no trailing newline (a progress bar, `read -p`, the prompt
+  itself) never qualifies, so typing and interactive programs are never
+  delayed. It is a **paint-only mask over a grid that is already correct**:
+  nothing is ever held back more than 140 ms, the shell's prompt row is never
+  masked, a keypress snaps the cascade to its settled frame, a resize drops
+  it, and a further burst simply restarts it. The switch is `:settings` →
+  **Appearance** → **Output** (`ui.animation.output`); the master
+  `ui.animations` turns it (and every other effect) off, as do
+  `NO_ANIMATIONS` / `BASHER_REDUCE_MOTION`, a non-colour terminal, and a
+  multiplexer.
+
 - **The transcript flows between the terminal and the panel (task 099, DC-087).**
   When the panel opens, the inline transcript now cross-fades out of the grid
   (~150 ms) while the panel's own transcript wipes in (DC-086); when the panel
@@ -237,6 +255,12 @@ and this project adheres to semantic versioning.
   listing.
 
 ### Changed
+
+- **Basher 0.12.0.** The crate version moves to `0.12.0` — a *feature* bump
+  under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets
+  `z` to 0). The fourth animation effect lands: the output cascade — a burst
+  of new lines at the prompt is revealed top-to-bottom over ~140 ms — behind
+  the `:settings` → Appearance → **Output** switch (task 101, DC-088).
 
 - **Basher 0.11.0.** The crate version moves to `0.11.0` — a *feature* bump
   under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets
@@ -3777,4 +3801,57 @@ opens); the overlay rect is the app pane's x/width at the anchor row, the
 height clamped to the pane's remaining rows; `clip` is the app pane *after*
 the switch, computed at the call site; `capture_overlay` uses the draw path's
 own `editor_extra_rows` (from `compose_ai_row_view`), not 0.
+
+### Session — 2026-11-16 (task 101: the output cascade)
+
+**What was done.** The output cascade (card 101, DC-088), the fourth effect
+on DC-084's registry: when a burst of new lines lands at the prompt, the rows
+are revealed top-to-bottom over 140 ms instead of appearing at once. The
+gating is the feature, and it lives on the surface (`App::feed_grid`, the
+single tap where shell bytes reach the grid): the cascade starts only while
+the shell owns the screen, while no turn owns the pane, and only when the
+drain carries at least `BURST = 3` newline-*terminated* lines — the pure
+`burst_lines` helper counts `\n` bytes, so a chunk with no trailing newline
+(a progress bar, `read -p`, a fresh prompt) can never qualify, which is also
+how "a mid-line shell is never cascaded" is honoured. `src/anim/output.rs`
+replaces the inert skeleton: `Goal::Output { area, rows }` records the app
+pane (via the existing `app_pane()`, so the capture never samples a pane
+narrower than the frame drawn) and the burst's row count; `paint` masks the
+not-yet-revealed rows — the bottom-most `hidden_rows(rows, eased)` of the
+pane, never its bottom row (the shell's cursor row, where the prompt appears
+instantly) — with the frame's background (`theme::bg()`), every write
+clipped against both the frame and the recorded pane. The reveal schedule is
+a pure, monotone helper (`hidden_rows`: all rows at 0, none at 1). The
+settled frame is the grid itself: the final tick settles and the settled
+paint writes nothing, so nothing is ever held back more than 140 ms.
+Interruption: a keypress snaps the cascade (the keypress already cancels
+*every* effect), a resize cancels it (its recorded pane would be stale), and
+a full-screen app cancels it (its frames are not ours to animate). A
+non-burst chunk mid-cascade never cancels it — otherwise the prompt chunk
+that follows every burst would kill the effect instantly; a second burst
+simply restarts it. No new config field, settings row, or i18n key: the
+`ui.animation.output` switch shipped in 097.
+
+**Evidence.** `cargo test` **1354 passed / 0 failed / 3 ignored** — six new
+`anim::output` tests (the burst count's hits and misses, the reveal
+schedule's endpoints and monotonicity, the settle within the duration, a
+mask that stays inside its recorded region and never touches the prompt
+row, a pane reaching past the frame clipping harmlessly, a foreign goal
+starting nothing). `cargo fmt --check` clean.
+`scripts/smoke_animation_settings.py` **21/21** against the release build —
+three new checks: a 20-line burst lands in full (its last line `L20` and the
+prompt both appear within a generous 3 s budget) with animations on, under
+`NO_ANIMATIONS=1`, and with `ui.animation.output: false` — nothing is ever
+permanently held back. Version 0.11.0 → 0.12.0.
+
+**Failures & notes.** None. Judgement calls, recorded in DC-088: the
+card's optional "drop" (a revealed row starts shifted one cell downward) is
+not implemented — the plain mask-reveal is strictly simpler and settles
+exactly, and at 140 ms the shift reads as a trail; the prompt-never-masked
+guarantee is the pane's bottom row (the shell's cursor is always on the
+viewport's bottom row, so the prompt appears instantly) rather than a
+cursor row read at `start`; and the "turn's overlay owns the pane" gate is
+`self.turn.is_none()` at the feed tap (the overlay is composed per frame and
+has no field of its own — the other overlay owners are user-driven views that
+a keypress would cancel anyway).
 

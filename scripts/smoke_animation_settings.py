@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""PTY E2E: the animation switches are real, and the `clear` vacuum runs (097/100).
+"""PTY E2E: the animation switches are real, the `clear` vacuum runs (097/100),
+and the output cascade never holds a burst back (101).
 
 Two things are proved against the real release binary over a PTY:
 
@@ -18,6 +19,13 @@ is a signature of an instant clear. The check is differential:
     run before the clear emits none (the control);
   * `NO_ANIMATIONS=1` → `clear` emits none (the environment gate);
   * `ui.animation.clear: false` → `clear` emits none (the per-effect switch).
+
+**The output cascade (task 101, DC-088).** The riskiest effect is the one that
+delays output, so the check is the opposite of a signature hunt: a 20-line
+burst (`for i in $(seq 1 20); do echo L$i; done`) must land *in full* — its last
+line (`L20`) and the shell's prompt must both appear within a generous budget —
+with animations on, with `NO_ANIMATIONS=1`, and with
+`ui.animation.output: false`. Nothing is ever permanently held back.
 
 Stdlib only (no `pyte`): the assertions are about *which bytes the terminal
 received*, which needs no screen emulation.
@@ -242,6 +250,34 @@ def vacuum_checks(root, _name, env_extra, config_extra):
         session.quit()
 
 
+def cascade_checks(root, _name, env_extra, config_extra):
+    """Task 101: does a 20-line burst land in full? Returns whether the last
+    line and the prompt both appeared after the burst (nothing permanently
+    held back). No sub-budget timing is asserted — that would be flaky."""
+    config = {"llm": {"mode": "disabled"}, "ui": {"splash": False, "banner": "never"}}
+    config["ui"].update(config_extra)
+    session = Session(root, config, env_extra)
+    try:
+        if not session.wait_for("PROMPT>", timeout=15):
+            raise AssertionError("the shell prompt never appeared")
+        mark = session.mark()
+        session.send("for i in $(seq 1 20); do echo L$i; done\r")
+        # A generous budget: the cascade is 140 ms, so 3 s proves the burst
+        # settled rather than measuring the settle. `PROMPT>` without its
+        # trailing space: the renderer never emits a line's trailing blank
+        # cells, so the space is on the screen but not in the byte stream
+        # (the same reason the control checks above use `PROMPT>`).
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            session.pump(0.1)
+            since = session.since(mark)
+            if "L20" in since and "PROMPT>" in since:
+                return True
+        return False
+    finally:
+        session.quit()
+
+
 def main():
     if not os.path.exists(BIN):
         print(f"SKIP: {BIN} does not exist (build the release binary first)")
@@ -286,6 +322,28 @@ def main():
                     f"{label}: `clear` blanks instantly (no vacuum glyph)",
                     not painted,
                     "the vacuum painted despite the switch being off",
+                )
+            )
+        except (OSError, AssertionError) as err:
+            errors.append(f"{label}: {err}")
+
+    # The output cascade: the burst must land in full (the last line and the
+    # prompt both appear) with animations on, under the environment gate, and
+    # with the per-effect switch off.
+    for label, env_extra, config_extra in [
+        ("animations on", None, {}),
+        ("NO_ANIMATIONS", {"NO_ANIMATIONS": "1"}, {}),
+        ("ui.animation.output=false", None, {"animation": {"output": False}}),
+    ]:
+        try:
+            root = tempfile.mkdtemp(prefix="basher-smoke-cascade-")
+            roots.append(root)
+            landed = cascade_checks(root, label, env_extra, config_extra)
+            checks.append(
+                (
+                    f"{label}: a 20-line burst lands in full (L20 and the prompt appear)",
+                    landed,
+                    "the burst's last line and/or the prompt were held back",
                 )
             )
         except (OSError, AssertionError) as err:
