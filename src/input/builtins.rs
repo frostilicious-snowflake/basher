@@ -1402,6 +1402,21 @@ mod tests {
         assert_eq!(watcher.take_submitted_line(), None);
     }
 
+    /// Regression (task 098): a line typed while a foreground program owns
+    /// the tty must never be reported as a submitted shell line. The app
+    /// disarms the mirror for the whole life of such a program (its key
+    /// handler is a passthrough), so this is the guarantee the fix relies on:
+    /// an `scp` password line is disarmed input, never a submitted line.
+    #[test]
+    fn a_password_typed_while_a_program_owns_the_tty_is_never_submitted() {
+        let mut watcher = LineWatcher::new();
+        watcher.disarm();
+        type_str(&mut watcher, "hunter2");
+        assert_eq!(watcher.line(), "", "a disarmed mirror keeps no line");
+        assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
+        assert_eq!(watcher.take_submitted_line(), None);
+    }
+
     #[test]
     fn release_events_are_ignored() {
         let mut watcher = LineWatcher::new();

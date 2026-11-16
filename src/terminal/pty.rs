@@ -232,6 +232,41 @@ impl Pty {
             .kill()
             .map_err(|err| AppError::Spawn(format!("failed to kill PTY child: {err}")))
     }
+
+    /// Whether the shell — not a foreground job — is the terminal's foreground
+    /// process group, i.e. the shell's readline owns typed input.
+    ///
+    /// This is the "is a command running?" signal the intent router needs
+    /// (task 098): while a foreground program (`scp`, `ssh`, `sudo`, `passwd`,
+    /// a REPL, `cat` …) holds the terminal, a typed line is *that program's*
+    /// input, never a shell line, and mirroring + routing it would hand a
+    /// password prompt's answer to the assistant. The check is the tty's
+    /// foreground process group (`tcgetpgrp`, via portable-pty's
+    /// `process_group_leader`) compared with the shell's pid: an interactive
+    /// shell is a session leader, so its pgid is its pid, and job control
+    /// makes every job its own foreground group.
+    ///
+    /// Returns `true` when the platform cannot answer, so the pre-existing
+    /// behaviour is preserved rather than silently disabling the router.
+    #[must_use]
+    #[cfg(unix)]
+    pub fn shell_owns_foreground(&self) -> bool {
+        let Some(shell) = self.child.process_id() else {
+            return true;
+        };
+        match self.master.process_group_leader() {
+            Some(pgid) => i64::from(pgid) == i64::from(shell),
+            None => true,
+        }
+    }
+
+    /// Non-unix (`ConPTY`, DC-025 tier 3, not started): the foreground-group
+    /// signal is unavailable, so assume the shell owns input.
+    #[must_use]
+    #[cfg(not(unix))]
+    pub fn shell_owns_foreground(&self) -> bool {
+        true
+    }
 }
 
 /// Resolve a process's current working directory from the kernel.
@@ -434,5 +469,48 @@ mod tests {
             "the shell must start in the given directory, not $HOME"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Task 098: the router's "is a command running?" signal. At a fresh
+    /// prompt the shell owns the tty's foreground process group; while a
+    /// foreground job runs it does not; when the job ends the shell owns it
+    /// again. This is what keeps a password typed at `scp`'s prompt out of
+    /// the intent router.
+    #[cfg(unix)]
+    #[test]
+    fn shell_owns_foreground_tracks_a_running_job() {
+        let pty = Pty::spawn(24, 80).expect("spawn PTY in test");
+        let writer = pty.writer();
+
+        // Wait for the shell to settle as the foreground group.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pty.shell_owns_foreground() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pty.shell_owns_foreground(), "the shell owns a fresh prompt");
+
+        // A foreground job takes the terminal: `sleep` is its own process
+        // group, made foreground by the shell's job control, so the shell no
+        // longer owns typed input.
+        writer.write(b"sleep 5\n").expect("run sleep");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pty.shell_owns_foreground() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !pty.shell_owns_foreground(),
+            "a foreground job must own the terminal while it runs"
+        );
+
+        // Ctrl+C ends it and the shell takes the foreground group back.
+        writer.write(&[0x03]).expect("send Ctrl+C");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pty.shell_owns_foreground() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            pty.shell_owns_foreground(),
+            "the shell owns the terminal again after the job ends"
+        );
     }
 }

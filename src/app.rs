@@ -1949,6 +1949,12 @@ struct App {
     /// Which pane owns the keyboard (task 058). Always [`PaneFocus::App`]
     /// while the panel is closed.
     panel_focus: PaneFocus,
+    /// Whether the shell — not a foreground job — owns typed input, as of the
+    /// last event (task 098). Refreshed by [`App::sync_foreground`] before
+    /// every event; when false the key and paste handlers are a pure
+    /// passthrough, so a program's input (a password prompt's answer above
+    /// all) can never be mirrored and routed to the assistant.
+    shell_foreground: bool,
     /// The panel's prompt line (a separate editor from AI mode's: the two
     /// surfaces never share a buffer).
     panel_editor: AiEditor,
@@ -2159,6 +2165,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         compact_note: None,
         panel_open: false,
         panel_focus: PaneFocus::App,
+        shell_foreground: true,
         panel_editor: AiEditor::new(),
         panel_history: Vec::new(),
         panel_scroll: 0,
@@ -2426,6 +2433,11 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         };
 
         if let Some(evt) = event {
+            // Task 098: refresh who owns typed input (the shell, or a
+            // foreground program) before the key/paste handlers run, so the
+            // line mirror is disarmed the instant a command takes the
+            // terminal and re-armed when the shell gets a fresh prompt back.
+            app.sync_foreground();
             match evt {
                 Event::Resize(w, h) => {
                     // The size is updated together with the state machine so
@@ -2524,6 +2536,28 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             // The one crossing key (task 058): it toggles the
                             // side panel — opening and focusing it, or
                             // closing it and restoring the full-width app.
+                            input::AppKeyAction::PanelToggle => app.toggle_panel()?,
+                            input::AppKeyAction::Forward(bytes) => {
+                                writer.write(&bytes)?;
+                            }
+                            input::AppKeyAction::None => {}
+                        }
+                    } else if !app.shell_foreground {
+                        // A foreground program — `scp`, `ssh`, `sudo`,
+                        // `passwd`, a REPL, `cat` — owns the tty (task 098),
+                        // not the shell's readline. Every key is that
+                        // program's, byte for byte: Basher's line mirror,
+                        // `:`-builtins, ghost text and the intent router are
+                        // all bypassed, or an answer typed at a password
+                        // prompt would be mirrored and — being no command —
+                        // sent to the assistant in plain sight. The mirror is
+                        // disarmed on every key, so even an Enter racing the
+                        // program's exit cannot fire on that line. The panel
+                        // chord stays Basher's, exactly as over a full-screen
+                        // app.
+                        app.watcher.disarm();
+                        app.ghost.abort();
+                        match input::app_mode_key_action(&key) {
                             input::AppKeyAction::PanelToggle => app.toggle_panel()?,
                             input::AppKeyAction::Forward(bytes) => {
                                 writer.write(&bytes)?;
@@ -2805,6 +2839,15 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             // the paste is raw app input, never AI-editor
                             // text — even when AI mode was left on before
                             // the app started. No ghost bookkeeping either.
+                            if let InputAction::Raw(bytes) = input::from_paste(&text) {
+                                writer.write(&bytes)?;
+                            }
+                        } else if !app.shell_foreground {
+                            // A foreground program owns the tty (task 098):
+                            // the paste is its input — forward it verbatim
+                            // and mirror nothing, so a pasted password can
+                            // never reach the assistant (neither the router
+                            // nor ghost text).
                             if let InputAction::Raw(bytes) = input::from_paste(&text) {
                                 writer.write(&bytes)?;
                             }
@@ -3949,6 +3992,34 @@ impl App {
         self.ghost_stale = false;
         self.dirty = true;
         Ok(())
+    }
+
+    /// Track who owns typed input — the shell, or a foreground program — and
+    /// keep the line mirror honest about it (task 098).
+    ///
+    /// While a foreground job (`scp`, `ssh`, `sudo`, `passwd`, a REPL, `cat`
+    /// …) holds the terminal, every key is that job's and the mirror must be
+    /// *disarmed*, so a later Enter can never report the job's line — the
+    /// password an `scp` prompt just read, above all. When the shell takes the
+    /// foreground back it prints a fresh prompt with an empty readline line,
+    /// so re-arming there is safe (the same reasoning as
+    /// [`LineWatcher::rearm_at_prompt`](crate::input::builtins::LineWatcher::rearm_at_prompt)).
+    /// Called once per event, before the key/paste handlers read
+    /// `shell_foreground`.
+    fn sync_foreground(&mut self) {
+        let shell_owns = self.pty.shell_owns_foreground();
+        if shell_owns {
+            if !self.shell_foreground {
+                // The command finished and the shell is at a fresh prompt.
+                self.watcher.rearm_at_prompt();
+            }
+        } else {
+            // A command owns the tty: the mirror must stay disarmed, and no
+            // in-flight ghost suggestion may carry the typed line to a model.
+            self.watcher.disarm();
+            self.ghost.abort();
+        }
+        self.shell_foreground = shell_owns;
     }
 
     /// Resize the grid and the PTY to the current layout (task 058): the app

@@ -79,6 +79,7 @@ The shell remains the default executor and the old `command not found` seam rema
 
 ### Safety and trust
 
+- **🔒 A foreground program's input is never routed (task 098, DC-083)** — while `scp`, `ssh`, `sudo`, `passwd`, `cat` or any other job owns the terminal, Basher is a **passthrough**: typed keys and pastes go to that program verbatim and never reach the line mirror, the router or ghost text, so an answer typed at a password prompt can never be sent to the assistant. The intent router only ever sees lines typed at the shell's own prompt (the tty's foreground process group decides). One residual gap: a *shell builtin* that reads the line in the interactive shell itself (`read -p`, `select`) keeps the shell in the foreground and is not covered.
 - **🛡️ Graduated approvals** — destructive commands ask `allow? [y/N/d/a]`: **d**escribe (a small model call explains what the command does), **a**lways-allow (session trust prefix, auto-runs future matching commands with an `⚙ auto-approved` tag). Dangerous tokens render red; the hard-deny list always re-prompts. `:trust` lists and clears session rules.
 - **😴 AFK mode** — `:afk` shows an explicit amber banner: read-only commands auto-run (`⚙ auto:`), writes still need `y`. An audited autonomy window — never opt-out magic.
 - **⊥ Read-only mode** — `:ro` blocks all mutating tool calls; an `RO` badge shows in the topbar.

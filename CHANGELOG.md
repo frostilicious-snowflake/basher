@@ -176,6 +176,14 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.7.2.** The crate version moves to `0.7.2` — a *bugfix* bump under
+  the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, nothing new to
+  learn). A password typed at a foreground program's prompt (`scp`, `ssh`,
+  `sudo`, `passwd`, `cat`, a REPL) can no longer be mirrored and routed to the
+  assistant: while a job owns the tty Basher is a pure passthrough, and the line
+  mirror is re-armed only when the shell gets a fresh prompt back (task 098,
+  DC-083).
+
 - **Basher 0.7.1.** The crate version moves to `0.7.1` — a *bugfix* bump under
   the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, nothing new to
   learn). `Tab` in `:settings` now walks every row — the section rows *and* the
@@ -309,6 +317,25 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **A foreground program's input never reaches the assistant — the `scp`
+  password leak (task 098, DC-083).** The owner reported a serious bug: after
+  `scp test.txt root@192.0.2.10:/tmp/` asked for a password, the typed password
+  plus Enter were mirrored by Basher's line watcher and, being no command,
+  routed to the assistant — which printed the password in plain sight. The root
+  cause was that the watcher assumed every armed typed line was the shell's
+  readline: it never checked whether a **foreground job** owned the tty. A
+  running `scp`/`ssh`/`sudo`/`passwd`/`cat`/REPL is its own foreground process
+  group, so its input is not the shell's. Basher now asks the tty who owns it
+  (`tcgetpgrp` on the PTY master, `Pty::shell_owns_foreground`) before every
+  event and, while a job owns it, is a **pure passthrough**: the line mirror,
+  the `:`-builtins, ghost text and the intent router are all bypassed, the
+  mirror is disarmed on every key, and the paste path forwards raw too — so
+  neither a typed nor a pasted password can reach the assistant. When the shell
+  takes the foreground back it prints a fresh prompt, and the mirror is re-armed
+  there. Verified by `scripts/smoke_foreground_passthrough.py`, a stdlib-only PTY
+  harness whose leak check **fails against the previous build** (`leaked=True`)
+  and passes with the fix.
 
 - **Spacey prose that starts with a command asks instead of running (task 093,
   DC-080).** The sentence test is deliberately strict — a file name or a flag
@@ -3425,4 +3452,57 @@ not installed in this environment (`ModuleNotFoundError: No module named
 'pyte'`); the change is keyboard-only and the parity rows are unchanged, so it
 is covered by the unit tests above. Version bumped `0.7.0` → `0.7.1` (a bugfix,
 per the AGENTS.md rule).
+
+
+### Session — 2026-11-16 (task 098: a foreground program's input never reaches the assistant; 0.7.2)
+
+A security bug the owner hit live: `scp test.txt root@192.0.2.10:/tmp/` reached
+its password prompt, the password was typed + Enter, and the password was
+routed to the assistant and **printed in plain sight**.
+
+Root cause, in one line: `LineWatcher` (`src/input/builtins.rs`) mirrors typed
+keys and reports the line on Enter whenever it is `armed` — and it is armed from
+startup and re-armed after every submission. It has no idea *who* is reading:
+while `scp` (its own foreground process group) waited for the password, the
+watcher still mirrored the password and the router (`src/app.rs:2701`), seeing a
+non-command, sent it to the assistant. The same shape leaked through **ghost
+text** (a typed password is natural-language-shaped and would be sent to a model
+for a command suggestion) and through **paste** (`observe_paste` + the ghost
+debounce). `read`-style shell *builtins* are the one residual gap (they keep the
+shell in the foreground), noted below.
+
+Fix: ask the tty who owns typed input, and be a passthrough when it is not the
+shell. New `Pty::shell_owns_foreground()` (`src/terminal/pty.rs`) compares the
+tty's foreground process group (`portable-pty`'s `process_group_leader`, i.e.
+`tcgetpgrp` on the master) with the shell's pid — an interactive shell is a
+session leader, so its pgid is its pid, and job control makes every job its own
+foreground group; `true` when the platform cannot answer, to preserve the old
+behaviour rather than silently disable routing. `App::sync_foreground`
+(`src/app.rs`) runs before every event: while a job owns the tty it disarms the
+mirror (and aborts any ghost), and when the shell takes the foreground back it
+re-arms at the fresh prompt. The `Event::Key` handler gained a
+`!app.shell_foreground` branch (mirroring the full-screen app-mode policy:
+everything raw, only the panel chord stays Basher's, mirror disarmed on every
+key so an Enter racing the job's exit cannot fire), and the `Event::Paste`
+handler forward pastes raw without mirroring.
+
+Evidence: `cargo test` **1321 passed / 0 failed / 3 ignored** (a new
+`terminal::pty::tests::shell_owns_foreground_tracks_a_running_job` that spawns a
+real shell, runs `sleep`, sees the foreground group move, `Ctrl+C`s it and sees
+it move back; and a new
+`input::builtins::tests::a_password_typed_while_a_program_owns_the_tty_is_never_submitted`),
+`cargo fmt --check` clean. The new stdlib-only `scripts/smoke_foreground_passthrough.py`
+(no `pyte`) drives the real binary over a PTY against a request-recording stub
+and proves: prose reaches the assistant (control), a foreground program takes the
+tty, **a password typed there never appears in any model request**, and prose
+routes again after the job ends — **4/4 pass with the fix, and the leak check
+fails against the previous build (`leaked=True; requests: 2`)**, which reproduces
+the report exactly. Version bumped `0.7.1` → `0.7.2` (a bugfix).
+
+**Known residual gap**: a shell *builtin* that reads the terminal in the
+interactive shell itself (`read -p … x`, `select`) keeps the shell as the
+foreground process group, so the pgid check does not catch it. Everything that
+runs as an external foreground job — `scp`, `ssh`, `sftp`, `sudo`, `su`,
+`passwd`, `git` credential prompts, `mysql -p`, `cat`, a REPL, a script — is
+covered.
 
