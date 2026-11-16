@@ -278,8 +278,20 @@ impl Animations {
         self.settled[index] = false;
     }
 
-    /// Stop an effect immediately (e.g. the user typed): the next frame is the
-    /// composed one, with no trail.
+    /// Stop every effect immediately (e.g. the user typed): the next frame is
+    /// the composed one, with no trail.
+    pub fn cancel_all(&mut self) {
+        for index in 0..self.effects.len() {
+            self.active[index] = false;
+            self.settled[index] = false;
+            if let Some(effect) = self.effects.get_mut(index) {
+                effect.cancel();
+            }
+        }
+    }
+
+    /// Stop one effect immediately (the user typed, or the surface changed its
+    /// mind): the next frame is the composed one, with no trail.
     pub fn cancel(&mut self, id: EffectId) {
         let index = id.index();
         self.active[index] = false;
@@ -553,19 +565,28 @@ mod tests {
         assert!(!animations.enabled[EffectId::Panel.index()]);
     }
 
-    /// Every registered effect is inert until its card lands: `start` followed
-    /// by `tick` settles immediately, so the framework ships with no visual
-    /// side effects.
+    /// Every registered effect settles: whatever it paints while it runs, a
+    /// started effect ends at its settled frame within its own duration, so
+    /// the registry can never keep an effect alive forever (and an idle one
+    /// settles in a single tick, as the cards that have not landed yet do).
     #[test]
-    fn the_effect_skeletons_settle_immediately() {
+    fn every_registered_effect_settles() {
         for spec in &EFFECTS {
             let mut effect = (spec.new)();
             effect.start(goal(), Instant::now());
-            let step = effect.tick(Instant::now());
-            assert!(!step.active, "{} settles in one tick", spec.key);
+            let started = Instant::now();
+            let mut settled = false;
+            for _ in 0..8 {
+                let step = effect.tick(started + std::time::Duration::from_millis(200));
+                if !step.active {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "{} settles", spec.key);
             let area = Rect::new(0, 0, 4, 1);
             let mut buf = Buffer::empty(area);
-            effect.paint(&mut buf, area, Instant::now());
+            effect.paint(&mut buf, area, started);
         }
     }
 

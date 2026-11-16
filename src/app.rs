@@ -2470,11 +2470,12 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             // line mirror is disarmed the instant a command takes the
             // terminal and re-armed when the shell gets a fresh prompt back.
             app.sync_foreground();
-            // A keypress snaps a running animation to its settled frame
-            // (task 100): the user is driving, not watching, and a movement
-            // behind the cursor is never worth a frame of distraction.
+            // A keypress snaps every running animation to its settled frame
+            // (task 098/100): the user is driving, not watching, and a
+            // movement behind the cursor is never worth a frame of
+            // distraction.
             if matches!(&evt, Event::Key(_)) {
-                app.animations.cancel(crate::anim::EffectId::Clear);
+                app.animations.cancel_all();
             }
             match evt {
                 Event::Resize(w, h) => {
@@ -4189,6 +4190,15 @@ impl App {
         // the first explicit submit (the screen is read only then).
         self.panel_screen_lines = 0;
         self.apply_layout()?;
+        // Task 098 (DC-086): the panel's surface wipes in over the composed
+        // frame (the grid and the PTY are already at their final sizes).
+        if let Some(rect) = split_areas(grid_rect(self.size.0, self.size.1)).1 {
+            self.animations.start(
+                crate::anim::EffectId::Panel,
+                crate::anim::Goal::Panel { rect, open: true },
+                Instant::now(),
+            );
+        }
         self.dirty = true;
         Ok(())
     }
@@ -4229,6 +4239,15 @@ impl App {
         }
         self.panel_open = false;
         self.apply_layout()?;
+        // Task 098 (DC-086): the panel's surface wipes out in reverse (the
+        // grid and the PTY are already back at full width).
+        if let Some(rect) = split_areas(grid_rect(self.size.0, self.size.1)).1 {
+            self.animations.start(
+                crate::anim::EffectId::Panel,
+                crate::anim::Goal::Panel { rect, open: false },
+                Instant::now(),
+            );
+        }
         self.dirty = true;
         Ok(())
     }

@@ -2,8 +2,7 @@
 
 - **Type**: feature
 - **Phase**: Phase 4 — UI polish.
-- **Status**: **Scoped — no implementation. Depends on 097** (the animation
-  framework); do not start until the registry lands.
+- **Status**: **Done** (2026-11-16, DC-086, 0.10.0).
 - **Origin**: owner request — *"can we add animations for the panel (ctrl+alt+b)."*
 
 ## Description
@@ -48,10 +47,23 @@ is already at its final width from frame one. Closing plays the reverse.
 
 ## Definition of done
 
-- [ ] Code written and run (smoke-verified) · tests + `cargo fmt --check`
-- [ ] Registered in `:settings` under `ui.animation.panel` (DC-050)
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Card moved to `tasks/done/`
+- [x] Code written and run (smoke-verified) · tests + `cargo fmt --check`
+- [x] Registered in `:settings` under `ui.animation.panel` (DC-050)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Card moved to `tasks/done/`
+
+## Landed
+
+`src/anim/panel.rs` — the effect (the `mask_region` paint maths: the
+not-yet-revealed columns masked with `theme::bg()`, a `theme::ansi(6)` leading
+edge on the reveal boundary; opening reveals left-to-right, closing hides
+right-to-left; every write clipped against the frame). `src/app.rs` —
+`open_panel`/`collapse_panel` start the effect after `apply_layout` (the
+grid/PTY resize stays instant), the keypress snap is now
+`Animations::cancel_all()`. `src/anim/mod.rs` — `cancel_all`, and the
+skeleton-settle test becomes `every_registered_effect_settles`. Four unit
+tests; `cargo test` 1341 passed / 0 failed / 3 ignored;
+`scripts/smoke_animation_settings.py` 18/18. DC-086. 0.10.0.
 
 ## References
 

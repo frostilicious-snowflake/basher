@@ -9,6 +9,22 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **The side panel wipes in and out (task 098, DC-086).**
+  `Ctrl+Alt+B` (and the topbar's `Panel` item) now opens the side panel with a
+  short horizontal wipe (~140 ms) instead of a snap: the panel's surface is
+  revealed from its left edge rightward, the not-yet-revealed columns masked
+  with the terminal background and a bright leading edge marking the boundary;
+  closing plays the wipe in reverse. The grid and the PTY resize stays
+  **instant** (it happens in `apply_layout` before the effect starts) — this is
+  a paint-only post-pass over the composed frame, so nothing the app expects is
+  delayed and a full-screen app is never held back. It runs only where that is
+  honest: the switch is `:settings` → **Appearance** → **Panel**
+  (`ui.animation.panel`); the master `ui.animations` turns it (and every other
+  effect) off, as do `NO_ANIMATIONS` / `BASHER_REDUCE_MOTION`, a non-colour
+  terminal, and a multiplexer. A keypress mid-wipe snaps the panel to its
+  settled frame — every running animation now does (the keypress cancel that
+  was the `clear` vacuum's is now general).
+
 - **`clear` vacuums the screen instead of blanking it (task 100, DC-084).**
   When the shell erases the display — `clear`, `Ctrl+L`, or any program emitting
   `CSI 2J`/`CSI 3J` — the characters on screen are pulled toward the centre,
@@ -204,6 +220,13 @@ and this project adheres to semantic versioning.
   listing.
 
 ### Changed
+
+- **Basher 0.10.0.** The crate version moves to `0.10.0` — a *feature* bump
+  under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets
+  `z` to 0). The second animation effect lands: the side panel's open/close
+  wipe behind the `:settings` → Appearance → **Panel** switch (task 098,
+  DC-086), and a keypress now snaps *every* running animation to its settled
+  frame.
 
 - **Basher 0.9.0.** The crate version moves to `0.9.0` — a *feature* bump under
   the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets `z` to 0).
@@ -3648,4 +3671,43 @@ the card, deliberate and recorded in DC-085: **new output does not cancel the
 vacuum.** It is a paint-only overlay over a grid that is already correct, so it
 cannot delay anything — and cancelling on output would kill the effect outright,
 because `clear` is always followed by a fresh prompt in the very next chunk.
+
+### Session — 2026-11-16 (task 098: the panel slide)
+
+**What was done.** The side panel's open/close wipe (card 098, DC-086), the
+second effect on DC-084's registry. `src/anim/panel.rs` implements the effect:
+`start(Goal::Panel { rect, open })` records the panel's area, the direction and
+the start instant; `tick` returns `Step::FRAME` while the ~140 ms wipe runs and
+`Step::DONE` at the end (the settled frame is the composed frame, so the
+settled paint writes nothing and leaves the panel exactly as the frame
+composed it). `paint` masks the **not-yet-revealed** columns of the recorded
+rect with the terminal background (`theme::bg()`, the same surface the gap
+column uses) and draws a bright leading-edge column (`theme::ansi(6)`) on the
+reveal boundary: opening reveals from the rect's left edge rightward, closing
+hides from the right back to the left. Every cell write is clipped against the
+frame (`Rect::contains`), so a rect that reaches past the area is skipped,
+never a panic. `App::open_panel` and `App::collapse_panel` start the effect
+after `apply_layout` — the grid/PTY resize stays instant, only the panel's own
+surface is masked. The keypress snap generalises: `Animations` gained
+`cancel_all()` (cancels every effect) and the keypress call site now calls it
+(the app-mode `cancel(EffectId::Clear)` line is untouched). The framework test
+`the_effect_skeletons_settle_immediately` became
+`every_registered_effect_settles`: with 098 and 100 landed the "every skeleton
+is inert" premise is stale, so it now asserts the invariant that matters — a
+started effect always ends at its settled frame within its own duration.
+
+**Evidence.** `cargo test` **1341 passed / 0 failed / 3 ignored** — four new
+`anim::panel` tests (the monotonic reveal 0 → width and its mirror, the
+settled tick finishing with a paint that writes nothing, clipping past the
+frame, a foreign goal starting nothing). `cargo fmt --check` clean.
+`scripts/smoke_animation_settings.py` **18/18** against the release build (it
+drives the settings UI, which the card already ships). Version 0.9.0 → 0.10.0.
+
+**Failures & notes.** None. Judgement calls, recorded in DC-086: the wipe is a
+mask over the composed frame (not a content translate — the panel's lines are
+composed per frame, so translating them would fight the compositor), the
+leading edge sits on the hidden block's first column and is skipped in the two
+frames where the panel is fully hidden or fully revealed, and the rect is
+recomputed from the current terminal size at start (a resize mid-wipe clips
+harmlessly and the wipe ends in 140 ms).
 
