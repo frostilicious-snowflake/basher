@@ -559,6 +559,81 @@ impl SettingsPanel {
             self.draft.tools.memory.same_cwd_only,
         ));
 
+        // Appearance (task 097, DC-084). Last comes the animation block: the
+        // master switch and, while it is on, one switch per registered effect.
+        // The per-effect rows come from `anim::EFFECTS`, so an effect's switch
+        // appears the moment its registration row and config field land —
+        // there is nothing to add here.
+        let mut appearance_rows = vec![
+            SettingsRow::new(
+                t("settings-theme"),
+                RowKind::Action,
+                Some(RowAction::CycleTheme),
+                crate::theme::current().name,
+                Some(theme_hint()),
+                false,
+            ),
+            SettingsRow::new(
+                crate::i18n::t("settings-language"),
+                RowKind::Action,
+                Some(RowAction::CycleLanguage),
+                language_label(&self.draft.ui.language),
+                Some(crate::i18n::t("settings-language-hint")),
+                false,
+            ),
+            SettingsRow::new(
+                t("settings-splash"),
+                RowKind::Toggle,
+                Some(RowAction::ToggleSplash),
+                "",
+                Some(t("settings-splash-hint")),
+                self.draft.ui.splash,
+            ),
+            SettingsRow::new(
+                t("settings-startup-banner"),
+                RowKind::Action,
+                Some(RowAction::CycleBanner),
+                banner_label(self.draft.ui.banner),
+                Some(t("settings-banner-hint")),
+                false,
+            ),
+            SettingsRow::new(
+                t("settings-text-width"),
+                RowKind::Text,
+                Some(RowAction::EditTextWidth),
+                text_width_value,
+                Some(t("settings-text-width-hint")),
+                false,
+            ),
+            SettingsRow::new(
+                t("settings-animations"),
+                RowKind::Toggle,
+                Some(RowAction::ToggleAnimations),
+                "",
+                Some(t("settings-animations-hint")),
+                self.draft.ui.animations,
+            ),
+        ];
+        // The per-effect switches are only meaningful while the master is on
+        // (the AI-mode rows' pattern, DC-053/DC-064): with the master off they
+        // are hidden rather than shown as dead rows.
+        if self.draft.ui.animations {
+            for spec in &crate::anim::EFFECTS {
+                let key = spec.key;
+                // Two spaces indent the effect under its master switch.
+                let label = format!("  {}", t(&format!("settings-animation-{key}")));
+                let hint = t(&format!("settings-animation-{key}-hint"));
+                appearance_rows.push(SettingsRow::new(
+                    label,
+                    RowKind::Toggle,
+                    Some(RowAction::ToggleAnimation(key)),
+                    "",
+                    Some(hint),
+                    self.draft.ui.animation.enabled(key),
+                ));
+            }
+        }
+
         let mut model = PanelModel {
             sections: vec![
                 Section {
@@ -571,48 +646,7 @@ impl SettingsPanel {
                 },
                 Section {
                     title: t("settings-section-appearance"),
-                    rows: vec![
-                        SettingsRow::new(
-                            t("settings-theme"),
-                            RowKind::Action,
-                            Some(RowAction::CycleTheme),
-                            crate::theme::current().name,
-                            Some(theme_hint()),
-                            false,
-                        ),
-                        SettingsRow::new(
-                            crate::i18n::t("settings-language"),
-                            RowKind::Action,
-                            Some(RowAction::CycleLanguage),
-                            language_label(&self.draft.ui.language),
-                            Some(crate::i18n::t("settings-language-hint")),
-                            false,
-                        ),
-                        SettingsRow::new(
-                            t("settings-splash"),
-                            RowKind::Toggle,
-                            Some(RowAction::ToggleSplash),
-                            "",
-                            Some(t("settings-splash-hint")),
-                            self.draft.ui.splash,
-                        ),
-                        SettingsRow::new(
-                            t("settings-startup-banner"),
-                            RowKind::Action,
-                            Some(RowAction::CycleBanner),
-                            banner_label(self.draft.ui.banner),
-                            Some(t("settings-banner-hint")),
-                            false,
-                        ),
-                        SettingsRow::new(
-                            t("settings-text-width"),
-                            RowKind::Text,
-                            Some(RowAction::EditTextWidth),
-                            text_width_value,
-                            Some(t("settings-text-width-hint")),
-                            false,
-                        ),
-                    ],
+                    rows: appearance_rows,
                 },
                 Section {
                     title: t("settings-section-general"),
@@ -736,6 +770,8 @@ impl SettingsPanel {
                 t("settings-footer-cycle")
             }
             Some(RowAction::ToggleSplash)
+            | Some(RowAction::ToggleAnimations)
+            | Some(RowAction::ToggleAnimation(_))
             | Some(RowAction::ToggleJournal)
             | Some(RowAction::ToggleNotes)
             | Some(RowAction::ToggleMemory)
@@ -1180,6 +1216,14 @@ impl SettingsPanel {
                 self.draft.ui.splash = !self.draft.ui.splash;
                 None
             }
+            Some(RowAction::ToggleAnimations) => {
+                self.draft.ui.animations = !self.draft.ui.animations;
+                None
+            }
+            Some(RowAction::ToggleAnimation(key)) => {
+                self.draft.ui.animation.toggle(key);
+                None
+            }
             Some(RowAction::CycleBanner) => {
                 self.draft.ui.banner = match self.draft.ui.banner {
                     BannerMode::Always => BannerMode::FirstLaunch,
@@ -1387,6 +1431,12 @@ impl SettingsPanel {
             }
             Some(RowAction::ToggleSplash) => {
                 self.draft.ui.splash = !self.draft.ui.splash;
+            }
+            Some(RowAction::ToggleAnimations) => {
+                self.draft.ui.animations = !self.draft.ui.animations;
+            }
+            Some(RowAction::ToggleAnimation(key)) => {
+                self.draft.ui.animation.toggle(key);
             }
             Some(RowAction::ToggleReadOnly) => {
                 self.read_only = !self.read_only;
@@ -3007,6 +3057,86 @@ mod tests {
         assert!(p.draft.ui.splash);
     }
 
+    /// Task 097 (DC-084): the Appearance section carries the animation master
+    /// and one indented switch per registered effect (shown only while the
+    /// master is on); flipping a row flips the draft and reaches Save.
+    #[test]
+    fn the_animation_switches_mirror_the_registry() {
+        let mut p = panel();
+
+        // The master, on by default.
+        let master = &p.model().flat_rows()[row_of(&p, RowAction::ToggleAnimations)];
+        assert_eq!(master.label, "Animations");
+        assert!(master.on, "animations are on by default");
+        assert!(p.draft.ui.animations);
+
+        // One indented switch per registered effect, in registry order, all on.
+        let keys: Vec<&str> = p
+            .model()
+            .flat_rows()
+            .iter()
+            .filter_map(|row| match row.action {
+                Some(RowAction::ToggleAnimation(key)) => Some(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            crate::anim::EFFECTS
+                .iter()
+                .map(|spec| spec.key)
+                .collect::<Vec<_>>()
+        );
+        for spec in &crate::anim::EFFECTS {
+            let row = &p.model().flat_rows()[row_of(&p, RowAction::ToggleAnimation(spec.key))];
+            assert!(row.label.starts_with("  "), "{} is indented", spec.key);
+            assert!(row.on, "{} is on by default", spec.key);
+            assert_eq!(row.kind, RowKind::Toggle);
+            assert!(row.hint.is_some(), "{} has a hint", spec.key);
+        }
+
+        // Flipping an effect row flips the draft and reaches Save.
+        enter_on_action(&mut p, RowAction::ToggleAnimation("clear"));
+        assert!(!p.draft.ui.animation.clear);
+        assert!(
+            !p.model().flat_rows()[row_of(&p, RowAction::ToggleAnimation("clear"))].on,
+            "the chip follows the draft"
+        );
+        assert!(!p.final_config().ui.animation.clear);
+        assert!(
+            p.final_config().ui.animation.output,
+            "only the flipped effect moved"
+        );
+
+        // The master hides (not disables) the per-effect rows when it is off.
+        enter_on_action(&mut p, RowAction::ToggleAnimations);
+        assert!(!p.draft.ui.animations);
+        assert!(
+            p.model()
+                .flat_rows()
+                .iter()
+                .all(|row| !matches!(row.action, Some(RowAction::ToggleAnimation(_)))),
+            "with the master off the per-effect rows are hidden"
+        );
+        assert_eq!(
+            p.model().flat_rows()[row_of(&p, RowAction::ToggleAnimations)].label,
+            "Animations",
+            "the master row itself survives"
+        );
+
+        // And turning it back on restores them.
+        enter_on_action(&mut p, RowAction::ToggleAnimations);
+        assert!(p.draft.ui.animations);
+        assert_eq!(
+            p.model()
+                .flat_rows()
+                .iter()
+                .filter(|row| matches!(row.action, Some(RowAction::ToggleAnimation(_))))
+                .count(),
+            crate::anim::EFFECTS.len()
+        );
+    }
+
     #[test]
     fn the_startup_banner_cycles_always_first_launch_never() {
         // Card 040/066: every launch by default, with the row on the panel.
@@ -3677,12 +3807,14 @@ mod tests {
             ]
         );
         // The rendered headings end with the state, so the overview survives.
+        // The panel is taller than the default test size so every section
+        // (Appearance carries the animation block) is inside the viewport.
         let mut p = panel();
-        p.size = (100, 30);
-        let backend = ratatui::backend::TestBackend::new(100, 30);
+        p.size = (100, 50);
+        let backend = ratatui::backend::TestBackend::new(100, 50);
         let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
         terminal.draw(|f| p.render(f)).expect("draw");
-        let text = buffer_text(terminal.backend().buffer(), 100, 30);
+        let text = buffer_text(terminal.backend().buffer(), 100, 50);
         assert!(text.contains("AI — endpoint"), "{text}");
         assert!(text.contains("Tools — 3 on"), "{text}");
         assert!(text.contains("General — read-write"), "{text}");

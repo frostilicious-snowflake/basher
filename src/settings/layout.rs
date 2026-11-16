@@ -62,6 +62,13 @@ pub enum RowAction {
     CycleBanner,
     /// Start editing the AI text width (`0` = full width).
     EditTextWidth,
+    /// Flip the animation master switch (task 097, DC-084): every effect, or
+    /// none.
+    ToggleAnimations,
+    /// Flip one effect's switch (task 097). The string is the effect's
+    /// registry key (`ui.animation.<key>`), so the row is built from the
+    /// registry and adding an effect adds no code here.
+    ToggleAnimation(&'static str),
     /// Flip the Read-only chip.
     ToggleReadOnly,
     /// Save the draft (hot-reload, no restart).

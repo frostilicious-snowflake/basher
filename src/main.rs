@@ -7,6 +7,10 @@
 
 mod agent;
 mod ai;
+// The animation framework (task 097, DC-084): the effect registry and gate.
+// The `Goal` vocabulary is consumed as the effect cards (098–103) land.
+#[allow(dead_code)]
+mod anim;
 mod app;
 // `brand` is the shared wordmark for the splash and the wizard's Welcome (040).
 mod brand;

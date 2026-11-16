@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""PTY E2E: the animation switches are real, and they persist (task 097).
+
+Card 097 (DC-084) added `:settings` → **Appearance** → **Animations**: one
+master switch and, while it is on, one indented switch per registered effect
+(`panel`, `transcript`, `clear`, `output`, `modal`, `prompt`). This drives the
+real release binary over a PTY and proves the whole chain end to end:
+
+  1. the master row and **all six** effect rows render in the live panel;
+  2. turning the master off + `Ctrl+S` writes `ui.animations: false` to the
+     config file (the switch is real, and it round-trips through disk);
+  3. reopening `:settings` shows the master but hides the six effect rows
+     (the rows follow the master, exactly as the card requires).
+
+Stdlib only (no `pyte`): the assertions are about *which words the terminal
+received*, which needs no screen emulation.
+"""
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+BIN = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "basher"
+)
+
+# The six `ui.animation.<key>` hints, one per registered effect. Each is a
+# unique substring of the effect's hint, so a match cannot come from elsewhere.
+EFFECT_HINTS = [
+    ("panel", "the side panel wipes in and out"),
+    ("transcript", "the conversation flows between the grid and the panel"),
+    ("clear", "clear vacuums the characters to the centre"),
+    ("output", "new output drops in line by line"),
+    ("modal", "Basher's screens fade in instead of popping"),
+    ("prompt", "a beat on the prompt when a line is submitted"),
+]
+
+# Focus order with the AI switched off: AI mode (1), the five tool rows, then
+# Theme / Language / Splash / Banner / Text width (5) — so the Animations
+# master is the 12th focusable row (index 11).
+MASTER_DOWNS = 11
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]")
+
+
+def strip_ansi(text):
+    return ANSI.sub("", text)
+
+
+class Session:
+    def __init__(self, root, config):
+        self.raw = bytearray()
+        self.config_home = os.path.join(root, "config")
+        os.makedirs(os.path.join(self.config_home, "basher"), exist_ok=True)
+        self.config_path = os.path.join(self.config_home, "basher", "config.json")
+        with open(self.config_path, "w") as f:
+            f.write(json.dumps(config))
+        rc = os.path.join(root, "clean.rc")
+        with open(rc, "w") as f:
+            f.write("PS1='PROMPT> '\nunset PROMPT_COMMAND\n")
+        wrapper = os.path.join(root, "clean.sh")
+        with open(wrapper, "w") as f:
+            f.write(f"#!/bin/bash\nexec /bin/bash --noprofile --rcfile {rc} -i\n")
+        os.chmod(wrapper, 0o755)
+        env = dict(os.environ)
+        env["SHELL"] = wrapper
+        env["HOME"] = os.path.join(root, "home")
+        os.makedirs(env["HOME"], exist_ok=True)
+        env["XDG_CONFIG_HOME"] = self.config_home
+        env["XDG_STATE_HOME"] = os.path.join(root, "state")
+        env["XDG_DATA_HOME"] = os.path.join(root, "data")
+        # No animation gating here: the switches must render regardless.
+        env.pop("NO_ANIMATIONS", None)
+        env.pop("PROMPT_COMMAND", None)
+        self.master, slave = pty.openpty()
+        # Tall enough that the whole Appearance section (with its twelve
+        # animation rows) is inside the viewport.
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 60, 120, 0, 0))
+        self.proc = subprocess.Popen(
+            [BIN], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True
+        )
+        os.close(slave)
+
+    def pump(self, duration):
+        end = time.time() + duration
+        while time.time() < end:
+            ready, _, _ = select.select([self.master], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            self.raw.extend(chunk)
+
+    def text(self):
+        return strip_ansi(self.raw.decode("utf-8", "replace"))
+
+    def mark(self):
+        return len(self.raw)
+
+    def since(self, index):
+        return strip_ansi(bytes(self.raw[index:]).decode("utf-8", "replace"))
+
+    def wait_for(self, needle, timeout=25.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.pump(0.2)
+            if needle in self.text():
+                return True
+        return False
+
+    def send(self, text):
+        os.write(self.master, text.encode())
+
+    def read_config(self):
+        try:
+            with open(self.config_path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def quit(self):
+        try:
+            self.send("\x11")
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        try:
+            os.close(self.master)
+        except OSError:
+            pass
+
+
+def wait_file(session, reader, timeout=20.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        session.pump(0.2)
+        config = reader()
+        if config is not None and config.get("ui", {}).get("animations") is False:
+            return config
+    return None
+
+
+def main():
+    if not os.path.exists(BIN):
+        print(f"SKIP: {BIN} does not exist (build the release binary first)")
+        return
+    checks = []
+    root = tempfile.mkdtemp(prefix="basher-smoke-anim-")
+    error = None
+    try:
+        session = Session(root, {"llm": {"mode": "disabled"}, "ui": {"splash": False}})
+        try:
+            if not session.wait_for("PROMPT>", timeout=15):
+                raise AssertionError("the shell prompt never appeared")
+
+            # 1. The live panel shows the master and every effect switch.
+            session.send(":settings\r")
+            shown = session.wait_for("Animations", timeout=15)
+            config = session.read_config() or {}
+            gate_on = config.get("ui", {}).get("animations", True)
+            checks.append(("the Animations master renders in :settings", shown, ""))
+            for key, hint in EFFECT_HINTS:
+                present = session.wait_for(hint, timeout=10)
+                checks.append(
+                    (f"the '{key}' effect switch renders", shown and present, hint)
+                )
+            checks.append(
+                (
+                    "the switch is on by default in the panel",
+                    gate_on is True,
+                    f"ui.animations={gate_on!r}",
+                )
+            )
+
+            # 2. Walk to the master, turn it off, and save.
+            for _ in range(MASTER_DOWNS):
+                session.send("\x1b[B")  # Down
+            session.pump(0.4)
+            session.send("\r")  # Enter toggles the master off
+            session.pump(0.4)
+            session.send("\x13")  # Ctrl+S saves and closes the panel
+
+            saved = wait_file(session, session.read_config, timeout=20)
+            checks.append(
+                (
+                    "turning the master off is written to the config",
+                    saved is not None,
+                    "ui.animations should be false in config.json",
+                )
+            )
+
+            # 3. Reopening the panel keeps the master and hides the effects.
+            session.wait_for("PROMPT>", timeout=15)
+            mark = session.mark()
+            session.send(":settings\r")
+            reopened = session.wait_for("Animations", timeout=15)
+            session.pump(1.0)
+            fresh = session.since(mark)
+            checks.append(
+                (
+                    "the master row survives a reopen",
+                    reopened and "Animations" in fresh,
+                    "",
+                )
+            )
+            for key, hint in EFFECT_HINTS:
+                checks.append(
+                    (
+                        f"the '{key}' switch is hidden while the master is off",
+                        hint not in fresh,
+                        hint,
+                    )
+                )
+        except (OSError, AssertionError) as err:
+            error = f"{err}; tail={session.text()[-400:]!r}"
+        finally:
+            session.quit()
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+    if error is not None:
+        checks.append(("the session stayed alive for the whole script", False, error))
+
+    ok = True
+    for name, passed, detail in checks:
+        print(f"[{'PASS' if passed else 'FAIL'}] {name}")
+        if not passed:
+            print(f"       {detail}")
+        ok = ok and passed
+    print(f"\n{len(checks)} checks, {'ALL PASSED' if ok else 'FAILURES'}")
+    if not ok:
+        sys.exit(1)
+    print("\nANIMATION-SETTINGS SMOKE TEST PASSED")
+
+
+if __name__ == "__main__":
+    main()

@@ -54,6 +54,22 @@ settings-banner-hint = the wordmark above the first prompt
 settings-text-width-hint = 0 = full width
 settings-read-only-hint = the AI answers, but never runs a command
 
+# ── Animations (task 097, DC-084): the master switch and one row per effect ──
+settings-animations = Animations
+settings-animations-hint = one switch for every effect — off means instant
+settings-animation-panel = Panel
+settings-animation-panel-hint = the side panel wipes in and out
+settings-animation-transcript = Transcript
+settings-animation-transcript-hint = the conversation flows between the grid and the panel
+settings-animation-clear = Clear
+settings-animation-clear-hint = clear vacuums the characters to the centre
+settings-animation-output = Output
+settings-animation-output-hint = new output drops in line by line
+settings-animation-modal = Modals
+settings-animation-modal-hint = Basher's screens fade in instead of popping
+settings-animation-prompt = Prompt
+settings-animation-prompt-hint = a beat on the prompt when a line is submitted
+
 # ── Row values ──
 settings-search-managed = Basher's own instance
 settings-fetch-managed = Basher's own fetcher

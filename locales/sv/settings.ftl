@@ -54,6 +54,22 @@ settings-banner-hint = logotypen ovanför första prompten
 settings-text-width-hint = 0 = full bredd
 settings-read-only-hint = AI svarar, men kör aldrig ett kommando
 
+# ── Animeringar (task 097, DC-084): huvudväxeln och en rad per effekt ──
+settings-animations = Animeringar
+settings-animations-hint = en växel för alla effekter — av betyder direkt
+settings-animation-panel = Panel
+settings-animation-panel-hint = sidopanelen glider in och ut
+settings-animation-transcript = Konversation
+settings-animation-transcript-hint = konversationen flödar mellan rutnätet och panelen
+settings-animation-clear = Rensa
+settings-animation-clear-hint = clear suger in tecknen mot mitten
+settings-animation-output = Utdata
+settings-animation-output-hint = ny utdata faller in rad för rad
+settings-animation-modal = Fönster
+settings-animation-modal-hint = Bashers skärmar tonar in istället för att poppa
+settings-animation-prompt = Prompt
+settings-animation-prompt-hint = en stöt på prompten när en rad skickas
+
 # ── Row values ──
 settings-search-managed = Bashers egen instans
 settings-fetch-managed = Bashers egen hämtare

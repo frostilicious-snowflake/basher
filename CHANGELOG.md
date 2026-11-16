@@ -9,6 +9,22 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Animations get a master switch and a pluggable effect registry (task 097, DC-084).**
+  `:settings` → **Appearance** gained an **Animations** block: one master switch
+  and, indented under it while the master is on, one switch per effect —
+  **Panel**, **Transcript**, **Clear**, **Output**, **Modals**, **Prompt**. The
+  config is `ui.animations` (default `true`) plus `ui.animation.<effect>` (each
+  default `true`). Behind the switches is a registry: a small `Effect` trait
+  (`start` / `cancel` / `tick` / `paint`), a table that registers each effect
+  (one file plus one row to add one, nothing left behind to remove it), a
+  `Goal` vocabulary the surfaces speak, and a frame clock that runs **only while
+  something is actually moving** — an idle registry does no per-frame work, takes
+  no `Buffer` pass and never wakes the event loop, so "off" costs nothing. The
+  environment refuses every effect exactly as the splash does (no colour,
+  `BASHER_REDUCE_MOTION` / `NO_ANIMATIONS`, `tmux` / `screen`). This card is the
+  framework: the six effects are registered and honour their switches; their
+  visuals land in tasks 098–103.
+
 - **The cached local models can be deleted from `:settings` (task 094, DC-081).**
   The managed local-model mode downloads multi-gigabyte GGUFs (2.6–6.6 GB) into
   `<state>/llama/models` (`~/Library/Application Support/basher/llama/models` on
@@ -175,6 +191,12 @@ and this project adheres to semantic versioning.
   listing.
 
 ### Changed
+
+- **Basher 0.8.0.** The crate version moves to `0.8.0` — a *feature* bump under
+  the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets `z` to 0).
+  `ui.animations` and `ui.animation.*` are the new master and per-effect switches
+  for Basher's motion, reachable from `:settings` → **Appearance** (task 097,
+  DC-084).
 
 - **Basher 0.7.2.** The crate version moves to `0.7.2` — a *bugfix* bump under
   the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, nothing new to
@@ -3505,4 +3527,63 @@ foreground process group, so the pgid check does not catch it. Everything that
 runs as an external foreground job — `scp`, `ssh`, `sftp`, `sudo`, `su`,
 `passwd`, `git` credential prompts, `mysql -p`, `cat`, a REPL, a script — is
 covered.
+
+### Session — 2026-11-16 (task 097: the animation framework)
+
+**What & why.** The owner asked for tasteful animation (the panel, the
+conversation flowing between the grid and the panel, a smooth `clear`,
+`ls -lh` lines dropping in) and then fixed the shape: *"why not adding all of
+them, but expose all of them individually under settings. One Animations
+on/off. If on, individually turn them on / off … if we do it in a way so that
+they can completely plugged out."* Cards 097–103 were cut from that. This
+session builds **097 only** — the seam, the switches, the frame clock — so each
+effect card is one self-contained file.
+
+**What landed.** A new `src/anim/` module: the `Effect` trait
+(`start` / `cancel` / `tick` / `paint`), `EffectId`, the `Goal` vocabulary the
+surfaces speak, `Step` (repaint / active), the `Animations` registry, and the
+one environment gate `allowed()` — shared with the splash via the new
+`splash::animated_ok()`. The registry holds `Vec<Box<dyn Effect>>` built from
+the `EFFECTS` table (`id`, `key`, constructor — the `theme::THEMES` /
+`i18n::LANGS` pattern), resolves each switch once in `set_config`, starts a
+goal, ticks only the effects that are running, and paints them as a **post-pass
+over the composed frame** at the end of `App::draw`. `src/anim/{panel,
+transcript,clear,output,modal,prompt}.rs` register the six effects; each is
+**inert** until its card (098–103) fills in the paint. `src/config/mod.rs`
+gained `AnimationConfig` and `ui.animations` / `ui.animation.*` (master plus
+per-effect, all default on, `serde(default)` so old configs load).
+`src/settings/{layout,mod}.rs` gained `RowAction::ToggleAnimations` and
+`ToggleAnimation(&'static str)`, and the **Appearance** rows are built from
+`EFFECTS` — the master, then one indented row per effect, shown only while the
+master is on. `src/app.rs` gained the `animations` field, its `apply_config`
+reload, a loop tick that sets `dirty` while anything runs, `ANIM_FRAME` for the
+poll timeout, and the draw post-pass. `locales/{en,sv}/settings.ftl` gained 7
+keys each; README § Configuration and § Settings panel document the new
+surface; **DC-084** records the design.
+
+**Evidence.** `cargo test` **1331 passed / 0 failed / 3 ignored** — eight new
+`anim` tests (the table has one row per id in order with unique keys and working
+constructors; an idle registry does nothing; a started effect runs to its
+settled frame exactly once and stops; a disabled effect ignores `start`; turning
+one off mid-run cancels it; the master/per-effect resolution; every skeleton
+settles in one tick), a new config round-trip/defaults test, and a new settings
+test that the rows mirror the registry in order, are indented, default on, flip
+the draft through to Save, and hide when the master is off. `cargo fmt --check`
+clean; `scripts/i18n_check.py` OK (2 locales, 508 keys, placeholders match) and
+`--modules src/settings/mod.rs` clean. Version bumped `0.7.2` → `0.8.0` (a
+feature).
+
+**Failures & notes.** The existing render test
+`every_section_heading_carries_its_state` assumed the whole Appearance section
+fit a `100×30` test terminal; the animation block pushes **General** out of the
+viewport, so that test's terminal was raised to `100×50` (the heading-state
+assertions are unchanged). The pyte-based `scripts/smoke_settings_parity.py`
+still cannot run in this environment (no `pyte` installed), so the new surface
+gets its own **stdlib-only** harness, `scripts/smoke_animation_settings.py`,
+which drives the release binary over a PTY: **16/16 pass** — the master and all
+six effect rows render in the live panel, walking to the master and turning it
+off + `Ctrl+S` writes `ui.animations: false` to the config file, and reopening
+`:settings` keeps the master while hiding the six effect rows. **The six effects
+paint nothing yet** — 097 is the framework; 098–103 fill in each effect's own
+file.
 

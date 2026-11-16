@@ -82,6 +82,12 @@ use crate::tools::subagent::SpawnSubagentTool;
 /// task 063), so this only paces the periodic ticks (HUD, spinner, notice).
 const POLL_TIMEOUT: Duration = Duration::from_millis(16);
 
+/// The poll cadence while an animation is running (task 097, DC-084): the
+/// loop wakes on this to tick the effect registry at ~60 fps. An idle
+/// registry never uses it — and never wakes the loop for an effect at all
+/// ([`crate::anim::Animations::animating`]).
+const ANIM_FRAME: Duration = Duration::from_millis(16);
+
 /// How many exchanges `:compress` keeps verbatim (task 046): exactly the last
 /// one, so the summary replaces everything the user has moved past.
 const COMPRESS_KEEP_TURNS: usize = 1;
@@ -1762,6 +1768,10 @@ struct App {
     last_hud: Instant,
     /// When the reasoning spinner last advanced (its animation tick clock).
     spinner_at: Instant,
+    /// The animation registry (task 097, DC-084): one master switch, one
+    /// switch per effect, and a frame clock that only runs while an effect is
+    /// active. Resolved from the config at startup and after every Save.
+    animations: crate::anim::Animations,
     /// The sticky AI conversation (DC-016, amended by DC-033); `None` =
     /// none active. It persists across real shell commands for the app's
     /// lifetime and is cleared only by `:new` (or `:resume` replacing it).
@@ -2107,6 +2117,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         dirty: true,
         last_hud: Instant::now(),
         spinner_at: Instant::now(),
+        animations: crate::anim::Animations::new(&config.ui),
         ai: None,
         context_usage: None,
         turn: None,
@@ -2334,6 +2345,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // (the same mid-loop pump as the ghost and describe calls).
         app.pump_compaction();
 
+        // Advance the animation registry (task 097, DC-084): tick whatever is
+        // running and keep repainting while it is. Idle, this is a no-op —
+        // no per-frame work and no extra wake.
+        if app.animations.tick(Instant::now()) {
+            app.dirty = true;
+        }
+
         // Refresh the HUD once per second (the clock, and the status
         // strip's cwd, which follows the shell as it moves around).
         if app.last_hud.elapsed() >= HUD_TICK {
@@ -2420,7 +2438,14 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             iteration_at.elapsed(),
             std::time::Duration::from_millis(50),
         );
-        let event = match liveness::wait(POLL_TIMEOUT, Some(app.pty.wake()))? {
+        // While an animation runs, wake on the animation frame so the effect
+        // ticks smoothly (task 097); idle, keep the normal timeout and block.
+        let poll = if app.animations.animating() {
+            ANIM_FRAME
+        } else {
+            POLL_TIMEOUT
+        };
+        let event = match liveness::wait(poll, Some(app.pty.wake()))? {
             InputWait::Event(evt) => Some(evt),
             // A wake means the PTY has output: the next pass drains it.
             InputWait::Timeout | InputWait::Wake => None,
@@ -4861,6 +4886,9 @@ impl App {
         // A language change repaints on the next frame too (task 078 DC-066):
         // the panel edits the draft and Save applies it here.
         crate::i18n::set_by_name(&self.config.ui.language);
+        // The animation switches (task 097, DC-084): re-resolve the master and
+        // every effect; turning one off cancels it immediately.
+        self.animations.set_config(&self.config.ui);
         self.filter
             .set_enabled(AiAvailability::from_config(&self.config).is_enabled());
         // Journal master switch (DC-024): hot-applied; retention/caps take
@@ -8374,6 +8402,9 @@ impl App {
         // Focus is read before the draw closure (the grid's `&mut` borrow
         // must be the only mutable access while it runs).
         let panel_focused = self.panel_focus == PaneFocus::Panel;
+        // The animation clock (task 097): one instant for every effect's
+        // post-pass this frame, read before the closure borrows `self`.
+        let anim_now = Instant::now();
 
         self.terminal
             .draw(|f| {
@@ -8489,6 +8520,12 @@ impl App {
                     f.render_widget(block, area);
                     f.render_widget(ratatui::widgets::Paragraph::new(msg.as_str()), inner);
                 }
+
+                // Animations (task 097, DC-084): the last pass over the
+                // composed frame, so an effect can mask or overdraw any
+                // surface. Nothing running → no buffer work at all.
+                let frame_area = f.area();
+                self.animations.paint(f.buffer_mut(), frame_area, anim_now);
             })
             .map_err(AppError::Io)?;
 

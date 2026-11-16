@@ -177,6 +177,15 @@ fn capabilities() -> Capabilities {
     }
 }
 
+/// Whether the environment allows animation (task 097, DC-084).
+///
+/// The splash and the animation registry share one policy: animated is
+/// `colour && !reduced-motion && !multiplexer` ([`capabilities`]).
+#[must_use]
+pub fn animated_ok() -> bool {
+    capabilities().animated
+}
+
 /// Whether the splash cannot use the alternate screen at all: stdout is not a
 /// tty, the terminal is dumb, or we are in CI. The caller prints one plain line.
 #[must_use]

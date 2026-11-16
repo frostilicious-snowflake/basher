@@ -2,8 +2,10 @@
 
 - **Type**: feature
 - **Phase**: Phase 4 — UI polish (new surface: `ui.animations`).
-- **Status**: **Scoped — no implementation.** This card is the framework the
-  effect cards (098–103) plug into; build it first.
+- **Status**: **Done (0.8.0).** The framework the effect cards (098–103) plug
+  into. The registry, the master/per-effect switches, the frame clock and the
+  `:settings` rows are live; the six effects are **registered and inert** —
+  each card fills in its own `src/anim/<effect>.rs` (see *Landed* below).
 - **Origin**: owner request — *"can we add animations for the panel … how about
   adding a nice smooth effect for some standard commands, like clear … ls -lh
   sort of drop each line down … For this we absolutely need a setting to turn it
@@ -116,14 +118,37 @@ The design goals, in the owner's terms:
   under the master, or cascade default off? (Recommend: all on; the master is the
   one switch the owner asked for.)
 
+## Landed
+
+- `src/anim/{mod,panel,transcript,clear,output,modal,prompt}.rs`: the `Effect`
+  trait (`start` / `cancel` / `tick` / `paint`), `EffectId`, `Goal`, `Step`, the
+  `Animations` registry (resolve / start / tick / paint) and `allowed()`. The
+  six effects are registered; each paints nothing until its card.
+- `src/config/mod.rs`: `AnimationConfig`, `ui.animations` (master, default on)
+  and `ui.animation.*` (per effect, default on).
+- `src/settings/{layout.rs,mod.rs}`: `RowAction::ToggleAnimations` and
+  `ToggleAnimation(&'static str)`; the Appearance rows are built from `EFFECTS`.
+- `src/splash/mod.rs`: `animated_ok()` — one environment policy for the splash
+  and the registry.
+- `src/app.rs`: the `animations` field, `apply_config` re-resolve, the loop tick
+  (`dirty` while running), `ANIM_FRAME`, and the `draw` post-pass.
+- `locales/{en,sv}/settings.ftl` (7 keys each); README § Configuration and
+  § Settings panel; **DC-084**; the stdlib-only
+  `scripts/smoke_animation_settings.py` (the live panel renders the master and
+  all six effect rows; the master toggle persists to the config file and hides
+  them on reopen).
+
+Verified: `cargo test` 1331 passed / 0 failed / 3 ignored, `cargo fmt --check`
+clean, `scripts/i18n_check.py` OK (508 keys). Version 0.7.2 → 0.8.0.
+
 ## Definition of done
 
-- [ ] Code written and run (smoke-verified)
-- [ ] All affected tests pass; `cargo fmt --check` clean
-- [ ] New config options reachable from `:settings` (DC-050)
-- [ ] ADR written (the framework's seam + the master/per-effect policy)
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Card moved to `tasks/done/`
+- [x] Code written and run (smoke-verified)
+- [x] All affected tests pass; `cargo fmt --check` clean
+- [x] New config options reachable from `:settings` (DC-050)
+- [x] ADR written (the framework's seam + the master/per-effect policy — DC-084)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Card moved to `tasks/done/`
 
 ## References
 

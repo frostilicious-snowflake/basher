@@ -235,6 +235,76 @@ impl Default for ToolsConfig {
     }
 }
 
+/// The per-effect animation switches (task 097, DC-084).
+///
+/// Each field is one `ui.animation.<name>` key and one registered effect; the
+/// rows in `:settings` are built from the effect registry, so adding an effect
+/// adds its field here and its row there. `serde(default)` means an old config
+/// (written before the effect existed) loads with the effect **on**, which is
+/// the same default a fresh config gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct AnimationConfig {
+    /// The side panel slides/wipes in and out (card 098).
+    pub panel: bool,
+    /// The conversation flows between the grid and the panel (card 099).
+    pub transcript: bool,
+    /// `clear` vacuums the characters into the centre (card 100).
+    pub clear: bool,
+    /// New output drops in line by line (card 101).
+    pub output: bool,
+    /// Basher's own surfaces fade or slide in (card 102).
+    pub modal: bool,
+    /// A beat on the prompt when a line is submitted (card 103).
+    pub prompt: bool,
+}
+
+impl Default for AnimationConfig {
+    fn default() -> Self {
+        Self {
+            panel: true,
+            transcript: true,
+            clear: true,
+            output: true,
+            modal: true,
+            prompt: true,
+        }
+    }
+}
+
+impl AnimationConfig {
+    /// Whether the effect with this registry key is switched on. The registry
+    /// keys are the field names (`panel`, `transcript`, …), so this is the one
+    /// place that maps a name to a field — and it is a cold path (the resolved
+    /// decision is cached in the registry).
+    #[must_use]
+    pub fn enabled(&self, key: &str) -> bool {
+        match key {
+            "transcript" => self.transcript,
+            "clear" => self.clear,
+            "output" => self.output,
+            "modal" => self.modal,
+            "prompt" => self.prompt,
+            // Unknown (or `panel`, the default) → on: a tolerant default,
+            // like the theme/language words.
+            _ => self.panel,
+        }
+    }
+
+    /// Flip the effect with this registry key (the settings row's toggle).
+    pub fn toggle(&mut self, key: &str) {
+        let field = match key {
+            "transcript" => &mut self.transcript,
+            "clear" => &mut self.clear,
+            "output" => &mut self.output,
+            "modal" => &mut self.modal,
+            "prompt" => &mut self.prompt,
+            _ => &mut self.panel,
+        };
+        *field = !*field;
+    }
+}
+
 /// UI settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
@@ -261,6 +331,26 @@ pub struct UiConfig {
     /// wrap here instead of running the full width of a wide terminal. `0`
     /// means "use the whole terminal width" (the pre-043 behaviour).
     pub text_width: u16,
+    /// Whether Basher animates at all (task 097, DC-084): the **master**
+    /// switch, on by default. Off means every effect is instant — the panel
+    /// snaps, `clear` blanks, output appears at once — and the animation
+    /// registry does no per-frame work and never keeps the loop awake.
+    ///
+    /// The environment can also refuse (no colour, reduced motion, `tmux`);
+    /// see `anim::allowed`.
+    #[serde(default = "animations_default")]
+    pub animations: bool,
+    /// The per-effect switches, honoured only while [`Self::animations`] is on.
+    /// One field per registered effect; the `:settings` rows are built from
+    /// the registry, so the panel and the config always agree.
+    pub animation: AnimationConfig,
+}
+
+/// The serde/`Default` value of `ui.animations`: on unless turned off — the
+/// one switch the owner asked for, and the master of every effect.
+#[must_use]
+pub const fn animations_default() -> bool {
+    true
 }
 
 /// The default maximum AI-text width (columns); see [`UiConfig::text_width`].
@@ -313,6 +403,8 @@ impl Default for UiConfig {
             splash: splash_default(),
             banner: BannerMode::default(),
             text_width: DEFAULT_TEXT_WIDTH,
+            animations: animations_default(),
+            animation: AnimationConfig::default(),
         }
     }
 }
@@ -547,6 +639,51 @@ mod tests {
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path).unwrap().ui.language, "sv");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Task 097 (DC-084): the animation master and the per-effect switches
+    /// default on, round-trip, and an older config that carries neither loads
+    /// with every effect on (the tolerant-default rule).
+    #[test]
+    fn animations_default_on_and_round_trip() {
+        let default = Config::default();
+        assert!(default.ui.animations, "the master is on by default");
+        assert!(default.ui.animation.panel);
+        assert!(default.ui.animation.transcript);
+        assert!(default.ui.animation.clear);
+        assert!(default.ui.animation.output);
+        assert!(default.ui.animation.modal);
+        assert!(default.ui.animation.prompt);
+
+        let path = temp_path("animations.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"ui": {"animations": false, "animation": {"clear": false}}}"#,
+        )
+        .unwrap();
+        let config = Config::load_from(&path).unwrap();
+        assert!(!config.ui.animations);
+        assert!(!config.ui.animation.clear);
+        assert!(config.ui.animation.output, "an unset effect stays on");
+
+        // The whole shape round-trips through the file.
+        let round_trip = temp_path("animations-round-trip.json");
+        config.save_to(&round_trip).unwrap();
+        assert_eq!(Config::load_from(&round_trip).unwrap(), config);
+
+        // The key → field mapping the registry and the settings rows share.
+        let mut animation = AnimationConfig::default();
+        assert!(animation.enabled("prompt"));
+        animation.toggle("prompt");
+        assert!(!animation.prompt && !animation.enabled("prompt"));
+        assert!(
+            animation.enabled("panel"),
+            "an untouched field is unchanged"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&round_trip);
     }
 
     #[test]
