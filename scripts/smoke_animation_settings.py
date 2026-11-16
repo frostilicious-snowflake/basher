@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """PTY E2E: the animation switches are real, the `clear` vacuum runs (097/100),
-the output cascade never holds a burst back (101), and the modal entrance
-never holds a picker back (102).
+the output cascade never holds a burst back (101), the modal entrance
+never holds a picker back (102), and the prompt accent never holds a
+submission back (103).
 
 Two things are proved against the real release binary over a PTY:
 
@@ -33,6 +34,16 @@ command palette (`F1`) must open and *settle* — its header line must appear
 within a generous budget — with animations on, with `NO_ANIMATIONS=1`, and
 with `ui.animation.modal: false`. The settings panel's own paint is already
 asserted by the 097 checks above (its "Animations" master renders).
+
+**The prompt accent (task 103, DC-090).** The accent is colour-only — it
+tints the prompt row's background toward the theme accent for ~120 ms — so
+it has **no byte-level signature** in this harness (the stream is stripped
+of ANSI, and the shell's own bytes are identical with and without it). The
+check is therefore a *differential control* on the thing the accent must
+never delay: a submitted line must echo, and the next prompt must appear,
+within a generous budget — with animations on, with `NO_ANIMATIONS=1`, and
+with `ui.animation.prompt: false`. A failure in any of the three would mean
+the hand-off was held back.
 
 Stdlib only (no `pyte`): the assertions are about *which bytes the terminal
 received*, which needs no screen emulation.
@@ -310,6 +321,32 @@ def modal_checks(root, _name, env_extra, config_extra):
         session.quit()
 
 
+def prompt_accent_checks(root, _name, env_extra, config_extra):
+    """Task 103: does a submitted line echo and settle? The accent is
+    colour-only, so it has no byte-level signature in this harness — the
+    check is the differential control: the hand-off is never held back. No
+    sub-budget timing is asserted — that would be flaky."""
+    config = {"llm": {"mode": "disabled"}, "ui": {"splash": False, "banner": "never"}}
+    config["ui"].update(config_extra)
+    session = Session(root, config, env_extra)
+    try:
+        if not session.wait_for("PROMPT>", timeout=15):
+            raise AssertionError("the shell prompt never appeared")
+        mark = session.mark()
+        session.send("echo DELTA-103\r")
+        # A generous budget: the accent is 120 ms, so 3 s proves the
+        # hand-off settled rather than measuring the settle.
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            session.pump(0.1)
+            since = session.since(mark)
+            if "DELTA-103" in since and "PROMPT>" in since:
+                return True
+        return False
+    finally:
+        session.quit()
+
+
 def main():
     if not os.path.exists(BIN):
         print(f"SKIP: {BIN} does not exist (build the release binary first)")
@@ -398,6 +435,30 @@ def main():
                     f"{label}: the palette opens and settles (its header appears)",
                     opened,
                     "the palette's header never appeared after F1",
+                )
+            )
+        except (OSError, AssertionError) as err:
+            errors.append(f"{label}: {err}")
+
+    # The prompt accent (task 103, DC-090): the accent is colour-only (no
+    # byte-level signature in this harness), so the check is the
+    # differential control — a submitted line echoes and the next prompt
+    # appears, with the effect on, under the environment gate, and with the
+    # per-effect switch off. The hand-off is never held back.
+    for label, env_extra, config_extra in [
+        ("animations on", None, {}),
+        ("NO_ANIMATIONS", {"NO_ANIMATIONS": "1"}, {}),
+        ("ui.animation.prompt=false", None, {"animation": {"prompt": False}}),
+    ]:
+        try:
+            root = tempfile.mkdtemp(prefix="basher-smoke-prompt-")
+            roots.append(root)
+            landed = prompt_accent_checks(root, label, env_extra, config_extra)
+            checks.append(
+                (
+                    f"{label}: a submitted line echoes and the next prompt appears",
+                    landed,
+                    "the submission's echo and/or the next prompt were held back",
                 )
             )
         except (OSError, AssertionError) as err:

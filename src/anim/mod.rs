@@ -19,10 +19,9 @@
 //! once, at [`Animations::set_config`] — a switched-off effect is never ticked
 //! and never asked to paint.
 //!
-//! The effect cards fill in each module's paint: 098 the panel, 099 the
-//! transcript hand-off, 100 the `clear` vacuum, 101 the output cascade and
-//! 102 the modal entrance have landed; 103 the prompt accent is still to
-//! come.
+//! All six effect cards have landed: 098 the panel, 099 the transcript
+//! hand-off, 100 the `clear` vacuum, 101 the output cascade, 102 the modal
+//! entrance and 103 the prompt accent.
 
 use std::time::Instant;
 

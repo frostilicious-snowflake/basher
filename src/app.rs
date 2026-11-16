@@ -2858,6 +2858,32 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                                 // (task 017).
                                 app.last_exit = None;
                                 app.push_shell_log(line.clone());
+                                // The prompt accent (task 103, DC-090): a
+                                // one-beat tint of the prompt row. Started
+                                // *after* the routing above has decided the
+                                // line is the shell's, so a keystroke that is
+                                // not a submission (a notice, the AI-mode
+                                // toggle, the ask gate) never fires it; and
+                                // the echo below is written regardless, so
+                                // the beat can never delay it.
+                                if !app.app_owns_screen
+                                    && app.animations.wants(crate::anim::EffectId::Prompt)
+                                {
+                                    let (row, _) = app.grid_cursor_row();
+                                    let grid = grid_rect(app.size.0, app.size.1);
+                                    app.animations.start(
+                                        crate::anim::EffectId::Prompt,
+                                        crate::anim::Goal::Prompt {
+                                            row: Rect::new(
+                                                0,
+                                                grid.y.saturating_add(row as u16),
+                                                app.app_pane().width,
+                                                1,
+                                            ),
+                                        },
+                                        Instant::now(),
+                                    );
+                                }
                                 // Journal + snapshots (DC-024): the
                                 // pre-command snapshot is taken
                                 // *synchronously* (bounded: files over 1
@@ -7599,6 +7625,30 @@ impl App {
             running_commands: std::collections::HashMap::new(),
             pending_app_action: None,
         });
+        // The prompt accent (task 103, DC-090): the strip's turn segment gets
+        // a beat, marking the hand-off to the assistant. The approval/ask
+        // gate (DC-080) never gets one — a gate stays instant and legible.
+        if self.animations.wants(crate::anim::EffectId::Prompt) {
+            let state = self.strip_state();
+            let strip_row = self.size.1.saturating_sub(1);
+            for item in hud::strip::segments(self.size.0 as usize, &state) {
+                if item.label.starts_with("assistant:") {
+                    self.animations.start(
+                        crate::anim::EffectId::Prompt,
+                        crate::anim::Goal::Prompt {
+                            row: Rect::new(
+                                item.start,
+                                strip_row,
+                                item.end.saturating_sub(item.start),
+                                1,
+                            ),
+                        },
+                        Instant::now(),
+                    );
+                    break;
+                }
+            }
+        }
         self.gate_sender = Some(gate_sender);
         self.dirty = true;
     }

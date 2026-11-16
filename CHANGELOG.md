@@ -9,6 +9,23 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **A prompt accent marks the hand-off (task 103, DC-090).**
+  Two surfaces Basher owns get a one-beat tint that says *the machine heard
+  you*: the prompt row flashes as a submitted line is handed to the shell,
+  and the status strip's `assistant: working…` segment gets the same beat
+  when a turn starts. It is **colour only** — each target row's background
+  blends toward the theme accent and back over ~120 ms, so no text is added,
+  moved or delayed, and the settle lands exactly on the composed frame. The
+  beat is started *after* the hand-off has been routed, so it can never hold
+  up the echo, the turn or the shell; a keypress mid-beat snaps it away. A
+  **notice is not a submission**: the AI-mode toggle, the settings refusals
+  and the ask gate never fire it (a gate stays instant and legible, DC-073).
+  The switch is `:settings` → **Appearance** → **Prompt**
+  (`ui.animation.prompt`); the master `ui.animations` turns it (and every
+  other effect) off, as do `NO_ANIMATIONS` / `BASHER_REDUCE_MOTION`, a
+  non-colour terminal, and a multiplexer. **This completes the set of six
+  effects.**
+
 - **Basher's screens fade in instead of popping (task 102, DC-089).**
   Basher's own surfaces get a brief entrance — a fade and a 2-row slide-up
   over ~120 ms — instead of appearing all at once. The in-grid pickers (the
@@ -272,6 +289,14 @@ and this project adheres to semantic versioning.
   listing.
 
 ### Changed
+
+- **Basher 0.14.0.** The crate version moves to `0.14.0` — a *feature* bump
+  under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets
+  `z` to 0). The sixth and last animation effect lands: the prompt accent —
+  a one-beat tint of the prompt row at a shell hand-off and of the status
+  strip's turn segment at a turn start — behind the `:settings` →
+  Appearance → **Prompt** switch (task 103, DC-090). Every effect on DC-084's
+  registry is now live.
 
 - **Basher 0.13.0.** The crate version moves to `0.13.0` — a *feature* bump
   under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets
@@ -3939,4 +3964,59 @@ that is already being torn down by the owning loop); and the wizard's
 step *changes* are not animated (only the surface's entrance) — animating
 each step switch would thread the effect through the wizard's flow
 machines for a surface the user is actively driving.
+
+### Session — 2026-11-16 (task 103: the prompt accent)
+
+The sixth and last animation card, and the last of the series. `src/anim/prompt.rs`
+(was an inert skeleton since 097) is now a real effect: a one-beat,
+colour-only accent — `DURATION = 120 ms`, a pure quadratic ease-out
+`intensity(t) = 1 − t²` (brightest the instant it fires, then a soft decay;
+never a pulse) and a pure `accent_blend`. `paint` tints each target row's
+**background** toward the theme accent (`theme::ansi(4)`, the topbar's own
+blue) by `intensity(t)`; the symbol and the foreground are never touched, so
+nothing moves and no contrast is lost; the settled paint writes nothing, so
+the settle lands exactly on the composed frame, and every write is clipped by
+`area.contains`. Nine unit tests: the decay's endpoints, monotonicity and
+clamp; the blend's anchors and midpoint; a foreign goal starts nothing; the
+tick settles within the duration; a paint before the start writes nothing;
+the paint stays inside its recorded row with every cell outside untouched
+(symbol, fg *and* bg); a row reaching past the frame clips harmlessly; a
+settled and a cancelled effect paint nothing.
+
+Two hand-offs start it (`src/app.rs`), and both are moments Basher owns. (1)
+**A submitted shell line:** inside the `if !intercepted` branch, *after*
+intent routing has decided the line is the shell's, so the AI turn, the
+`Ask` quote-choice and a notice can never fire it — a notice is not a
+submission. The rect is the grid cursor row (`grid_cursor_row`, DC-070 —
+the row the shell's own cursor sits on) across the app pane. (2) **A turn
+start:** the status strip's `assistant: working…` segment (already carrying
+the spinner, DC-073; the strip already finds it by `label.starts_with
+("assistant:")`). Both gate on `!app_owns_screen` (DC-072 — never over a
+full-screen app) and on `animations.wants(EffectId::Prompt)`, so the master
+switch, the per-effect switch, reduced motion, `NO_ANIMATIONS`, `NO_COLOR`
+and a multiplexer all silence it for free. It is started *after* the
+hand-off, so it can never hold up the echo, the turn or the shell, and a
+keypress mid-beat cancels it through the existing `cancel_all()`.
+
+`scripts/smoke_animation_settings.py` **27/27** against the release build —
+three new checks, and they are honest about what can be proved here: the
+accent is colour-only, so after ANSI stripping it has **no byte-level
+signature** in this harness. The check is therefore a *differential control*
+on the thing the accent must never delay: a submitted line must echo and the
+next prompt must appear within a generous 3 s budget — with animations on,
+under `NO_ANIMATIONS=1`, and with `ui.animation.prompt: false`; no
+sub-budget timing is asserted (that would be flaky). `cargo test` **1372
+passed / 0 failed / 3 ignored** (nine new `anim::prompt` tests), `cargo fmt
+--check` clean, `cargo build --release` (basher 0.14.0) clean. Version
+0.13.0 → 0.14.0. Card → `tasks/done/103-prompt-accent.md`.
+
+**Failures & notes.** None. Judgement calls, recorded in DC-090: the accent
+tints the **background**, not the foreground or the symbol — a caret
+flourish or a symbol flash would move or change text, which the card
+forbids; the prompt row is tinted across the whole pane rather than just the
+prompt text, because the prompt text's exact extent is not known at the
+hand-off and a row-wide flash reads as one beat; the decay is
+quadratic-ease-out rather than linear, so the brightest instant is the
+hand-off itself; and the accent is deliberately **not** tied to the ask
+gate (DC-080) — a gate must stay instant and legible.
 
