@@ -202,36 +202,53 @@ pub const PLUGINS_README: &str =
 Basher has no plugin runtime today (DC-023): this folder exists so the\n\
 config layout is stable, and nothing reads it.\n";
 
-/// Create the `skills/` and `plugins/` folders and seed the built-in
-/// skills (plus the plugins README) when they are missing.
+/// Create the `skills/` and `plugins/` folders and, on the *first* run (the
+/// skills folder absent), write the built-in example skills; the plugins
+/// README is written whenever it is missing.
 ///
-/// Idempotent: an existing file is **never** overwritten, so a
-/// user-edited skill survives re-seeds. Best-effort: write failures
-/// (e.g. a read-only config dir) are ignored — a startup folder must
-/// never block the terminal. Returns the names of the files created
-/// (empty when everything already existed or the config dir is
-/// unresolvable).
+/// Idempotent and deliberately non-invasive (task 092, DC-079): the skills
+/// folder is filled **once**, so a user-edited or user-deleted recipe survives
+/// every later launch. Best-effort: write failures (e.g. a read-only config
+/// dir) are ignored — a startup folder must never block the terminal. Returns
+/// the names of the files created (empty when nothing was written or the
+/// config dir is unresolvable).
 #[must_use]
 pub fn seed() -> Vec<String> {
     let mut created = Vec::new();
-    let Some(skills) = skills_dir() else {
-        return created;
-    };
-    if std::fs::create_dir_all(&skills).is_ok() {
-        for (name, content) in SEED_SKILLS {
-            let path = skills.join(format!("{name}.toml"));
-            if !path.exists() && std::fs::write(&path, content).is_ok() {
-                created.push(format!("skills/{name}.toml"));
-            }
+    if let Some(skills) = skills_dir() {
+        created.extend(seed_skills(&skills));
+    }
+    if let Some(plugins) = plugins_dir() {
+        let readme = plugins.join("README.md");
+        if std::fs::create_dir_all(&plugins).is_ok()
+            && !readme.exists()
+            && std::fs::write(&readme, PLUGINS_README).is_ok()
+        {
+            created.push("plugins/README.md".to_owned());
         }
     }
-    let Some(plugins) = plugins_dir() else {
+    created
+}
+
+/// The skills half of [`seed`], over an explicit directory (so the rule is
+/// testable): the examples are written **once**, when the folder does not
+/// exist yet.
+///
+/// The seeds are first-run examples, not a fixture (task 092, DC-079): the
+/// folder is created and filled a single time, and from then on it belongs to
+/// the user — a recipe they edit or delete survives every later launch. (The
+/// old rule re-created every *missing* seed on every launch, which made the
+/// three built-ins permanent: the owner's report, "we don't want basher to be
+/// stuck with the three native skills".)
+fn seed_skills(skills: &Path) -> Vec<String> {
+    let mut created = Vec::new();
+    if skills.exists() || std::fs::create_dir_all(skills).is_err() {
         return created;
-    };
-    if std::fs::create_dir_all(&plugins).is_ok() {
-        let readme = plugins.join("README.md");
-        if !readme.exists() && std::fs::write(&readme, PLUGINS_README).is_ok() {
-            created.push("plugins/README.md".to_owned());
+    }
+    for (name, content) in SEED_SKILLS {
+        let path = skills.join(format!("{name}.toml"));
+        if std::fs::write(&path, content).is_ok() {
+            created.push(format!("skills/{name}.toml"));
         }
     }
     created
@@ -242,7 +259,9 @@ pub fn seed() -> Vec<String> {
 #[must_use]
 pub fn render_listing(skills: &[Skill]) -> String {
     if skills.is_empty() {
-        return "no skills installed — skill recipes live in the basher skills/ config folder as .toml files"
+        return "no skills installed — skill recipes live in the basher skills/ \
+                config folder as .toml files; add one with a text editor or ask \
+                the assistant to write it"
             .to_owned();
     }
     let entries = skills
@@ -448,6 +467,46 @@ prompt = "p"
             );
             assert!(!skill.prompt.is_empty());
         }
+    }
+
+    /// Task 092 (DC-079): the examples are written once; a recipe the user
+    /// deletes (or edits) is never resurrected or overwritten again.
+    #[test]
+    fn the_seeds_are_written_once_and_a_deleted_one_stays_deleted() {
+        // The helper creates its temp dir, so the *skills folder* is the
+        // subdirectory that does not exist yet — exactly a first run.
+        let root = temp_dir("seed-once");
+        let dir = root.join("skills");
+        let created = seed_skills(&dir);
+        assert_eq!(
+            created.len(),
+            SEED_SKILLS.len(),
+            "the first run fills the folder"
+        );
+        assert!(dir.join("commit.toml").exists());
+        // Delete one and seed again: it must NOT come back.
+        std::fs::remove_file(dir.join("commit.toml")).expect("delete");
+        assert!(
+            seed_skills(&dir).is_empty(),
+            "an existing folder is never re-seeded"
+        );
+        assert!(
+            !dir.join("commit.toml").exists(),
+            "a deleted recipe stays deleted"
+        );
+        // An edited recipe survives too (nothing is ever overwritten).
+        std::fs::write(dir.join("explain.toml"), "edited").expect("write");
+        assert!(seed_skills(&dir).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("explain.toml")).expect("read"),
+            "edited"
+        );
+        // An *empty* folder is not re-seeded either: deleting all three and
+        // keeping the folder is a deliberate empty state.
+        let empty = root.join("empty");
+        assert!(std::fs::create_dir_all(&empty).is_ok());
+        assert!(seed_skills(&empty).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

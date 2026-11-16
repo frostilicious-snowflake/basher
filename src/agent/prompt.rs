@@ -75,29 +75,41 @@ pub fn system_prompt_with_skills_and_notes(
             .map(|(name, description)| format!(" - {name}: {description}"))
             .collect()
     };
-    let skills_block = if skills.is_empty() {
-        String::new()
-    } else {
-        let lines = skills
-            .iter()
-            .map(|skill| format!(" - {} — {}", skill.name, skill.description))
-            .collect::<Vec<_>>()
-            .join("\n");
-        // The mechanism is spelled out (task 092, DC-079): the model must know
-        // that these are *its own* editable files, where they live and what
-        // they look like — otherwise it answers "skills are a fixed list"
-        // instead of writing one.
+    // Skills are a *mechanism*, not a fixed list (task 092, DC-079): the
+    // section is always present, says what a recipe is, where the files live
+    // and how to read or write one — and only then names what happens to be
+    // installed. `load_skill` is named only when it is actually registered
+    // (the honesty rule of task 026), and the seeds are examples, not a
+    // built-in roster.
+    let load_skill_registered = tools.iter().any(|(name, _)| name == "load_skill");
+    let skills_block = {
         let dir = crate::skills::skills_dir()
             .map(|dir| dir.display().to_string())
             .unwrap_or_else(|| "the skills directory".to_owned());
+        let read = if load_skill_registered {
+            "Read a recipe with `read_file`, or fetch it by name with the \
+             `load_skill` tool (it is among your tools this turn)."
+        } else {
+            "Read a recipe with `read_file`."
+        };
+        let installed = if skills.is_empty() {
+            "Nothing is installed right now — the directory is empty, and that \
+             is fine: write a recipe when one is worth keeping."
+                .to_owned()
+        } else {
+            let lines = skills
+                .iter()
+                .map(|skill| format!(" - {} — {}", skill.name, skill.description))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("Installed right now:\n{lines}")
+        };
         format!(
-            "\n\nSkills (recipes for recurring tasks — plain TOML files, one per \
-             skill, with `name`, `description`, `prompt` and `tools`, in {dir}). \
-             These come from the files in that directory, re-read every turn, so \
-             the set is not fixed: anything added there (by the user, or by you \
-             with write_file) appears in this list on the next turn. Call the \
-             `load_skill` tool with one of the names below when the task \
-             matches:\n{lines}"
+            "\n\nSkills (recipes for recurring tasks — a mechanism you own, not a \
+             fixed list): one plain TOML file per skill in {dir}, with `name`, \
+             `description`, `prompt` and `tools`. The directory is re-read every \
+             turn, so anything added there — by the user, or by you with \
+             write_file — is picked up on the next turn. {read} {installed}"
         )
     };
     let notes_block = {
@@ -232,20 +244,59 @@ mod tests {
         ]
     }
 
+    /// Task 092 (DC-079): the *mechanism* is always taught (an empty directory
+    /// must not leave the model ignorant of skills); only the roster is state.
     #[test]
-    fn skill_index_is_injected_only_when_skills_exist() {
+    fn the_skill_section_is_always_there_and_the_roster_is_state() {
         let tools = sample_tools();
-        let without = system_prompt(&config(), &tools);
-        assert!(!without.contains("Skills ("), "no skills, no section");
+        let empty = system_prompt(&config(), &tools);
+        assert!(
+            empty.contains("Skills (recipes for recurring tasks"),
+            "the mechanism must be present with no skills at all: {empty}"
+        );
+        assert!(
+            empty.contains("Nothing is installed right now"),
+            "the empty state is named: {empty}"
+        );
+        assert!(
+            !empty.contains(" - explain —"),
+            "no roster when there is nothing: {empty}"
+        );
         let with = system_prompt_with_skills(&config(), &tools, &sample_skills());
         assert!(with.contains("Skills (recipes for recurring tasks"));
+        assert!(with.contains("Installed right now:"));
         assert!(with.contains(" - explain — Explain the last output in plain language"));
         assert!(with.contains(" - commit — Write a conventional commit message"));
-        // The rest of the prompt is untouched: the tools section and the
-        // working agreement survive the insertion.
-        let tool_section = &without[..without.find("How to work:").expect("anchor")];
-        assert!(with.starts_with(tool_section.trim_end_matches('\n')));
-        assert!(with.contains("How to work:"));
+        // Only the skills section differs between the two: everything before
+        // it (the header and the tools) and everything after it (the working
+        // agreement) is identical.
+        let before =
+            |prompt: &str| prompt[..prompt.find("Skills (").expect("skills section")].to_owned();
+        let after =
+            |prompt: &str| prompt[prompt.find("How to work:").expect("anchor")..].to_owned();
+        assert_eq!(
+            before(&with),
+            before(&empty),
+            "the tools section is untouched"
+        );
+        assert_eq!(after(&with), after(&empty), "the agreement is untouched");
+    }
+
+    /// The `load_skill` mention is conditional on the tool being registered
+    /// (the honesty rule of task 026) — with the mechanism always described.
+    #[test]
+    fn the_skill_section_only_names_load_skill_when_it_is_registered() {
+        let mut tools = sample_tools();
+        let without = system_prompt_with_skills(&config(), &tools, &sample_skills());
+        assert!(!without.contains("load_skill"), "{without}");
+        tools.push(("load_skill".to_owned(), "load a recipe".to_owned()));
+        let with = system_prompt_with_skills(&config(), &tools, &sample_skills());
+        assert!(with.contains("load_skill"), "{with}");
+        // Even with the tool registered, the *empty* directory still explains
+        // the mechanism (it is the "how to save" half, not a roster).
+        let empty = system_prompt_with_skills(&config(), &tools, &[]);
+        assert!(empty.contains("one plain TOML file per skill"), "{empty}");
+        assert!(empty.contains("Nothing is installed right now"), "{empty}");
     }
 
     /// Task 092 (DC-079): the index must name the *mechanism* (editable TOML
@@ -255,11 +306,12 @@ mod tests {
     fn the_skill_index_names_the_mechanism_and_its_directory() {
         let prompt = system_prompt_with_skills(&config(), &sample_tools(), &sample_skills());
         for needle in [
-            "plain TOML files",
+            "one plain TOML file per skill",
             "`name`, `description`, `prompt` and `tools`",
             "re-read every turn",
-            "appears in this list on the next turn",
+            "picked up on the next turn",
             "write_file",
+            "a mechanism you own, not a fixed list",
         ] {
             assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
         }

@@ -159,7 +159,7 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
-- **Basher 0.6.1.** The crate version moves to `0.6.1` — a *bugfix* bump under
+- **Basher 0.6.2.** The crate version moves to `0.6.2` — a *bugfix* bump under
   the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, a feature bumps `y`
   and resets `z`). The HUD, the splash, the CLI and the `basher/…` user agent
   read it from `CARGO_PKG_VERSION`, so one edit is the whole bump. `0.2.0`
@@ -282,6 +282,28 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **Skills are taught as a mechanism, not fed as a fixed list of three — and a
+  recipe you delete stays deleted (task 092, DC-079).** The owner's report: the
+  assistant answered "no, skills are a fixed built-in list you can only read",
+  confidently and without looking anything up. The mechanism was fine (the
+  directory is re-read every turn and the helper re-registered when recipes
+  exist) but its *description* was not: the instructions showed a roster and
+  said nothing about the TOML format, the directory, that it is re-read, or that
+  the assistant can write one itself — so "one of these names" read as a closed
+  set. On top of that the section was only injected when something existed (an
+  empty directory left the model ignorant of skills entirely), and `seed()`
+  re-created every *missing* seed file on every launch, which made the three
+  built-ins permanent: delete `commit.toml` and it came back. Now the mechanism
+  is always taught — one plain TOML file per skill (`name`, `description`,
+  `prompt`, `tools`) in the real directory, how to read one (`read_file`, or
+  `load_skill` when that tool is registered) and how to save one (`write_file`,
+  picked up next turn) — and the roster is presented as state (`Installed right
+  now:`, or "Nothing is installed right now" when it is empty). The first-run
+  examples are written **once**: from then on the folder belongs to the user, so
+  an edited or deleted recipe survives every later launch. The working agreement
+  also says it plainly: "I cannot" must be something the model checked, not
+  something it assumed.
 
 - **Basher's chords work on a Mac, and the topbar says which keys to press
   (task 091, DC-078).** The owner: *"ctrl+alt+b doesn't work on a mac. This goes
@@ -3173,3 +3195,52 @@ cannot send. Verified: `cargo test` **1308 passed** / 0 failed / 3 ignored,
 sidecar could not download `uv` — `curl: (28) Resolving timed out` — which is
 the known environmental class, not the change). Version bumped `0.6.0` →
 `0.6.1`.
+
+### Session — 2026-11-16 (task 092: skills are a mechanism, not a roster; 0.6.2)
+
+The owner handed over a written bug report (`bug_report.md`, read and deleted as
+it asked) and then sharpened it: *"we don't want basher to be stuck with the
+three native skills. it should only know about how to save a skill and how to
+get the skills. Not be fed three of them only."* The report's own diagnosis —
+"the skills index is not injected" — was close but not exact, and the audit
+found three separate causes. The mechanism worked (`skills::load_current`
+re-reads the directory every turn, the index is injected, `load_skill` is
+registered whenever something exists — the owner's directory even held a
+self-made `bolagsadress.toml`), but: the instructions described a *roster* and
+never the mechanism ("one of these names" is a closed set to any reader); the
+section was emitted only when at least one recipe existed, so an empty directory
+taught nothing; and `seed()` re-created every *missing* seed file on every
+launch, so the three built-ins could not be removed — "stuck with them" was
+literally true.
+
+The fix (DC-079) makes the mechanism the constant and the roster the variable.
+The Skills section is now on every turn, empty directory included: one plain
+TOML file per skill, the four keys, the real directory named, how to read one
+(`read_file`, or `load_skill` — mentioned only when that tool is actually
+registered, keeping the honesty rule of DC-026) and how to write one
+(`write_file`; the directory is re-read, so it lands next turn). The list of
+what exists follows under `Installed right now:`, or says "Nothing is installed
+right now" when the folder is empty. The seeds became first-run examples:
+`seed()` fills the folder once, when the folder does not exist, and after that it
+belongs to the user — an edited or deleted recipe survives every later launch. A
+new working-agreement line says the quiet part out loud: the instructions list
+what exists, not every detail of it, and "I cannot" must be something the model
+checked rather than assumed.
+
+Evidence, and this time the artifact is read directly: `scripts/smoke_skills.py`
+(new, 5 checks) drives a real PTY with a body-capturing stub and asserts on the
+**system prompt out of the model request body** — the mechanism is taught, the
+roster names the first-run examples, the directory named is the real one, a
+recipe deleted before a restart stays deleted (and the file is not recreated on
+disk), and with the directory emptied the prompt still teaches how to save one
+and says nothing is installed. **4 of the 5 checks fail against the previous
+build**; 5/5 pass now. In Rust: the prompt tests were reshaped for
+"mechanism always, roster as state" plus a test that `load_skill` is named only
+when it is registered, `seed()` was split into a path-taking `seed_skills()` so
+the rule is testable, and a regression test asserts a deleted recipe stays
+deleted while an edited one is untouched; the `load_skill` description carries
+the same facts, pinned by its own test. Verified: `cargo test` **1310 passed** /
+0 failed / 3 ignored, `cargo fmt --check` clean, `scripts/smoke_skills.py` 5/5,
+plus the rest of the suite on the same build (split_panel 30/30, app_mode 20/20,
+selection 10/10, palette 7/7, turn_control 7/7, terminal_control 7/7, quit 5/5,
+zsh 8/8). Version bumped `0.6.1` → `0.6.2`.
