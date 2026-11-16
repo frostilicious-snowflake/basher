@@ -20,13 +20,14 @@
 //! and never asked to paint.
 //!
 //! The effect cards fill in each module's paint: 098 the panel, 099 the
-//! transcript hand-off, 100 the `clear` vacuum and 101 the output cascade have
-//! landed; 102 the modals and 103 the prompt accent are still to come.
+//! transcript hand-off, 100 the `clear` vacuum, 101 the output cascade and
+//! 102 the modal entrance have landed; 103 the prompt accent is still to
+//! come.
 
 use std::time::Instant;
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 
 use crate::config::UiConfig;
 
@@ -155,7 +156,15 @@ pub enum Goal {
     /// New output arrived: `rows` fresh lines at `area` (card 101).
     Output { area: Rect, rows: u16 },
     /// A Basher-owned surface opened (`open = true`) or closed (card 102).
-    Modal { rect: Rect, open: bool },
+    /// `cells` is the surface's own cells, snapshotted by the surface at the
+    /// transition (origin at (0, 0)) — the frame cannot be the effect's
+    /// source: on a close the surface is already gone from it, and on an
+    /// open it is only composed *inside* the draw the effect paints in.
+    Modal {
+        rect: Rect,
+        open: bool,
+        cells: Buffer,
+    },
     /// A line was submitted on `row` (card 103).
     Prompt { row: Rect },
 }
@@ -354,6 +363,29 @@ impl Animations {
 #[must_use]
 pub fn allowed() -> bool {
     crate::splash::animated_ok()
+}
+
+/// Capture `rect` from `buffer` as a standalone buffer with its origin at
+/// (0, 0) — the source cells for an effect that re-paints a surface (task
+/// 102). A cell outside the source buffer is skipped (it degrades to a blank
+/// rather than a panic), so a stale rect after a resize is harmless.
+#[must_use]
+pub fn snapshot(buffer: &Buffer, rect: Rect) -> Buffer {
+    let mut out = Buffer::empty(Rect::new(0, 0, rect.width, rect.height));
+    for y in 0..rect.height {
+        for x in 0..rect.width {
+            let position = Position {
+                x: rect.x + x,
+                y: rect.y + y,
+            };
+            if buffer.area().contains(position) {
+                // A clone: a `Cell` is not `Copy` (its symbol is a
+                // `CompactString`), and the source frame keeps its own cells.
+                out[(x, y)] = buffer[position].clone();
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """PTY E2E: the animation switches are real, the `clear` vacuum runs (097/100),
-and the output cascade never holds a burst back (101).
+the output cascade never holds a burst back (101), and the modal entrance
+never holds a picker back (102).
 
 Two things are proved against the real release binary over a PTY:
 
@@ -26,6 +27,12 @@ burst (`for i in $(seq 1 20); do echo L$i; done`) must land *in full* — its la
 line (`L20`) and the shell's prompt must both appear within a generous budget —
 with animations on, with `NO_ANIMATIONS=1`, and with
 `ui.animation.output: false`. Nothing is ever permanently held back.
+
+**The modal entrance (task 102, DC-089).** Same shape as the cascade: the
+command palette (`F1`) must open and *settle* — its header line must appear
+within a generous budget — with animations on, with `NO_ANIMATIONS=1`, and
+with `ui.animation.modal: false`. The settings panel's own paint is already
+asserted by the 097 checks above (its "Animations" master renders).
 
 Stdlib only (no `pyte`): the assertions are about *which bytes the terminal
 received*, which needs no screen emulation.
@@ -278,6 +285,31 @@ def cascade_checks(root, _name, env_extra, config_extra):
         session.quit()
 
 
+def modal_checks(root, _name, env_extra, config_extra):
+    """Task 102: does the palette open and settle? Returns whether the
+    palette's header appeared after `F1` (the surface is never held back by
+    the entrance). No sub-budget timing is asserted — that would be
+    flaky."""
+    config = {"llm": {"mode": "disabled"}, "ui": {"splash": False, "banner": "never"}}
+    config["ui"].update(config_extra)
+    session = Session(root, config, env_extra)
+    try:
+        if not session.wait_for("PROMPT>", timeout=15):
+            raise AssertionError("the shell prompt never appeared")
+        mark = session.mark()
+        session.send("\x1bOP")  # F1 opens the command palette
+        # A generous budget: the entrance is 120 ms, so 3 s proves the
+        # surface settled rather than measuring the settle.
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            session.pump(0.1)
+            if "type to filter" in session.since(mark):
+                return True
+        return False
+    finally:
+        session.quit()
+
+
 def main():
     if not os.path.exists(BIN):
         print(f"SKIP: {BIN} does not exist (build the release binary first)")
@@ -344,6 +376,28 @@ def main():
                     f"{label}: a 20-line burst lands in full (L20 and the prompt appear)",
                     landed,
                     "the burst's last line and/or the prompt were held back",
+                )
+            )
+        except (OSError, AssertionError) as err:
+            errors.append(f"{label}: {err}")
+
+    # The modal entrance (task 102, DC-089): the palette must open and
+    # settle (its header appears) with animations on, under the
+    # environment gate, and with the per-effect switch off.
+    for label, env_extra, config_extra in [
+        ("animations on", None, {}),
+        ("NO_ANIMATIONS", {"NO_ANIMATIONS": "1"}, {}),
+        ("ui.animation.modal=false", None, {"animation": {"modal": False}}),
+    ]:
+        try:
+            root = tempfile.mkdtemp(prefix="basher-smoke-modal-")
+            roots.append(root)
+            opened = modal_checks(root, label, env_extra, config_extra)
+            checks.append(
+                (
+                    f"{label}: the palette opens and settles (its header appears)",
+                    opened,
+                    "the palette's header never appeared after F1",
                 )
             )
         except (OSError, AssertionError) as err:

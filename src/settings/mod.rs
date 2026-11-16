@@ -24,7 +24,7 @@ mod layout;
 mod subflow;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -2571,7 +2571,27 @@ pub fn run_modal(
     terminal_status: Option<u16>,
 ) -> Result<SettingsOutcome, AppError> {
     let mut panel = SettingsPanel::new(prefill.clone(), read_only, usage, terminal_status);
-    terminal.draw(|f| panel.render(f))?;
+    // The panel owns its own frame loop, so the app's animation registry
+    // cannot reach it (task 102, DC-089): a *local* registry runs the modal
+    // entrance over ~120 ms — an exit is unnecessary, the app's frame takes
+    // over the screen when the panel closes.
+    let mut animations = crate::anim::Animations::new(&prefill.ui);
+    terminal.draw(|f| {
+        panel.render(f);
+        // The entrance starts with the panel's own first composed frame as
+        // its source cells (the frame is not the effect's source until it
+        // exists).
+        let area = f.area();
+        animations.start(
+            crate::anim::EffectId::Modal,
+            crate::anim::Goal::Modal {
+                rect: area,
+                open: true,
+                cells: crate::anim::snapshot(f.buffer_mut(), area),
+            },
+            Instant::now(),
+        );
+    })?;
     loop {
         // The driving terminal can disappear while the panel is open (a
         // scripted driver that exited): quit cleanly instead of spinning on
@@ -2580,9 +2600,10 @@ pub fn run_modal(
             return Ok(SettingsOutcome::Quit);
         }
         let in_flight = panel.in_flight();
-        let event = if in_flight {
-            // In flight: poll so the progress repaints ~10 times a second
-            // even without input (the wizard modal's pattern).
+        let event = if in_flight || animations.animating() {
+            // In flight (or mid-entrance): poll so the progress repaints
+            // ~10 times a second even without input (the wizard modal's
+            // pattern).
             match event::poll(MODAL_POLL_TIMEOUT).map_err(AppError::Io)? {
                 true => Some(event::read().map_err(AppError::Io)?),
                 false => None,
@@ -2597,23 +2618,35 @@ pub fn run_modal(
                     terminal.resize(Rect::new(0, 0, w, h))?;
                 }
                 Event::Key(key) => {
+                    // A keypress snaps the entrance to the settled frame (no
+                    // trail) and then reaches the panel unchanged.
+                    animations.cancel_all();
                     if let Some(outcome) = panel.handle_key(key) {
                         return Ok(outcome);
                     }
                 }
-                Event::Mouse(mouse) => match panel.handle_mouse(&mouse) {
-                    MouseResult::Unchanged => {}
-                    MouseResult::Changed => {}
-                    MouseResult::Exit(outcome) => return Ok(outcome),
-                },
+                Event::Mouse(mouse) => {
+                    animations.cancel_all();
+                    match panel.handle_mouse(&mouse) {
+                        MouseResult::Unchanged => {}
+                        MouseResult::Changed => {}
+                        MouseResult::Exit(outcome) => return Ok(outcome),
+                    }
+                }
                 _ => {}
             }
         }
         panel.tick();
+        let anim_now = Instant::now();
+        animations.tick(anim_now);
         // Draw every iteration (the wizard modal's pattern): a key press,
         // a mouse change, a tick, or an in-flight poll timeout can all
         // change the frame. The draw is a buffer diff — idle cost is tiny.
-        terminal.draw(|f| panel.render(f))?;
+        terminal.draw(|f| {
+            panel.render(f);
+            let area = f.area();
+            animations.paint(f.buffer_mut(), area, anim_now);
+        })?;
     }
 }
 

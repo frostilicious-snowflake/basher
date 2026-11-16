@@ -9,6 +9,23 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Basher's screens fade in instead of popping (task 102, DC-089).**
+  Basher's own surfaces get a brief entrance — a fade and a 2-row slide-up
+  over ~120 ms — instead of appearing all at once. The in-grid pickers (the
+  command palette `F1`, the fuzzy history `Ctrl+R`, `:undo`, the session
+  picker `:resume`) fade and slide in when they open, and play the reverse
+  when they close; the alternate-screen surfaces (the settings panel, the
+  wizard) fade in over their own frame loop. The effect re-paints the
+  *surface's own cells* (snapshotted at the moment of the transition) and
+  the settle is the composed frame itself, so the entrance lands exactly
+  where the surface ends up. A keypress mid-animation snaps to the settled
+  frame and reaches the surface unchanged. **A gate is never animated**
+  (DC-073): the approval gate, the quote-choice and the live transcript stay
+  instant. The switch is `:settings` → **Appearance** → **Modal**
+  (`ui.animation.modal`); the master `ui.animations` turns it (and every
+  other effect) off, as do `NO_ANIMATIONS` / `BASHER_REDUCE_MOTION`, a
+  non-colour terminal, and a multiplexer.
+
 - **New output drops in line by line (task 101, DC-088).**
   When a burst of output arrives at the prompt — three or more
   newline-terminated lines in a single drain (`ls -lh`, a long `find`, a build
@@ -255,6 +272,12 @@ and this project adheres to semantic versioning.
   listing.
 
 ### Changed
+
+- **Basher 0.13.0.** The crate version moves to `0.13.0` — a *feature* bump
+  under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets
+  `z` to 0). The fifth animation effect lands: the modal entrance —
+  Basher's own surfaces fade and slide in over ~120 ms — behind the
+  `:settings` → Appearance → **Modal** switch (task 102, DC-089).
 
 - **Basher 0.12.0.** The crate version moves to `0.12.0` — a *feature* bump
   under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets
@@ -3854,4 +3877,66 @@ cursor row read at `start`; and the "turn's overlay owns the pane" gate is
 `self.turn.is_none()` at the feed tap (the overlay is composed per frame and
 has no field of its own — the other overlay owners are user-driven views that
 a keypress would cancel anyway).
+
+### Session — 2026-11-16 (task 102: the modal entrance)
+
+**What was done.** The modal entrance (card 102, DC-089), the fifth effect
+on DC-084's registry: Basher's own surfaces get a brief fade + 2-row
+slide-up (~120 ms) instead of popping. `src/anim/modal.rs` replaces the
+inert skeleton: the effect re-paints the *surface's own cells* (a snapshot
+carried in `Goal::Modal { rect, open, cells }`) over the recorded rect —
+the foreground blends from the frame's background toward the cell's own
+colour (the transcript's `blend` idiom) while the content shifts up into
+place, through the rect's bottom edge. The pure helpers `fade(t, open)`
+(eased `0 → 1` in, `1 → 0` out) and `slide_offset(t, rows, open)` (eased
+`rows → 0` in, `0 → rows` out) are unit-tested at their endpoints and for
+monotonicity. The settled paint writes nothing, so the settle lands exactly
+on the composed frame — a settle that lands beats a clever slide with a
+trail (the card's correctness-first rule). The **in-grid pickers** are
+driven by the app: `App` records the open picker's rect each draw
+(`modal_rect`), detects the open/close transition between frames
+(`modal_transition` + `picker_rect`, the rect from the existing
+`overlay_area`), starts the effect *inside* the draw on an open (the
+picker's cells exist only after the frame is composed) and uses a
+per-frame cache (`modal_cells`) on a close — ratatui 0.30 exposes no
+previous-frame buffer (`Terminal::buffer` is gone), so the cache *is* the
+snapshot. The **alternate-screen surfaces** own their frame loops, so
+`settings::run_modal` and `wizard::run_modal` each run a *local*
+`Animations` from the config they already have: entrance on the surface's
+first frame, poll-while-animating, `cancel_all()` on input, paint in the
+render. Entrance only — no reverse exit: the owning frame repaints the
+screen the instant the surface closes. **A gate is never animated
+(DC-073), by construction**: the transition detector fires only for the
+four pickers; the approval gate, the quote-choice, the compact editor and
+the live transcript are not recorded and can never start the effect.
+Input is never swallowed: a keypress (or mouse) cancels the effect through
+the existing `cancel_all()`, so it snaps to the settled frame and reaches
+the surface unchanged. No new config field, settings row, or i18n key: the
+`ui.animation.modal` switch shipped in 097.
+
+**Evidence.** `cargo test` **1363 passed / 0 failed / 3 ignored** — nine
+new `anim::modal` tests (the helpers' endpoints and monotonicity, a foreign
+goal starting nothing, the tick settling within the duration, the paint
+staying inside its recorded rect with the cells outside untouched, an
+out-of-frame rect clipping harmlessly, a settled or cancelled effect
+painting nothing, the exit blending into the frame). `cargo fmt --check`
+clean. `scripts/smoke_animation_settings.py` **24/24** against the release
+build — three new checks: the palette opens and settles (its header
+appears within a generous 3 s budget) with animations on, under
+`NO_ANIMATIONS=1`, and with `ui.animation.modal: false`; no sub-budget
+timing is asserted (that would be flaky). The settings surface's own paint
+is already asserted by the 097 checks (its "Animations" master renders).
+Version 0.12.0 → 0.13.0.
+
+**Failures & notes.** None. Judgement calls, recorded in DC-089: the
+visual is the fade + 2-row slide-up (the card's open question) — the slide
+is what makes the surface read as a layer; the close snapshot comes from a
+per-frame cache because ratatui 0.30 removed `Terminal::buffer` (the last
+rendered frame lives in a private previous buffer), and a missing cache
+degrades to an invisible exit (no animation); the alternate-screen
+surfaces animate entrance only (a reverse exit would paint over a frame
+that is already being torn down by the owning loop); and the wizard's
+step *changes* are not animated (only the surface's entrance) — animating
+each step switch would thread the effect through the wizard's flow
+machines for a surface the user is actively driving.
 

@@ -31,7 +31,7 @@
 //! footer one legend line, so navigation is always visible and identical.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -582,10 +582,33 @@ pub fn run_modal(
         }
     }
 
+    // The wizard owns its own frame loop, so the app's animation registry
+    // cannot reach it (task 102, DC-089): a *local* registry runs the modal
+    // entrance over ~120 ms — an exit is unnecessary, the caller's frame
+    // takes over the screen when the wizard closes.
+    let mut animations = crate::anim::Animations::new(&prefill.ui);
+
     // Initial paint; after that the screen repaints on every handled event,
     // and — while a background sidecar install is in flight — on every poll
     // wake so the progress line advances with no key input.
-    terminal.draw(|f| wizard.render(f)).map_err(AppError::Io)?;
+    terminal
+        .draw(|f| {
+            wizard.render(f);
+            // The entrance starts with the wizard's own first composed frame as
+            // its source cells (the frame is not the effect's source until it
+            // exists).
+            let area = f.area();
+            animations.start(
+                crate::anim::EffectId::Modal,
+                crate::anim::Goal::Modal {
+                    rect: area,
+                    open: true,
+                    cells: crate::anim::snapshot(f.buffer_mut(), area),
+                },
+                Instant::now(),
+            );
+        })
+        .map_err(AppError::Io)?;
 
     loop {
         // The driving terminal can disappear while the wizard is open (a
@@ -594,10 +617,11 @@ pub fn run_modal(
         if liveness::lost() {
             return Ok(WizardOutcome::Aborted);
         }
-        let event = if wizard.animating() {
+        let event = if wizard.animating() || animations.animating() {
             // Something is in flight (sidecar install, SearXNG setup, a
-            // connection test or a model fetch): poll so its progress line
-            // repaints ~10 times a second even without input.
+            // connection test or a model fetch) or the entrance is running:
+            // poll so its progress line repaints ~10 times a second even
+            // without input.
             match event::poll(INSTALL_POLL_TIMEOUT).map_err(AppError::Io)? {
                 true => Some(event::read().map_err(AppError::Io)?),
                 false => None,
@@ -614,6 +638,9 @@ pub fn run_modal(
                         .map_err(AppError::Io)?;
                 }
                 Event::Key(key) => {
+                    // A keypress snaps the entrance to the settled frame (no
+                    // trail) and then reaches the wizard unchanged.
+                    animations.cancel_all();
                     if let Some(outcome) = wizard.handle_key(key) {
                         return Ok(outcome);
                     }
@@ -624,7 +651,15 @@ pub fn run_modal(
         // Background reports (SearXNG setup) apply between frames, so the
         // next draw reflects them even without a key press.
         wizard.tick();
-        terminal.draw(|f| wizard.render(f)).map_err(AppError::Io)?;
+        let anim_now = Instant::now();
+        animations.tick(anim_now);
+        terminal
+            .draw(|f| {
+                wizard.render(f);
+                let area = f.area();
+                animations.paint(f.buffer_mut(), area, anim_now);
+            })
+            .map_err(AppError::Io)?;
     }
 }
 

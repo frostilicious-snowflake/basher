@@ -423,6 +423,20 @@ struct Overlay {
     reasoning_row: Option<usize>,
 }
 
+/// A picker's modal transition (task 102, DC-089), resolved before the draw
+/// and handed to the registry inside it.
+enum ModalTransition {
+    /// A picker just opened: its cells are snapshotted from the composed
+    /// frame *inside* the draw (they exist only after it is composed).
+    Open(Rect),
+    /// A picker just closed: its exit cells are the cached snapshot of its
+    /// last composed frame (ratatui 0.30 exposes no previous-frame buffer,
+    /// and the picker is gone from this one).
+    Close { rect: Rect, cells: Buffer },
+    /// No transition; the picker, if open, keeps displaying.
+    None,
+}
+
 /// The most recent ops the undo list (`:undo`, DC-024) shows.
 const UNDO_LIST_LIMIT: usize = 20;
 
@@ -1893,6 +1907,15 @@ struct App {
     history_view: Option<HistoryView>,
     /// The open session picker (`:resume`, task 020); `None` = closed.
     resume_view: Option<ResumeView>,
+    /// The in-grid picker's rect from the last draw (task 102): the modal
+    /// entrance compares it against the current frame to detect an open/close
+    /// transition. Gates, the transcript and the compact editor are never
+    /// recorded here (a decision surface is never animated, DC-073).
+    modal_rect: Option<Rect>,
+    /// The open picker's cells as last composed (task 102): the source of
+    /// the reverse exit. ratatui 0.30 exposes no previous-frame buffer, so
+    /// the snapshot is kept fresh every frame the picker is on screen.
+    modal_cells: Option<Buffer>,
     /// The shell's current working directory for the status strip (task
     /// 016), refreshed on the HUD tick; `None` when the PTY cwd is
     /// unreadable.
@@ -2152,6 +2175,8 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         undo_view: None,
         history_view: None,
         resume_view: None,
+        modal_rect: None,
+        modal_cells: None,
         strip_cwd,
         ghost: ghost::Ghost::new(),
         ghost_cache: ghost::SuggestionCache::new(),
@@ -8473,6 +8498,49 @@ impl App {
     /// the hardware cursor at the shell's cursor. While a turn is running, the
     /// AI transcript is drawn inline — plain lines directly below the shell's
     /// cursor (DC-019) — in the same view.
+    /// The modal transition this frame (task 102, DC-089). It never fires
+    /// for a gate, the transcript or the compact editor — a decision surface
+    /// is never animated (DC-073).
+    fn modal_transition(&mut self, picker: Option<Rect>) -> ModalTransition {
+        let transition = match (self.modal_rect, picker) {
+            (None, Some(rect)) => ModalTransition::Open(rect),
+            (Some(rect), None) => {
+                // The exit's cells are the picker's last composed frame,
+                // cached while it was on screen (ratatui 0.30 exposes no
+                // previous-frame buffer). A missing cache (it cannot happen
+                // — the cache is set on the open frame) degrades to blank
+                // cells: the exit is then invisible, which is the same as
+                // no animation at all.
+                let cells = self
+                    .modal_cells
+                    .take()
+                    .unwrap_or_else(|| Buffer::empty(rect));
+                ModalTransition::Close { rect, cells }
+            }
+            // Two pickers never coexist (opening one is a no-op while
+            // another owns the overlay), so a swap cannot happen here.
+            _ => ModalTransition::None,
+        };
+        self.modal_rect = picker;
+        transition
+    }
+
+    /// The in-grid picker that owns the overlay right now, and where it
+    /// will be drawn (task 102): `None` when no picker is open. The rect
+    /// comes from [`overlay_area`] — the same geometry the overlay is
+    /// actually drawn with.
+    fn picker_rect(&self, overlay: &Option<Overlay>, main_area: Rect) -> Option<Rect> {
+        if self.palette.is_some()
+            || self.undo_view.is_some()
+            || self.history_view.is_some()
+            || self.resume_view.is_some()
+        {
+            overlay.as_ref().and_then(|o| overlay_area(o, main_area))
+        } else {
+            None
+        }
+    }
+
     fn draw(&mut self) -> Result<(), AppError> {
         // The tty winsize is the source of truth, and `terminal.draw`
         // auto-resizes its buffers to the *live* backend size before the
@@ -8541,6 +8609,16 @@ impl App {
         // The inline transcript overlay (a turn is running), composed
         // *before* the draw call (as above).
         let overlay = self.compose_overlay(main_area, editor_extra_rows);
+
+        // The modal entrance/exit (task 102, DC-089): when a picker just
+        // opened or closed between the last draw and this one, resolve its
+        // transition. An open snapshots the picker's cells inside the draw
+        // (they exist only once the frame is composed); a close uses the
+        // cached snapshot of the picker's last composed frame. Gates, the
+        // transcript and the compact editor never transition — a decision
+        // surface is never animated (DC-073).
+        let picker = self.picker_rect(&overlay, main_area);
+        let modal_transition = self.modal_transition(picker);
 
         // The `> Reasoning…` markers' absolute screen rows (DC-060): stored
         // here, between the compose and the draw, so the mouse handler can
@@ -8703,6 +8781,47 @@ impl App {
                 // composed frame, so an effect can mask or overdraw any
                 // surface. Nothing running → no buffer work at all.
                 let frame_area = f.area();
+                // The modal entrance/exit (task 102, DC-089): the effect
+                // starts with the picker's own cells. `buffer_mut` is the
+                // only buffer access `Frame` exposes — read-only use, taken
+                // after the frame is fully composed.
+                match modal_transition {
+                    ModalTransition::Open(rect) => {
+                        let cells = crate::anim::snapshot(f.buffer_mut(), rect);
+                        // Keep the exit's source fresh from the first frame
+                        // on (the exit must show the picker as it was last
+                        // composed).
+                        self.modal_cells = Some(cells.clone());
+                        self.animations.start(
+                            crate::anim::EffectId::Modal,
+                            crate::anim::Goal::Modal {
+                                rect,
+                                open: true,
+                                cells,
+                            },
+                            anim_now,
+                        );
+                    }
+                    ModalTransition::Close { rect, cells } => {
+                        self.animations.start(
+                            crate::anim::EffectId::Modal,
+                            crate::anim::Goal::Modal {
+                                rect,
+                                open: false,
+                                cells,
+                            },
+                            anim_now,
+                        );
+                    }
+                    ModalTransition::None => {
+                        // No transition, but the picker may be on screen:
+                        // keep the exit's snapshot current every frame
+                        // (ratatui 0.30 exposes no previous-frame buffer).
+                        if let Some(rect) = picker {
+                            self.modal_cells = Some(crate::anim::snapshot(f.buffer_mut(), rect));
+                        }
+                    }
+                }
                 self.animations.paint(f.buffer_mut(), frame_area, anim_now);
             })
             .map_err(AppError::Io)?;
