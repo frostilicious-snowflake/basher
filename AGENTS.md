@@ -37,6 +37,7 @@ Basher targets Linux as tier 1, macOS as tier 2, and Windows as tier 3 (ConPTY p
 
 - **Portable core, named seams**: all OS-specific code lives in an explicit seam — `src/terminal/pty.rs` (shell spawn profile, cwd query), `src/config` (paths via the `dirs` crate; use `config::config_dir()` rather than calling `dirs::config_dir()` directly), `src/hud` (metrics). Never inline `/proc` reads, `~/.config` paths, or POSIX shell assumptions elsewhere.
 - **Shell-agnostic output parsing**: seams that read shell output must match substrings that hold across shells (bash and zsh at minimum), not exact bash strings. Per-shell quirks stay inside the seam.
+- **A chord must be one the target's *default* terminal can send**: macOS composes `Option` into text (`⌥B` is `∫`), never forwards `Cmd`, and without the extended keyboard protocol collapses `Ctrl+Shift+letter` into the plain control byte. Chords and their user-facing text live in `src/input`'s `Chord` policy (DC-078); never hardcode a chord in a label, a notice or a catalogue; platform-agnostic text is the default and platform-specific text is the exception.
 - **zsh matters**: macOS defaults to zsh; changes to PTY spawn, cwd tracking, prompt capture, or quote/echo handling must at least not assume bash-only behavior. Add zsh to the E2E matrix when touching these.
 - When a change adds a new OS dependency (syscall, path convention, shell behavior), put it behind the existing seam or create one, and note the portability impact in the commit message.
 

@@ -37,12 +37,15 @@ impl Tool for LoadSkillTool {
         "load_skill"
     }
     fn description(&self) -> &str {
-        "Load a skill recipe by name (the names are listed in the Skills \
-         section of your instructions). Returns the recipe's full prompt \
-         text and the tool allowlist it expects. The allowlist is \
-         advisory: your tool set is fixed for this conversation, so if \
-         the recipe expects tools you do not have, say so instead of \
-         guessing."
+        "Load a skill recipe by name. The names are listed in the Skills \
+         section of your instructions, together with the directory those \
+         recipes live in — they are plain TOML files (`name`, `description`, \
+         `prompt`, `tools`), re-read every turn, so a new file written there \
+         (by the user, or by you with write_file) shows up in the list on the \
+         next turn. This tool returns the recipe's full prompt text and the \
+         tool allowlist it expects. The allowlist is advisory: your tool set is \
+         fixed for this conversation, so if the recipe expects tools you do not \
+         have, say so instead of guessing."
     }
     fn parameters(&self) -> Value {
         serde_json::json!({
@@ -100,6 +103,26 @@ mod tests {
 
     fn ctx() -> ToolContext {
         ToolContext::new("conv-test", crate::config::Config::default())
+    }
+
+    /// Task 092 (DC-079): the description must say the recipes are editable
+    /// files in a directory — the report was an assistant answering "skills
+    /// are a fixed built-in list".
+    #[test]
+    fn the_description_names_the_editable_file_mechanism() {
+        let tool = LoadSkillTool::new(vec![skill("commit", "x")]);
+        let description = tool.description();
+        for needle in [
+            "plain TOML files",
+            "directory",
+            "write_file",
+            "re-read every turn",
+        ] {
+            assert!(
+                description.contains(needle),
+                "missing {needle:?}: {description}"
+            );
+        }
     }
 
     #[test]

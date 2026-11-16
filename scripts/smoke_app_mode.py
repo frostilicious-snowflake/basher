@@ -62,7 +62,11 @@ CTRL_ALT_B = "\x1b\x02"
 F1 = "\x1bOP"
 
 APP_MARKER = "MOCK-APP-READY"
-PANEL_ITEM = "Panel(Ctrl+Alt+B)"
+# Task 091 (DC-078): the topbar names the platform's own chord —
+# `Panel(F12)` on macOS (where a default terminal cannot send ⌃⌥), the
+# `Ctrl+Alt+B` form everywhere else.
+MACOS = sys.platform == "darwin"
+PANEL_ITEM = "Panel(F12)" if MACOS else "Panel(Ctrl+Alt+B)"
 
 # The mock program: enter the alt screen, paint the marker + a rolling event
 # log with cursor addressing, and exit on Ctrl+X. No dependencies beyond the

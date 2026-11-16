@@ -159,7 +159,7 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
-- **Basher 0.6.0.** The crate version moves to `0.6.0` — a *feature* bump under
+- **Basher 0.6.1.** The crate version moves to `0.6.1` — a *bugfix* bump under
   the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, a feature bumps `y`
   and resets `z`). The HUD, the splash, the CLI and the `basher/…` user agent
   read it from `CARGO_PKG_VERSION`, so one edit is the whole bump. `0.2.0`
@@ -282,6 +282,23 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **Basher's chords work on a Mac, and the topbar says which keys to press
+  (task 091, DC-078).** The owner: *"ctrl+alt+b doesn't work on a mac. This goes
+  for all ctrl+alt+win shortcuts."* It never could: a default macOS terminal
+  composes `⌥` into text (`⌥B` is `∫`, `⌥S` is `ß`) and never forwards `⌘` to an
+  application, so the panel chord, the scrollback chord and the `Alt+S`/`Alt+A`/
+  `Alt+R` hotkeys were all unreachable. The panel now also answers a plain
+  **`F12`** on macOS (no terminal configuration needed at all; `F1` is Basher's
+  palette and the common TUIs claim `F1`–`F10`), plus `Ctrl+Shift+B` where the
+  terminal reports the shifted form (iTerm2's *Report modifiers using CSI u*,
+  kitty, WezTerm, Ghostty); the scrollback answers `Ctrl+Shift+↑/↓` and the
+  topbar toggles `Ctrl+Shift+S/A/R` there. The text follows the binding: on a Mac
+  the segment reads `Panel(F12)` and `AI(Ctrl+Space)`, the palette row and the
+  notices that point at the panel name the platform's key, and nothing
+  advertises `⌥` any more. `Ctrl+Alt+B` keeps working for users who enabled *Use
+  Option as Meta key* — and the `Panel(…)` segment is clickable either way,
+  which is the mouse path when a full-screen app owns the keyboard.
 
 - **A turn can be stopped, and it is never invisible (task 086, DC-073).** The
   owner opened `F1` while the assistant was working and saw the modal and the
@@ -3109,3 +3126,50 @@ Verified on the 0.6.0 build: `scripts/smoke_split_panel.py` **28/28**,
 / 0 failed / 3 ignored, `cargo fmt --check` clean. Version bumped `0.5.0` →
 `0.6.0` (a feature, per the AGENTS.md rule). Plan 086 is now complete: phases 1
 (DC-073), 2 (DC-076), 3 (DC-074), 4 (DC-075) and 5 (DC-077).
+
+### Session — 2026-11-16 (task 091: chords a Mac can actually send; 0.6.1)
+
+The owner, on macOS: *"ctrl+alt+b doesn't work on a mac. This goes for all
+ctrl+alt+win shortcuts. Can we detect if it's a mac and change to appropriate
+key binding and text?"* The audit found a real hole rather than a preference.
+Basher's chords were `Ctrl+Alt+B` (the panel), `Ctrl+Alt+↑/↓` (the scrollback)
+and plain `Alt+S`/`Alt+A`/`Alt+R` (the topbar) — and a *default* macOS terminal
+cannot deliver any of them: `⌥` composes text (`⌥B` is `∫`, `⌥S` is `ß`) unless
+*Use Option as Meta key* (Terminal.app) or *Left Option key: Esc+* (iTerm2) is
+on, and `⌘` never reaches an application at all. The tempting "use `Ctrl+Shift`
+on macOS" is a trap: without the extended keyboard protocol Terminal.app sends
+`0x02` for `⌃⇧B`, indistinguishable from readline's `Ctrl+B` — so the chord would
+either do nothing or steal a key the shell needs.
+
+What is left for a default Mac terminal is the plain `Ctrl`-byte space (taken:
+signals, EOF, readline, and Basher's own `Ctrl+Q`/`Ctrl+X`/`Ctrl+K`/`Ctrl+R`/
+`Ctrl+Space`) and the function-key row — which works (the owner demonstrably uses
+`F1`). So the policy (DC-078) is: `Ctrl+Alt+*` everywhere, plus on macOS
+`Ctrl+Shift+*` where the terminal reports it and one function key for the panel:
+**`F12`**, the one pick no common TUI claims (`F1` is Basher's palette; nano,
+htop, mc and vim take `F1`–`F10`). The text follows the binding: a `Chord` type
+in the input seam carries `label()` (prose, for notices/palette/docs) and
+`hint()` (the compact topbar parenthesis, empty when the platform's default
+terminal cannot send it — a hint must not lie), the catalogues became
+`Panel{ $keys }`/`Settings{ $keys }`/`AI{ $keys }`/`RO{ $keys }` with the chord
+supplied from Rust, `is_app_menu_key` became `is_panel_key` (it now also matches
+`F12`), and the palette's panel row reads a compile-time const so it cannot name
+a dead key. Linux output is byte-identical (`Panel(Ctrl+Alt+B)`, `Settings(S)`,
+…), and `Ctrl+Alt+B` stays accepted on macOS for the Option-as-Meta case.
+
+Method: six new unit tests exercise the matchers with *both* platform flags
+(`Ctrl+Alt` everywhere, `Ctrl+Shift`/`F12` on macOS only, `Ctrl+B` never, the
+scrollback and hotkey forms, and the labels naming a deliverable key), and
+`scripts/smoke_split_panel.py` gained two checks driven through a real PTY:
+`F12` toggles the panel on macOS and stays unbound elsewhere, and the CSI-u form
+of `Ctrl+Shift+B` follows the same rule — 30/30, with all 28 pre-existing checks
+unchanged (`Ctrl+Alt+B` still works). The HUD's own tests now build their
+expected labels from `Chord::hint` instead of hardcoding a chord the platform
+cannot send. Verified: `cargo test` **1308 passed** / 0 failed / 3 ignored,
+`cargo fmt --check` clean, `smoke_split_panel.py` 30/30, `smoke_app_mode.py`
+20/20, `smoke_selection.py` 10/10, `smoke_palette.py` 7/7, `smoke_turn_control.py`
+7/7, `smoke_terminal_control.py` 7/7, `smoke_quit.py` 5/5, `smoke_zsh.py` 8/8
+(`smoke_ai_output.py` failed on the machine's own network: the Open Terminal
+sidecar could not download `uv` — `curl: (28) Resolving timed out` — which is
+the known environmental class, not the change). Version bumped `0.6.0` →
+`0.6.1`.

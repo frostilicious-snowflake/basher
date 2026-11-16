@@ -31,6 +31,147 @@ pub enum InputAction {
 /// Mouse-wheel scroll step (lines per notch).
 const WHEEL_STEP: usize = 3;
 
+// ---- Basher's chords (tasks 057/058/091, DC-047/DC-076/DC-078) -------------
+//
+// The chords that must stay Basher's even while a full-screen app owns the
+// keyboard (and that a shell's readline does not need) are the `Ctrl+Alt+*`
+// namespace on Linux and Windows — the space the scrollback already used — plus,
+// on macOS, the forms a Mac's terminals can actually deliver. macOS is the
+// platform whose terminals *compose* `Option`-modified keys into text (`⌥B` is
+// `∫`, `⌥S` is `ß`) and never send `⌘` to an application, so `Ctrl+Alt+B` only
+// exists for a user who enabled "Use Option as Meta key" (Terminal.app) or
+// "Left Option key: Esc+" (iTerm2). Two more forms are accepted there:
+// `Ctrl+Shift+<key>` (the family `Ctrl+Shift+C` already uses, reported by
+// terminals with the extended keyboard protocol — iTerm2's "Report modifiers
+// using CSI u", kitty, WezTerm, Ghostty) and a plain function key for the panel
+// (the one thing a *default* macOS terminal always delivers; F1 is Basher's
+// palette and the common TUIs claim F1–F10, so `F12` is the pick).
+
+/// Whether Basher was built for macOS (task 091, DC-078).
+pub const MACOS: bool = cfg!(target_os = "macos");
+
+/// A Basher chord whose key (and whose user-facing text) depends on the
+/// platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chord {
+    /// The side panel toggle.
+    Panel,
+    /// The topbar's settings segment.
+    Settings,
+    /// The topbar's AI-mode segment (also `Ctrl+Space`).
+    AiMode,
+    /// The topbar's read-only segment.
+    ReadOnly,
+}
+
+/// The panel's chord text, chosen at compile time (task 091): the palette's
+/// row for it and the notices that point at it must not name a key the
+/// platform cannot send.
+pub const PANEL_CHORD_TEXT: &str = if MACOS { "F12" } else { "Ctrl+Alt+B" };
+
+impl Chord {
+    /// The chord in prose (`Ctrl+Alt+B`, `F12`, `Ctrl+Shift+↑/↓`) — for
+    /// notices, the palette and documentation.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Panel => PANEL_CHORD_TEXT,
+            Self::Settings => {
+                if MACOS {
+                    "Ctrl+Shift+S"
+                } else {
+                    "Alt+S"
+                }
+            }
+            Self::AiMode => "Ctrl+Space",
+            Self::ReadOnly => {
+                if MACOS {
+                    "Ctrl+Shift+R"
+                } else {
+                    "Alt+R"
+                }
+            }
+        }
+    }
+
+    /// The compact topbar hint, parentheses included — empty when the
+    /// platform's *default* terminal cannot deliver the chord (the mouse and
+    /// the palette are the paths there, so a hint would be a lie).
+    #[must_use]
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Panel => {
+                if MACOS {
+                    "(F12)"
+                } else {
+                    "(Ctrl+Alt+B)"
+                }
+            }
+            Self::Settings => {
+                if MACOS {
+                    ""
+                } else {
+                    "(S)"
+                }
+            }
+            Self::AiMode => {
+                if MACOS {
+                    "(Ctrl+Space)"
+                } else {
+                    "(A)"
+                }
+            }
+            Self::ReadOnly => {
+                if MACOS {
+                    ""
+                } else {
+                    "(R)"
+                }
+            }
+        }
+    }
+}
+
+/// Whether `key` is the chord `code` with Basher's modifiers: `Ctrl+Alt`
+/// everywhere, plus `Ctrl+Shift` on macOS (see the section comment above).
+fn is_chord(key: &KeyEvent, code: KeyCode, macos: bool) -> bool {
+    if key.kind != KeyEventKind::Press || key.code != code {
+        return false;
+    }
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    (control && alt) || (macos && control && shift)
+}
+
+/// [`is_chord`] for a letter, accepting the shifted code point some terminals
+/// report (`B` as well as `b`).
+fn is_chord_char(key: &KeyEvent, letter: char, macos: bool) -> bool {
+    is_chord(key, KeyCode::Char(letter.to_ascii_lowercase()), macos)
+        || is_chord(key, KeyCode::Char(letter.to_ascii_uppercase()), macos)
+}
+
+/// Whether the key toggles Basher's side panel (tasks 057/058/091, DC-047/
+/// DC-076/DC-078): `Ctrl+Alt+B` on Linux and Windows, plus `Ctrl+Shift+B` and a
+/// plain `F12` on macOS.
+///
+/// `F1` was rejected for this (many TUIs use it for help) and double-Esc was
+/// rejected (vim and readline both claim `Esc`). SHIFT is tolerated in the
+/// `Ctrl+Alt` form because some terminals report `Ctrl+Alt+Shift+B` as a
+/// shifted code point.
+#[must_use]
+pub fn is_panel_key(key: &KeyEvent) -> bool {
+    if is_chord_char(key, 'b', MACOS) {
+        return true;
+    }
+    MACOS
+        && key.kind == KeyEventKind::Press
+        && key.code == KeyCode::F(12)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 /// Translate a key event into an [`InputAction`].
 ///
 /// Only `Press` events are forwarded; repeats and releases are ignored so the
@@ -45,16 +186,13 @@ pub fn from_key(event: KeyEvent) -> InputAction {
         return InputAction::Quit;
     }
 
-    // Scrollback: Ctrl+Alt+Up / Ctrl+Alt+Down (chosen to avoid common shell and
-    // vim bindings).
-    if event.modifiers.contains(KeyModifiers::CONTROL)
-        && event.modifiers.contains(KeyModifiers::ALT)
-    {
-        return match event.code {
-            KeyCode::Up => InputAction::ScrollUp(WHEEL_STEP),
-            KeyCode::Down => InputAction::ScrollDown(WHEEL_STEP),
-            _ => InputAction::None,
-        };
+    // Scrollback: `Ctrl+Alt+Up/Down` (chosen to avoid common shell and vim
+    // bindings), or `Ctrl+Shift+Up/Down` on macOS (task 091, DC-078).
+    if is_chord(&event, KeyCode::Up, MACOS) {
+        return InputAction::ScrollUp(WHEEL_STEP);
+    }
+    if is_chord(&event, KeyCode::Down, MACOS) {
+        return InputAction::ScrollDown(WHEEL_STEP);
     }
 
     // Everything else is forwarded to the shell verbatim.
@@ -90,22 +228,6 @@ pub enum AppKeyAction {
     None,
 }
 
-/// Whether the key is Basher's one reserved escape gesture in app mode
-/// (task 057, DC-047): `Ctrl+Alt+B`.
-///
-/// The `Ctrl+Alt+*` namespace is already Basher's terminal-level space
-/// (Ctrl+Alt+Up/Down scrollback), and nano/vim/less/htop do not bind it.
-/// `F1` was rejected (many TUIs use it for help) and double-Esc was rejected
-/// (vim and readline both claim `Esc`). SHIFT is tolerated because some
-/// terminals report Ctrl+Alt+Shift+B as a shifted code point.
-#[must_use]
-pub fn is_app_menu_key(key: &KeyEvent) -> bool {
-    key.kind == KeyEventKind::Press
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && key.modifiers.contains(KeyModifiers::ALT)
-        && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B'))
-}
-
 /// Translate a key event for a full-screen app (task 057, DC-047): the one
 /// reserved Basher chord, or the bytes the app receives.
 ///
@@ -120,7 +242,7 @@ pub fn app_mode_key_action(key: &KeyEvent) -> AppKeyAction {
     if key.kind != KeyEventKind::Press {
         return AppKeyAction::None;
     }
-    if is_app_menu_key(key) {
+    if is_panel_key(key) {
         return AppKeyAction::PanelToggle;
     }
     match app_key_to_bytes(key.code, key.modifiers) {
@@ -174,7 +296,7 @@ pub fn panel_key_action(key: &KeyEvent, approval_pending: bool) -> PanelKeyActio
     if approval_pending {
         return PanelKeyAction::Approval;
     }
-    if is_app_menu_key(key) {
+    if is_panel_key(key) {
         return PanelKeyAction::TogglePanel;
     }
     if is_palette_key(key) {
@@ -323,18 +445,25 @@ pub fn compact_key_gate(key: &KeyEvent, turn_running: bool) -> bool {
 }
 
 /// The topbar action of a hotkey, if any (task 008): Alt+S → settings,
-/// Alt+A → AI-mode toggle, Alt+R → read-only toggle.
+/// Alt+A → AI-mode toggle, Alt+R → read-only toggle — or, on macOS (task 091,
+/// DC-078), `Ctrl+Shift+S/A/R`, since a default Mac terminal composes `⌥` into
+/// text (`⌥S` is `ß`).
 ///
 /// This is the one mapping shared with the clickable topbar segments
-/// (Requirement 4): the segment labels carry the same letters. Only a
-/// plain Alt+letter counts (no CONTROL — Ctrl+Alt+* is scrollback);
-/// `None` lets the key fall through to the normal routing.
+/// (Requirement 4): the segment labels carry the same letters. The `Ctrl+Alt+*`
+/// namespace is never a hotkey (it is the panel and the scrollback); `None`
+/// lets the key fall through to the normal routing.
 #[must_use]
 pub fn topbar_action(key: &KeyEvent) -> Option<TopbarAction> {
-    if key.kind != KeyEventKind::Press
-        || !key.modifiers.contains(KeyModifiers::ALT)
-        || key.modifiers.contains(KeyModifiers::CONTROL)
-    {
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt_only = alt && !control;
+    let mac_chord = MACOS && control && shift;
+    if !alt_only && !mac_chord {
         return None;
     }
     match key.code {
@@ -523,6 +652,161 @@ mod tests {
             column: col,
             row,
             modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    /// Task 091 (DC-078): the panel chord is `Ctrl+Alt+B` everywhere, and on
+    /// macOS also the forms a Mac's terminals can actually deliver.
+    #[test]
+    fn the_panel_chord_is_ctrl_alt_everywhere_plus_the_mac_forms() {
+        let ctrl_alt_b = KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert!(is_chord_char(&ctrl_alt_b, 'b', false));
+        assert!(
+            is_chord_char(&ctrl_alt_b, 'b', true),
+            "the Option-as-Meta form stays accepted"
+        );
+        // Shifted code point (some terminals report `B`).
+        let shifted = KeyEvent::new(
+            KeyCode::Char('B'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+        );
+        assert!(is_chord_char(&shifted, 'b', false));
+        // `Ctrl+Shift+B`: macOS only — on Linux/Windows it belongs to the
+        // shell (it is the control byte with a shift flag).
+        let ctrl_shift_b = KeyEvent::new(
+            KeyCode::Char('B'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert!(!is_chord_char(&ctrl_shift_b, 'b', false));
+        assert!(is_chord_char(&ctrl_shift_b, 'b', true));
+        // A release is never a chord.
+        let mut release = ctrl_alt_b;
+        release.kind = KeyEventKind::Release;
+        assert!(!is_chord_char(&release, 'b', false));
+        assert!(!is_chord_char(&release, 'b', true));
+    }
+
+    /// `Ctrl+B` alone must stay readline's (and the app's) — which is why the
+    /// macOS default-terminal answer is `F12` and not a subtler claim.
+    #[test]
+    fn plain_ctrl_b_is_never_the_panel_chord() {
+        let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(!is_chord_char(&ctrl_b, 'b', false));
+        assert!(!is_chord_char(&ctrl_b, 'b', true));
+    }
+
+    /// The matcher this build actually uses: platform-dependent, and `F12` is
+    /// macOS-only.
+    #[test]
+    fn the_panel_key_matches_the_platforms_chords() {
+        let ctrl_alt_b = KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert!(is_panel_key(&ctrl_alt_b), "the shared form");
+        let ctrl_shift_b = KeyEvent::new(
+            KeyCode::Char('B'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(is_panel_key(&ctrl_shift_b), MACOS);
+        let f12 = KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE);
+        assert_eq!(
+            is_panel_key(&f12),
+            MACOS,
+            "F12 is the macOS default-terminal key"
+        );
+        // Modifier-carrying F12, a bare letter and Ctrl+B are not the chord.
+        assert!(!is_panel_key(&KeyEvent::new(
+            KeyCode::F(12),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_panel_key(&KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::NONE
+        )));
+        assert!(!is_panel_key(&KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL
+        )));
+    }
+
+    /// The scrollback follows the same policy (macOS: `Ctrl+Shift+↑/↓`).
+    #[test]
+    fn the_scrollback_chord_follows_the_platform() {
+        let ctrl_alt_up = KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL | KeyModifiers::ALT);
+        assert!(matches!(from_key(ctrl_alt_up), InputAction::ScrollUp(_)));
+        let ctrl_alt_down = KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL | KeyModifiers::ALT);
+        assert!(matches!(
+            from_key(ctrl_alt_down),
+            InputAction::ScrollDown(_)
+        ));
+        let ctrl_shift_up = KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert_eq!(
+            matches!(from_key(ctrl_shift_up), InputAction::ScrollUp(_)),
+            MACOS
+        );
+        // Plain Ctrl+Up stays the shell's.
+        assert!(!matches!(
+            from_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL)),
+            InputAction::ScrollUp(_)
+        ));
+    }
+
+    /// The topbar hotkeys: plain `Alt+letter` everywhere, `Ctrl+Shift+letter`
+    /// on macOS as well — and `Ctrl+Alt+letter` never (it is the panel's and
+    /// the scrollback's namespace).
+    #[test]
+    fn the_topbar_hotkeys_follow_the_platform() {
+        for (code, action) in [
+            (KeyCode::Char('s'), TopbarAction::Settings),
+            (KeyCode::Char('a'), TopbarAction::ToggleAi),
+            (KeyCode::Char('r'), TopbarAction::ToggleReadOnly),
+        ] {
+            assert_eq!(
+                topbar_action(&KeyEvent::new(code, KeyModifiers::ALT)),
+                Some(action)
+            );
+        }
+        let mac_form = topbar_action(&KeyEvent::new(
+            KeyCode::Char('S'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(mac_form == Some(TopbarAction::Settings), MACOS);
+        assert_eq!(
+            topbar_action(&KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            None
+        );
+        assert_eq!(
+            topbar_action(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+            None
+        );
+    }
+
+    /// The user-facing text names a key the platform can send (task 091).
+    #[test]
+    fn the_chord_labels_name_a_deliverable_key() {
+        assert_eq!(Chord::Panel.label(), PANEL_CHORD_TEXT);
+        assert_eq!(
+            Chord::Panel.hint(),
+            if MACOS { "(F12)" } else { "(Ctrl+Alt+B)" }
+        );
+        assert_eq!(Chord::Settings.hint(), if MACOS { "" } else { "(S)" });
+        assert_eq!(
+            Chord::AiMode.hint(),
+            if MACOS { "(Ctrl+Space)" } else { "(A)" }
+        );
+        assert_eq!(Chord::ReadOnly.hint(), if MACOS { "" } else { "(R)" });
+        if MACOS {
+            // macOS never advertises `⌥`-based text: the terminal composes it.
+            assert!(!Chord::Panel.label().contains("Alt+"));
+            assert!(!Chord::Settings.label().contains("Alt+"));
+            assert!(!Chord::ReadOnly.label().contains("Alt+"));
         }
     }
 

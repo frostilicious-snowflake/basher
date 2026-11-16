@@ -83,9 +83,21 @@ pub fn system_prompt_with_skills_and_notes(
             .map(|skill| format!(" - {} — {}", skill.name, skill.description))
             .collect::<Vec<_>>()
             .join("\n");
+        // The mechanism is spelled out (task 092, DC-079): the model must know
+        // that these are *its own* editable files, where they live and what
+        // they look like — otherwise it answers "skills are a fixed list"
+        // instead of writing one.
+        let dir = crate::skills::skills_dir()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_else(|| "the skills directory".to_owned());
         format!(
-            "\n\nSkills (recipes for recurring tasks — call the `load_skill` tool \
-             with one of these names when the task matches):\n{lines}"
+            "\n\nSkills (recipes for recurring tasks — plain TOML files, one per \
+             skill, with `name`, `description`, `prompt` and `tools`, in {dir}). \
+             These come from the files in that directory, re-read every turn, so \
+             the set is not fixed: anything added there (by the user, or by you \
+             with write_file) appears in this list on the next turn. Call the \
+             `load_skill` tool with one of the names below when the task \
+             matches:\n{lines}"
         )
     };
     let notes_block = {
@@ -114,6 +126,11 @@ How to work:
 - Show the command you ran; explain failures in one line.
 - Prefer small, checkable steps over big blind ones.
 - Never call a tool that is not listed above.
+- Your instructions list what *exists*, not every detail of it, and the user
+  extends your world (skills, notes, settings). When you are unsure what you can
+  do, look it up — the files these instructions name, the data directory, the
+  project's own documentation — instead of answering from memory; "I cannot"
+  must be something you checked, not something you assumed.
 
 Safety:
 - Never run destructive commands (rm, sudo, dd, git reset --hard, ...)
@@ -229,6 +246,42 @@ mod tests {
         let tool_section = &without[..without.find("How to work:").expect("anchor")];
         assert!(with.starts_with(tool_section.trim_end_matches('\n')));
         assert!(with.contains("How to work:"));
+    }
+
+    /// Task 092 (DC-079): the index must name the *mechanism* (editable TOML
+    /// files, where they live, that they are re-read) — the owner's report was
+    /// an assistant answering "skills are a fixed list" with high confidence.
+    #[test]
+    fn the_skill_index_names_the_mechanism_and_its_directory() {
+        let prompt = system_prompt_with_skills(&config(), &sample_tools(), &sample_skills());
+        for needle in [
+            "plain TOML files",
+            "`name`, `description`, `prompt` and `tools`",
+            "re-read every turn",
+            "appears in this list on the next turn",
+            "write_file",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
+        }
+        // The directory is the real one (or the generic phrase when there is
+        // no data directory at all).
+        let dir = crate::skills::skills_dir();
+        match dir {
+            Some(dir) => assert!(
+                prompt.contains(&dir.display().to_string()),
+                "the skills directory is named: {prompt}"
+            ),
+            None => assert!(prompt.contains("the skills directory")),
+        }
+    }
+
+    /// The working agreement tells the model to check its own capabilities
+    /// instead of guessing them (task 092, DC-079).
+    #[test]
+    fn the_prompt_asks_the_model_to_verify_its_own_capabilities() {
+        let prompt = system_prompt(&config(), &sample_tools());
+        assert!(prompt.contains("look it up"), "{prompt}");
+        assert!(prompt.contains("must be something you checked"), "{prompt}");
     }
 
     #[test]

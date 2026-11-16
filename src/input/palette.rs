@@ -163,7 +163,9 @@ pub const ENTRIES: &[Entry] = &[
         command: None,
     },
     Entry {
-        keys: "Ctrl+Alt+B",
+        // Task 091 (DC-078): the panel's chord is platform-dependent, so the
+        // row reads it from the one const the code (and the notices) use.
+        keys: crate::input::PANEL_CHORD_TEXT,
         help_key: "palette-panel",
         command: None,
     },

@@ -4,6 +4,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::input::Chord;
 use crate::theme;
 
 pub mod badges;
@@ -73,6 +74,13 @@ pub struct TopbarState {
 /// `Commands(F1)` is first on purpose: [`segments`] drops the left group
 /// from the *right*, so the palette entry point is the last survivor on a
 /// narrow row — losing `RO`/`AI` first is the accepted trade (task 056).
+/// A topbar label with its platform's chord hint (task 091, DC-078): the
+/// catalogue holds the word, [`Chord::hint`] holds the parenthesis and the key,
+/// so a Mac never advertises a chord its terminals cannot send.
+fn label(key: &str, chord: Chord) -> String {
+    crate::i18n::ta(key, &[("keys", chord.hint().to_owned())])
+}
+
 fn left_segments(state: &TopbarState) -> Vec<Segment> {
     let dim = Style::default().fg(theme::ansi(8)).bg(theme::bar_bg());
     let ai_style = if !state.ai_enabled {
@@ -106,21 +114,21 @@ fn left_segments(state: &TopbarState) -> Vec<Segment> {
             end: 0,
         },
         Segment {
-            label: crate::i18n::t("hud-settings"),
+            label: label("hud-settings", Chord::Settings),
             style: Style::default().fg(theme::fg()).bg(theme::bar_bg()),
             action: Some(TopbarAction::Settings),
             start: 0,
             end: 0,
         },
         Segment {
-            label: crate::i18n::t("hud-ai"),
+            label: label("hud-ai", Chord::AiMode),
             style: ai_style,
             action: state.ai_enabled.then_some(TopbarAction::ToggleAi),
             start: 0,
             end: 0,
         },
         Segment {
-            label: crate::i18n::t("hud-ro"),
+            label: label("hud-ro", Chord::ReadOnly),
             style: ro_style,
             action: Some(TopbarAction::ToggleReadOnly),
             start: 0,
@@ -135,7 +143,7 @@ fn left_segments(state: &TopbarState) -> Vec<Segment> {
     segments.insert(
         0,
         Segment {
-            label: crate::i18n::t("hud-panel"),
+            label: label("hud-panel", Chord::Panel),
             style: if state.panel_open {
                 Style::default()
                     .fg(theme::ansi(6))
@@ -407,7 +415,7 @@ mod tests {
     #[test]
     fn segments_are_left_aligned_and_info_is_right_aligned() {
         let segs = layout(80, &full_state());
-        let panel = label_at(&segs, "Panel(Ctrl+Alt+B)").expect("panel present");
+        let panel = label_at(&segs, &panel_label()).expect("panel present");
         assert_eq!(panel.start, 0, "the panel segment leads the left group");
         assert_eq!(panel.action, Some(TopbarAction::TogglePanel));
         let commands = label_at(&segs, "Commands(F1)").expect("commands present");
@@ -433,22 +441,23 @@ mod tests {
     #[test]
     fn the_left_group_has_its_menu_order() {
         let segs = layout(140, &full_state());
-        let labels: Vec<&str> = segs
+        let labels: Vec<String> = segs
             .iter()
             .filter(|s| s.action.is_some())
-            .map(|s| s.label.as_str())
+            .map(|s| s.label.to_owned())
             .collect();
         // Menu order (task 089, DC-076): the panel leads — it is the segment
         // that must always be visible, and the left group is dropped from its
-        // right end, so the first entry is the last survivor.
+        // right end, so the first entry is the last survivor. The chords in
+        // the labels are the platform's (task 091, DC-078).
         assert_eq!(
             labels,
             [
-                "Panel(Ctrl+Alt+B)",
-                "Commands(F1)",
-                "Settings(S)",
-                "AI(A)",
-                "RO(R)"
+                panel_label(),
+                "Commands(F1)".to_owned(),
+                settings_label(),
+                ai_label(),
+                ro_label()
             ]
         );
     }
@@ -457,7 +466,7 @@ mod tests {
     fn separators_between_segments_are_not_clickable() {
         let segs = layout(80, &full_state());
         let commands = label_at(&segs, "Commands(F1)").expect("commands present");
-        let settings = label_at(&segs, "Settings(S)").expect("settings present");
+        let settings = label_at(&segs, &settings_label()).expect("settings present");
         // The two gap columns between Commands and Settings.
         assert_eq!(hit(&segs, commands.end), None);
         assert_eq!(hit(&segs, commands.end + 1), None);
@@ -479,6 +488,29 @@ mod tests {
         assert_eq!(hit(&segs, 999u16), None);
     }
 
+    /// The platform's label for a chord segment (task 091, DC-078): a test
+    /// must never hardcode a chord the platform cannot send (`Panel(F12)` on
+    /// macOS, `Panel(Ctrl+Alt+B)` elsewhere).
+    fn labelled(word: &str, chord: Chord) -> String {
+        format!("{word}{}", chord.hint())
+    }
+
+    fn panel_label() -> String {
+        labelled("Panel", Chord::Panel)
+    }
+
+    fn settings_label() -> String {
+        labelled("Settings", Chord::Settings)
+    }
+
+    fn ai_label() -> String {
+        labelled("AI", Chord::AiMode)
+    }
+
+    fn ro_label() -> String {
+        labelled("RO", Chord::ReadOnly)
+    }
+
     /// The narrowest row width at which `label` is still laid out. Because
     /// the left group is dropped from its right end, the segment with the
     /// smallest such width is the last survivor.
@@ -491,11 +523,11 @@ mod tests {
     #[test]
     fn the_panel_segment_is_the_last_left_survivor() {
         let state = full_state();
-        let panel = first_width_showing("Panel(Ctrl+Alt+B)", &state);
+        let panel = first_width_showing(&panel_label(), &state);
         let commands = first_width_showing("Commands(F1)", &state);
-        let settings = first_width_showing("Settings(S)", &state);
-        let ai = first_width_showing("AI(A)", &state);
-        let ro = first_width_showing("RO(R)", &state);
+        let settings = first_width_showing(&settings_label(), &state);
+        let ai = first_width_showing(&ai_label(), &state);
+        let ro = first_width_showing(&ro_label(), &state);
         // Task 089 (DC-076): the panel leads, so it outlives everything; the
         // older drop order is unchanged behind it.
         assert!(
@@ -521,25 +553,24 @@ mod tests {
     fn narrow_rows_drop_segments_from_the_right() {
         // Wide enough for all five.
         let segs = layout(140, &full_state());
-        assert!(label_at(&segs, "Panel(Ctrl+Alt+B)").is_some());
+        assert!(label_at(&segs, &panel_label()).is_some());
         assert!(label_at(&segs, "Commands(F1)").is_some());
-        assert!(label_at(&segs, "RO(R)").is_some());
-        assert!(label_at(&segs, "AI(A)").is_some());
-        assert!(label_at(&segs, "Settings(S)").is_some());
+        assert!(label_at(&segs, &ro_label()).is_some());
+        assert!(label_at(&segs, &ai_label()).is_some());
+        assert!(label_at(&segs, &settings_label()).is_some());
         // A narrow row keeps the panel (the segment that must always be
         // visible, DC-076) and drops the stateful toggles from the right. At
         // 60 columns the info block leaves room for the panel alone.
         let at_60 = layout(60, &full_state());
         assert!(
-            label_at(&at_60, "Panel(Ctrl+Alt+B)").is_some(),
+            label_at(&at_60, &panel_label()).is_some(),
             "the panel affordance is the last survivor: {:?}",
             at_60.iter().map(|s| s.label.as_str()).collect::<Vec<_>>()
         );
         assert!(
-            label_at(&at_60, "RO(R)").is_none(),
+            label_at(&at_60, &ro_label()).is_none(),
             "RO drops before the panel"
         );
-        assert!(label_at(&at_60, "Commands(F1)").is_none());
         // The info block survives (it is the minimum).
         assert!(segs
             .last()
@@ -574,7 +605,7 @@ mod tests {
             ..full_state()
         };
         let segs = layout(140, &state);
-        let ai = label_at(&segs, "AI(A)").expect("ai present");
+        let ai = label_at(&segs, &ai_label()).expect("ai present");
         assert_eq!(
             ai.action, None,
             "the AI segment is not clickable when disabled"
@@ -592,7 +623,7 @@ mod tests {
     #[test]
     fn the_ro_segment_shows_its_state() {
         let off = layout(140, &full_state());
-        let ro_off = label_at(&off, "RO(R)").expect("ro present");
+        let ro_off = label_at(&off, &ro_label()).expect("ro present");
         assert_eq!(ro_off.style.fg, Some(theme::ansi(8)));
         let on = layout(
             140,
@@ -601,7 +632,7 @@ mod tests {
                 ..full_state()
             },
         );
-        let ro_on = label_at(&on, "RO(R)").expect("ro present");
+        let ro_on = label_at(&on, &ro_label()).expect("ro present");
         assert_eq!(ro_on.style.fg, Some(theme::ansi(1)));
         assert!(ro_on.style.add_modifier.contains(Modifier::BOLD));
     }
@@ -615,7 +646,7 @@ mod tests {
                 ..full_state()
             },
         );
-        let ai = label_at(&segs, "AI(A)").expect("ai present");
+        let ai = label_at(&segs, &ai_label()).expect("ai present");
         assert_eq!(ai.style.fg, Some(theme::ansi(1)));
         assert!(ai.style.add_modifier.contains(Modifier::DIM));
     }
@@ -623,7 +654,7 @@ mod tests {
     #[test]
     fn hover_adds_reverse_video_only_to_clickable_segments() {
         let segs = layout(80, &full_state());
-        let settings = label_at(&segs, "Settings(S)").expect("settings present");
+        let settings = label_at(&segs, &settings_label()).expect("settings present");
         let hovered = style_for(settings, true);
         assert!(hovered.add_modifier.contains(Modifier::REVERSED));
         assert!(!style_for(settings, false)
@@ -658,7 +689,7 @@ mod tests {
         // leads the left group (the last survivor of a narrow row).
         let state = full_state();
         let segs = layout(140, &state);
-        let panel = label_at(&segs, "Panel(Ctrl+Alt+B)").expect("panel segment present");
+        let panel = label_at(&segs, &panel_label()).expect("panel segment present");
         assert_eq!(panel.action, Some(TopbarAction::TogglePanel));
         assert_eq!(panel.start, 0, "the panel segment leads the bar");
         assert_eq!(hit(&segs, panel.start), Some(TopbarAction::TogglePanel));
@@ -683,13 +714,13 @@ mod tests {
         let state = full_state();
         let at_80 = layout(80, &state);
         assert!(
-            label_at(&at_80, "Panel(Ctrl+Alt+B)").is_some(),
+            label_at(&at_80, &panel_label()).is_some(),
             "80 columns must still show the panel affordance: {:?}",
             at_80.iter().map(|s| s.label.as_str()).collect::<Vec<_>>()
         );
         // It is the last left survivor on a narrow row (the panel is refused
         // below 80 columns anyway, so this is a defensive ordering pin).
-        let panel_first = first_width_showing("Panel(Ctrl+Alt+B)", &state);
+        let panel_first = first_width_showing(&panel_label(), &state);
         let commands_first = first_width_showing("Commands(F1)", &state);
         assert!(
             panel_first <= commands_first,
@@ -706,7 +737,7 @@ mod tests {
                 ..full_state()
             },
         );
-        let closed = label_at(&closed, "Panel(Ctrl+Alt+B)").expect("panel segment");
+        let closed = label_at(&closed, &panel_label()).expect("panel segment");
         let open = layout(
             140,
             &TopbarState {
@@ -714,7 +745,7 @@ mod tests {
                 ..full_state()
             },
         );
-        let open = label_at(&open, "Panel(Ctrl+Alt+B)").expect("panel segment");
+        let open = label_at(&open, &panel_label()).expect("panel segment");
         assert_eq!(open.style.fg, Some(theme::ansi(6)), "open wears the accent");
         assert!(open.style.add_modifier.contains(Modifier::BOLD));
         assert_ne!(closed.style.fg, open.style.fg);

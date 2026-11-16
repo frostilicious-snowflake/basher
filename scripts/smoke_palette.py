@@ -36,7 +36,7 @@ def click_topbar_segment(session, label):
     """Press+release on a topbar segment, at the column it is drawn at.
 
     The bar's layout depends on the state (task 089 put the always-present
-    `Panel(Ctrl+Alt+B)` segment first), so the column is read from the rendered
+    platform's `Panel(...)` segment first), so the column is read from the rendered
     row instead of being assumed.
     """
     column = session.screen.display[0].index(label) + 1  # SGR is 1-based

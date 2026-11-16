@@ -2523,7 +2523,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             }
                             input::AppKeyAction::None => {}
                         }
-                    } else if input::is_app_menu_key(&key) {
+                    } else if input::is_panel_key(&key) {
                         // Task 058 / task 089 (DC-076): the panel chord is
                         // Basher's everywhere Basher's keyboard is — at the
                         // prompt, in AI mode and while a turn runs (so the turn
@@ -3588,7 +3588,10 @@ impl App {
             // over the app. It is kept for the side panel — say so once.
             if self.turn.is_some() && !self.panel_open {
                 self.notice = Some((
-                    "a full-screen app took the screen — the assistant's answer goes to the side panel (Ctrl+Alt+B)"
+                    format!(
+                        "a full-screen app took the screen — the assistant's answer goes to the side panel ({})",
+                        input::Chord::Panel.label()
+                    )
                         .to_owned(),
                     Instant::now(),
                 ));
@@ -6788,8 +6791,11 @@ impl App {
         // explain refuses); this is the backstop.
         if self.app_owns_screen && panel_prompt.is_none() {
             self.notice = Some((
-                "a full-screen app owns the screen — press Ctrl+Alt+B to ask in the side panel"
-                    .to_owned(),
+                format!(
+                    "a full-screen app owns the screen — press {} to ask in the side panel",
+                    input::Chord::Panel.label()
+                )
+                .to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -8432,7 +8438,10 @@ impl App {
                 Ok(()) => {
                     self.panel_focus = PaneFocus::App;
                     self.notice = Some((
-                        "the turn moved to the side panel — Ctrl+Alt+B brings it back".to_owned(),
+                        format!(
+                            "the turn moved to the side panel — {} brings it back",
+                            input::Chord::Panel.label()
+                        ),
                         Instant::now(),
                     ));
                 }
