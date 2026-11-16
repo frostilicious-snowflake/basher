@@ -9,6 +9,23 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **The cached local models can be deleted from `:settings` (task 094, DC-081).**
+  The managed local-model mode downloads multi-gigabyte GGUFs (2.6–6.6 GB) into
+  `<state>/llama/models` (`~/Library/Application Support/basher/llama/models` on
+  macOS) and keeps the `.part` file of an interrupted transfer so a download can
+  resume. There was no way to get the disk back short of `rm`: the AI section's
+  local-model rows gained a **Cached models** row that shows the size on disk
+  (`3.4 GB`, or `none`) and clears *everything* — complete GGUFs and stale
+  `.part` files alike — reporting what it freed. Deleting is a two-Enter action
+  (the first Enter arms, names the size, and a second confirms; any other key —
+  an arrow that moves the focus included — cancels the arm), because the cache
+  is rebuilt by a re-download and a single stray keypress must never free
+  gigabytes. A running managed server is stopped (its state file removed) before
+  the files go, so nothing is unlinked out from under llama.cpp. The new
+  `llamacpp::{cached_model_bytes, delete_cached_models, delete_all_cached_models}`
+  are the seam; `scripts/smoke_model_cache_delete.py` drives the whole thing over
+  a real PTY against an isolated model cache.
+
 - **The panel's transcript is selectable and copyable (task 090, DC-077).**
   The grid already had Basher's own selection (DC-075), but the panel's
   conversation is not grid content — it is composed lines — so a panel turn's
@@ -159,19 +176,19 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
-- **Basher 0.6.3.** The crate version moves to `0.6.3` — a *bugfix* bump under
-  the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, a feature bumps `y`
-  and resets `z`). The HUD, the splash, the CLI and the `basher/…` user agent
-  read it from `CARGO_PKG_VERSION`, so one edit is the whole bump. `0.6.1` was
-  the macOS chord policy (DC-078), `0.6.2` made skills a mechanism rather than a
-  roster (DC-079), and `0.6.3` is the spacey-prose gate (DC-080). `0.2.0`
-  carried the cursor-aware line mirror, `0.2.1` the quit gate and the
-  assistant's `basher` tool, `0.2.2` the app-mode paint guard (DC-072), `0.2.3`
-  the stoppable turn and the one-surface rules (DC-073), `0.3.0` the
-  assistant's control of the terminal it drives (DC-074), `0.4.0` Basher's own
-  text selection (DC-075), `0.5.0` the panel as the assistant's surface
-  everywhere (DC-076), and `0.6.0` selection inside the panel's transcript
-  (DC-077).
+- **Basher 0.7.0.** The crate version moves to `0.7.0` — a *feature* bump under
+  the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets `z`). The
+  HUD, the splash, the CLI and the `basher/…` user agent read it from
+  `CARGO_PKG_VERSION`, so one edit is the whole bump. `0.6.1` was the macOS chord
+  policy (DC-078), `0.6.2` made skills a mechanism rather than a roster (DC-079),
+  `0.6.3` was the spacey-prose gate (DC-080), and `0.7.0` clears the cached
+  local-model files from `:settings` (task 094, DC-081). `0.2.0` carried the
+  cursor-aware line mirror, `0.2.1` the quit gate and the assistant's `basher`
+  tool, `0.2.2` the app-mode paint guard (DC-072), `0.2.3` the stoppable turn and
+  the one-surface rules (DC-073), `0.3.0` the assistant's control of the terminal
+  it drives (DC-074), `0.4.0` Basher's own text selection (DC-075), `0.5.0` the
+  panel as the assistant's surface everywhere (DC-076), and `0.6.0` selection
+  inside the panel's transcript (DC-077).
 
 - **The splash and Welcome use one legible wordmark with a first-launch reveal
   (card 040).** `BASHER` in ANSI Shadow — the previous attempt transcribed the
@@ -3310,3 +3327,43 @@ environmental failures), and the rest of the suite on the 0.6.3 build:
 `smoke_terminal_control.py` 7/7, `smoke_palette.py` 7/7, `smoke_quit.py` 5/5,
 `smoke_zsh.py` 8/8, `smoke_notes.py` 15/15. Version bumped `0.6.2` → `0.6.3`
 (a bugfix, per the AGENTS.md rule).
+
+### Session — 2026-11-16 (task 094: delete the cached local models from :settings; 0.7.0)
+
+The owner asked for "a way for basher (in settings or by activating the AI) to
+delete the cached gemma models", and first wanted to know where they live on
+macOS. Answer (from `src/config/mod.rs`'s path seam): Linux uses
+`~/.local/state/basher/llama/models`, and macOS has no XDG state root, so
+`state_dir()` falls back to the data dir — **`~/Library/Application
+Support/basher/llama/models`**. On the owner's machine that held two partial
+downloads (`gemma-4-E2B…gguf.part` 97 MB, `gemma-4-E4B…gguf.part` 37 MB).
+
+Implemented the settings surface (the "or by activating the AI" half is not
+needed — the row lives where the local model is chosen, so the two can't
+disagree). `src/sidecar/llamacpp.rs` gained `cached_model_files` /
+`cached_model_bytes` / `delete_cached_models` (pure, path-taking) and
+`delete_all_cached_models` (real paths + `terminate()` first, so a live server is
+stopped and its state file removed before its weights are unlinked). `RowAction`
+gained `DeleteCachedModels`; the settings panel shows a **Cached models** row in
+local mode only, with the size as its value (`3.4 GB` / `none`) and a two-Enter
+gate: the first Enter arms and shows `press Enter again to delete <size> of
+cached models`, the second deletes and shows `✓ freed <size> of cached models`;
+`handle_key` cancels an armed confirmation on any other key (arrow focus moves
+included) and `activate` cancels it on any other row, so the arm can never
+outlive the user's attention. An empty cache says `no cached models to delete`
+instead of arming. Two `fn` pointers (`cache_bytes_fn`, `delete_cache_fn`, the
+`install_fn` pattern) keep the unit tests off the real disk. Seven new i18n keys
+in both catalogues (en/sv).
+
+Evidence: `cargo test --bins` **1318 passed** / 0 failed / 3 ignored (two new
+llamacpp tests for the summing and the delete, one new panel test that walks
+arm → arrow-cancel → confirm → empty), `cargo fmt --check` clean,
+`python3 scripts/i18n_check.py` OK (494 keys, placeholders match) and
+`--modules src/settings/{mod,layout}.rs` clean, the new
+`scripts/smoke_model_cache_delete.py` **7/7 on a real PTY** (isolated
+`XDG_STATE_HOME` cache seeded with a 2 MB GGUF and a 1 MB `.part`: the row shows
+`3 MB`, the first Enter arms without deleting, an arrow cancels, the second Enter
+frees it and reports it, the row then reads `none`, Esc closes),
+`scripts/smoke_settings_parity.py` **15/15** unchanged. Version bumped
+`0.6.3` → `0.7.0` (a feature, per the AGENTS.md rule).
+

@@ -353,6 +353,70 @@ pub fn model_installed(paths: &LlamaPaths, candidate: &CuratedModel) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.len() == candidate.download_bytes)
 }
 
+/// Every file in the models directory — the complete GGUFs *and* the
+/// resumable `.part` downloads of interrupted transfers — sorted for a
+/// deterministic walk. A directory that was never created is simply empty.
+#[must_use]
+pub fn cached_model_files(paths: &LlamaPaths) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(paths.models_dir()) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    files.sort();
+    files
+}
+
+/// The total size of the cached model files (0 when there is no cache).
+#[must_use]
+pub fn cached_model_bytes(paths: &LlamaPaths) -> u64 {
+    cached_model_files(paths)
+        .iter()
+        .filter_map(|path| fs::metadata(path).ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+/// Delete every cached model file, returning the bytes freed.
+///
+/// The whole cache is a build artifact Basher can always re-download, so this
+/// is deliberately blunt: complete models and partial `.part` files alike are
+/// removed (a stale `.part` is the usual reason a download will not resume).
+/// A first failure stops the sweep and is reported with the path.
+pub fn delete_cached_models(paths: &LlamaPaths) -> Result<u64, AppError> {
+    let mut freed = 0u64;
+    for path in cached_model_files(paths) {
+        let size = fs::metadata(&path).map_or(0, |meta| meta.len());
+        fs::remove_file(&path).map_err(|err| {
+            AppError::Sidecar(format!("could not delete {}: {err}", path.display()))
+        })?;
+        freed += size;
+    }
+    Ok(freed)
+}
+
+/// Delete the user's whole local-model cache through the real paths: stop a
+/// running managed server first (so no weights are unlinked out from under
+/// it), then remove every cached file. `None` when no home directory resolves.
+pub fn delete_all_cached_models() -> Result<u64, AppError> {
+    let Some(sidecar) = LlamaSidecar::new() else {
+        return Err(AppError::Sidecar(
+            "no home directory: the model cache cannot be managed".to_owned(),
+        ));
+    };
+    sidecar.terminate();
+    delete_cached_models(&sidecar.paths)
+}
+
+/// The bytes in the real model cache (0 when no cache is resolvable).
+#[must_use]
+pub fn real_cached_model_bytes() -> u64 {
+    LlamaPaths::default_dirs().map_or(0, |paths| cached_model_bytes(&paths))
+}
+
 /// The pure reuse decision: a healthy saved instance is reused only when it
 /// runs the same model, the same requested context size, and the same binary
 /// (whose id carries the release tag and the flavor, DC-062).
@@ -1137,6 +1201,42 @@ mod tests {
         std::fs::create_dir_all(paths.models_dir()).expect("models");
         std::fs::write(part_path(&paths.model_path(&candidate)), b"12").expect("write part");
         assert!(!model_installed(&paths, &candidate));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Task 094: the cache size counts complete models and stale `.part`
+    /// downloads alike, and a directory that was never created is empty.
+    #[test]
+    fn cached_model_bytes_sums_models_and_parts() {
+        let dir = temp_dir("cache-bytes");
+        let paths = LlamaPaths::for_root(dir.clone());
+        // No cache directory yet: nothing cached, no error.
+        assert_eq!(cached_model_bytes(&paths), 0);
+        assert!(cached_model_files(&paths).is_empty());
+        let candidate = fake_model(5);
+        std::fs::create_dir_all(paths.models_dir()).expect("models");
+        std::fs::write(paths.model_path(&candidate), b"12345").expect("model");
+        std::fs::write(part_path(&paths.model_path(&candidate)), b"123").expect("part");
+        assert_eq!(cached_model_bytes(&paths), 8);
+        assert_eq!(cached_model_files(&paths).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Task 094: deleting clears both the complete models and the partial
+    /// downloads, reports the freed bytes, and is a no-op on an empty cache.
+    #[test]
+    fn delete_cached_models_removes_every_file() {
+        let dir = temp_dir("cache-delete");
+        let paths = LlamaPaths::for_root(dir.clone());
+        // An empty (missing) cache frees nothing and does not error.
+        assert_eq!(delete_cached_models(&paths).expect("empty delete"), 0);
+        let candidate = fake_model(5);
+        std::fs::create_dir_all(paths.models_dir()).expect("models");
+        std::fs::write(paths.model_path(&candidate), b"12345").expect("model");
+        std::fs::write(part_path(&paths.model_path(&candidate)), b"123").expect("part");
+        assert_eq!(delete_cached_models(&paths).expect("delete"), 8);
+        assert_eq!(cached_model_bytes(&paths), 0);
+        assert!(!paths.model_path(&candidate).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

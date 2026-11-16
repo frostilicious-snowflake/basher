@@ -29,6 +29,9 @@ pub enum RowAction {
     ToggleAi,
     /// Cycle the managed local model (card 041, DC-053).
     CycleLocalModel,
+    /// Delete the cached managed-model files (task 094): the first Enter arms
+    /// the action, a second confirms it.
+    DeleteCachedModels,
     /// Start editing the endpoint base URL.
     EditEndpoint,
     /// Start editing the model id.

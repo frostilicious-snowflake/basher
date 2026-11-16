@@ -188,6 +188,17 @@ pub struct SettingsPanel {
     usage: Option<(usize, usize)>,
     /// The sidecar port when the service is running (Open Terminal row).
     terminal_status: Option<u16>,
+    /// The bytes in the managed-model cache (the AI section's delete row).
+    cached_bytes: u64,
+    /// The delete row's first Enter armed the action; a second confirms.
+    delete_armed: bool,
+    /// The delete row's last outcome line (`None` = nothing to report).
+    delete_status: Option<String>,
+    /// Reads the cache size (a function pointer so tests stay off the real
+    /// cache — the `install_fn` seam's pattern).
+    cache_bytes_fn: fn() -> u64,
+    /// Deletes the cache (a function pointer so tests never touch the disk).
+    delete_cache_fn: fn() -> Result<u64, AppError>,
     /// The install-thread spawner (a function pointer so tests substitute a
     /// fake that never shells out).
     install_fn: fn(SearxngSidecar, Arc<Mutex<SetupProgress>>),
@@ -274,6 +285,11 @@ impl SettingsPanel {
             subflow_scroll: 0,
             usage,
             terminal_status,
+            cached_bytes: llamacpp::real_cached_model_bytes(),
+            delete_armed: false,
+            delete_status: None,
+            cache_bytes_fn: llamacpp::real_cached_model_bytes,
+            delete_cache_fn: llamacpp::delete_all_cached_models,
             install_fn: searxng::spawn_private_install,
             size: (80, 24),
         };
@@ -286,6 +302,15 @@ impl SettingsPanel {
     /// Replace the install spawner (tests only).
     pub fn set_install_fn(&mut self, install_fn: fn(SearxngSidecar, Arc<Mutex<SetupProgress>>)) {
         self.install_fn = install_fn;
+    }
+
+    /// Replace the model-cache readers (tests only: the real ones would touch
+    /// the developer's cache). Refreshes the displayed size.
+    #[cfg(test)]
+    pub fn set_cache_fns(&mut self, bytes: fn() -> u64, delete: fn() -> Result<u64, AppError>) {
+        self.cache_bytes_fn = bytes;
+        self.delete_cache_fn = delete;
+        self.cached_bytes = (self.cache_bytes_fn)();
     }
 
     // ── The model ──
@@ -345,6 +370,27 @@ impl SettingsPanel {
                     self.local_model_hint(),
                     false,
                 ));
+                // Task 094: the downloaded GGUFs live on disk until the user
+                // clears them — one row, two Enters, so a multi-gigabyte cache
+                // never disappears on a single stray keypress.
+                ai_rows.push(SettingsRow::new(
+                    t("settings-cached-models"),
+                    RowKind::Action,
+                    Some(RowAction::DeleteCachedModels),
+                    self.cached_models_value(),
+                    Some(t("settings-cached-models-hint")),
+                    false,
+                ));
+                if self.delete_armed || self.delete_status.is_some() {
+                    ai_rows.push(SettingsRow::new(
+                        "",
+                        RowKind::Info,
+                        None,
+                        self.delete_status_line(),
+                        None,
+                        false,
+                    ));
+                }
                 ai_rows.push(SettingsRow::new(
                     t("settings-context-window"),
                     RowKind::Text,
@@ -685,6 +731,7 @@ impl SettingsPanel {
             Some(RowAction::ToggleSearch | RowAction::ToggleFetch) => t("settings-footer-tool"),
             Some(RowAction::ToggleAi) => t("settings-footer-ai"),
             Some(RowAction::CycleLocalModel) => t("settings-footer-local-model"),
+            Some(RowAction::DeleteCachedModels) => t("settings-footer-delete-models"),
             Some(RowAction::CycleTheme | RowAction::CycleBanner | RowAction::CycleLanguage) => {
                 t("settings-footer-cycle")
             }
@@ -829,6 +876,55 @@ impl SettingsPanel {
                     ],
                 )
             })
+    }
+
+    /// The managed-model delete row's value: the cached size, or a plain
+    /// "none" when nothing is on disk.
+    fn cached_models_value(&self) -> String {
+        if self.cached_bytes == 0 {
+            return t("settings-cached-models-none");
+        }
+        llamacpp::display_size(self.cached_bytes)
+    }
+
+    /// The line under the delete row: the armed prompt, or the last outcome.
+    fn delete_status_line(&self) -> String {
+        if self.delete_armed {
+            return ta(
+                "settings-cached-models-confirm",
+                &[("size", llamacpp::display_size(self.cached_bytes))],
+            );
+        }
+        self.delete_status.clone().unwrap_or_default()
+    }
+
+    /// Enter on the cached-models row (task 094): arm the deletion, then — on
+    /// a second Enter — stop the managed server and remove every cached model
+    /// file, reporting what was freed. An empty cache says so instead of
+    /// arming.
+    fn confirm_delete_cached_models(&mut self) {
+        if !self.delete_armed {
+            if self.cached_bytes == 0 {
+                self.delete_status = Some(t("settings-cached-models-empty"));
+                return;
+            }
+            self.delete_armed = true;
+            self.delete_status = None;
+            return;
+        }
+        self.delete_armed = false;
+        let outcome = (self.delete_cache_fn)();
+        self.cached_bytes = (self.cache_bytes_fn)();
+        self.delete_status = Some(match outcome {
+            Ok(freed) => ta(
+                "settings-cached-models-deleted",
+                &[("size", llamacpp::display_size(freed))],
+            ),
+            Err(err) => ta(
+                "settings-cached-models-error",
+                &[("error", err.to_string())],
+            ),
+        });
     }
 
     /// Whether the endpoint-test status line should be shown: while a test
@@ -1034,6 +1130,11 @@ impl SettingsPanel {
     /// is over (Save / Cancel).
     fn activate(&mut self, row: usize) -> Option<SettingsOutcome> {
         let action = self.model().flat_rows()[row].action;
+        // Any other activation cancels a pending cache-delete confirmation
+        // (the armed row itself is handled below).
+        if action != Some(RowAction::DeleteCachedModels) {
+            self.delete_armed = false;
+        }
         match action {
             Some(RowAction::ToggleAi) => {
                 // Enter changes *which* kind of AI it is (endpoint ↔ local);
@@ -1055,6 +1156,10 @@ impl SettingsPanel {
                     .unwrap_or(0);
                 let next = (index + 1) % models.len();
                 self.draft.llm.local_model = Some(models[next].id.to_owned());
+                None
+            }
+            Some(RowAction::DeleteCachedModels) => {
+                self.confirm_delete_cached_models();
                 None
             }
             Some(RowAction::EditEndpoint) => {
@@ -1159,6 +1264,12 @@ impl SettingsPanel {
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<SettingsOutcome> {
         if key.kind != KeyEventKind::Press {
             return None;
+        }
+        // A pending cache-delete confirmation is canceled by any key but the
+        // confirming Enter (task 094) — arrows that move focus off the row
+        // included, so the arm never outlives the user's attention.
+        if self.delete_armed && key.code != KeyCode::Enter {
+            self.delete_armed = false;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('q') {
@@ -2812,6 +2923,96 @@ mod tests {
         // Enter changes the kind: Native → endpoint (task 075).
         enter_on_action(&mut p, RowAction::ToggleAi);
         assert_eq!(p.draft.llm.mode, LlmMode::OpenAiCompatible);
+    }
+
+    // ── Task 094: the cached-model delete row ──
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FAKE_CACHE: AtomicU64 = AtomicU64::new(0);
+    static FAKE_DELETES: AtomicU64 = AtomicU64::new(0);
+
+    fn fake_cache_bytes() -> u64 {
+        FAKE_CACHE.load(Ordering::Relaxed)
+    }
+
+    fn fake_delete() -> Result<u64, crate::error::AppError> {
+        FAKE_DELETES.fetch_add(1, Ordering::Relaxed);
+        Ok(FAKE_CACHE.swap(0, Ordering::Relaxed))
+    }
+
+    /// The delete row appears only in local mode, shows the cached size, and
+    /// needs two Enters: the first arms (nothing deleted), the second clears
+    /// the cache. An arrow key cancels an armed confirmation.
+    #[test]
+    fn the_cached_models_row_arms_then_deletes() {
+        FAKE_CACHE.store(3_000_000_000, Ordering::Relaxed);
+        FAKE_DELETES.store(0, Ordering::Relaxed);
+        let mut p = panel();
+        p.draft.llm.mode = LlmMode::Native;
+        p.set_cache_fns(fake_cache_bytes, fake_delete);
+        assert_eq!(p.cached_bytes, 3_000_000_000);
+
+        let row = &p.model().flat_rows()[row_of(&p, RowAction::DeleteCachedModels)];
+        assert_eq!(row.label, "Cached models");
+        assert_eq!(row.value, "3.0 GB", "the row shows the cached size");
+
+        // First Enter arms: nothing is deleted, and the confirm line names
+        // the size it is about to free.
+        assert_eq!(enter_on_action(&mut p, RowAction::DeleteCachedModels), None);
+        assert!(p.delete_armed);
+        assert_eq!(
+            FAKE_DELETES.load(Ordering::Relaxed),
+            0,
+            "armed, not deleted"
+        );
+        assert!(
+            p.model()
+                .flat_rows()
+                .iter()
+                .any(|r| r.kind == RowKind::Info && r.value.contains("press Enter again")),
+            "the armed line asks for confirmation"
+        );
+
+        // The second Enter deletes and reports the freed bytes.
+        press(&mut p, KeyCode::Enter);
+        assert!(!p.delete_armed);
+        assert_eq!(FAKE_DELETES.load(Ordering::Relaxed), 1);
+        assert_eq!(p.cached_bytes, 0, "the displayed size follows the disk");
+        assert_eq!(
+            p.model().flat_rows()[row_of(&p, RowAction::DeleteCachedModels)].value,
+            "none"
+        );
+
+        // An arrow key cancels a fresh arm (so the confirm never lingers).
+        FAKE_CACHE.store(1_000, Ordering::Relaxed);
+        p.set_cache_fns(fake_cache_bytes, fake_delete);
+        focus_action(&mut p, RowAction::DeleteCachedModels);
+        press(&mut p, KeyCode::Enter);
+        assert!(p.delete_armed);
+        press(&mut p, KeyCode::Down);
+        assert!(!p.delete_armed);
+        assert_eq!(
+            FAKE_DELETES.load(Ordering::Relaxed),
+            1,
+            "still just one delete"
+        );
+
+        // An empty cache says so instead of arming a pointless confirmation.
+        FAKE_CACHE.store(0, Ordering::Relaxed);
+        p.set_cache_fns(fake_cache_bytes, fake_delete);
+        focus_action(&mut p, RowAction::DeleteCachedModels);
+        assert_eq!(
+            p.model().flat_rows()[row_of(&p, RowAction::DeleteCachedModels)].value,
+            "none"
+        );
+        press(&mut p, KeyCode::Enter);
+        assert!(!p.delete_armed);
+        assert_eq!(
+            FAKE_DELETES.load(Ordering::Relaxed),
+            1,
+            "no delete on empty"
+        );
     }
 
     /// DC-058: the splash intro is a plain on/off row, on by default.
