@@ -39,6 +39,11 @@ pub enum AskReason {
     Sentence,
     /// The line has an unterminated quote and starts with a command.
     Quote,
+    /// The first word is a command and the line is *spacey* enough to be a
+    /// sentence with a file name or an odd word in it (task 093, DC-080):
+    /// `du kan läsa README.md åt mig och sammanfatta` is prose whose first word
+    /// happens to be the `du` command.
+    Prose,
 }
 
 /// Where a submitted line should go.
@@ -55,6 +60,29 @@ pub enum Route {
 /// How many words a plain statement needs before it is treated as prose.
 /// A punctuated sentence (a question, an exclamation, a comma) needs one fewer.
 const SENTENCE_WORDS: usize = 4;
+
+/// Spaces at which a *command-shaped* line is spacey enough to be prose rather
+/// than a command with arguments (task 093, DC-080 — the owner's heuristic:
+/// "count the number of spaces"). A real command with a few arguments rarely
+/// gets here: flags, absolute paths and quotes are guarded below.
+const PROSE_SPACES: usize = 5;
+
+/// …and when the previous line was answered by the assistant: mid-conversation,
+/// two spaces are enough to ask (the owner's second rule).
+const PROSE_SPACES_AFTER_AI: usize = 2;
+
+/// …and for these commands, whose names are ordinary English or Swedish words,
+/// three spaces are enough: they are exactly the collisions this asks about.
+const PROSE_SPACES_TRAP: usize = 3;
+
+/// Commands that read as prose in English or Swedish (`du` is *you*, `man` is
+/// *one*, `cat`/`find`/`make`/`sort`/`more` are plain words). Only they lower
+/// the space threshold; they never change what a command *does*.
+const PROSE_TRAPS: &[&str] = &[
+    "at", "cat", "cut", "date", "du", "expr", "false", "find", "head", "join", "kill", "let",
+    "less", "make", "man", "more", "nice", "read", "seq", "sleep", "sort", "split", "tail", "test",
+    "time", "top", "touch", "true", "wait", "what", "which", "who", "yes",
+];
 
 /// Punctuation that marks prose. These never change what a command does, so
 /// their presence must not disqualify a sentence: `who wrote this?` is prose,
@@ -82,6 +110,59 @@ const SHELL_BUILTINS: [&str; 51] = [
 #[must_use]
 pub fn is_shell_builtin(word: &str) -> bool {
     SHELL_BUILTINS.contains(&word)
+}
+
+/// Whether the line carries a shell operator — a pipeline, a sequence, a
+/// redirect, a substitution, a glob or a comment (task 093, DC-080).
+///
+/// Such a line is a shell line whatever its first word is: it is never prose
+/// (DC-068 uses the same set to disqualify a sentence), and when the first word
+/// is *unknown* the shell is still the right home — bash prints its error and
+/// the 127 seam escalates to the assistant, with the line intact and retryable
+/// (`foo | grep x`, `$HOME/bin/tool --help`, `# a comment`).
+#[must_use]
+pub fn has_shell_operator(line: &str) -> bool {
+    line.chars().any(|c| "|&;<>$`*[]{}#=".contains(c))
+}
+
+/// Whether a command-shaped line is *spacey* enough to be a sentence with a
+/// file name, an apostrophe-free odd word or a flag in it (task 093, DC-080).
+///
+/// The guards come first, and each one means "a deliberate command, never a
+/// guess":
+///
+/// - a shell operator (`|`, `&`, `;`, `>`, `<`, `$`, `` ` ``) is a pipeline,
+///   a redirect or a substitution — a command, however many spaces it has;
+/// - a quote is a deliberate argument (`git commit -m "x y z"`), and an
+///   *unbalanced* one is already [`AskReason::Quote`]'s case;
+/// - a token starting with `-`, `~` or `/` is a flag or an absolute/home path
+///   (`du -sh /var/log`, `ls -la a b c d e`).
+///
+/// Then the owner's counts: five spaces always ask; two ask when the previous
+/// line was answered by the assistant; three ask for a command whose name is an
+/// ordinary word ([`PROSE_TRAPS`]).
+#[must_use]
+pub fn looks_spacey(line: &str, after_ai: bool) -> bool {
+    if line.chars().any(|c| "|&;<>$`".contains(c)) {
+        return false;
+    }
+    if line.contains('\'') || line.contains('"') {
+        return false;
+    }
+    if line
+        .split_whitespace()
+        .any(|token| token.starts_with('-') || token.starts_with('~') || token.starts_with('/'))
+    {
+        return false;
+    }
+    let spaces = line.matches(' ').count();
+    if spaces >= PROSE_SPACES {
+        return true;
+    }
+    if after_ai && spaces >= PROSE_SPACES_AFTER_AI {
+        return true;
+    }
+    first_word(line).is_some_and(|word| PROSE_TRAPS.contains(&word)) && spaces >= PROSE_SPACES_TRAP
 }
 
 /// Whether a token looks like a path rather than a word (`./x`, `/usr/bin/x`,
@@ -181,12 +262,22 @@ fn has_sentence_punctuation(line: &str) -> bool {
     line.chars().any(|c| matches!(c, '?' | '!' | '.' | ','))
 }
 
+/// What the router knows about the session beyond the line itself (task 093,
+/// DC-080).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Context {
+    /// The assistant is configured at all — with it off every line is the
+    /// shell's, exactly as a plain terminal behaves.
+    pub ai_enabled: bool,
+    /// The previous line was answered by the assistant: mid-conversation, a
+    /// command-shaped line with a couple of spaces is more likely prose.
+    pub after_ai: bool,
+}
+
 /// Decide where `line` goes. `is_command` is the caller's PATH index (plus
-/// anything else it knows); `ai_enabled` is whether the assistant is
-/// configured at all — with it off, every line is the shell's, exactly as a
-/// plain terminal behaves.
+/// anything else it knows).
 #[must_use]
-pub fn route(line: &str, is_command: &dyn Fn(&str) -> bool, ai_enabled: bool) -> Route {
+pub fn route(line: &str, is_command: &dyn Fn(&str) -> bool, ctx: Context) -> Route {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Route::Shell;
@@ -202,21 +293,38 @@ pub fn route(line: &str, is_command: &dyn Fn(&str) -> bool, ai_enabled: bool) ->
     let command = is_command(word) || is_shell_builtin(word) || looks_like_a_path(word);
     let quoted = crate::input::has_unbalanced_quote(trimmed);
     if command {
-        // Prose wins over the quote check: a question with an apostrophe
-        // (`find out what's wrong?`) is a sentence, not a shell line that
-        // happens to open a quote (DC-068).
-        if ai_enabled && looks_like_a_sentence(trimmed) {
-            if has_sentence_punctuation(trimmed) {
-                return Route::Ai;
+        if ctx.ai_enabled {
+            // Prose wins over the quote check: a question with an apostrophe
+            // (`find out what's wrong?`) is a sentence, not a shell line that
+            // happens to open a quote (DC-068).
+            if looks_like_a_sentence(trimmed) {
+                if has_sentence_punctuation(trimmed) {
+                    return Route::Ai;
+                }
+                return Route::Ask(AskReason::Sentence);
             }
-            return Route::Ask(AskReason::Sentence);
+            // Not sentence-shaped — but a spacey line whose first word is a
+            // command is still more likely to be prose than a command with
+            // arguments (task 093, DC-080): `du kan läsa README.md åt mig`.
+            // Ask, so the default (Enter) stays the shell.
+            if looks_spacey(trimmed, ctx.after_ai) {
+                return Route::Ask(AskReason::Prose);
+            }
         }
         if quoted {
             return Route::Ask(AskReason::Quote);
         }
         return Route::Shell;
     }
-    if ai_enabled {
+    if ctx.ai_enabled {
+        // Not a command… but a line with a shell operator is still a shell
+        // line (task 093, DC-080): bash either runs it or reports the error,
+        // and the 127 seam still offers the assistant with the line intact.
+        // Without an operator the DC-044 rule stands: prose goes straight to
+        // the assistant, no bash round trip.
+        if has_shell_operator(trimmed) {
+            return Route::Shell;
+        }
         Route::Ai
     } else {
         // No assistant: bash prints its error, as it always did.
@@ -235,12 +343,26 @@ pub fn ask_line(reason: AskReason, line: &str) -> String {
              [y = assistant · ⏎/n = shell]",
             first_word(line).unwrap_or(line)
         ),
+        AskReason::Prose => format!(
+            "that could be a sentence for the assistant rather than a `{}` command: send it to \
+             the assistant, or run it in the shell? [y = assistant · ⏎/n = shell]",
+            first_word(line).unwrap_or(line)
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The router's session context: assistant on (or off), and whether the
+    /// previous line went to it.
+    fn ctx(ai_enabled: bool, after_ai: bool) -> Context {
+        Context {
+            ai_enabled,
+            after_ai,
+        }
+    }
 
     /// A stand-in PATH index: `git`, `ls`, `vi`, `cargo`.
     fn known(word: &str) -> bool {
@@ -260,15 +382,126 @@ mod tests {
             "find",
             "make",
             "echo",
+            // The Swedish prose collisions of task 093 (DC-080): `du` (you)
+            // and `man` (one) are real commands.
+            "du",
+            "man",
+            "sort",
+            "test",
+            "cat",
         ]
         .contains(&word)
     }
 
+    /// Task 093 (DC-080): the owner's Swedish sentence whose first word is the
+    /// `du` command asks instead of running in the shell.
+    #[test]
+    fn a_prose_sentence_with_a_command_first_word_asks() {
+        let line = "du kan kan läsa README.md åt mig och sammanfatta";
+        assert_eq!(
+            route(line, &known, ctx(true, false)),
+            Route::Ask(AskReason::Prose)
+        );
+        // The prompt names the word that collided and both choices.
+        let prompt = ask_line(AskReason::Prose, line);
+        assert!(prompt.contains("`du`"), "{prompt}");
+        assert!(prompt.contains("y = assistant"), "{prompt}");
+        assert!(prompt.contains("shell"), "{prompt}");
+        // Reversed roles: `man` is *one* in Swedish.
+        assert_eq!(
+            route(
+                "man kan läsa README.md åt mig och sammanfatta",
+                &known,
+                ctx(true, false)
+            ),
+            Route::Ask(AskReason::Prose)
+        );
+    }
+
+    /// The guards: a flag, an absolute path, an operator or a quote means a
+    /// deliberate command, however many spaces it has.
+    #[test]
+    fn a_deliberate_command_shape_never_asks() {
+        for line in [
+            "du -sh /var/log",
+            "ls -la /a /b /c /d",
+            "man -k printf",
+            "cat a b c d e | sort -r",
+            "du kan läsa README.md åt mig & sammanfatta",
+            "git commit -m \"a b c d e f\"",
+        ] {
+            assert_eq!(
+                route(line, &known, ctx(true, false)),
+                Route::Shell,
+                "{line} is a command"
+            );
+        }
+    }
+
+    /// A conversation in progress lowers the bar (the owner's second rule): two
+    /// spaces are enough to ask, and a turn that went to the shell resets it.
+    #[test]
+    fn a_previous_assistant_turn_lowers_the_bar() {
+        let line = "git läser README.md åt mig";
+        assert_eq!(route(line, &known, ctx(true, false)), Route::Shell);
+        assert_eq!(
+            route(line, &known, ctx(true, true)),
+            Route::Ask(AskReason::Prose)
+        );
+        // A real command with flags stays a command either way.
+        assert_eq!(
+            route("git status -sb", &known, ctx(true, true)),
+            Route::Shell
+        );
+        assert_eq!(
+            route("git add a b c d e", &known, ctx(true, true)),
+            Route::Ask(AskReason::Sentence),
+            "an all-plain-word run is the sentence case, which asks first"
+        );
+    }
+
+    /// A command whose name is an ordinary word asks sooner than others.
+    #[test]
+    fn a_prose_trap_word_lowers_the_bar_on_its_own() {
+        let line = "du läser README.md åt mig";
+        assert_eq!(
+            route(line, &known, ctx(true, false)),
+            Route::Ask(AskReason::Prose)
+        );
+        assert_eq!(
+            route("git läser README.md åt mig", &known, ctx(true, false)),
+            Route::Shell,
+            "the same shape without a trap word is a command"
+        );
+        // Two words are never enough, trap or not.
+        assert_eq!(
+            route("du README.md", &known, ctx(true, false)),
+            Route::Shell
+        );
+        assert_eq!(route("sort filen", &known, ctx(true, true)), Route::Shell);
+    }
+
+    /// With the assistant off, nothing is asked: plain terminal behaviour.
+    #[test]
+    fn no_assistant_never_asks_about_prose() {
+        assert_eq!(
+            route(
+                "du kan läsa README.md åt mig och sammanfatta",
+                &known,
+                ctx(false, true)
+            ),
+            Route::Shell
+        );
+    }
+
     #[test]
     fn a_known_command_goes_to_the_shell() {
-        assert_eq!(route("git status", &known, true), Route::Shell);
-        assert_eq!(route("ls -la /tmp", &known, true), Route::Shell);
-        assert_eq!(route("cargo build --release", &known, true), Route::Shell);
+        assert_eq!(route("git status", &known, ctx(true, false)), Route::Shell);
+        assert_eq!(route("ls -la /tmp", &known, ctx(true, false)), Route::Shell);
+        assert_eq!(
+            route("cargo build --release", &known, ctx(true, false)),
+            Route::Shell
+        );
     }
 
     #[test]
@@ -276,34 +509,60 @@ mod tests {
         // DC-067: the caller's set includes the names the shell defines, so
         // `ll` (an alias) must not be mistaken for prose.
         let with_aliases = |word: &str| known(word) || ["ll", "gs"].contains(&word);
-        assert_eq!(route("ll", &with_aliases, true), Route::Shell);
-        assert_eq!(route("ll -la", &with_aliases, true), Route::Shell);
-        assert_eq!(route("gs main", &with_aliases, true), Route::Shell);
+        assert_eq!(route("ll", &with_aliases, ctx(true, false)), Route::Shell);
+        assert_eq!(
+            route("ll -la", &with_aliases, ctx(true, false)),
+            Route::Shell
+        );
+        assert_eq!(
+            route("gs main", &with_aliases, ctx(true, false)),
+            Route::Shell
+        );
     }
 
     #[test]
     fn a_builtin_goes_to_the_shell() {
-        assert_eq!(route("cd ..", &known, true), Route::Shell);
-        assert_eq!(route("export FOO=bar", &known, true), Route::Shell);
-        assert_eq!(route("pwd", &known, true), Route::Shell);
+        assert_eq!(route("cd ..", &known, ctx(true, false)), Route::Shell);
+        assert_eq!(
+            route("export FOO=bar", &known, ctx(true, false)),
+            Route::Shell
+        );
+        assert_eq!(route("pwd", &known, ctx(true, false)), Route::Shell);
     }
 
     #[test]
     fn a_phrase_goes_straight_to_the_assistant() {
-        assert_eq!(route("explain the widget", &known, true), Route::Ai);
-        assert_eq!(route("what does this error mean", &known, true), Route::Ai);
+        assert_eq!(
+            route("explain the widget", &known, ctx(true, false)),
+            Route::Ai
+        );
+        assert_eq!(
+            route("what does this error mean", &known, ctx(true, false)),
+            Route::Ai
+        );
         // A first word that is not on this machine.
         assert_eq!(
-            route("startpage höll på att gå igenom kodbasen", &known, true),
+            route(
+                "startpage höll på att gå igenom kodbasen",
+                &known,
+                ctx(true, false)
+            ),
             Route::Ai
         );
     }
 
     #[test]
     fn with_the_assistant_off_everything_goes_to_the_shell() {
-        assert_eq!(route("explain the widget", &known, false), Route::Shell);
         assert_eq!(
-            route("vi höll på att gå igenom kodbasen här", &known, false),
+            route("explain the widget", &known, ctx(false, false)),
+            Route::Shell
+        );
+        assert_eq!(
+            route(
+                "vi höll på att gå igenom kodbasen här",
+                &known,
+                ctx(false, false)
+            ),
             Route::Shell
         );
     }
@@ -313,11 +572,15 @@ mod tests {
         // `vi` is a real command (the editor), but this reads like prose: the
         // owner's exact example. Ask rather than opening the editor.
         assert_eq!(
-            route("vi höll på att gå igenom kodbasen här", &known, true),
+            route(
+                "vi höll på att gå igenom kodbasen här",
+                &known,
+                ctx(true, false)
+            ),
             Route::Ask(AskReason::Sentence)
         );
         assert_eq!(
-            route("ls vi har många filer här", &known, true),
+            route("ls vi har många filer här", &known, ctx(true, false)),
             Route::Ask(AskReason::Sentence)
         );
     }
@@ -325,16 +588,26 @@ mod tests {
     #[test]
     fn a_command_with_arguments_never_asks() {
         // Flags, paths, dots: a real command line.
-        assert_eq!(route("ls -la var log nginx", &known, true), Route::Shell);
+        assert_eq!(
+            route("ls -la var log nginx", &known, ctx(true, false)),
+            Route::Shell
+        );
         // No flags, no paths, four words: this one asks (Enter = shell).
         assert_eq!(
-            route("ls var log nginx", &known, true),
+            route("ls var log nginx", &known, ctx(true, false)),
             Route::Ask(AskReason::Sentence)
         );
-        assert_eq!(route("git log oneline", &known, true), Route::Shell);
+        assert_eq!(
+            route("git log oneline", &known, ctx(true, false)),
+            Route::Shell
+        );
         // A hyphenated argument (a package name) too.
         assert_eq!(
-            route("command apt install build-essential", &known, true),
+            route(
+                "command apt install build-essential",
+                &known,
+                ctx(true, false)
+            ),
             Route::Shell
         );
         // `command` is a prefix, `apt` the command, the hyphenated package
@@ -343,16 +616,22 @@ mod tests {
 
     #[test]
     fn a_path_or_a_prefixed_command_is_a_command() {
-        assert_eq!(route("./deploy.sh now please", &known, true), Route::Shell);
         assert_eq!(
-            route("/usr/local/bin/tool a b c", &known, true),
+            route("./deploy.sh now please", &known, ctx(true, false)),
             Route::Shell
         );
-        assert_eq!(route("FOO=1 BAR=2 cargo run", &known, true), Route::Shell);
+        assert_eq!(
+            route("/usr/local/bin/tool a b c", &known, ctx(true, false)),
+            Route::Shell
+        );
+        assert_eq!(
+            route("FOO=1 BAR=2 cargo run", &known, ctx(true, false)),
+            Route::Shell
+        );
         // A prefix and its command, four plain words: this one asks (the
         // heuristic's known cost — Enter runs it in the shell).
         assert_eq!(
-            route("sudo systemctl restart nginx", &known, true),
+            route("sudo systemctl restart nginx", &known, ctx(true, false)),
             Route::Ask(AskReason::Sentence)
         );
     }
@@ -360,16 +639,19 @@ mod tests {
     #[test]
     fn an_unterminated_quote_with_a_command_asks_about_the_quote() {
         assert_eq!(
-            route("echo \"hello", &known, true),
+            route("echo \"hello", &known, ctx(true, false)),
             Route::Ask(AskReason::Quote)
         );
         assert_eq!(
-            route("grep -r \"foo .", &known, true),
+            route("grep -r \"foo .", &known, ctx(true, false)),
             Route::Ask(AskReason::Quote)
         );
         // A quoted phrase with no command first word is prose: straight to
         // the assistant (the stopping the owner complained about).
-        assert_eq!(route("explain \"the widget", &known, true), Route::Ai);
+        assert_eq!(
+            route("explain \"the widget", &known, ctx(true, false)),
+            Route::Ai
+        );
     }
 
     #[test]
@@ -377,12 +659,25 @@ mod tests {
         // The owner's report (DC-068): a `?` used to disqualify the sentence
         // heuristic, so a question whose first word is a command (`who`,
         // `find`, `make`) ran in the shell instead of reaching the AI.
-        assert_eq!(route("who wrote this?", &known, true), Route::Ai);
-        assert_eq!(route("find out what's wrong!", &known, true), Route::Ai);
-        assert_eq!(route("make sense of this, please", &known, true), Route::Ai);
+        assert_eq!(
+            route("who wrote this?", &known, ctx(true, false)),
+            Route::Ai
+        );
+        assert_eq!(
+            route("find out what's wrong!", &known, ctx(true, false)),
+            Route::Ai
+        );
+        assert_eq!(
+            route("make sense of this, please", &known, ctx(true, false)),
+            Route::Ai
+        );
         // Parentheses and apostrophes are prose signals too.
         assert_eq!(
-            route("find this (the one in src) confusing?", &known, true),
+            route(
+                "find this (the one in src) confusing?",
+                &known,
+                ctx(true, false)
+            ),
             Route::Ai
         );
     }
@@ -391,34 +686,46 @@ mod tests {
     fn a_question_with_an_apostrophe_is_prose_not_a_quote_stop() {
         // `what's` opens an unbalanced shell quote, but the sentence test now
         // runs first, so the line is prose rather than a quote stop.
-        assert_eq!(route("find out what's wrong?", &known, true), Route::Ai);
+        assert_eq!(
+            route("find out what's wrong?", &known, ctx(true, false)),
+            Route::Ai
+        );
     }
 
     #[test]
     fn shell_quoting_and_operators_are_still_commands() {
         // A quote at a token boundary is shell quoting, not prose.
         assert_eq!(
-            route("echo \"hello world again\"", &known, true),
+            route("echo \"hello world again\"", &known, ctx(true, false)),
             Route::Shell
         );
-        assert_eq!(route("echo 'a b c'", &known, true), Route::Shell);
+        assert_eq!(
+            route("echo 'a b c'", &known, ctx(true, false)),
+            Route::Shell
+        );
         // Real operators and globs keep a line in the shell.
-        assert_eq!(route("find . -name '*.rs'", &known, true), Route::Shell);
-        assert_eq!(route("ls vi har filer | wc -l", &known, true), Route::Shell);
+        assert_eq!(
+            route("find . -name '*.rs'", &known, ctx(true, false)),
+            Route::Shell
+        );
+        assert_eq!(
+            route("ls vi har filer | wc -l", &known, ctx(true, false)),
+            Route::Shell
+        );
         // A real command with arguments that happen to be plain words still
         // asks (Enter = the shell) unless it carries sentence punctuation.
         assert_eq!(
-            route("sudo systemctl restart nginx", &known, true),
+            route("sudo systemctl restart nginx", &known, ctx(true, false)),
             Route::Ask(AskReason::Sentence)
         );
     }
 
     #[test]
     fn builtin_and_meta_lines_are_left_alone() {
-        assert_eq!(route("", &known, true), Route::Shell);
-        assert_eq!(route("   ", &known, true), Route::Shell);
-        assert_eq!(route(":new", &known, true), Route::Shell);
-        assert_eq!(route("FOO=bar", &known, true), Route::Shell);
+        assert_eq!(route("", &known, ctx(true, false)), Route::Shell);
+        assert_eq!(route("   ", &known, ctx(true, false)), Route::Shell);
+        assert_eq!(route(":new", &known, ctx(true, false)), Route::Shell);
+        assert_eq!(route("FOO=bar", &known, ctx(true, false)), Route::Shell);
     }
 
     #[test]

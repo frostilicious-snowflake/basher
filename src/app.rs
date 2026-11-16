@@ -1807,6 +1807,12 @@ struct App {
     /// coordinates. Starting a grid drag clears it and vice versa: one
     /// selection at a time.
     panel_selection: Option<LineSelection>,
+    /// Whether the previous submitted line was answered by the assistant (task
+    /// 093, DC-080): mid-conversation, a command-shaped line with a couple of
+    /// spaces is more likely prose, so the router asks about it. Set when a
+    /// turn starts, cleared when a line reaches the shell; `:`-commands leave
+    /// it alone (they are not conversation).
+    last_was_ai: bool,
     /// The last line submitted to the shell (sticky-conversation
     /// bookkeeping, DC-016).
     pending: PendingLine,
@@ -2105,6 +2111,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         selection_dragging: false,
         selection_moved: false,
         panel_selection: None,
+        last_was_ai: false,
         pending: PendingLine::new(),
         sidecar: None,
         sidecar_info: None,
@@ -2694,7 +2701,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             let route = input::intent::route(
                                 &line,
                                 &|word| app.known_commands.contains(word),
-                                ai_on,
+                                input::intent::Context {
+                                    ai_enabled: ai_on,
+                                    after_ai: app.last_was_ai,
+                                },
                             );
                             let enter = match input::from_key(key) {
                                 InputAction::Raw(bytes) => Some(bytes),
@@ -2735,6 +2745,10 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                             // The line reaches the shell: record it for the
                             // AI-mode context injection (DC-021).
                             if let Some(line) = submitted {
+                                // The assistant is not answering this line, so
+                                // the next command-shaped line with a couple
+                                // of spaces is a command again (DC-080).
+                                app.last_was_ai = false;
                                 // A new command runs: the previous exit
                                 // code (if the seam knew one) is stale
                                 // (task 017).
@@ -4924,6 +4938,8 @@ impl App {
                 // The line now reaches the shell: record it for the AI-mode
                 // context injection (DC-021).
                 self.push_shell_log(choice.line);
+                // A declined ask is a command after all (task 093, DC-080).
+                self.last_was_ai = false;
                 self.dirty = true;
             }
             // Keep waiting: the choice stays open.
@@ -6784,6 +6800,11 @@ impl App {
         if self.turn.is_some() {
             return;
         }
+        // The assistant is answering this line (task 093, DC-080): the next
+        // command-shaped line with a couple of spaces will ask instead of
+        // running. Every turn source lands here (the router, the panel, the
+        // 127 seam, an accepted ask).
+        self.last_was_ai = true;
         // Task 085 (DC-072): a full-screen app owns the screen, so only the
         // side panel's own submit may start a turn here — an inline turn would
         // have nowhere to paint but the app's grid. Every other source is

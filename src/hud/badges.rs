@@ -3,7 +3,7 @@
 /// The Basher version shown in the HUD (kept in sync with `Cargo.toml`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The version badge text, e.g. `basher v0.6.2`.
+/// The version badge text, e.g. `basher v0.6.3`.
 #[must_use]
 pub fn version_badge() -> String {
     format!("basher v{VERSION}")

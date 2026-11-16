@@ -25,7 +25,8 @@ Basher routes each submitted line **before** the shell sees it (DC-044). The fir
 - a command (a PATH executable, a shell built-in, a path-shaped token, or a name your shell defines — an alias or function from `.bashrc`/`.zshrc`) → the real shell;
 - anything else → the assistant, immediately, with no `command not found` round trip;
 - a question or a punctuated sentence whose first word happens to be a command (`who wrote this?`, `find out what's wrong!`) → the assistant too: `?`, `!`, `,`, `.`, parentheses and apostrophes are prose signals, not command signals (DC-068);
-- a plain command-shaped run with no sentence punctuation (`vi höll på att gå igenom kodbasen här`, `sudo systemctl restart nginx`) or an unterminated quote → **ask first**: `y` sends it to the assistant, `n`/Enter keeps it in the shell.
+- a plain command-shaped run with no sentence punctuation (`vi höll på att gå igenom kodbasen här`, `sudo systemctl restart nginx`) or an unterminated quote → **ask first**: `y` sends it to the assistant, `n`/Enter keeps it in the shell;
+- **spacey prose whose first word is a command** (`du kan läsa README.md åt mig och sammanfatta` — `du` is *you* in Swedish, and the file name disqualifies it from the sentence test) → **ask first** as well: five spaces are prose enough, two are when the previous line went to the assistant, and three for a command whose name is an ordinary word (`du`, `man`, `cat`, `find`, `sort`…). A line with a flag, an absolute path, an operator (`|`, `&`, `>`, `$`, `` ` ``, a glob, `#`) or a quote is a deliberate command and never asks (DC-080).
 
 The shell remains the default executor and the old `command not found` seam remains as a safety net. With AI off, every path is plain shell behavior. When you want full AI control, **AI-mode** (`Ctrl+Space`) sends every line to the agent instead.
 
@@ -36,6 +37,7 @@ The shell remains the default executor and the old `command not found` seam rema
 - `who wrote this?` / `find out what's wrong!` → a question (first word is a command, but the punctuation and shape are prose) → the assistant
 - `sudo systemctl restart nginx` → a plain command-shaped run → *ask: shell (Enter) or assistant?*
 - `what's the current folder` → unterminated quote → *ask the assistant?*
+- `du kan läsa README.md åt mig` → spacey prose that starts with a command → *ask: assistant (y) or shell (Enter)?*
 - `Ctrl+Space` → AI-mode: everything goes to the agent, which runs real commands through its tools
 
 ### Core components

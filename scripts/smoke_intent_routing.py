@@ -15,7 +15,12 @@ and flashed `command not found`. Now:
   6. a **bracketed paste** reaches the assistant as the whole line, not just
      its first word (task 064: the paste must feed the line mirror, or the
      pre-shell router never sees the line and the 127 seam sends the bare
-     command name).
+     command name);
+  7. **spacey prose whose first word is a command** asks (task 093, DC-080):
+     `du kan läsa README.md åt mig och sammanfatta` is Swedish prose whose first
+     word is the `du` command and whose file name disqualifies it from the
+     sentence test — `y` sends the *whole line* to the assistant, `n` runs it in
+     the shell.
 
 Stub LLM only: no real calls.
 """
@@ -214,6 +219,51 @@ def main():
                     "the whole line",
                     edited and "commandnotfound" not in flat,
                     echo_session.text()[-300:],
+                )
+            )
+
+            # ---- 10. Task 093 (DC-080): a prose sentence whose first word is a
+            # command asks instead of running in the shell. `du` is *you* in
+            # Swedish and `README.md` is a file name, so the sentence test
+            # alone missed it (a `.` is a command signal) — the space count
+            # catches it.
+            swedish = "du kan läsa README.md åt mig och sammanfatta"
+            echo_session.send(swedish + "\r")
+            asked_prose = echo_session.wait_for(
+                lambda s: "could be a sentence for the assistant" in s.text(),
+                timeout=10,
+            )
+            echo_session.send("y")
+            reached_ai = echo_session.wait_for(
+                lambda s: "".join(("ECHO:" + swedish).split())
+                in "".join(s.text().split()),
+                timeout=20,
+            )
+            checks.append(
+                (
+                    "a prose sentence starting with a command asks, and `y` sends "
+                    "it to the assistant as the whole line",
+                    asked_prose and reached_ai,
+                    echo_session.text()[-400:],
+                )
+            )
+
+            # ---- 11. The same shape answered with `n`/Enter runs in the shell,
+            # exactly as before (the gate is a double check, never a reroute).
+            shell_prose = "du läser README.md åt mig och sammanfatta"
+            echo_session.send(shell_prose + "\r")
+            echo_session.wait_for(
+                lambda s: "could be a sentence for the assistant" in s.text(),
+                timeout=10,
+            )
+            echo_session.send("n")
+            echo_session.pump(1.5)
+            flat = "".join(echo_session.text().split())
+            checks.append(
+                (
+                    "`n` on it runs the line in the shell (the old behaviour, one key away)",
+                    "Nosuchfileordirectory" in flat,
+                    echo_session.text()[-400:],
                 )
             )
         finally:

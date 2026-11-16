@@ -159,10 +159,12 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
-- **Basher 0.6.2.** The crate version moves to `0.6.2` — a *bugfix* bump under
+- **Basher 0.6.3.** The crate version moves to `0.6.3` — a *bugfix* bump under
   the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, a feature bumps `y`
   and resets `z`). The HUD, the splash, the CLI and the `basher/…` user agent
-  read it from `CARGO_PKG_VERSION`, so one edit is the whole bump. `0.2.0`
+  read it from `CARGO_PKG_VERSION`, so one edit is the whole bump. `0.6.1` was
+  the macOS chord policy (DC-078), `0.6.2` made skills a mechanism rather than a
+  roster (DC-079), and `0.6.3` is the spacey-prose gate (DC-080). `0.2.0`
   carried the cursor-aware line mirror, `0.2.1` the quit gate and the
   assistant's `basher` tool, `0.2.2` the app-mode paint guard (DC-072), `0.2.3`
   the stoppable turn and the one-surface rules (DC-073), `0.3.0` the
@@ -282,6 +284,22 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **Spacey prose that starts with a command asks instead of running (task 093,
+  DC-080).** The sentence test is deliberately strict — a file name or a flag
+  disqualifies a line — so `du kan läsa README.md åt mig och sammanfatta`
+  (Swedish prose whose first word is the `du` command) ran in the shell and died
+  with `du: kan: No such file or directory`. It now takes the same
+  `[y = assistant · ⏎/n = shell]` gate the sentence case has: five spaces ask,
+  two do when the previous line went to the assistant, and three for a command
+  whose name is an ordinary English or Swedish word (`du`, `man`, `cat`,
+  `find`, `make`, `sort`, `more`, `yes`…). A deliberate command shape never
+  asks, however many spaces it has: a flag, an absolute path, a quote, or a
+  shell operator. That last guard also fixed the mirror case — a line whose
+  first word is *unknown* but which carries an operator (`foo | grep x`,
+  `$HOME/bin/tool --help`, `# a comment`) now goes to the shell, where the 127
+  seam can still escalate with the line intact, instead of quietly becoming a
+  chat message.
 
 - **Skills are taught as a mechanism, not fed as a fixed list of three — and a
   recipe you delete stays deleted (task 092, DC-079).** The owner's report: the
@@ -3244,3 +3262,51 @@ the same facts, pinned by its own test. Verified: `cargo test` **1310 passed** /
 plus the rest of the suite on the same build (split_panel 30/30, app_mode 20/20,
 selection 10/10, palette 7/7, turn_control 7/7, terminal_control 7/7, quit 5/5,
 zsh 8/8). Version bumped `0.6.1` → `0.6.2`.
+
+### Session — 2026-11-16 (task 093: spacey prose with a command first word asks; 0.6.3)
+
+The owner's follow-up to the routing work, and (as they suspected) the *other*
+half of the prose problem. DC-068's sentence test is strict on purpose — every
+token after the first must be a plain word — so it correctly leaves
+`ls -la /tmp` alone and incorrectly leaves `du kan läsa README.md åt mig och
+sammanfatta` to the shell: `du` is *you* in Swedish, and the file name
+`README.md` (a `.`) disqualifies the line from being a sentence at all. The
+owner proposed counting spaces and asked for other heuristics.
+
+Implemented (DC-080), all of it *asking* rather than rerouting, so a wrong guess
+costs one keypress and the shell stays the default: the owner's two counts (five
+spaces always; two when the previous line was answered by the assistant, tracked
+by a new `App::last_was_ai` set on every turn start and cleared when a line
+reaches the shell — including a declined ask) plus one of mine (three spaces for
+a command whose name is an ordinary English/Swedish word, `PROSE_TRAPS`:
+`du`/`man`/`cat`/`find`/`make`/`sort`/`more`/`yes`…). Guards make the rules
+quiet on real commands: a flag, an absolute or home path, a quote, or a shell
+operator means a deliberate command shape, however many spaces it has — which
+also let me fix the *mirror* bug I found while writing the tests: a line whose
+first word is unknown but which carries an operator (`foo | grep x`,
+`$HOME/bin/tool --help`, `# a comment`) used to go to the assistant as a chat
+message; it now goes to the shell, where the 127 seam escalates with the line
+intact and retryable. The router's `ai_enabled` argument became a small
+`Context { ai_enabled, after_ai }`, and `AskReason::Prose` has its own prompt
+that names the word that collided.
+
+Evidence: five new unit tests (the owner's sentence and its `man` twin, the
+deliberate-command guards, the after-ai threshold *including its documented
+cost* — `git add a b c d e` mid-conversation asks, because the owner's rule says
+two spaces are enough — the trap-word threshold, and assistant-off) and two new
+checks in `scripts/smoke_intent_routing.py` (the gate appears and `y` delivers
+the *whole line*, proved by the echo stub; `n` still runs it in the shell with
+the expected `du:` error). The `y` check **fails against the previous build** and
+passes with the fix; the smoke's other two failures (`a real command still runs
+in the shell`, `an alias from .bashrc…`) are the environmental ones documented
+in earlier sessions (the isolated harness plus the cold Open Terminal sidecar),
+present before this change too.
+
+Verified: `cargo test` **1315 passed** / 0 failed / 3 ignored, `cargo fmt --check`
+clean, `scripts/smoke_intent_routing.py` 11 checks (9 pass, the 2 known
+environmental failures), and the rest of the suite on the 0.6.3 build:
+`smoke_split_panel.py` 30/30, `smoke_skills.py` 5/5, `smoke_app_mode.py` 20/20,
+`smoke_selection.py` 10/10, `smoke_turn_control.py` 7/7,
+`smoke_terminal_control.py` 7/7, `smoke_palette.py` 7/7, `smoke_quit.py` 5/5,
+`smoke_zsh.py` 8/8, `smoke_notes.py` 15/15. Version bumped `0.6.2` → `0.6.3`
+(a bugfix, per the AGENTS.md rule).
