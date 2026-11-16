@@ -2,8 +2,10 @@
 
 - **Type**: feature
 - **Phase**: Phase 4 — UI polish.
-- **Status**: **Scoped — no implementation. Depends on 097.** The hardest of the
-  effect cards; scope it as a wipe/cross-fade, not a per-cell tween.
+- **Status**: **Done — 0.11.0 (2026-11-16, DC-087).** A ~150 ms cross-fade of
+  the overlay's own lines (not a per-cell tween): the surface captures the
+  transcript's lines at the moment of the switch and the effect blends them
+  toward the frame's background.
 - **Origin**: owner request — *"Is there anyway to have the output in the
   terminal, if it's a conversation, smoothly flow over to the panel if it's
   opened? And smoothly flow back to the terminal when it's closed?"*
@@ -52,10 +54,26 @@ card.
 
 ## Definition of done
 
-- [ ] Code written and run (smoke-verified) · tests + `cargo fmt --check`
-- [ ] Registered in `:settings` under `ui.animation.transcript` (DC-050)
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Card moved to `tasks/done/`
+- [x] Code written and run (smoke-verified) · tests + `cargo fmt --check`
+- [x] Registered in `:settings` under `ui.animation.transcript` (DC-050)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Card moved to `tasks/done/`
+
+## Landed
+
+- **The frame is not the source — the lines are.** The inline transcript is a
+  composed overlay, and the instant the panel opens it is no longer composed at
+  all, so the effect cannot read the frame. `App::capture_overlay` composes the
+  overlay for the current layout at the moment of the switch and hands its
+  `lines` (plus the screen rect) to the effect; `open_panel` captures *before*
+  `panel_open` flips, `collapse_panel` captures *after* `apply_layout` (the
+  overlay is composed again then). Painting the captured lines — not blending
+  the frame's cells — is also what keeps this paint-only: the grid beneath is
+  never damaged, and the settled frame is the composed frame in both
+  directions (DC-087).
+- **The panel's wipe-in is 098's job** (DC-086): this effect only cross-fades
+  the outgoing/incoming inline overlay; the panel's own surface is masked by
+  the panel wipe it composes with.
 
 ## References
 

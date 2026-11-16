@@ -133,13 +133,20 @@ pub const EFFECTS: [EffectSpec; EFFECT_COUNT] = [
 pub enum Goal {
     /// The side panel opened (`open = true`) or closed (card 098).
     Panel { rect: Rect, open: bool },
-    /// The conversation moved between the grid and the panel (card 099).
+    /// The conversation moved between the grid and the panel (card 099): the
+    /// surface captured the overlay's own lines at the switch (the frame
+    /// cannot be their source — the instant the panel opens the overlay is no
+    /// longer composed), and the effect cross-fades them.
     Transcript {
-        /// The inline transcript's area on the grid.
-        inline: Rect,
-        /// The panel's area it hands off to.
-        panel: Rect,
-        /// `true` when the panel is opening, `false` when it is closing.
+        /// The overlay's styled lines, captured by the surface at the switch.
+        lines: Vec<ratatui::text::Line<'static>>,
+        /// Where the overlay sits on screen (its anchored rows).
+        rect: Rect,
+        /// Clip: the app pane *after* the switch (the panel's columns are
+        /// never painted over).
+        clip: Rect,
+        /// `true` when the conversation is leaving for the panel (fade out);
+        /// `false` when it is returning to the grid (fade in).
         into_panel: bool,
     },
     /// The screen was erased (`clear`): the pre-clear screen, sampled by the

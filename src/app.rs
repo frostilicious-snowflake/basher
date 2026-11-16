@@ -4087,14 +4087,30 @@ impl App {
         }
     }
 
+    /// The app pane's rect for the **current** layout: the full grid while the
+    /// panel is closed, the split's left pane while it is open.
+    ///
+    /// The same decision [`App::draw`] makes — `split_areas` itself splits
+    /// whenever the width allows, so a capture that called it directly while
+    /// the panel was closed would sample a pane narrower than the frame drawn
+    /// (task 099/100).
+    #[must_use]
+    fn app_pane(&self) -> Rect {
+        let term_area = grid_rect(self.size.0, self.size.1);
+        if self.panel_open {
+            split_areas(term_area).0
+        } else {
+            term_area
+        }
+    }
+
     /// Sample the visible grid for the `clear` vacuum: the non-blank cells
     /// exactly as the renderer paints them, plus where the grid sits on screen.
     ///
     /// One extra render of the grid, only when an erase is actually about to
     /// land — the off path never calls this.
     fn snapshot_grid(&mut self) -> crate::anim::clear::Snapshot {
-        let (width, height) = self.size;
-        let (main, _) = split_areas(grid_rect(width, height));
+        let main = self.app_pane();
         let area = Rect::new(0, 0, main.width, main.height);
         let mut buf = Buffer::empty(area);
         render::draw(&mut buf, self.state.term(), area);
@@ -4179,6 +4195,10 @@ impl App {
             self.dirty = true;
             return Ok(());
         }
+        // Task 099 (DC-087): capture the inline transcript's lines *before*
+        // the switch — once the panel is open the overlay is no longer
+        // composed at all, so the frame cannot be the effect's source.
+        let transcript = self.capture_overlay();
         self.panel_open = true;
         self.panel_focus = PaneFocus::Panel;
         self.panel_scroll = 0;
@@ -4196,6 +4216,22 @@ impl App {
             self.animations.start(
                 crate::anim::EffectId::Panel,
                 crate::anim::Goal::Panel { rect, open: true },
+                Instant::now(),
+            );
+        }
+        // Task 099 (DC-087): the transcript cross-fades out of the grid —
+        // clipped to the app pane *after* the open, so the panel's columns
+        // are never painted over.
+        if let Some((lines, rect)) = transcript {
+            let clip = self.app_pane();
+            self.animations.start(
+                crate::anim::EffectId::Transcript,
+                crate::anim::Goal::Transcript {
+                    lines,
+                    rect,
+                    clip,
+                    into_panel: true,
+                },
                 Instant::now(),
             );
         }
@@ -4245,6 +4281,22 @@ impl App {
             self.animations.start(
                 crate::anim::EffectId::Panel,
                 crate::anim::Goal::Panel { rect, open: false },
+                Instant::now(),
+            );
+        }
+        // Task 099 (DC-087): the transcript is composed again now, so the
+        // cross-fade in can read its own lines from the switch — the panel's
+        // columns no longer exist, so the whole app pane is the clip.
+        if let Some((lines, rect)) = self.capture_overlay() {
+            let clip = self.app_pane();
+            self.animations.start(
+                crate::anim::EffectId::Transcript,
+                crate::anim::Goal::Transcript {
+                    lines,
+                    rect,
+                    clip,
+                    into_panel: false,
+                },
                 Instant::now(),
             );
         }
@@ -8800,6 +8852,31 @@ impl App {
             });
         }
         None
+    }
+
+    /// The inline overlay's styled lines and their screen rect, composed for
+    /// the *current* layout (task 099, DC-087) — captured at the moment the
+    /// conversation's surface switches, because after the switch the overlay
+    /// is no longer composed at all and the frame cannot be its source.
+    /// `None` when there is no overlay.
+    fn capture_overlay(&mut self) -> Option<(Vec<Line<'static>>, Rect)> {
+        let main = self.app_pane();
+        // The same `editor_extra_rows` the draw path derives, so the anchor
+        // lands where the overlay really sat.
+        let editor_extra_rows = self
+            .compose_ai_row_view(main)
+            .map(|row| row.extra_rows())
+            .unwrap_or(0);
+        let overlay = self.compose_overlay(main, editor_extra_rows)?;
+        let height =
+            (overlay.lines.len() as u16).min(main.height.saturating_sub(overlay.anchor_row as u16));
+        let rect = Rect::new(
+            main.x,
+            main.y.saturating_add(overlay.anchor_row as u16),
+            main.width,
+            height,
+        );
+        Some((overlay.lines, rect))
     }
 
     /// Compose the inline transcript overlay for the running turn, or `None`

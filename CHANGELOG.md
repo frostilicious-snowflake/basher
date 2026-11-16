@@ -9,6 +9,23 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **The transcript flows between the terminal and the panel (task 099, DC-087).**
+  When the panel opens, the inline transcript now cross-fades out of the grid
+  (~150 ms) while the panel's own transcript wipes in (DC-086); when the panel
+  closes, the reverse plays and the conversation fades back into the grid
+  instead of teleporting. The hand-off is a **paint-only cross-fade of the
+  overlay's own lines**: the surface captures the transcript's lines at the
+  moment of the switch (the instant the panel opens the overlay stops being
+  composed at all, so the frame cannot be the effect's source) and the effect
+  blends them toward the frame's background over ~150 ms. Nothing the shell or
+  the app expects changes — the grid beneath is never damaged, the transcript
+  model and the session store are untouched (no text is lost or re-ordered),
+  and a keypress mid-fade snaps to the settled frame. The switch is
+  `:settings` → **Appearance** → **Transcript** (`ui.animation.transcript`);
+  the master `ui.animations` turns it (and every other effect) off, as do
+  `NO_ANIMATIONS` / `BASHER_REDUCE_MOTION`, a non-colour terminal, and a
+  multiplexer.
+
 - **The side panel wipes in and out (task 098, DC-086).**
   `Ctrl+Alt+B` (and the topbar's `Panel` item) now opens the side panel with a
   short horizontal wipe (~140 ms) instead of a snap: the panel's surface is
@@ -220,6 +237,12 @@ and this project adheres to semantic versioning.
   listing.
 
 ### Changed
+
+- **Basher 0.11.0.** The crate version moves to `0.11.0` — a *feature* bump
+  under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets
+  `z` to 0). The third animation effect lands: the transcript's cross-fade
+  hand-off between the grid and the side panel, behind the `:settings` →
+  Appearance → **Transcript** switch (task 099, DC-087).
 
 - **Basher 0.10.0.** The crate version moves to `0.10.0` — a *feature* bump
   under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets
@@ -3710,4 +3733,48 @@ leading edge sits on the hidden block's first column and is skipped in the two
 frames where the panel is fully hidden or fully revealed, and the rect is
 recomputed from the current terminal size at start (a resize mid-wipe clips
 harmlessly and the wipe ends in 140 ms).
+
+### Session — 2026-11-16 (task 099: the transcript hand-off)
+
+**What was done.** The transcript's cross-fade between the grid and the panel
+(card 099, DC-087), the third effect on DC-084's registry. The honest problem
+(recorded in DC-087): the inline transcript is a *composed overlay*, not grid
+content — and the instant the panel opens it is no longer composed at all, so
+the frame cannot be the effect's source. The surface therefore **captures the
+overlay's own lines at the moment of the switch**: `App::capture_overlay`
+composes the overlay for the current layout and returns its `lines` plus the
+screen rect (the app pane's x and width, the anchor row, the height clamped to
+the pane's remaining rows); `open_panel` calls it *before* `panel_open` flips
+(after which the overlay stops being composed) and `collapse_panel` calls it
+*after* `apply_layout` (the overlay is composed again now).
+`src/anim/transcript.rs` renders the captured lines into a local scratch
+`Buffer` at `start` (each line trimmed to the rect's width — nothing may reach
+past the buffer's edge) and, over ~150 ms (the card's "~150 ms", the splash's
+S-curve), blends every non-blank cell's foreground toward the frame cell's
+background: a fade out runs `alpha 1 → 0`, a fade in `0 → 1`. The settled frame
+is the composed frame in both directions: a fade out at `alpha == 0` writes
+nothing (the grid beneath is already the truth) and a fade in at `alpha == 0`
+erases to the frame's background (the composed frame already carries the
+overlay). Every write is clipped against both the frame's area and the app
+pane *after* the switch — the panel's columns are never painted over, and a
+cell outside the area is skipped, never indexed. `Goal::Transcript` now
+carries `lines`, `rect`, `clip`, `into_panel` (ratatui's `Line` is `Eq`, so
+the derive survives). The panel's own wipe-in stays 098's job (DC-086).
+
+**Evidence.** `cargo test` **1348 passed / 0 failed / 3 ignored** — seven new
+`anim::transcript` tests (`alpha_at` runs 0 → 1 / 1 → 0 and reaches its end at
+the duration, a fade out at `alpha == 0` leaves the frame exactly as composed,
+painting only touches the clip, a rect reaching past the area/clip clips cell
+by cell without panicking, the settled frame is the composed frame in both
+directions, a foreign goal starts nothing, a long line is trimmed to the
+width). `cargo fmt --check` clean. `scripts/smoke_animation_settings.py`
+**18/18** against the release build. Version 0.10.0 → 0.11.0.
+
+**Failures & notes.** None. Judgement calls, recorded in DC-087: the
+cross-fade is of the captured lines, not of the frame's cells (the frame is
+not the source — the overlay stops being composed the instant the panel
+opens); the overlay rect is the app pane's x/width at the anchor row, the
+height clamped to the pane's remaining rows; `clip` is the app pane *after*
+the switch, computed at the call site; `capture_overlay` uses the draw path's
+own `editor_extra_rows` (from `compose_ai_row_view`), not 0.
 
