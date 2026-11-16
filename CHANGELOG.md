@@ -9,6 +9,19 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **`clear` vacuums the screen instead of blanking it (task 100, DC-084).**
+  When the shell erases the display — `clear`, `Ctrl+L`, or any program emitting
+  `CSI 2J`/`CSI 3J` — the characters on screen are pulled toward the centre,
+  whirling slightly and fading into their own background, over ~320 ms, and then
+  they are gone. It is a **paint-only overlay over a grid that is already
+  cleared**: nothing the shell expects changes, a command that prints straight
+  after `clear` is never held back, and a keypress snaps it away. It runs only
+  where that is honest: while the shell owns the screen (never over a full-screen
+  app, DC-072) and while animations are on. The switch is `:settings` →
+  **Appearance** → **Clear** (`ui.animation.clear`); the master `ui.animations`
+  turns it (and every other effect) off, as do `NO_ANIMATIONS` /
+  `BASHER_REDUCE_MOTION`.
+
 - **Animations get a master switch and a pluggable effect registry (task 097, DC-084).**
   `:settings` → **Appearance** gained an **Animations** block: one master switch
   and, indented under it while the master is on, one switch per effect —
@@ -191,6 +204,11 @@ and this project adheres to semantic versioning.
   listing.
 
 ### Changed
+
+- **Basher 0.9.0.** The crate version moves to `0.9.0` — a *feature* bump under
+  the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets `z` to 0).
+  The first animation effect lands: the `ui.animation.clear` vacuum behind the
+  `:settings` → Appearance → **Clear** switch (task 100, DC-084).
 
 - **Basher 0.8.0.** The crate version moves to `0.8.0` — a *feature* bump under
   the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets `z` to 0).
@@ -3586,4 +3604,48 @@ off + `Ctrl+S` writes `ui.animations: false` to the config file, and reopening
 `:settings` keeps the master while hiding the six effect rows. **The six effects
 paint nothing yet** — 097 is the framework; 098–103 fill in each effect's own
 file.
+
+### Session — 2026-11-16 (task 100: the `clear` vacuum)
+
+**What & why.** The owner wanted one effect to actually test the framework with,
+and picked `clear`: *"How about adding a nice smooth effect for some standard
+commands, like clear. How about clear sort of vacuuming the characters out
+through a whirl in the center of the page?"* Card 100.
+
+**What landed.** `src/anim/clear.rs` implements the effect for real:
+`erases_display` is a pure scan for a **full** erase (`CSI 2J`/`CSI 3J`;
+`CSI J`, `0J`, `1J`, `K` and a scroll-off are ordinary output and never fire);
+`ClearCell`/`Snapshot` carry the pre-clear screen; `paint` sweeps every cell
+toward the grid centre along an eased path with a small rotation bias (the
+"whirl"), fading each glyph into **its own background** so coloured output
+collapses into its patch instead of smearing onto the theme background, shrinking
+the glyph to `·` in the last stretch and then drawing nothing — the settled frame
+is the cleared grid. `src/anim/mod.rs` gained `Goal::Clear { snapshot }` (the
+payload the surface builds) plus `Animations::{wants, cancel}`.
+`src/app.rs` gained `App::feed_grid`, now the single tap where shell bytes reach
+the grid (`display` and the filter's `flush`), which samples the screen
+*before* the erase lands and starts the effect after it; `App::snapshot_grid`
+does one extra render of the grid, only when an erase is actually about to
+arrive; a keypress cancels the effect and app-mode cancels it (DC-072). The
+switch was already exposed in 097: `:settings` → Appearance → **Clear**.
+
+**Evidence.** `cargo test` **1337 passed / 0 failed / 3 ignored** — six new
+`anim::clear` tests (the erase scan's hits and misses, the monotonically inward
+sweep and its endpoints, the blend anchors, paint-then-settle-empty, cells swept
+outside the frame, a foreign goal). `cargo fmt --check` clean.
+`scripts/smoke_animation_settings.py` grew from 16 to **18 checks, all passing**:
+the vacuum's `·` shrink-phase glyph appears in the PTY byte stream with
+animations on (and the same session before the `clear` emits none — the control),
+and it does **not** appear with `NO_ANIMATIONS=1` or with
+`ui.animation.clear: false`, which is how the new switch is proved to gate the
+effect end to end. Version 0.8.0 → 0.9.0.
+
+**Failures & notes.** A first draft of the smoke reused one helper for both the
+"on" and "off" cases, which produced an inverted duplicate assertion
+(`[FAIL] NO_ANIMATIONS: the vacuum painted`); the helper now just returns whether
+the glyph was seen and each call site asserts the direction. One deviation from
+the card, deliberate and recorded in DC-085: **new output does not cancel the
+vacuum.** It is a paint-only overlay over a grid that is already correct, so it
+cannot delay anything — and cancelling on output would kill the effect outright,
+because `clear` is always followed by a fresh prompt in the very next chunk.
 

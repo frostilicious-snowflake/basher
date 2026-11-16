@@ -129,7 +129,7 @@ pub const EFFECTS: [EffectSpec; EFFECT_COUNT] = [
 ///
 /// The vocabulary is deliberately small and surface-shaped: an effect records
 /// what it needs at `start` and paints from its own state afterwards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Goal {
     /// The side panel opened (`open = true`) or closed (card 098).
     Panel { rect: Rect, open: bool },
@@ -142,8 +142,9 @@ pub enum Goal {
         /// `true` when the panel is opening, `false` when it is closing.
         into_panel: bool,
     },
-    /// The screen was cleared (card 100). The effect snapshots the grid itself.
-    Clear,
+    /// The screen was erased (`clear`): the pre-clear screen, sampled by the
+    /// surface *before* the erase bytes reached the grid (card 100).
+    Clear { snapshot: clear::Snapshot },
     /// New output arrived: `rows` fresh lines at `area` (card 101).
     Output { area: Rect, rows: u16 },
     /// A Basher-owned surface opened (`open = true`) or closed (card 102).
@@ -255,6 +256,14 @@ impl Animations {
         self.active.iter().any(|running| *running)
     }
 
+    /// Whether effect `id` is switched on *and* the environment allows it —
+    /// the check a surface makes before it prepares a goal (and the reason a
+    /// disabled effect costs no work at all).
+    #[must_use]
+    pub fn wants(&self, id: EffectId) -> bool {
+        self.enabled[id.index()]
+    }
+
     /// Ask effect `id` to animate toward `goal`. A disabled or
     /// environment-gated effect ignores the call.
     pub fn start(&mut self, id: EffectId, goal: Goal, now: Instant) {
@@ -267,6 +276,17 @@ impl Animations {
         }
         self.active[index] = true;
         self.settled[index] = false;
+    }
+
+    /// Stop an effect immediately (e.g. the user typed): the next frame is the
+    /// composed one, with no trail.
+    pub fn cancel(&mut self, id: EffectId) {
+        let index = id.index();
+        self.active[index] = false;
+        self.settled[index] = false;
+        if let Some(effect) = self.effects.get_mut(index) {
+            effect.cancel();
+        }
     }
 
     /// Advance every running effect. Returns whether the screen must repaint.

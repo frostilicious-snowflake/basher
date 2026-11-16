@@ -2308,7 +2308,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                 // removed).
                 let display = app.filter.feed(&chunk);
                 if !display.is_empty() {
-                    app.state.feed(&display);
+                    app.feed_grid(&display);
                     // Task 017: the capture shares the grid's tap — it sees
                     // exactly what the user saw (never the filtered 127 lines).
                     app.capture.feed(&display);
@@ -2321,7 +2321,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // when a turn just started, before the overlay anchors below it.
         let flushed = app.filter.flush();
         if !flushed.is_empty() {
-            app.state.feed(&flushed);
+            app.feed_grid(&flushed);
             app.capture.feed(&flushed);
             app.dirty = true;
         }
@@ -2331,6 +2331,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         // disarm/re-arm bookkeeping) is applied here, before any key can be
         // routed against a stale mode.
         app.sync_app_mode();
+
+        // A full-screen app owns the screen (DC-072): its frames are not ours
+        // to animate, so a vacuum that started on the entering frame is
+        // dropped (task 100).
+        if app.app_owns_screen {
+            app.animations.cancel(crate::anim::EffectId::Clear);
+        }
 
         // Drain the agent turn's events (non-blocking).
         if app.turn.is_some() {
@@ -2463,6 +2470,12 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             // line mirror is disarmed the instant a command takes the
             // terminal and re-armed when the shell gets a fresh prompt back.
             app.sync_foreground();
+            // A keypress snaps a running animation to its settled frame
+            // (task 100): the user is driving, not watching, and a movement
+            // behind the cursor is never worth a frame of distraction.
+            if matches!(&evt, Event::Key(_)) {
+                app.animations.cancel(crate::anim::EffectId::Clear);
+            }
             match evt {
                 Event::Resize(w, h) => {
                     // The size is updated together with the state machine so
@@ -4045,6 +4058,70 @@ impl App {
             self.ghost.abort();
         }
         self.shell_foreground = shell_owns;
+    }
+
+    /// Feed the grid, starting the `clear` vacuum first when these bytes erase
+    /// the display (task 100, DC-084).
+    ///
+    /// The snapshot must be taken *before* the erase reaches the state machine,
+    /// so the order here is load-bearing: sample, feed, start. A full-screen app
+    /// owns its screen (DC-072), so an app's erase is never animated; and the
+    /// effect is only sampled when it is switched on, so a disabled effect costs
+    /// nothing.
+    fn feed_grid(&mut self, bytes: &[u8]) {
+        let mut snapshot = None;
+        if !self.app_owns_screen
+            && self.animations.wants(crate::anim::EffectId::Clear)
+            && crate::anim::clear::erases_display(bytes)
+        {
+            snapshot = Some(self.snapshot_grid());
+        }
+        self.state.feed(bytes);
+        if let Some(snapshot) = snapshot {
+            self.animations.start(
+                crate::anim::EffectId::Clear,
+                crate::anim::Goal::Clear { snapshot },
+                Instant::now(),
+            );
+        }
+    }
+
+    /// Sample the visible grid for the `clear` vacuum: the non-blank cells
+    /// exactly as the renderer paints them, plus where the grid sits on screen.
+    ///
+    /// One extra render of the grid, only when an erase is actually about to
+    /// land — the off path never calls this.
+    fn snapshot_grid(&mut self) -> crate::anim::clear::Snapshot {
+        let (width, height) = self.size;
+        let (main, _) = split_areas(grid_rect(width, height));
+        let area = Rect::new(0, 0, main.width, main.height);
+        let mut buf = Buffer::empty(area);
+        render::draw(&mut buf, self.state.term(), area);
+        let mut cells = Vec::new();
+        for y in 0..main.height {
+            for x in 0..main.width {
+                let cell = &buf[(x, y)];
+                let Some(ch) = cell.symbol().chars().next() else {
+                    continue;
+                };
+                if ch == ' ' || ch == '\0' {
+                    continue;
+                }
+                cells.push(crate::anim::clear::ClearCell {
+                    x,
+                    y,
+                    ch,
+                    fg: cell.fg,
+                    bg: cell.bg,
+                    bold: cell.modifier.contains(Modifier::BOLD),
+                });
+            }
+        }
+        crate::anim::clear::Snapshot {
+            cells,
+            origin: (main.x, main.y),
+            size: (main.width, main.height),
+        }
     }
 
     /// Resize the grid and the PTY to the current layout (task 058): the app

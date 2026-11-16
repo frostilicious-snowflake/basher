@@ -2,7 +2,8 @@
 
 - **Type**: feature
 - **Phase**: Phase 4 — UI polish.
-- **Status**: **Scoped — no implementation. Depends on 097.**
+- **Status**: **Done (0.9.0).** Registered under `ui.animation.clear`; the
+  surface samples the pre-clear screen and hands it to the effect.
 - **Origin**: owner request — *"How about adding a nice smooth effect for some
   standard commands, like clear. How about clear sort of vacuuming the characters
   out through a whirl in the center of the page?"*
@@ -51,12 +52,39 @@ runs. Sampling one frame is cheap; the effect owns the snapshot.
   slight rotation bias — reads as a whirl at this scale, cheaper than true
   rotation.)
 
+## Landed
+
+- `src/anim/clear.rs`: `erases_display` (pure: `CSI 2J`/`CSI 3J` only),
+  `ClearCell`/`Snapshot`, the inward sweep with a whirl bias and a fade into each
+  cell's own background, the `·` shrink phase, and the settle-to-empty tick.
+- `src/anim/mod.rs`: `Goal::Clear { snapshot }` (the payload the surface builds),
+  `Animations::{wants, cancel}`.
+- `src/app.rs`: `App::feed_grid` at the two shell taps (`display` and the filter's
+  `flush`), so the snapshot is taken **before** the erase reaches the grid;
+  `App::snapshot_grid` (one extra render of the grid, only when an erase is about
+  to land); a keypress cancels the effect; app-mode cancels it.
+- `:settings` → Appearance → **Clear** is the switch (shipped in 097).
+
+Deviations from the plan, recorded for honesty: **new output does not cancel the
+vacuum** — it is a paint-only overlay over a grid that is already current, so it
+cannot delay anything, and cancelling on output would kill the effect on the
+prompt chunk that `clear` is always followed by. A keypress *does* cancel. The
+other open question is settled as recommended: erase-all only, inward pull with a
+whirl bias (not a true rotation).
+
+Verified: `cargo test` 1337 passed / 0 failed / 3 ignored (six new `anim::clear`
+tests: the erase scan's hits and misses, the monotone inward sweep, the blend
+anchors, paint-then-settle-empty, out-of-area cells, a foreign goal);
+`cargo fmt --check` clean. `scripts/smoke_animation_settings.py` **18/18 pass** —
+the vacuum's `·` appears in the byte stream with animations on, and not with
+`NO_ANIMATIONS=1` or `ui.animation.clear: false`.
+
 ## Definition of done
 
-- [ ] Code written and run (smoke-verified) · tests + `cargo fmt --check`
-- [ ] Registered in `:settings` under `ui.animation.clear` (DC-050)
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Card moved to `tasks/done/`
+- [x] Code written and run (smoke-verified) · tests + `cargo fmt --check`
+- [x] Registered in `:settings` under `ui.animation.clear` (DC-050)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Card moved to `tasks/done/`
 
 ## References
 

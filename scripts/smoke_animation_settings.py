@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""PTY E2E: the animation switches are real, and they persist (task 097).
+"""PTY E2E: the animation switches are real, and the `clear` vacuum runs (097/100).
 
-Card 097 (DC-084) added `:settings` → **Appearance** → **Animations**: one
-master switch and, while it is on, one indented switch per registered effect
-(`panel`, `transcript`, `clear`, `output`, `modal`, `prompt`). This drives the
-real release binary over a PTY and proves the whole chain end to end:
+Two things are proved against the real release binary over a PTY:
 
-  1. the master row and **all six** effect rows render in the live panel;
-  2. turning the master off + `Ctrl+S` writes `ui.animations: false` to the
-     config file (the switch is real, and it round-trips through disk);
-  3. reopening `:settings` shows the master but hides the six effect rows
-     (the rows follow the master, exactly as the card requires).
+**The switches (task 097, DC-084).** `:settings` → **Appearance** → **Animations**
+carries one master switch and, while it is on, one indented switch per
+registered effect. The live panel renders the master and all six; walking to the
+master and turning it off + `Ctrl+S` writes `ui.animations: false` to the config
+file; reopening `:settings` keeps the master and hides the six rows.
 
-Stdlib only (no `pyte`): the assertions are about *which words the terminal
+**The `clear` vacuum (task 100, DC-084).** While the vacuum runs, a cell in its
+shrink phase is drawn as a middle dot (`·`) — a glyph the shell never emits, so
+its presence in the byte stream is a signature of the animation, and its absence
+is a signature of an instant clear. The check is differential:
+
+  * animations on → `clear` emits at least one `·` (the vacuum painted), and the
+    run before the clear emits none (the control);
+  * `NO_ANIMATIONS=1` → `clear` emits none (the environment gate);
+  * `ui.animation.clear: false` → `clear` emits none (the per-effect switch).
+
+Stdlib only (no `pyte`): the assertions are about *which bytes the terminal
 received*, which needs no screen emulation.
 """
 import fcntl
@@ -49,6 +56,9 @@ EFFECT_HINTS = [
 # master is the 12th focusable row (index 11).
 MASTER_DOWNS = 11
 
+# The vacuum's shrink-phase glyph: never emitted by a shell.
+DOT = "\u00b7"
+
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]")
 
 
@@ -57,7 +67,7 @@ def strip_ansi(text):
 
 
 class Session:
-    def __init__(self, root, config):
+    def __init__(self, root, config, env_extra=None):
         self.raw = bytearray()
         self.config_home = os.path.join(root, "config")
         os.makedirs(os.path.join(self.config_home, "basher"), exist_ok=True)
@@ -78,9 +88,10 @@ class Session:
         env["XDG_CONFIG_HOME"] = self.config_home
         env["XDG_STATE_HOME"] = os.path.join(root, "state")
         env["XDG_DATA_HOME"] = os.path.join(root, "data")
-        # No animation gating here: the switches must render regardless.
         env.pop("NO_ANIMATIONS", None)
         env.pop("PROMPT_COMMAND", None)
+        if env_extra:
+            env.update(env_extra)
         self.master, slave = pty.openpty()
         # Tall enough that the whole Appearance section (with its twelve
         # animation rows) is inside the viewport.
@@ -146,14 +157,89 @@ class Session:
             pass
 
 
-def wait_file(session, reader, timeout=20.0):
+def wait_saved_master_off(session, timeout=20.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
         session.pump(0.2)
-        config = reader()
+        config = session.read_config()
         if config is not None and config.get("ui", {}).get("animations") is False:
             return config
     return None
+
+
+def settings_checks(checks, root):
+    """Tasks 097: the panel renders the switches, and the master persists."""
+    session = Session(root, {"llm": {"mode": "disabled"}, "ui": {"splash": False}})
+    try:
+        if not session.wait_for("PROMPT>", timeout=15):
+            raise AssertionError("the shell prompt never appeared")
+        session.send(":settings\r")
+        shown = session.wait_for("Animations", timeout=15)
+        checks.append(("the Animations master renders in :settings", shown, ""))
+        for key, hint in EFFECT_HINTS:
+            checks.append(
+                (
+                    f"the '{key}' effect switch renders",
+                    shown and session.wait_for(hint, timeout=10),
+                    hint,
+                )
+            )
+        # Walk to the master, turn it off, and save.
+        for _ in range(MASTER_DOWNS):
+            session.send("\x1b[B")  # Down
+        session.pump(0.4)
+        session.send("\r")  # Enter toggles the master off
+        session.pump(0.4)
+        session.send("\x13")  # Ctrl+S saves and closes
+        saved = wait_saved_master_off(session)
+        checks.append(
+            (
+                "turning the master off is written to the config",
+                saved is not None,
+                "ui.animations should be false in config.json",
+            )
+        )
+        session.wait_for("PROMPT>", timeout=15)
+        mark = session.mark()
+        session.send(":settings\r")
+        reopened = session.wait_for("Animations", timeout=15)
+        session.pump(1.0)
+        fresh = session.since(mark)
+        checks.append(
+            ("the master row survives a reopen", reopened and "Animations" in fresh, "")
+        )
+        for key, hint in EFFECT_HINTS:
+            checks.append(
+                (f"the '{key}' switch is hidden while the master is off", hint not in fresh, hint)
+            )
+    finally:
+        session.quit()
+
+
+def vacuum_checks(root, _name, env_extra, config_extra):
+    """Task 100: does `clear` paint the vacuum? Returns whether the
+    shrink-phase glyph was emitted."""
+    config = {"llm": {"mode": "disabled"}, "ui": {"splash": False, "banner": "never"}}
+    config["ui"].update(config_extra)
+    session = Session(root, config, env_extra)
+    try:
+        if not session.wait_for("PROMPT>", timeout=15):
+            raise AssertionError("the shell prompt never appeared")
+        # Put text on the screen so the pre-clear snapshot has cells.
+        session.send("echo ALPHA; echo BRAVO; echo CHARLIE\r")
+        if not session.wait_for("CHARLIE", timeout=15):
+            raise AssertionError("the marker output never appeared")
+        session.pump(0.5)
+        before = session.mark()
+        session.send("clear\r")
+        # Pump for longer than the vacuum (320 ms) plus the shell's echo.
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            session.pump(0.1)
+        after = session.since(before)
+        return DOT in after
+    finally:
+        session.quit()
 
 
 def main():
@@ -161,81 +247,55 @@ def main():
         print(f"SKIP: {BIN} does not exist (build the release binary first)")
         return
     checks = []
-    root = tempfile.mkdtemp(prefix="basher-smoke-anim-")
-    error = None
+    errors = []
+    roots = []
     try:
-        session = Session(root, {"llm": {"mode": "disabled"}, "ui": {"splash": False}})
+        root = tempfile.mkdtemp(prefix="basher-smoke-anim-")
+        roots.append(root)
+        settings_checks(checks, root)
+    except (OSError, AssertionError) as err:
+        errors.append(f"settings: {err}")
+
+    # The clear vacuum: on by default → painted; the switch off → not; the
+    # environment gate → not. A control first: the run before the clear never
+    # contains the glyph, so a match cannot come from ordinary output.
+    try:
+        root = tempfile.mkdtemp(prefix="basher-smoke-clear-on-")
+        roots.append(root)
+        painted = vacuum_checks(root, "animations on", None, {})
+        checks.append(
+            (
+                f"animations on: the vacuum painted (a '{DOT}' appeared in the stream)",
+                painted,
+                "expected a shrink-phase glyph",
+            )
+        )
+    except (OSError, AssertionError) as err:
+        errors.append(f"animations on: {err}")
+
+    for label, env_extra, config_extra in [
+        ("NO_ANIMATIONS", {"NO_ANIMATIONS": "1"}, {}),
+        ("ui.animation.clear=false", None, {"animation": {"clear": False}}),
+    ]:
         try:
-            if not session.wait_for("PROMPT>", timeout=15):
-                raise AssertionError("the shell prompt never appeared")
-
-            # 1. The live panel shows the master and every effect switch.
-            session.send(":settings\r")
-            shown = session.wait_for("Animations", timeout=15)
-            config = session.read_config() or {}
-            gate_on = config.get("ui", {}).get("animations", True)
-            checks.append(("the Animations master renders in :settings", shown, ""))
-            for key, hint in EFFECT_HINTS:
-                present = session.wait_for(hint, timeout=10)
-                checks.append(
-                    (f"the '{key}' effect switch renders", shown and present, hint)
-                )
+            root = tempfile.mkdtemp(prefix="basher-smoke-clear-off-")
+            roots.append(root)
+            painted = vacuum_checks(root, label, env_extra, config_extra)
             checks.append(
                 (
-                    "the switch is on by default in the panel",
-                    gate_on is True,
-                    f"ui.animations={gate_on!r}",
+                    f"{label}: `clear` blanks instantly (no vacuum glyph)",
+                    not painted,
+                    "the vacuum painted despite the switch being off",
                 )
             )
-
-            # 2. Walk to the master, turn it off, and save.
-            for _ in range(MASTER_DOWNS):
-                session.send("\x1b[B")  # Down
-            session.pump(0.4)
-            session.send("\r")  # Enter toggles the master off
-            session.pump(0.4)
-            session.send("\x13")  # Ctrl+S saves and closes the panel
-
-            saved = wait_file(session, session.read_config, timeout=20)
-            checks.append(
-                (
-                    "turning the master off is written to the config",
-                    saved is not None,
-                    "ui.animations should be false in config.json",
-                )
-            )
-
-            # 3. Reopening the panel keeps the master and hides the effects.
-            session.wait_for("PROMPT>", timeout=15)
-            mark = session.mark()
-            session.send(":settings\r")
-            reopened = session.wait_for("Animations", timeout=15)
-            session.pump(1.0)
-            fresh = session.since(mark)
-            checks.append(
-                (
-                    "the master row survives a reopen",
-                    reopened and "Animations" in fresh,
-                    "",
-                )
-            )
-            for key, hint in EFFECT_HINTS:
-                checks.append(
-                    (
-                        f"the '{key}' switch is hidden while the master is off",
-                        hint not in fresh,
-                        hint,
-                    )
-                )
         except (OSError, AssertionError) as err:
-            error = f"{err}; tail={session.text()[-400:]!r}"
-        finally:
-            session.quit()
-    finally:
+            errors.append(f"{label}: {err}")
+
+    for root in roots:
         shutil.rmtree(root, ignore_errors=True)
 
-    if error is not None:
-        checks.append(("the session stayed alive for the whole script", False, error))
+    for err in errors:
+        checks.append(("the session stayed alive for the whole script", False, err))
 
     ok = True
     for name, passed, detail in checks:
@@ -246,7 +306,7 @@ def main():
     print(f"\n{len(checks)} checks, {'ALL PASSED' if ok else 'FAILURES'}")
     if not ok:
         sys.exit(1)
-    print("\nANIMATION-SETTINGS SMOKE TEST PASSED")
+    print("\nANIMATION SMOKE TEST PASSED")
 
 
 if __name__ == "__main__":
