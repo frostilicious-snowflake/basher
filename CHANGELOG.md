@@ -176,6 +176,14 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.7.1.** The crate version moves to `0.7.1` — a *bugfix* bump under
+  the rule in `AGENTS.md` § Versioning (a bugfix bumps `z`, nothing new to
+  learn). `Tab` in `:settings` now walks every row — the section rows *and* the
+  Save/Cancel buttons — and wraps instead of stopping at the last section,
+  `Shift+Tab` works on a default terminal (which sends `BackTab`, `ESC[Z`), and
+  the wizard's Tools screen no longer has `Tab`/`Shift+Tab` inverted (task 096,
+  DC-082).
+
 - **Basher 0.7.0.** The crate version moves to `0.7.0` — a *feature* bump under
   the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets `z`). The
   HUD, the splash, the CLI and the `basher/…` user agent read it from
@@ -3366,4 +3374,55 @@ arm → arrow-cancel → confirm → empty), `cargo fmt --check` clean,
 frees it and reports it, the row then reads `none`, Esc closes),
 `scripts/smoke_settings_parity.py` **15/15** unchanged. Version bumped
 `0.6.3` → `0.7.0` (a feature, per the AGENTS.md rule).
+
+
+### Session — 2026-11-16 (task 096: Tab walks every settings row, and Shift+Tab works; 0.7.1)
+
+A four-part "polishing" request from the owner. The first part — "we need to be
+able to change language in the settings" — turned out to already exist: the
+**Language** row is in `:settings` → Appearance (`auto`/`en`/`sv`, applied on
+Save; `src/settings/mod.rs:583`, `src/i18n.rs`, DC-066), the `sv` catalogue is
+complete, and `scripts/i18n_check.py` reports 494 keys in parity. The owner
+confirmed they had simply missed it, so no code changed for that part.
+
+The navigation report was three real bugs. (1) In `:settings`, `Tab` called
+`jump_section`, which walked `PanelModel::sections` only and never
+`PanelModel::buttons`, so the focus could not reach Save/Cancel and never
+wrapped — only `↓` (which uses `move_focus` over `flat_rows()`, sections + the
+buttons) did. (2) Every handler that meant "Shift+Tab" matched `KeyCode::Tab` +
+the `SHIFT` modifier, but a default terminal sends `ESC[Z`, which crossterm
+0.29 reports as **`KeyCode::BackTab`** — a spelling Basher already knew when
+*forwarding* keys to a PTY (`src/input/mod.rs:590`) but never matched for its own
+UI, so Shift+Tab did nothing. (3) The wizard's Tools screen had the pair
+*inverted*: `KeyCode::Up | KeyCode::Tab if !SHIFT => move_focus(-1)`, so a plain
+`Tab` walked the rows backwards and `Shift+Tab` forwards.
+
+Fix: `Tab`/`BackTab` now move the focus one focusable row at a time and wrap —
+forward for `Tab` (and the `Shift+Tab` modifier spelling), back for `BackTab`
+and `Shift+Tab` — in the settings panel (whose `jump_section` is deleted, the
+behaviour in DC-054 superseded by DC-082), the wizard's LLM and Tools screens,
+and every searxng/fetch setup sub-flow. The footer legends and the `?` help
+entry say `Tab next` / `Tab / ⇧Tab next / previous row` in both catalogues.
+
+The other two parts were scoped, not built, per the owner's instruction: seven
+task cards (097–103) describe a **modular animation system** — one `ui.animations`
+master switch with per-effect toggles behind a pluggable seam — covering the
+panel slide/wipe, the transcript flow between the inline transcript and the
+panel, the `clear` vacuum, the output cascade, modal fade/slide, and a prompt
+accent. Housekeeping: the difference between `target/` (Cargo's disposable
+build tree, 12 GB) and `dist/` (the one shipped artifact from
+`scripts/dist.sh`, DC-034/DC-059) was explained, and `target/debug/` plus the
+stale `target/x86_64-apple-darwin/` were removed (~10.4 GB) with the worktree's
+`__pycache__`.
+
+Evidence: `cargo test` **1319 passed** / 0 failed / 3 ignored (the rewritten
+`settings::tests::tab_walks_every_row_including_the_buttons_and_wraps`, a new
+`wizard::tools::tests::tab_moves_forward_and_shift_tab_moves_back`, and the
+extended `wizard::llm::tests::tab_and_shift_tab_move_focus`), `cargo fmt --check`
+clean, `python3 scripts/i18n_check.py` OK (494 keys, placeholders match). The
+`scripts/smoke_settings_parity.py` PTY harness could not be run here — `pyte` is
+not installed in this environment (`ModuleNotFoundError: No module named
+'pyte'`); the change is keyboard-only and the parity rows are unchanged, so it
+is covered by the unit tests above. Version bumped `0.7.0` → `0.7.1` (a bugfix,
+per the AGENTS.md rule).
 

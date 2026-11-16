@@ -354,6 +354,13 @@ impl LlmScreen {
                 self.move_focus(1, shared);
                 Flow::Stay
             }
+            // Task 096 (DC-082): a default terminal delivers Shift+Tab as
+            // `BackTab` (`ESC[Z`), not `Tab` + the SHIFT modifier, so both
+            // spellings walk the focus back.
+            KeyCode::BackTab => {
+                self.move_focus(-1, shared);
+                Flow::Stay
+            }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.move_focus(-1, shared);
                 Flow::Stay
@@ -2067,10 +2074,17 @@ mod tests {
         assert_eq!(screen.focus, Field::ModeOff);
         screen.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut shared);
         assert_eq!(screen.focus, Field::BaseUrl);
+        // Shift+Tab arrives as `BackTab` (`ESC[Z`) from a default terminal.
+        screen.handle_key(
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
+            &mut shared,
+        );
+        assert_eq!(screen.focus, Field::ModeOff);
+        // The SHIFT-modifier spelling (extended-keyboard terminals) agrees.
         screen.handle_key(
             KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
             &mut shared,
         );
-        assert_eq!(screen.focus, Field::ModeOff);
+        assert_eq!(screen.focus, Field::ModeLocal);
     }
 }

@@ -109,17 +109,17 @@ settings-llm-err = ↳ ✗ { $message }
 
 # ── Footer legend (the keys that apply to the focused row) ──
 settings-footer-model = skriv för att filtrera · d väljer · Enter skriver · Ctrl+T test · ↑/↓ flytta · Esc avbryt
-settings-footer-endpoint = Enter redigerar · Ctrl+T testar den · ↑/↓ flytta · Tab sektion · Esc avbryt
+settings-footer-endpoint = Enter redigerar · Ctrl+T testar den · ↑/↓ flytta · Tab nästa · Esc avbryt
 settings-footer-tool = ←/→ på/av · Enter konfigurerar · Ctrl+T test · ↑/↓ flytta · Esc avbryt
-settings-footer-ai = ←/→ på/av · Enter ändrar typ · ↑/↓ flytta · Tab sektion · Esc avbryt
+settings-footer-ai = ←/→ på/av · Enter ändrar typ · ↑/↓ flytta · Tab nästa · Esc avbryt
 settings-footer-local-model = ←/→ eller Enter väljer en annan modell · ↑/↓ flytta · Esc avbryt
 settings-footer-delete-models = Enter två gånger raderar de cachade modellerna · ↑/↓ flytta · Esc avbryt
-settings-footer-cycle = ←/→ eller Enter ändrar den · ↑/↓ flytta · Tab sektion · Esc avbryt
-settings-footer-flip = ←/→ eller Enter vänder den · ↑/↓ flytta · Tab sektion · Esc avbryt
-settings-footer-edit = Enter redigerar · ↑/↓ flytta · Tab sektion · Esc avbryt
+settings-footer-cycle = ←/→ eller Enter ändrar den · ↑/↓ flytta · Tab nästa · Esc avbryt
+settings-footer-flip = ←/→ eller Enter vänder den · ↑/↓ flytta · Tab nästa · Esc avbryt
+settings-footer-edit = Enter redigerar · ↑/↓ flytta · Tab nästa · Esc avbryt
 settings-footer-save = Enter sparar · Esc avbryt
 settings-footer-cancel = Enter avbryt (inget sparas)
-settings-footer-default = ↑/↓ flytta · ←/→ ändra · Enter öppnar · Tab sektion · / sök · ? tangenter · Esc avbryt
+settings-footer-default = ↑/↓ flytta · ←/→ ändra · Enter öppnar · Tab nästa · / sök · ? tangenter · Esc avbryt
 
 # ── Chrome: title, buttons, filter, toggles ──
 settings-title = basher — inställningar
@@ -139,7 +139,7 @@ settings-filter-closed = filter: { $text }   (/ redigera · Esc rensa)
 settings-help-title = basher — inställningar · tangenter
 settings-help-any-key = vilken tangent som helst stänger
 settings-help-move = ↑ / ↓       flytta mellan rader
-settings-help-tab = Tab / ⇧Tab  nästa / föregående sektion
+settings-help-tab = Tab / ⇧Tab  nästa / föregående rad
 settings-help-change = ← / →       ändra markerat värde (på/av, nästa tema …)
 settings-help-enter = Enter       redigera fält, öppna verktygsinställningar, spara
 settings-help-type = type        på Modell-raden: filtrera endpointens modeller

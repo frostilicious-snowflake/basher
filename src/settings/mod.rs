@@ -1051,46 +1051,6 @@ impl SettingsPanel {
         self.ensure_visible(self.focus);
     }
 
-    /// Jump to the first focusable row of the next/previous section (Tab /
-    /// Shift+Tab).
-    fn jump_section(&mut self, delta: isize) {
-        let model = self.model();
-        let rows = model.flat_rows();
-        let mut section_starts: Vec<(usize, usize)> = Vec::new();
-        let mut start = 0;
-        for (si, section) in model.sections.iter().enumerate() {
-            section_starts.push((si, start));
-            start += section.rows.len();
-        }
-        let cur_section = section_starts
-            .iter()
-            .rev()
-            .find(|&(_, s)| self.focus >= *s)
-            .map(|(si, _)| *si)
-            .unwrap_or(0);
-        let mut s = cur_section as isize + delta;
-        while (0..section_starts.len() as isize).contains(&s) {
-            let (si, row_start) = section_starts[s as usize];
-            let end = section_starts
-                .iter()
-                .find(|(x, _)| *x == si + 1)
-                .map(|&(_, e)| e)
-                .unwrap_or(rows.len());
-            if let Some(first) = rows
-                .iter()
-                .enumerate()
-                .take(end)
-                .skip(row_start)
-                .find(|(_, row)| row.action.is_some())
-            {
-                self.focus = first.0;
-                self.ensure_visible(self.focus);
-                return;
-            }
-            s += delta;
-        }
-    }
-
     /// After a `/` filter is applied, land the focus on the first row that
     /// survived (or the last row when nothing matched).
     fn focus_on_first_match(&mut self) {
@@ -1360,8 +1320,15 @@ impl SettingsPanel {
         match key.code {
             KeyCode::Up => self.move_focus(-1),
             KeyCode::Down => self.move_focus(1),
-            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.jump_section(-1),
-            KeyCode::Tab => self.jump_section(1),
+            // Task 096 (DC-082): Tab walks every focusable row in order — the
+            // section rows and then Save/Cancel — and wraps at the end, instead
+            // of jumping section-to-section and stopping short of the buttons.
+            // Shift+Tab is the same walk backwards. A default terminal delivers
+            // Shift+Tab as `BackTab` (`ESC[Z`), never as `Tab` + the SHIFT
+            // modifier, so both spellings are handled (DC-078).
+            KeyCode::BackTab => self.move_focus(-1),
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.move_focus(-1),
+            KeyCode::Tab => self.move_focus(1),
             KeyCode::Enter => return self.activate(self.focus),
             // `?` opens the key legend; `/` searches the rows by label/value.
             KeyCode::Char('?') => self.help = true,
@@ -1643,8 +1610,11 @@ impl SettingsPanel {
                 }
             }
             Some(SetupPhase::Mode { .. }) => match key.code {
-                KeyCode::Up => SetupIntent::MoveFocus(-1),
-                KeyCode::Down => SetupIntent::MoveFocus(1),
+                KeyCode::Up | KeyCode::BackTab => SetupIntent::MoveFocus(-1),
+                KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    SetupIntent::MoveFocus(-1)
+                }
+                KeyCode::Down | KeyCode::Tab => SetupIntent::MoveFocus(1),
                 KeyCode::Enter => SetupIntent::Activate,
                 _ if skip => SetupIntent::Skip,
                 _ => SetupIntent::Noop,
@@ -1712,7 +1682,10 @@ impl SettingsPanel {
                     fetch::Intent::Close
                 }
             }
-            KeyCode::Up => fetch::Intent::MoveFocus(-1),
+            KeyCode::Up | KeyCode::BackTab => fetch::Intent::MoveFocus(-1),
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                fetch::Intent::MoveFocus(-1)
+            }
             KeyCode::Down | KeyCode::Tab => fetch::Intent::MoveFocus(1),
             KeyCode::Enter => fetch::Intent::Activate,
             KeyCode::Backspace => fetch::Intent::Backspace,
@@ -3259,32 +3232,45 @@ mod tests {
     }
 
     #[test]
-    fn tab_jumps_between_sections() {
+    fn tab_walks_every_row_including_the_buttons_and_wraps() {
         let mut p = panel();
-        assert_eq!(p.focus, 0); // Mode (AI)
-        press(&mut p, KeyCode::Tab);
-        // First focusable row of Tools: Web search (Open Terminal is Info).
         let rows = p.model().flat_rows();
-        let web = rows
+        let focusable: Vec<usize> = rows
             .iter()
-            .position(|r| r.action == Some(RowAction::ToggleSearch))
-            .expect("web search row");
-        assert_eq!(p.focus, web);
-        // Behavior's first focusable row is the theme (task 048), then
-        // read-only. Assert on the focused row's *action* rather than its
-        // index, so adding a row cannot silently shift the expectation.
-        let focused = |p: &SettingsPanel| {
-            p.model()
-                .flat_rows()
-                .get(p.focus)
-                .and_then(|row| row.action)
-        };
+            .enumerate()
+            .filter(|(_, row)| row.action.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        assert!(focusable.len() > 2, "panel has several focusable rows");
+        assert_eq!(p.focus, focusable[0]);
+
+        // Tab steps one focusable row forward — straight into the next section
+        // rather than onto its (non-focusable) title.
         press(&mut p, KeyCode::Tab);
-        assert_eq!(focused(&p), Some(RowAction::CycleTheme));
-        // Shift+Tab goes back to the Tools section.
+        assert_eq!(p.focus, focusable[1]);
+
+        // Walking forward reaches the Save and Cancel buttons, then wraps back
+        // to the first row after a full cycle.
+        let mut seen = vec![p.focus];
+        for _ in 1..focusable.len() {
+            press(&mut p, KeyCode::Tab);
+            seen.push(p.focus);
+        }
+        assert_eq!(p.focus, focusable[0], "Tab wraps back to the first row");
+        for action in [RowAction::Save, RowAction::Cancel] {
+            assert!(
+                seen.iter().any(|i| rows[*i].action == Some(action)),
+                "{action:?} was never reachable by Tab: {seen:?}"
+            );
+        }
+
+        // Shift+Tab — `BackTab` (`ESC[Z`) from a real terminal — walks
+        // backwards and wraps to the last focusable row.
+        let _ = p.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+        assert_eq!(p.focus, *focusable.last().expect("focusable rows"));
+        // The SHIFT-modifier spelling (extended-keyboard terminals) agrees.
         let _ = p.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
-        assert_eq!(focused(&p), Some(RowAction::ToggleSearch));
-        let _ = web;
+        assert_eq!(p.focus, focusable[focusable.len() - 2]);
     }
 
     #[test]

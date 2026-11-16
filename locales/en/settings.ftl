@@ -109,17 +109,17 @@ settings-llm-err = ↳ ✗ { $message }
 
 # ── Footer legend (the keys that apply to the focused row) ──
 settings-footer-model = type to filter · d picks · Enter writes · Ctrl+T test · ↑/↓ move · Esc cancel
-settings-footer-endpoint = Enter edits · Ctrl+T tests it · ↑/↓ move · Tab section · Esc cancel
+settings-footer-endpoint = Enter edits · Ctrl+T tests it · ↑/↓ move · Tab next · Esc cancel
 settings-footer-tool = ←/→ on/off · Enter sets it up · Ctrl+T test · ↑/↓ move · Esc cancel
-settings-footer-ai = ←/→ on/off · Enter changes the kind · ↑/↓ move · Tab section · Esc cancel
+settings-footer-ai = ←/→ on/off · Enter changes the kind · ↑/↓ move · Tab next · Esc cancel
 settings-footer-local-model = ←/→ or Enter picks another model · ↑/↓ move · Esc cancel
 settings-footer-delete-models = Enter twice deletes the cached models · ↑/↓ move · Esc cancel
-settings-footer-cycle = ←/→ or Enter changes it · ↑/↓ move · Tab section · Esc cancel
-settings-footer-flip = ←/→ or Enter flips it · ↑/↓ move · Tab section · Esc cancel
-settings-footer-edit = Enter edits · ↑/↓ move · Tab section · Esc cancel
+settings-footer-cycle = ←/→ or Enter changes it · ↑/↓ move · Tab next · Esc cancel
+settings-footer-flip = ←/→ or Enter flips it · ↑/↓ move · Tab next · Esc cancel
+settings-footer-edit = Enter edits · ↑/↓ move · Tab next · Esc cancel
 settings-footer-save = Enter saves · Esc cancels
 settings-footer-cancel = Enter cancels (nothing is saved)
-settings-footer-default = ↑/↓ move · ←/→ change · Enter opens · Tab section · / search · ? keys · Esc cancel
+settings-footer-default = ↑/↓ move · ←/→ change · Enter opens · Tab next · / search · ? keys · Esc cancel
 
 # ── Chrome: title, buttons, filter, toggles ──
 settings-title = basher — settings
@@ -139,7 +139,7 @@ settings-filter-closed = filter: { $text }   (/ edit · Esc clear)
 settings-help-title = basher — settings · keys
 settings-help-any-key = any key closes
 settings-help-move = ↑ / ↓       move between rows
-settings-help-tab = Tab / ⇧Tab  next / previous section
+settings-help-tab = Tab / ⇧Tab  next / previous row
 settings-help-change = ← / →       change the focused value (on/off, next theme …)
 settings-help-enter = Enter       edit a field, open a tool's setup, save
 settings-help-type = type        on the Model row: filter the endpoint's models

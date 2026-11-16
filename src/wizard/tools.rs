@@ -149,7 +149,14 @@ impl Tools {
         }
 
         match key.code {
-            KeyCode::Up | KeyCode::Tab if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            // Task 096 (DC-082): Tab moves forward, Shift+Tab (delivered as
+            // `BackTab`, `ESC[Z`) moves back. The previous form had them
+            // inverted — a plain Tab walked the rows *backwards*.
+            KeyCode::Up | KeyCode::BackTab => {
+                self.move_focus(-1);
+                Flow::Stay
+            }
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.move_focus(-1);
                 Flow::Stay
             }
@@ -262,7 +269,8 @@ impl Tools {
                     Intent::Close
                 }
             }
-            KeyCode::Up => Intent::MoveFocus(-1),
+            KeyCode::Up | KeyCode::BackTab => Intent::MoveFocus(-1),
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => Intent::MoveFocus(-1),
             KeyCode::Down | KeyCode::Tab => Intent::MoveFocus(1),
             KeyCode::Enter => Intent::Activate,
             KeyCode::Backspace => Intent::Backspace,
@@ -381,7 +389,10 @@ impl Tools {
                 }
             }
             Some(SetupPhase::Mode { .. }) => match key.code {
-                KeyCode::Up => SetupIntent::MoveFocus(-1),
+                KeyCode::Up | KeyCode::BackTab => SetupIntent::MoveFocus(-1),
+                KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    SetupIntent::MoveFocus(-1)
+                }
                 KeyCode::Down | KeyCode::Tab => SetupIntent::MoveFocus(1),
                 KeyCode::Enter => SetupIntent::Activate,
                 _ if skip => SetupIntent::Skip,
@@ -1317,6 +1328,36 @@ mod tests {
         // The screen no longer mentions the terminal at all (task 075).
         let text = rendered_text(&screen, &shared);
         assert!(!text.contains("Open Terminal"), "{text}");
+    }
+
+    /// Task 096 (DC-082): Tab walks the rows forward and reaches the continue
+    /// action; Shift+Tab (delivered as `BackTab`) walks back. The old form had
+    /// them inverted, so a plain Tab moved focus *backwards*.
+    #[test]
+    fn tab_moves_forward_and_shift_tab_moves_back() {
+        let mut screen = Tools::new();
+        let mut shared = shared_searxng(false);
+        // Forward from the default (the continue row) wraps to the first row.
+        screen.focus = Tools::continue_row();
+        screen.handle_key(press(KeyCode::Tab), &mut shared);
+        assert_eq!(screen.focus, Tools::search_row());
+        screen.handle_key(press(KeyCode::Tab), &mut shared);
+        assert_eq!(screen.focus, Tools::fetch_row());
+        screen.handle_key(press(KeyCode::Tab), &mut shared);
+        assert_eq!(
+            screen.focus,
+            Tools::continue_row(),
+            "Tab reaches the action row"
+        );
+        // `BackTab` is Shift+Tab: it steps back.
+        screen.handle_key(press(KeyCode::BackTab), &mut shared);
+        assert_eq!(screen.focus, Tools::fetch_row());
+        // The SHIFT-modifier spelling (extended-keyboard terminals) agrees.
+        screen.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
+            &mut shared,
+        );
+        assert_eq!(screen.focus, Tools::search_row());
     }
 
     #[test]
