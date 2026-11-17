@@ -2503,11 +2503,12 @@ struct App {
 
 /// Run the Basher terminal application until the user quits.
 ///
-/// `typeahead` carries key bytes collected by the splash (keys typed while
-/// the splash was up); they are forwarded into the PTY shell on start.
+/// `typeahead` carries the structured input (key events and pastes) collected
+/// by the splash (keys typed while the splash was up); they are replayed
+/// through the line mirror and forwarded into the PTY shell on start.
 /// `config` is the loaded config, used as the `:settings` prefill fallback
 /// and for the AI agent turns.
-pub fn run(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
+pub fn run(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), AppError> {
     // Guard the driving terminal (idempotent): a driverless Basher must shut
     // down instead of spinning on crossterm's EOF busy-loop (see
     // [`liveness`]).
@@ -2556,7 +2557,7 @@ pub fn run(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
 }
 
 /// The core loop (separated so the cleanup in [`run`] always runs).
-fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
+fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), AppError> {
     let backend = CrosstermBackend::new(std::io::stdout());
     let terminal = Terminal::new(backend).map_err(|err| AppError::Term(err.to_string()))?;
 
@@ -2593,10 +2594,16 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
     // filter is a byte pass-through (pure terminal, errors visible).
     let filter = LineFilter::new(AiAvailability::from_config(config).is_enabled());
 
-    // Forward keys typed during the splash to the shell, as a real terminal
-    // would keep type-ahead alive.
-    if !typeahead.is_empty() {
-        writer.write(typeahead)?;
+    // Replay input typed during the splash (task 107, DC-092): every event is
+    // fed to the line mirror so the first quick line is routed exactly like
+    // any other, and its bytes are written to the shell as a real terminal
+    // would keep type-ahead alive — except a submitting Enter, which is
+    // withheld so the line stays live at the prompt and the user's next Enter
+    // is routed.
+    let mut watcher = builtins::LineWatcher::new();
+    let splash_bytes = replay_splash_input(&mut watcher, typeahead);
+    if !splash_bytes.is_empty() {
+        writer.write(&splash_bytes)?;
     }
 
     // Ghost text (task 018): the suggestion thread's channel, and the
@@ -2632,7 +2639,7 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         capture: OutputCapture::new(),
         last_exit: None,
         config: config.clone(),
-        watcher: builtins::LineWatcher::new(),
+        watcher,
         notice: None,
         dirty: true,
         last_hud: Instant::now(),
@@ -3290,62 +3297,121 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
                         // it; `:new` is the explicit reset.
                         let mut intercepted = false;
                         let mut submitted: Option<String> = None;
-                        if let Some(line) = app.watcher.take_submitted_line() {
-                            app.pending.submit(&line);
-                            // A definition typed at the prompt changes the
-                            // shell's command set: keep the router in step for
-                            // the next line (DC-067).
-                            input::shell_defs::learn(&line, &mut app.known_commands);
-                            // Intent routing (task 051): decide where the
-                            // line goes *before* the shell sees it. A phrase
-                            // never costs a bash round trip (or a
-                            // `command not found` flash), a command-shaped
-                            // sentence asks (Enter = the shell), and with the
-                            // assistant off every line is the shell's, as
-                            // before.
-                            let ai_on = AiAvailability::from_config(&app.config).is_enabled();
-                            let route = input::intent::route(
-                                &line,
-                                &|word| app.known_commands.contains(word),
-                                input::intent::Context {
-                                    ai_enabled: ai_on,
-                                    after_ai: app.last_was_ai,
-                                },
-                            );
-                            let enter = match input::from_key(key) {
-                                InputAction::Raw(bytes) => Some(bytes),
-                                _ => None,
+                        if let Some(sub) = app.watcher.take_submitted_line() {
+                            let mirrored = sub.line;
+                            // Task 107 (DC-092): an `Exact` mirror is
+                            // trusted; a `Stale` one may not hold what the
+                            // shell does, so it is reconciled with the grid
+                            // *before* anything is routed. `None` means the
+                            // stale line could not be read back — never a
+                            // silent forward (the ask gate below).
+                            let route_line: Option<String> = if sub.confidence
+                                == builtins::Confidence::Exact
+                            {
+                                Some(mirrored.clone())
+                            } else {
+                                crate::trace::log(format!(
+                                    "mirror: Enter at Stale confidence ({} mirrored chars)",
+                                    mirrored.chars().count()
+                                ));
+                                let recovered = app.recover_prompt_line();
+                                crate::trace::log(format!(
+                                    "mirror: grid anchor {}, fallback {}, recovered {} chars",
+                                    recovered.anchor_found,
+                                    !recovered.settled_anchor,
+                                    recovered.text.chars().count()
+                                ));
+                                if recovered.text.trim().is_empty() {
+                                    crate::trace::log(
+                                        "mirror: stale line not readable — asking, never forwarding",
+                                    );
+                                    None
+                                } else {
+                                    Some(recovered.text)
+                                }
                             };
-                            match (route, enter) {
-                                (input::intent::Route::Ai, Some(_)) => {
-                                    // Straight to the assistant: the line
-                                    // never reaches bash, so erase the
-                                    // half-typed text it echoed and start
-                                    // the turn on a clean prompt.
-                                    app.pending.take();
-                                    let _ = app.pty.writer().write(KILL_LINE);
-                                    app.watcher.rearm_at_prompt();
-                                    app.ghost.abort();
-                                    app.dirty = true;
-                                    app.start_turn(line.clone());
-                                    intercepted = true;
+                            match route_line {
+                                Some(line) => {
+                                    app.pending.submit(&line);
+                                    // A definition typed at the prompt changes
+                                    // the shell's command set: keep the router
+                                    // in step for the next line (DC-067).
+                                    input::shell_defs::learn(&line, &mut app.known_commands);
+                                    // Intent routing (task 051): decide where
+                                    // the line goes *before* the shell sees
+                                    // it. A phrase never costs a bash round
+                                    // trip (or a `command not found` flash), a
+                                    // command-shaped sentence asks (Enter = the
+                                    // shell), and with the assistant off every
+                                    // line is the shell's, as before.
+                                    let ai_on =
+                                        AiAvailability::from_config(&app.config).is_enabled();
+                                    let route = input::intent::route(
+                                        &line,
+                                        &|word| app.known_commands.contains(word),
+                                        input::intent::Context {
+                                            ai_enabled: ai_on,
+                                            after_ai: app.last_was_ai,
+                                        },
+                                    );
+                                    let enter = match input::from_key(key) {
+                                        InputAction::Raw(bytes) => Some(bytes),
+                                        _ => None,
+                                    };
+                                    match (route, enter) {
+                                        (input::intent::Route::Ai, Some(_)) => {
+                                            // Straight to the assistant: the
+                                            // line never reaches bash, so
+                                            // erase the half-typed text it
+                                            // echoed and start the turn on a
+                                            // clean prompt.
+                                            app.pending.take();
+                                            let _ = app.pty.writer().write(KILL_LINE);
+                                            app.watcher.rearm_at_prompt();
+                                            app.ghost.abort();
+                                            app.dirty = true;
+                                            app.start_turn(line.clone());
+                                            intercepted = true;
+                                        }
+                                        (input::intent::Route::Ask(reason), Some(enter)) => {
+                                            // The Enter is withheld until the
+                                            // user answers; declining hands it
+                                            // over, so the shell behaviour is
+                                            // one keypress away and never a
+                                            // surprise.
+                                            app.quote_choice = Some(QuoteChoice {
+                                                prompt: input::intent::ask_line(reason, &line),
+                                                line: line.clone(),
+                                                release: enter,
+                                            });
+                                            app.dirty = true;
+                                            intercepted = true;
+                                        }
+                                        _ => {}
+                                    }
+                                    submitted = Some(line);
                                 }
-                                (input::intent::Route::Ask(reason), Some(enter)) => {
-                                    // The Enter is withheld until the user
-                                    // answers; declining hands it over, so
-                                    // the shell behaviour is one keypress
-                                    // away and never a surprise.
-                                    app.quote_choice = Some(QuoteChoice {
-                                        prompt: input::intent::ask_line(reason, &line),
-                                        line: line.clone(),
-                                        release: enter,
-                                    });
-                                    app.dirty = true;
-                                    intercepted = true;
+                                None => {
+                                    // The stale line could not be reconciled:
+                                    // ask with the best-known text rather than
+                                    // forward it blind (DC-080's gate, task
+                                    // 107). The Enter is withheld, exactly as
+                                    // the quote stop withholds it.
+                                    if let InputAction::Raw(enter) = input::from_key(key) {
+                                        app.quote_choice = Some(QuoteChoice {
+                                            prompt: input::intent::ask_line(
+                                                input::intent::AskReason::Unsure,
+                                                &mirrored,
+                                            ),
+                                            line: mirrored.clone(),
+                                            release: enter,
+                                        });
+                                        app.dirty = true;
+                                        intercepted = true;
+                                    }
+                                    submitted = Some(mirrored);
                                 }
-                                _ => {}
                             }
-                            submitted = Some(line);
                         }
                         if !intercepted {
                             // The line reaches the shell: record it for the
@@ -6892,6 +6958,20 @@ impl App {
         (row, text)
     }
 
+    /// Recover the line the shell is about to run from the terminal grid
+    /// (task 107, DC-092).
+    ///
+    /// Called **only** at a `Stale` Enter — never per keystroke — when the
+    /// mirror's own copy of the line can no longer be trusted (a Tab
+    /// completion, an `Up` history recall, a yank rewrote readline behind the
+    /// mirror's back). The grid is the ground truth: the shell echoed the line
+    /// there, so it is read back and reconciled with the mirror's best-known
+    /// text. The caller routes the result; when the read fails it asks instead
+    /// of forwarding.
+    fn recover_prompt_line(&mut self) -> RecoveredLine {
+        recover_line_from_grid(&mut self.state, &self.ai_prompt)
+    }
+
     /// The AI-mode editor row (DC-021), composed before the draw: Basher
     /// paints the prompt row itself — the dim-red `(AI active)` prefix, the
     /// captured shell prompt, and the editor buffer with the cursor.
@@ -7050,6 +7130,179 @@ impl AiRow {
     fn extra_rows(&self) -> usize {
         self.lines.len().saturating_sub(1)
     }
+}
+
+/// A line read back off the terminal grid at a stale Enter (task 107,
+/// DC-092).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecoveredLine {
+    /// The recovered line: the grid rows from the prompt anchor to the cursor,
+    /// prompt prefix stripped, wrapped rows joined. Empty when nothing could
+    /// be recovered.
+    text: String,
+    /// Whether a prompt anchor was found at all.
+    anchor_found: bool,
+    /// Whether the anchor came from the settled `ai_prompt` text (`true`) or
+    /// from the shell-prompt-character fallback (`false`).
+    settled_anchor: bool,
+}
+
+/// Read the line the shell is about to run off the terminal grid (task 107,
+/// DC-092).
+///
+/// The grid is the ground truth at a `Stale` Enter: the shell echoed the typed
+/// line there, so the rows from the prompt anchor down to the cursor — joined
+/// in wrap order, prompt prefix stripped, taken up to the cursor — are the
+/// line bash is about to execute. The anchor is the settled `ai_prompt` when
+/// it is known (the AI-mode capture, `settled_prompt`), otherwise the nearest
+/// row at or above the cursor that carries a shell-prompt marker (`$`, `%`,
+/// `>`, `#`).
+///
+/// Nothing here is authoritative when the anchor cannot be found: the caller
+/// must ask rather than forward (`anchor_found == false`, or an empty `text`).
+fn recover_line_from_grid(state: &mut TerminalState, settled_prompt: &str) -> RecoveredLine {
+    let term = state.term();
+    let offset = term.grid().display_offset();
+    // `input_needs_wrap` is readline's wrap-pending bit: with it set the
+    // cursor sits *on* the last printed cell of the row (the next char wraps),
+    // so that cell is part of the line.
+    let wrap_pending = term.grid().cursor.input_needs_wrap;
+    let content = term.renderable_content();
+    let cursor_point = content.cursor.point;
+    let cursor_row = alacritty_terminal::term::point_to_viewport(offset, cursor_point)
+        .map(|viewport| viewport.line)
+        .unwrap_or(0);
+    let cursor_col = cursor_point.column.0;
+    // Build every viewport row as `(cell column, char)` pairs, skipping
+    // wide-char spacer cells (a spacer would shift the column mapping).
+    let mut rows: Vec<Vec<(usize, char)>> = Vec::new();
+    for indexed in content.display_iter {
+        if indexed.cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        if let Some(viewport) = alacritty_terminal::term::point_to_viewport(offset, indexed.point) {
+            while rows.len() <= viewport.line {
+                rows.push(Vec::new());
+            }
+            rows[viewport.line].push((indexed.point.column.0, indexed.cell.c));
+        }
+    }
+    if rows.is_empty() {
+        return RecoveredLine {
+            text: String::new(),
+            anchor_found: false,
+            settled_anchor: false,
+        };
+    }
+    let cursor_row = cursor_row.min(rows.len() - 1);
+    let row_text = |row: &[(usize, char)]| -> String { row.iter().map(|(_, c)| *c).collect() };
+    // Primary anchor: the settled prompt text, at the start of some row.
+    let settled = settled_prompt.trim_end();
+    let mut anchor: Option<(usize, usize, bool)> = None;
+    if !settled.is_empty() {
+        for r in (0..=cursor_row).rev() {
+            let row = row_text(&rows[r]);
+            let trimmed = row.trim_start();
+            let indent = row.chars().count() - trimmed.chars().count();
+            if trimmed.starts_with(settled) {
+                anchor = Some((r, indent + settled.chars().count(), true));
+                break;
+            }
+        }
+    }
+    // Fallback anchor: the nearest row at or above the cursor with a shell
+    // prompt marker.
+    if anchor.is_none() {
+        for r in (0..=cursor_row).rev() {
+            if let Some(prefix) = prompt_prefix_len(&row_text(&rows[r])) {
+                anchor = Some((r, prefix, false));
+                break;
+            }
+        }
+    }
+    let Some((anchor_row, prefix_chars, settled_anchor)) = anchor else {
+        return RecoveredLine {
+            text: String::new(),
+            anchor_found: false,
+            settled_anchor: false,
+        };
+    };
+    // Join the rows from the anchor to the cursor, stopping at the cursor's
+    // own cell on the last row.
+    let mut joined: Vec<char> = Vec::new();
+    for r in anchor_row..=cursor_row {
+        for (col, c) in &rows[r] {
+            if r == cursor_row && (*col > cursor_col || (*col == cursor_col && !wrap_pending)) {
+                break;
+            }
+            joined.push(*c);
+        }
+    }
+    let text: String = joined.into_iter().skip(prefix_chars).collect();
+    RecoveredLine {
+        text: text.trim().to_owned(),
+        anchor_found: true,
+        settled_anchor,
+    }
+}
+
+/// The char index just past the shell prompt's marker in `row`, when `row`
+/// carries a prompt (task 107): the first `$`, `%`, `>` or `#` that ends the
+/// trimmed row or is followed by a space. `None` when there is no such marker
+/// (the row is not a prompt row).
+fn prompt_prefix_len(row: &str) -> Option<usize> {
+    let chars: Vec<char> = row.chars().collect();
+    let trimmed_len = row.trim_end().chars().count();
+    for (i, c) in chars.iter().enumerate() {
+        if !matches!(c, '$' | '%' | '>' | '#') {
+            continue;
+        }
+        let at_end = i + 1 == trimmed_len;
+        let followed_by_space = chars.get(i + 1).is_some_and(|next| *next == ' ');
+        if at_end || followed_by_space {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// Replay the splash's type-ahead into the shell (task 107, DC-092).
+///
+/// Every collected key event and paste is fed to the line mirror so it is in
+/// sync with what the shell's readline now holds, and its bytes are returned to
+/// be written to the PTY — **except a submitting Enter** (an Enter on a
+/// non-empty mirrored line), which is withheld: the line then stays live at the
+/// prompt and the user's next Enter reaches the normal routing path. Nothing a
+/// user types during the splash is ever executed unrouted.
+fn replay_splash_input(
+    watcher: &mut builtins::LineWatcher,
+    input: &[splash::SplashInput],
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for item in input {
+        match item {
+            splash::SplashInput::Key(key) => {
+                if key.kind == KeyEventKind::Press
+                    && key.code == KeyCode::Enter
+                    && !watcher.line().trim().is_empty()
+                {
+                    // Withheld: the line stays live at the prompt.
+                    continue;
+                }
+                let _ = watcher.observe(key);
+                if let InputAction::Raw(raw) = input::from_key(*key) {
+                    bytes.extend_from_slice(&raw);
+                }
+            }
+            splash::SplashInput::Paste(text) => {
+                watcher.observe_paste(text);
+                if let InputAction::Raw(raw) = input::from_paste(text) {
+                    bytes.extend_from_slice(&raw);
+                }
+            }
+        }
+    }
+    bytes
 }
 
 /// Push a line onto the shell log, keeping at most [`SHELL_LOG_MAX`]
@@ -12383,9 +12636,155 @@ mod tests {
             None
         );
         assert_eq!(
-            watcher.take_submitted_line(),
+            watcher.take_submitted_line().map(|sub| sub.line),
             Some("what is this".to_owned())
         );
+    }
+
+    /// Task 107 (DC-092): at a stale Enter the grid is read back — a single
+    /// row after the prompt.
+    #[test]
+    fn a_stale_line_is_recovered_from_a_single_grid_row() {
+        let mut state = TerminalState::new(24, 80);
+        state.feed(b"$ can you search online");
+        let recovered = recover_line_from_grid(&mut state, "$");
+        assert!(recovered.anchor_found);
+        assert!(recovered.settled_anchor, "the settled prompt anchored it");
+        assert_eq!(recovered.text, "can you search online");
+    }
+
+    /// …and a wrapped multi-row line: the rows are joined in wrap order.
+    #[test]
+    fn a_stale_line_is_recovered_across_wrapped_rows() {
+        let mut state = TerminalState::new(24, 20);
+        let line = "can you search online for the three most popular shells today";
+        state.feed(format!("$ {line}").as_bytes());
+        let recovered = recover_line_from_grid(&mut state, "$");
+        assert!(recovered.anchor_found);
+        assert_eq!(recovered.text, line);
+    }
+
+    /// The card's sizes: a 200-column line at 80 columns.
+    #[test]
+    fn a_two_hundred_column_line_is_recovered_whole() {
+        let mut state = TerminalState::new(24, 80);
+        let line = "word ".repeat(40);
+        state.feed(format!("$ {line}").as_bytes());
+        let recovered = recover_line_from_grid(&mut state, "$");
+        assert!(recovered.anchor_found);
+        assert_eq!(recovered.text, line.trim());
+    }
+
+    /// The shell-prompt-character fallback: no settled prompt is known, so the
+    /// nearest row above the cursor ending in `$`/`%`/`>`/`#` is the anchor.
+    #[test]
+    fn the_prompt_character_fallback_finds_the_anchor() {
+        let mut state = TerminalState::new(24, 80);
+        state.feed(b"user@host:~ $ ls -la");
+        let recovered = recover_line_from_grid(&mut state, "");
+        assert!(recovered.anchor_found);
+        assert!(!recovered.settled_anchor, "the fallback anchored it");
+        assert_eq!(recovered.text, "ls -la");
+    }
+
+    /// No prompt anchor at all: the read fails, and the caller must ask.
+    #[test]
+    fn a_grid_without_a_prompt_anchor_is_not_recovered() {
+        let mut state = TerminalState::new(24, 80);
+        state.feed(b"just some text");
+        let recovered = recover_line_from_grid(&mut state, "");
+        assert!(!recovered.anchor_found);
+        assert!(recovered.text.is_empty());
+    }
+
+    /// The owner's exact sentence (task 107): typed with a Tab in the middle
+    /// the mirror goes Stale, the line is recovered from the grid, and it
+    /// routes to the assistant — never to bash.
+    #[test]
+    fn the_owners_sentence_survives_a_tab_and_routes_to_the_assistant() {
+        let sentence = "can you search online fo the three most popular powered-up shell \
+                        (terminal emulators) and show me a table of features and comparisons?";
+        // Type it with a Tab mid-line: the mirror cannot model completion.
+        let mut watcher = builtins::LineWatcher::new();
+        let (head, tail) = sentence.split_at(20);
+        for c in head.chars() {
+            let _ = watcher.observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let _ = watcher.observe(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(watcher.confidence(), Some(builtins::Confidence::Stale));
+        for c in tail.chars() {
+            let _ = watcher.observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let _ = watcher.observe(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let sub = watcher.take_submitted_line().expect("a submission");
+        assert_eq!(sub.confidence, builtins::Confidence::Stale);
+        assert_eq!(sub.line, sentence);
+        // The grid holds the shell's echo of the line: recover it.
+        let mut state = TerminalState::new(24, 80);
+        state.feed(format!("$ {sentence}").as_bytes());
+        let recovered = recover_line_from_grid(&mut state, "$");
+        assert!(recovered.anchor_found);
+        assert_eq!(recovered.text, sentence);
+        // …and it routes to the assistant, not the shell.
+        assert_eq!(
+            input::intent::route(
+                &recovered.text,
+                &|_| false,
+                input::intent::Context {
+                    ai_enabled: true,
+                    after_ai: false,
+                },
+            ),
+            input::intent::Route::Ai
+        );
+    }
+
+    /// Task 107 (DC-092): splash type-ahead is mirrored, and a submitting
+    /// Enter is withheld so the line stays live and the next Enter is routed.
+    #[test]
+    fn splash_typeahead_is_mirrored_and_a_submitting_enter_is_withheld() {
+        let mut watcher = builtins::LineWatcher::new();
+        let mut events: Vec<splash::SplashInput> = "ls -la"
+            .chars()
+            .map(|c| splash::SplashInput::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
+            .collect();
+        events.push(splash::SplashInput::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        let bytes = replay_splash_input(&mut watcher, &events);
+        assert_eq!(bytes, b"ls -la", "the Enter byte is withheld");
+        assert_eq!(watcher.line(), "ls -la", "the mirror is in sync");
+        // The user's next Enter routes the line normally.
+        assert!(watcher
+            .observe(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_none());
+        assert_eq!(
+            watcher.take_submitted_line().map(|sub| sub.line),
+            Some("ls -la".to_owned())
+        );
+    }
+
+    /// An Enter on an empty splash line is not withheld (nothing to keep live).
+    #[test]
+    fn splash_enter_on_an_empty_line_is_written() {
+        let mut watcher = builtins::LineWatcher::new();
+        let events = vec![splash::SplashInput::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ))];
+        let bytes = replay_splash_input(&mut watcher, &events);
+        assert_eq!(bytes, b"\r");
+    }
+
+    /// A splash paste is mirrored like a paste at the prompt.
+    #[test]
+    fn splash_paste_is_mirrored() {
+        let mut watcher = builtins::LineWatcher::new();
+        let events = vec![splash::SplashInput::Paste("can you help".to_owned())];
+        let bytes = replay_splash_input(&mut watcher, &events);
+        assert_eq!(bytes, b"can you help");
+        assert_eq!(watcher.line(), "can you help");
     }
 
     /// Task 018: accepting re-syncs the line mirror to the accepted line, so

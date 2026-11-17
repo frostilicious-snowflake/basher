@@ -304,6 +304,12 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.15.2.** The crate version moves to `0.15.2` — a *bugfix* bump
+  under the rule in `AGENTS.md` § Versioning (a fix bumps `z`). It closes the
+  hole task 107 (DC-092) found: a prose line typed at the prompt could be run
+  by the shell whenever the mirror had degraded earlier in the line, because a
+  degraded mirror forwarded the raw line unrouted and unjournaled.
+
 - **Basher 0.15.1.** The crate version moves to `0.15.1` — a *bugfix* bump
   under the rule in `AGENTS.md` § Versioning (a fix bumps `z`, and this is a
   refactor that fixes a rendering defect class). The side panel's rendering
@@ -516,6 +522,30 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **A prose line can no longer reach bash without being routed (task 107,
+  DC-092).** The owner typed a long prose sentence at the prompt and bash tried
+  to run it (`syntax error near unexpected token '('`, exit 2). The parentheses
+  were innocent: the router sends that exact line to the assistant, but the
+  line never reached the router. The line mirror (`LineWatcher`) used to
+  **disarm** on any key it could not model (Tab, `Up`/`Down`, `Esc`,
+  `Ctrl+U/W/K`, an `Alt` chord) and stay disarmed for the rest of the line, so
+  Enter found no submitted line and the app forwarded the raw line to the PTY —
+  unrouted, unjournaled, with no prompt accent and no `last_exit` reset. Bash
+  failed on `(` and exited 2, not the 127 the `command not found` seam watches,
+  so the safety net never fired (the same gap DC-070 found for zsh's glob
+  qualifier). Fixed by replacing the sticky disarm with a **confidence model**:
+  a key the mirror cannot model degrades it to `Stale` and **keeps** the
+  best-known line; the common readline edits (`Ctrl+U`/`Ctrl+K`/`Ctrl+W`/
+  `Ctrl+H`, `Alt+B`/`Alt+F`/`Alt+D`) are modelled and stay `Exact`; Enter from
+  `Stale` records the line and the app **reconciles it with the terminal grid**
+  before routing; if the grid cannot be read back the line asks (a new
+  `AskReason::Unsure` at the DC-080 gate) instead of being forwarded. The
+  splash's type-ahead is now structured (key events + pastes) and replayed
+  through the mirror, so a line typed during the splash is routed too — a
+  submitting Enter is withheld so the line stays live at the prompt. `disarm()`
+  (DC-083's password rule, app mode) is untouched: it still discards the line
+  and never submits.
 
 - **The side panel's rendering: long lines no longer disappear (task 106,
   DC-091).** The owner reported that the panel (`Ctrl+Alt+B`) had "several UI
@@ -4179,3 +4209,73 @@ the panel's selection model moves from character columns (DC-077) to display
 cells, which DC-091 amends; and the `↓ new` affordance lives in the header
 rather than as a floating row, because the header is the one row the paint
 always owns.
+
+### Session — 2026-11-17 (task 107: a prose line never bypasses the router; 0.15.2)
+
+**Goal.** The owner's report — *"When writing a prompt that had open and close
+parenthesis … it was interpreted as a command although it was a long prose
+sentence. This shouldn't happen."* Card 107 is the bugfix: the parentheses were
+innocent (the router sends that exact line to the assistant), and the line never
+reached the router at all.
+
+**Root cause.** `input::builtins::LineWatcher` mirrored the shell's readline
+line and, on any key it could not model (Tab, `Up`/`Down`, `Esc`, `Ctrl+U/W/K`,
+an `Alt` chord), it **cleared the line and set `armed = false`** — a sticky,
+silent disarm. Enter then reported no submitted line, and the app's shell path
+forwarded the raw line to the PTY with no routing, no journal entry, no
+`push_shell_log`, no prompt accent and no `last_exit` reset. Bash failed on `(`
+and exited **2**, not the 127 the `command not found` seam watches, so the seam
+never fired — the same shape DC-070 found for zsh's glob qualifier. A second
+hole of the same family: the splash collected keys as **raw bytes** and wrote
+them straight to the PTY, so the first quick line was never mirrored either.
+
+**The confidence model (DC-092).** `LineWatcher` keeps its line and cursor and
+carries a `Confidence` (`Exact` | `Stale`; `None` = disarmed). A key it cannot
+model degrades it to `Stale` and keeps the best-known text; a printable char
+still appends at the cursor while `Stale`; Enter always records a public
+`Submission { line, confidence }` (empty line → none, as before). The common
+readline edits are now modelled and stay `Exact`: `Ctrl+U` (kill to start),
+`Ctrl+K` (kill to end), `Ctrl+W` (kill previous word), `Ctrl+H` (backspace),
+`Alt+B`/`Alt+F` (word motion) and `Alt+D` (kill word forward). A built-in is
+intercepted only from an `Exact` mirror (a `Stale` line may not be what the
+shell holds, so swallowing its Enter could erase the user's real line).
+
+**Grid reconciliation at Enter.** `recover_line_from_grid` reads the line off
+the terminal grid (`renderable_content` + `cursor.point`, like
+`grid_cursor_row`): the rows from the prompt anchor down to the cursor, joined
+in wrap order, prompt prefix stripped, taken up to the cursor (wrap-pending
+handled via `grid().cursor.input_needs_wrap`). The anchor is the settled
+`ai_prompt` when known, otherwise the nearest row above the cursor carrying a
+shell-prompt marker (`$`/`%`/`>`/`#`). It is called **only** at a `Stale` Enter,
+never per keystroke. When the anchor cannot be found or the result is empty the
+app does **not** forward: it opens the DC-080 ask gate with the new
+`AskReason::Unsure` ("the line could not be read back … [y = assistant ·
+⏎/n = shell]"). Otherwise the recovered line routes normally — `Ai` erases and
+starts the turn, `Shell` forwards the Enter — and is journaled/`push_shell_log`-ed
+exactly as an `Exact` line is. `trace::log` records the confidence at Enter, the
+anchor found/not, the fallback and the recovered length (never the text).
+
+**Splash typeahead.** `splash::run` now returns `Vec<SplashInput>` (`Key(KeyEvent)`
+/ `Paste(String)`) instead of raw bytes; `run_inner` replays each through the
+mirror before writing its bytes — except a submitting Enter (an Enter on a
+non-empty mirrored line), which is withheld so the line stays live at the prompt
+and the user's next Enter is routed. `disarm()` (DC-083's password rule and app
+mode) is untouched: it still discards the line and never submits.
+
+**Verification.** `cargo test` **1400 passed / 0 failed / 3 ignored** (16 new:
+the Tab/`Up` → `Stale`-with-line-retained cases, the `Ctrl+U/K/W/H` and
+`Alt+B/F/D` models, Enter-from-`Stale`, the grid recovery on a single row, a
+wrapped multi-row line and a 200-column line at 80 columns, the prompt-character
+fallback, the no-anchor failure, the owner's exact sentence with a Tab mid-line
+routing to the assistant, and the splash mirror/withhold cases); `cargo fmt
+--check` clean; `cargo build --release` clean. Version 0.15.1 → 0.15.2. Card →
+`tasks/done/107-unmirrored-line-bypasses-router.md`.
+
+**Deviations & residual.** The card's requirement 4 (an explicit *unmirrored*
+journal record when a line reaches the shell with no mirrored text) was
+superseded by the orchestrator's design: the ambiguous case now raises the
+DC-080 ask gate, so nothing is forwarded blind. Residuals: a shell in vi mode
+(`set -o vi`) is not modelled (a miss, never a false fire), and a `$ `/`% `
+sequence *inside* the typed text of a wrapped continuation row could mis-anchor
+the prompt-character fallback (the settled-`ai_prompt` path avoids it; the ask
+gate catches the empty result).

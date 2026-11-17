@@ -17,7 +17,7 @@ use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, KeyEvent};
 use crossterm::execute;
 use crossterm::style::{Attribute, ResetColor, SetAttribute};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
@@ -31,6 +31,21 @@ use crate::i18n::{t, ta};
 use crate::input::{self, InputAction};
 use crate::terminal::liveness;
 use crate::theme;
+
+/// One item of shell type-ahead collected while the splash was up (task 107,
+/// DC-092).
+///
+/// The splash used to hand back raw bytes, which cannot be fed to the line
+/// mirror — so a line typed during the splash was never mirrored and its first
+/// Enter reached bash unrouted. The structured form lets the app replay each
+/// item through [`crate::input::builtins::LineWatcher`] as well as the PTY.
+#[derive(Debug, Clone)]
+pub enum SplashInput {
+    /// A key press that would be forwarded to the shell.
+    Key(KeyEvent),
+    /// A bracketed paste.
+    Paste(String),
+}
 
 /// How long the animated reveal plays at most (skippable earlier by any key).
 const SPLASH_DURATION: Duration = Duration::from_millis(3300);
@@ -210,7 +225,7 @@ fn plain_mode() -> bool {
 /// `ending` decides the last frame: the app's banner continues the wordmark
 /// only when it will actually paint, so a run whose next screen is the wizard
 /// ends on the centred art instead ([`Ending`], DC-057).
-pub fn run(ending: Ending) -> Result<Vec<u8>, AppError> {
+pub fn run(ending: Ending) -> Result<Vec<SplashInput>, AppError> {
     if plain_mode() {
         // No tty / dumb terminal / CI: one honest plain line, no escape codes,
         // no alternate screen.
@@ -234,10 +249,10 @@ pub fn run(ending: Ending) -> Result<Vec<u8>, AppError> {
     let caps = capabilities();
     let animation_result = animation_loop(caps, ending);
 
-    // Collect anything still queued when the animation stopped: key bytes join
+    // Collect anything still queued when the animation stopped: key events join
     // the type-ahead buffer, other events are consumed and ignored.
     let mut typeahead = match &animation_result {
-        Ok(bytes) => bytes.clone(),
+        Ok(items) => items.clone(),
         Err(_) => Vec::new(),
     };
     while !liveness::lost() && event::poll(Duration::ZERO).unwrap_or(false) {
@@ -262,17 +277,19 @@ pub fn run(ending: Ending) -> Result<Vec<u8>, AppError> {
     animation_result.map(|_| typeahead)
 }
 
-/// Translate a crossterm event into shell type-ahead bytes, if it is one.
-fn collect_event(evt: Event, out: &mut Vec<u8>) {
+/// Translate a crossterm event into shell type-ahead, if it is one (task 107,
+/// DC-092): the structured key/paste is kept so the app can feed the line
+/// mirror as well as write the bytes.
+fn collect_event(evt: Event, out: &mut Vec<SplashInput>) {
     match evt {
         Event::Key(key) => {
-            if let InputAction::Raw(bytes) = input::from_key(key) {
-                out.extend_from_slice(&bytes);
+            if let InputAction::Raw(_) = input::from_key(key) {
+                out.push(SplashInput::Key(key));
             }
         }
         Event::Paste(text) => {
-            if let InputAction::Raw(bytes) = input::from_paste(&text) {
-                out.extend_from_slice(&bytes);
+            if let InputAction::Raw(_) = input::from_paste(&text) {
+                out.push(SplashInput::Paste(text));
             }
         }
         // Resize / mouse events are consumed and ignored.
@@ -282,7 +299,7 @@ fn collect_event(evt: Event, out: &mut Vec<u8>) {
 
 /// The frame-by-frame animation. Returns the shell type-ahead collected from
 /// input typed while the splash was up.
-fn animation_loop(caps: Capabilities, ending: Ending) -> Result<Vec<u8>, AppError> {
+fn animation_loop(caps: Capabilities, ending: Ending) -> Result<Vec<SplashInput>, AppError> {
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend).map_err(|err| AppError::Term(err.to_string()))?;
 
@@ -299,7 +316,7 @@ fn animation_loop(caps: Capabilities, ending: Ending) -> Result<Vec<u8>, AppErro
         SPLASH_DURATION
     };
     let start = Instant::now();
-    let mut typeahead: Vec<u8> = Vec::new();
+    let mut typeahead: Vec<SplashInput> = Vec::new();
     let mut grace_collected = false;
 
     loop {
@@ -366,19 +383,19 @@ fn animation_loop(caps: Capabilities, ending: Ending) -> Result<Vec<u8>, AppErro
             let evt = event::read().map_err(AppError::Io)?;
 
             // A deliberate key press (typed after the grace window) skips the
-            // splash; its bytes — and everything queued behind it — still go to
-            // the shell, nothing is eaten.
+            // splash; its events — and everything queued behind it — still go
+            // to the shell, nothing is eaten.
             let mut skip = false;
             match evt {
                 Event::Key(key) => {
                     skip = true;
-                    if let InputAction::Raw(bytes) = input::from_key(key) {
-                        typeahead.extend_from_slice(&bytes);
+                    if let InputAction::Raw(_) = input::from_key(key) {
+                        typeahead.push(SplashInput::Key(key));
                     }
                 }
                 Event::Paste(text) => {
-                    if let InputAction::Raw(bytes) = input::from_paste(&text) {
-                        typeahead.extend_from_slice(&bytes);
+                    if let InputAction::Raw(_) = input::from_paste(&text) {
+                        typeahead.push(SplashInput::Paste(text));
                     }
                 }
                 _ => {}

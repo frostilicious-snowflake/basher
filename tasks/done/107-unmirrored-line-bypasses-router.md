@@ -2,7 +2,7 @@
 
 - **Type**: bugfix (routing; the same class as DC-070)
 - **Phase**: Phase 3 — routing/trust.
-- **Status**: **Open**.
+- **Status**: **Done (0.15.2).**
 - **Origin**: owner, live — *"When writing a prompt that had open and close
   parenthesis - that is `(` and `)` - it was interpreted as a command although
   it was a long prose sentence. This shouldn't happen."*
@@ -184,3 +184,40 @@ unrouted for exactly the same reason.
   (the router, unchanged).
 - Cards 105-106 (same session's other reports), 108 (the y-flood — the other
   half of "input went to the wrong place").
+
+## Landed
+
+- **Status**: **Done (0.15.2).**
+- **What landed**: the sticky `armed: bool` + `line.clear()` disarm is gone.
+  `LineWatcher` now carries a `Confidence` (`Exact` | `Stale`; `None` =
+  disarmed): an unmodelled key degrades to `Stale` and **keeps** the line and
+  cursor; the readline edits `Ctrl+U`/`Ctrl+K`/`Ctrl+W`/`Ctrl+H` and
+  `Alt+B`/`Alt+F`/`Alt+D` are modelled and stay `Exact`; Enter records a public
+  `Submission { line, confidence }` (empty → none, built-in Enter still
+  swallowed, and a built-in is intercepted only from `Exact`).
+- **Grid reconciliation**: `recover_line_from_grid` (`src/app.rs`) reads the
+  typed line off `TerminalState` at a **`Stale` Enter only** — rows from the
+  prompt anchor to the cursor, joined in wrap order, prompt stripped, taken up
+  to the cursor (wrap-pending handled). The anchor is the settled `ai_prompt`,
+  else the nearest row above the cursor with a `$`/`%`/`>`/`#` marker. An
+  unreadable line opens DC-080's gate with the new `AskReason::Unsure`; it is
+  **never** forwarded blind. A recovered line routes normally and is
+  journaled/`push_shell_log`-ed exactly as an `Exact` line.
+- **Splash**: `splash::run` returns `Vec<SplashInput>` (`Key(KeyEvent)` /
+  `Paste(String)`); `run_inner` replays each through the mirror and writes its
+  bytes **except a submitting Enter**, which is withheld so the line stays live
+  at the prompt.
+- **`disarm()` untouched** (DC-083 password rule, app mode): it still discards
+  the line and never submits.
+- **Trace**: confidence at Enter, anchor found/not, fallback, recovered length
+  (never the text).
+- **Verification**: `cargo test` **1400 passed / 0 failed / 3 ignored** (16
+  new); `cargo fmt --check` clean; `cargo build --release` clean.
+- **Deviations**: requirement 4 (an explicit *unmirrored* journal record) was
+  superseded by the orchestrator's design — the ambiguous case now asks, so
+  nothing reaches the shell unmirrored and unrouted. Residuals: a shell in vi
+  mode is not modelled; a `$ `/`% ` inside the typed text of a wrapped
+  continuation row could mis-anchor the prompt-character fallback (the settled
+  `ai_prompt` path avoids it, and the ask gate catches an empty result).
+- **ADR**: DC-092 (the confidence model; the grid read only at Enter; why the
+  splash Enter is withheld).

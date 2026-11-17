@@ -154,7 +154,7 @@ fn main() -> Result<(), AppError> {
     // window; everything typed while it was up is handed to the shell as
     // type-ahead (held back from the wizard below).
     let show_splash = cli.splash || config.ui.splash;
-    let mut typeahead: Vec<u8> = Vec::new();
+    let mut typeahead: Vec<splash::SplashInput> = Vec::new();
     // The onboarding wizard takes the screen right after the splash on first
     // launch (or with `--wizard`), so the splash must not glide the wordmark
     // into a startup banner that will never paint (DC-057).

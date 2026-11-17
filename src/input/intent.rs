@@ -44,6 +44,10 @@ pub enum AskReason {
     /// `du kan läsa README.md åt mig och sammanfatta` is prose whose first word
     /// happens to be the `du` command.
     Prose,
+    /// The typed line could not be read back from the terminal at a stale
+    /// Enter (task 107, DC-092): the mirror lost track of it and the grid rows
+    /// did not agree, so Basher asks instead of forwarding it blind.
+    Unsure,
 }
 
 /// Where a submitted line should go.
@@ -348,6 +352,12 @@ pub fn ask_line(reason: AskReason, line: &str) -> String {
              the assistant, or run it in the shell? [y = assistant · ⏎/n = shell]",
             first_word(line).unwrap_or(line)
         ),
+        // The line could not be read back (task 107, DC-092): never a silent
+        // forward. The default (Enter) is still the shell.
+        AskReason::Unsure => "the line could not be read back from the terminal — it may be \
+             incomplete: send it to the assistant, or run it in the shell? \
+             [y = assistant · ⏎/n = shell]"
+            .to_owned(),
     }
 }
 
@@ -735,6 +745,16 @@ mod tests {
         assert!(prompt.contains("ls"));
         assert!(prompt.contains("assistant"));
         assert!(prompt.contains("shell"));
+    }
+
+    #[test]
+    fn the_unsure_prompt_says_the_line_could_not_be_read_back() {
+        // Task 107: a stale line that cannot be reconciled asks; the default
+        // (Enter) is still the shell, and the text names the ambiguity.
+        let prompt = ask_line(AskReason::Unsure, "can you search online");
+        assert!(prompt.contains("could not be read back"), "{prompt}");
+        assert!(prompt.contains("y = assistant"), "{prompt}");
+        assert!(prompt.contains("shell"), "{prompt}");
     }
 
     #[test]

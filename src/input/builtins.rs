@@ -5,13 +5,16 @@
 //! such as `:settings` can be intercepted *before* it reaches the PTY shell.
 //!
 //! The watcher is deliberately conservative, but it is no longer blind to the
-//! cursor (DC-070): it tracks the edits whose meaning is the same in bash's
-//! and zsh's emacs mode — plain characters, Backspace, Delete, the arrows,
-//! Home/End and the readline twins `Ctrl+A/B/E/F` — so composing prose and
-//! then tapping an arrow key no longer drops the mirror. Everything else
-//! (history recall, completion, kill bindings the two shells disagree on,
-//! unmodelled chords) still disarms it, which can only ever cause a *missed*
-//! interception, never a false one.
+//! cursor (DC-070) or silent about a line it cannot model (task 107, DC-092):
+//! it tracks the edits whose meaning is the same in bash's and zsh's emacs mode
+//! — plain characters, Backspace, Delete, the arrows, Home/End, the readline
+//! twins `Ctrl+A/B/E/F`, the kill bindings `Ctrl+U/K/W/H` and the word edits
+//! `Alt+B/F/D`. Everything else (history recall, completion, `Ctrl+R`, a yank,
+//! unmodelled chords) degrades the mirror to [`Confidence::Stale`]: it keeps
+//! the mirrored line as the best-known text instead of wiping it, and the app
+//! reconciles that text with the terminal grid at Enter. Only
+//! [`LineWatcher::disarm`] (a program owning the tty, or a full-screen app)
+//! still discards the line and refuses to submit.
 //!
 //! The module is pure (no I/O) and fully unit-testable.
 
@@ -106,6 +109,35 @@ pub fn parse_line(line: &str) -> Option<Builtin> {
     watcher.observe(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
 }
 
+/// How much the mirror trusts its own copy of the shell's line (task 107).
+///
+/// `Exact` is the normal state: every key the shell saw was one the mirror
+/// models. `Stale` means a key whose effect the mirror cannot model (Tab
+/// completion, `Up`/`Down` history recall, `Ctrl+R`, a yank, an unmodelled
+/// chord) may have rewritten the line — so the mirrored text is kept as the
+/// *best-known* text but is no longer authoritative.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confidence {
+    /// The mirror is in sync with the shell's line editor.
+    Exact,
+    /// A key the mirror cannot model may have rewritten the line: the
+    /// mirrored text is the best-known text, not the truth.
+    Stale,
+}
+
+/// A line completed by an Enter that reached the shell, with how much the
+/// mirror trusted it (task 107).
+///
+/// A built-in's Enter is swallowed and never recorded here, and an Enter on an
+/// empty line records nothing (as before).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submission {
+    /// The mirrored line (trimmed), the best-known text.
+    pub line: String,
+    /// Whether the mirror was still `Exact` at the Enter.
+    pub confidence: Confidence,
+}
+
 /// Mirrors the shell's current readline line from the keys Basher forwards,
 /// and reports a built-in command when Enter is pressed.
 #[derive(Debug)]
@@ -117,15 +149,16 @@ pub struct LineWatcher {
     /// The mirror follows the edits whose meaning is the *same* in bash's and
     /// zsh's emacs mode: typing, Backspace, Delete, the arrows and
     /// Home/End — plus their readline control twins `Ctrl+A`/`Ctrl+B`/`Ctrl+E`
-    /// /`Ctrl+F` (verified against `bind -p` and `bindkey`). Anything else
-    /// (history recall, completion, a kill binding whose two shells disagree,
-    /// an unmodelled chord) still disarms: a miss, never a false fire.
+    /// /`Ctrl+F` and, since task 107, the kill bindings `Ctrl+U`/`Ctrl+K`/
+    /// `Ctrl+W`/`Ctrl+H` and the word edits `Alt+B`/`Alt+F`/`Alt+D`.
     cursor: usize,
-    /// Whether the mirror is in sync with the shell's line editor.
-    armed: bool,
+    /// How much the mirror trusts `line`: `None` when it is disarmed (a
+    /// program owns the tty, or a full-screen app owns the screen), `Some`
+    /// when it is armed with the given confidence (task 107).
+    confidence: Option<Confidence>,
     /// The line completed by the most recent Enter that reached the shell
     /// (a built-in's Enter is swallowed and never recorded here).
-    submitted: Option<String>,
+    submitted: Option<Submission>,
 }
 
 impl Default for LineWatcher {
@@ -134,7 +167,7 @@ impl Default for LineWatcher {
         Self {
             line: String::new(),
             cursor: 0,
-            armed: true,
+            confidence: Some(Confidence::Exact),
             submitted: None,
         }
     }
@@ -166,18 +199,24 @@ impl LineWatcher {
         // whose bindings agree across bash and zsh are modelled (DC-070).
         let control = key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT);
+        // `Alt+<letter>` is readline's Meta; on Linux/macOS it arrives as
+        // `Esc <letter>`, reported by crossterm as an `ALT` modifier.
+        let alt = key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             // Plain printable character: extend the mirrored line at the
-            // cursor.
+            // cursor. Modelled even while `Stale` (task 107): the best-known
+            // text is still the best guess, so the mirror keeps appending at
+            // the cursor instead of going silent.
             KeyCode::Char(c) if plain => {
-                if self.armed {
+                if self.armed() {
                     self.insert(c);
                 }
                 None
             }
             // Backspace: delete the character before the cursor.
             KeyCode::Backspace => {
-                if self.armed {
+                if self.armed() {
                     self.backspace();
                 }
                 None
@@ -188,32 +227,32 @@ impl LineWatcher {
             // to the shell, and zsh's glob expansion answered with the cryptic
             // `unknown file attribute:` instead of the assistant.
             KeyCode::Left => {
-                if self.armed {
+                if self.armed() {
                     self.move_left();
                 }
                 None
             }
             KeyCode::Right => {
-                if self.armed {
+                if self.armed() {
                     self.move_right();
                 }
                 None
             }
             KeyCode::Home => {
-                if self.armed {
+                if self.armed() {
                     self.cursor = 0;
                 }
                 None
             }
             KeyCode::End => {
-                if self.armed {
+                if self.armed() {
                     self.cursor = self.line.len();
                 }
                 None
             }
             // Delete: remove the character under the cursor.
             KeyCode::Delete => {
-                if self.armed {
+                if self.armed() {
                     self.delete_forward();
                 }
                 None
@@ -222,42 +261,106 @@ impl LineWatcher {
             // bash and zsh emacs mode: Ctrl+A beginning-of-line, Ctrl+B
             // backward-char, Ctrl+E end-of-line, Ctrl+F forward-char.
             KeyCode::Char('a' | 'A') if control => {
-                if self.armed {
+                if self.armed() {
                     self.cursor = 0;
                 }
                 None
             }
             KeyCode::Char('b' | 'B') if control => {
-                if self.armed {
+                if self.armed() {
                     self.move_left();
                 }
                 None
             }
             KeyCode::Char('e' | 'E') if control => {
-                if self.armed {
+                if self.armed() {
                     self.cursor = self.line.len();
                 }
                 None
             }
             KeyCode::Char('f' | 'F') if control => {
-                if self.armed {
+                if self.armed() {
                     self.move_right();
+                }
+                None
+            }
+            // The kill bindings and word edits (task 107). These are modelled
+            // rather than disarming: a prose line edited with `Ctrl+U`/`Ctrl+W`
+            // used to be dropped and then run in the shell. `Ctrl+U` is
+            // `unix-line-discard` (kill to the start), `Ctrl+K` `kill-line`
+            // (kill to the end), `Ctrl+W` `unix-word-rubout` (kill the
+            // whitespace-delimited word before the cursor), `Ctrl+H` is the
+            // backspace byte, and `Alt+B`/`Alt+F`/`Alt+D` are
+            // backward-word/forward-word/kill-word. A shell in vi mode
+            // (`set -o vi`) is a documented residual (a miss, never a false
+            // fire).
+            KeyCode::Char('u' | 'U') if control => {
+                if self.armed() {
+                    self.kill_to_start();
+                }
+                None
+            }
+            KeyCode::Char('k' | 'K') if control => {
+                if self.armed() {
+                    self.kill_to_end();
+                }
+                None
+            }
+            KeyCode::Char('w' | 'W') if control => {
+                if self.armed() {
+                    self.kill_word_backward();
+                }
+                None
+            }
+            KeyCode::Char('h' | 'H') if control => {
+                if self.armed() {
+                    self.backspace();
+                }
+                None
+            }
+            KeyCode::Char('b' | 'B') if alt => {
+                if self.armed() {
+                    self.move_word_backward();
+                }
+                None
+            }
+            KeyCode::Char('f' | 'F') if alt => {
+                if self.armed() {
+                    self.move_word_forward();
+                }
+                None
+            }
+            KeyCode::Char('d' | 'D') if alt => {
+                if self.armed() {
+                    self.kill_word_forward();
                 }
                 None
             }
             // Enter: evaluate the line, then start a fresh armed mirror.
             KeyCode::Enter => {
                 let candidate = self.line.trim().to_owned();
-                let was_armed = self.armed;
+                let confidence = self.confidence;
                 self.line.clear();
                 self.cursor = 0;
-                self.armed = true;
+                self.confidence = Some(Confidence::Exact);
                 // Record the completed line (it is about to reach the shell)
-                // so the app can do its sticky-conversation bookkeeping.
-                if was_armed && !candidate.is_empty() {
-                    self.submitted = Some(candidate.clone());
+                // so the app can do its sticky-conversation bookkeeping. A
+                // `Stale` line is recorded too (task 107): the app reconciles
+                // it with the grid before routing, so no submission escapes
+                // the record.
+                if let Some(confidence) = confidence {
+                    if !candidate.is_empty() {
+                        self.submitted = Some(Submission {
+                            line: candidate.clone(),
+                            confidence,
+                        });
+                    }
                 }
-                if was_armed {
+                // A built-in is intercepted only from an `Exact` mirror: a
+                // `Stale` line may not be what the shell holds, so swallowing
+                // its Enter could erase the user's real line (a false fire). A
+                // miss is acceptable; the app reconciles the stale line instead.
+                if confidence == Some(Confidence::Exact) {
                     if let Some(rest) = candidate.strip_prefix(':') {
                         // A built-in's Enter is swallowed: the line never
                         // reaches the shell, so it is not a submission.
@@ -408,14 +511,14 @@ impl LineWatcher {
                 }
                 None
             }
-            // Any other key: we cannot track what readline did with it
-            // (history recall, completion, a kill binding bash and zsh
-            // disagree on), so disarm. A later Enter must not intercept; this
-            // can only miss, never falsely fire.
+            // Any other key: the mirror cannot model what readline did with it
+            // (history recall, completion, `Ctrl+R`, a yank, an unmodelled
+            // chord). It degrades to `Stale` and **keeps** the mirrored line
+            // and cursor as the best-known text (task 107) — it never wipes
+            // the line as if nothing were typed. An armed mirror stays armed;
+            // a disarmed one stays disarmed.
             _ => {
-                self.line.clear();
-                self.cursor = 0;
-                self.armed = false;
+                self.go_stale();
                 None
             }
         }
@@ -432,11 +535,10 @@ impl LineWatcher {
     /// seam's bare-command fallback).
     ///
     /// A paste that cannot be mirrored — it contains a control character (a
-    /// line break would make readline run each line) or the mirror is already
-    /// disarmed — disarms it, so the miss stays a miss and never falsely
-    /// fires.
+    /// line break would make readline run each line) — disarms it, so the miss
+    /// stays a miss and never falsely fires.
     pub fn observe_paste(&mut self, text: &str) {
-        if !self.armed {
+        if !self.armed() {
             return;
         }
         if text.chars().any(char::is_control) {
@@ -490,11 +592,60 @@ impl LineWatcher {
         }
     }
 
+    /// Kill from the cursor to the start of the line (readline
+    /// `unix-line-discard`, `Ctrl+U`; task 107).
+    fn kill_to_start(&mut self) {
+        self.line.drain(..self.cursor);
+        self.cursor = 0;
+    }
+
+    /// Kill from the cursor to the end of the line (readline `kill-line`,
+    /// `Ctrl+K`; task 107).
+    fn kill_to_end(&mut self) {
+        self.line.truncate(self.cursor);
+    }
+
+    /// Kill the whitespace-delimited word before the cursor (readline
+    /// `unix-word-rubout`, `Ctrl+W`; task 107).
+    fn kill_word_backward(&mut self) {
+        let end = word_start_before(&self.line, self.cursor);
+        self.line.replace_range(end..self.cursor, "");
+        self.cursor = end;
+    }
+
+    /// Kill the word after the cursor (readline `kill-word`, `Alt+D`; task
+    /// 107): the whitespace before it and the word's characters.
+    fn kill_word_forward(&mut self) {
+        let end = word_end_after(&self.line, self.cursor);
+        self.line.replace_range(self.cursor..end, "");
+    }
+
+    /// Move the cursor to the start of the word before it (readline
+    /// `backward-word`, `Alt+B`; task 107).
+    fn move_word_backward(&mut self) {
+        self.cursor = word_start_before(&self.line, self.cursor);
+    }
+
+    /// Move the cursor past the word after it (readline `forward-word`,
+    /// `Alt+F`; task 107).
+    fn move_word_forward(&mut self) {
+        self.cursor = word_end_after(&self.line, self.cursor);
+    }
+
+    /// Degrade to [`Confidence::Stale`] (task 107): keep the mirrored line and
+    /// cursor as the best-known text. A disarmed mirror stays disarmed.
+    fn go_stale(&mut self) {
+        if self.confidence.is_some() {
+            self.confidence = Some(Confidence::Stale);
+        }
+    }
+
     /// The line completed by the most recent Enter that reached the shell,
     /// consumed (returns `None` the second time, and `None` when the last
-    /// Enter was on an empty line or on a swallowed built-in).
+    /// Enter was on an empty line or on a swallowed built-in). The submission
+    /// carries the mirror's confidence at the Enter (task 107).
     #[must_use]
-    pub fn take_submitted_line(&mut self) -> Option<String> {
+    pub fn take_submitted_line(&mut self) -> Option<Submission> {
         self.submitted.take()
     }
 
@@ -504,10 +655,19 @@ impl LineWatcher {
         &self.line
     }
 
-    /// Whether the mirror is in sync with the shell's line editor.
+    /// Whether the mirror is armed (in sync or degraded to `Stale`).
     #[must_use]
     pub fn armed(&self) -> bool {
-        self.armed
+        self.confidence.is_some()
+    }
+
+    /// The mirror's confidence: `None` when disarmed, otherwise how much the
+    /// mirrored line is trusted (task 107).
+    // Part of the mirror's accessor set (used by the unit tests).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn confidence(&self) -> Option<Confidence> {
+        self.confidence
     }
 
     /// Whether the mirrored cursor is at the end of the line (DC-070).
@@ -529,7 +689,7 @@ impl LineWatcher {
         // The caller's known line is what the shell shows with the cursor at
         // the end (the ghost-text acceptance appends, it never moves back).
         self.cursor = self.line.len();
-        self.armed = true;
+        self.confidence = Some(Confidence::Exact);
     }
 
     /// Re-arm the mirror at an empty line: the shell is at a fresh prompt.
@@ -557,9 +717,51 @@ impl LineWatcher {
     pub fn disarm(&mut self) {
         self.line.clear();
         self.cursor = 0;
-        self.armed = false;
+        self.confidence = None;
         self.submitted = None;
     }
+}
+
+/// The byte offset of the start of the word before `cursor` (readline
+/// `backward-word`): skip whitespace backwards, then the word's characters.
+fn word_start_before(line: &str, cursor: usize) -> usize {
+    let before = &line[..cursor];
+    let mut end = before.len();
+    while let Some(c) = before[..end].chars().next_back() {
+        if c.is_whitespace() {
+            end -= c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    while let Some(c) = before[..end].chars().next_back() {
+        if c.is_whitespace() {
+            break;
+        }
+        end -= c.len_utf8();
+    }
+    end
+}
+
+/// The byte offset just past the word after `cursor` (readline `forward-word`):
+/// skip whitespace forwards, then the word's characters.
+fn word_end_after(line: &str, cursor: usize) -> usize {
+    let after = &line[cursor..];
+    let mut pos = 0;
+    for c in after.chars() {
+        if c.is_whitespace() {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    for c in after[pos..].chars() {
+        if c.is_whitespace() {
+            break;
+        }
+        pos += c.len_utf8();
+    }
+    cursor + pos
 }
 
 #[cfg(test)]
@@ -736,21 +938,99 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_key_mid_line_disarms() {
+    fn ctrl_u_kills_to_line_start_and_stays_exact() {
+        // Task 107: Ctrl+U is modelled (kill to the start), so a prose line
+        // edited with it is no longer dropped and run in the shell.
         let mut watcher = LineWatcher::new();
-        type_str(&mut watcher, ":set");
-        // Ctrl+U is unix-line-discard in bash but kill-whole-line in zsh
-        // (DC-070), so it must stay a disarm.
+        type_str(&mut watcher, "ls -la /tmp");
         assert!(watcher.observe(&ctrl(KeyCode::Char('u'))).is_none());
-        assert!(!watcher.armed());
-        type_str(&mut watcher, "tings");
-        assert_eq!(watcher.observe(&press(KeyCode::Enter)), None);
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
+        assert_eq!(watcher.line(), "");
+        // The line keeps tracking from the kill point.
+        type_str(&mut watcher, "pwd");
+        assert_eq!(watcher.line(), "pwd");
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
     }
 
     #[test]
-    fn history_and_completion_keys_disarm() {
+    fn ctrl_u_kills_only_to_the_start_with_the_cursor_mid_line() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "echo hello");
+        for _ in 0..5 {
+            assert!(watcher.observe(&press(KeyCode::Left)).is_none());
+        }
+        // The cursor sits after `echo `; Ctrl+U kills `echo ` only.
+        assert!(watcher.observe(&ctrl(KeyCode::Char('u'))).is_none());
+        assert_eq!(watcher.line(), "hello");
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
+    }
+
+    #[test]
+    fn ctrl_k_kills_to_end_and_stays_exact() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "echo hello");
+        for _ in 0..5 {
+            assert!(watcher.observe(&press(KeyCode::Left)).is_none());
+        }
+        assert!(watcher.observe(&ctrl(KeyCode::Char('k'))).is_none());
+        assert_eq!(watcher.line(), "echo ");
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
+    }
+
+    #[test]
+    fn ctrl_w_kills_the_previous_word_and_stays_exact() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "git commit -m");
+        assert!(watcher.observe(&ctrl(KeyCode::Char('w'))).is_none());
+        assert_eq!(watcher.line(), "git commit ");
+        // A second kill takes the previous word; the trailing space goes with
+        // it (readline's unix-word-rubout).
+        assert!(watcher.observe(&ctrl(KeyCode::Char('w'))).is_none());
+        assert_eq!(watcher.line(), "git ");
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
+    }
+
+    #[test]
+    fn ctrl_h_is_backspace() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "ls -l");
+        assert!(watcher.observe(&ctrl(KeyCode::Char('h'))).is_none());
+        assert_eq!(watcher.line(), "ls -");
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
+    }
+
+    #[test]
+    fn alt_word_edits_move_and_kill_and_stay_exact() {
+        fn alt(watcher: &mut LineWatcher, c: char) {
+            assert!(watcher
+                .observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT))
+                .is_none());
+        }
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "git commit now");
+        // Alt+B: back to the start of `now`; Alt+F: forward to its end.
+        alt(&mut watcher, 'b');
+        alt(&mut watcher, 'f');
+        type_str(&mut watcher, "X");
+        assert_eq!(watcher.line(), "git commit nowX");
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
+        // Alt+B: start of `nowX`; Alt+D kills it.
+        alt(&mut watcher, 'b');
+        alt(&mut watcher, 'd');
+        assert_eq!(watcher.line(), "git commit ");
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
+        // Alt+B again skips the space and lands at the start of `commit`.
+        alt(&mut watcher, 'b');
+        type_str(&mut watcher, "X");
+        assert_eq!(watcher.line(), "git Xcommit ");
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
+    }
+
+    #[test]
+    fn history_and_completion_keys_go_stale_and_keep_the_line() {
         // Readline edits that replace the line wholesale (history recall,
-        // completion) or genuinely differ per shell still disarm the mirror.
+        // completion, `Ctrl+R`, a yank) or genuinely differ per shell degrade
+        // the mirror to `Stale` — but keep the best-known text (task 107).
         for code in [
             KeyCode::Up,
             KeyCode::Down,
@@ -764,25 +1044,44 @@ mod tests {
             let mut watcher = LineWatcher::new();
             type_str(&mut watcher, ":setti");
             assert!(watcher.observe(&press(code)).is_none());
-            assert!(!watcher.armed(), "{code:?} must disarm the mirror");
+            assert_eq!(
+                watcher.confidence(),
+                Some(Confidence::Stale),
+                "{code:?} must degrade the mirror to Stale"
+            );
+            assert_eq!(watcher.line(), ":setti", "{code:?} must keep the line");
+            // A printable char still appends at the cursor while stale.
             type_str(&mut watcher, "ngs");
+            assert_eq!(watcher.line(), ":settings");
+            // Enter from Stale records the line but does not intercept a
+            // built-in (a stale line may not be what the shell holds).
             assert_eq!(watcher.observe(&press(KeyCode::Enter)), None);
+            assert_eq!(
+                watcher.take_submitted_line(),
+                Some(Submission {
+                    line: ":settings".to_owned(),
+                    confidence: Confidence::Stale,
+                })
+            );
         }
     }
 
     #[test]
-    fn ctrl_w_and_ctrl_u_disarm() {
-        // The kill bindings whose two shells disagree: bash's
-        // unix-word-rubout/unix-line-discard vs zsh's
-        // backward-kill-word/kill-whole-line (DC-070). (Ctrl+K agrees across
-        // shells but Basher owns it — the compaction gate intercepts it — so
-        // it is not modelled either.)
-        for c in ['w', 'u', 'k'] {
-            let mut watcher = LineWatcher::new();
-            type_str(&mut watcher, ":setti");
-            assert!(watcher.observe(&ctrl(KeyCode::Char(c))).is_none());
-            assert!(!watcher.armed(), "Ctrl+{c} must disarm the mirror");
-        }
+    fn enter_from_a_stale_mirror_reports_the_line_with_stale_confidence() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "can you search online");
+        // Tab mid-line: the mirror cannot model completion.
+        assert!(watcher.observe(&press(KeyCode::Tab)).is_none());
+        assert_eq!(watcher.confidence(), Some(Confidence::Stale));
+        type_str(&mut watcher, " for shells?");
+        assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
+        assert_eq!(
+            watcher.take_submitted_line(),
+            Some(Submission {
+                line: "can you search online for shells?".to_owned(),
+                confidence: Confidence::Stale,
+            })
+        );
     }
 
     #[test]
@@ -1301,7 +1600,13 @@ mod tests {
         let mut watcher = LineWatcher::new();
         type_str(&mut watcher, "ls -la");
         assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
-        assert_eq!(watcher.take_submitted_line(), Some("ls -la".to_owned()));
+        assert_eq!(
+            watcher.take_submitted_line(),
+            Some(Submission {
+                line: "ls -la".to_owned(),
+                confidence: Confidence::Exact,
+            })
+        );
         // Consumed: the second take is empty.
         assert_eq!(watcher.take_submitted_line(), None);
     }
@@ -1329,22 +1634,32 @@ mod tests {
         let mut watcher = LineWatcher::new();
         assert_eq!(watcher.line(), "");
         assert!(watcher.armed());
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
         type_str(&mut watcher, "ls -la");
         assert_eq!(watcher.line(), "ls -la");
         assert!(watcher.armed());
-        // A control key disarms and empties the mirror.
+        // A modelled kill empties the line but keeps the mirror armed.
         assert!(watcher.observe(&ctrl(KeyCode::Char('u'))).is_none());
         assert_eq!(watcher.line(), "");
+        assert!(watcher.armed());
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
+        // `disarm` empties the line and drops the confidence entirely.
+        watcher.disarm();
+        assert_eq!(watcher.line(), "");
         assert!(!watcher.armed());
+        assert_eq!(watcher.confidence(), None);
     }
 
     #[test]
     fn sync_rearms_the_mirror_to_a_known_line() {
         let mut watcher = LineWatcher::new();
+        // A key the mirror cannot model degrades it to Stale (task 107).
         assert!(watcher.observe(&press(KeyCode::Esc)).is_none());
-        assert!(!watcher.armed());
+        assert_eq!(watcher.confidence(), Some(Confidence::Stale));
+        // `sync` re-arms it at Exact for a known line.
         watcher.sync("ls -la");
         assert!(watcher.armed());
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
         assert_eq!(watcher.line(), "ls -la");
         // The mirror now tracks from the synced line.
         assert!(watcher.observe(&press(KeyCode::Backspace)).is_none());
@@ -1352,7 +1667,7 @@ mod tests {
     }
 
     /// The post-turn invariant (DC-032 family): after a line was submitted,
-    /// a key that disarms the mirror, and a turn commit that leaves the shell
+    /// a key that degrades the mirror, and a turn commit that leaves the shell
     /// at a fresh prompt, the *first* next submitted line must hit the
     /// builtin path. Without the re-arm the `:settings` would leak to bash.
     #[test]
@@ -1362,16 +1677,17 @@ mod tests {
         type_str(&mut watcher, "what is my current folder");
         assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
         assert_eq!(
-            watcher.take_submitted_line(),
+            watcher.take_submitted_line().map(|sub| sub.line),
             Some("what is my current folder".to_owned())
         );
         // A key that reached the mirror while the turn/choice was up (an Esc
-        // to stop the run, a Ctrl+C, an arrow) disarms it.
+        // to stop the run, a Ctrl+C, an arrow) degrades it to Stale.
         assert!(watcher.observe(&press(KeyCode::Esc)).is_none());
-        assert!(!watcher.armed());
+        assert_eq!(watcher.confidence(), Some(Confidence::Stale));
         // The commit knows the shell is at an empty fresh prompt and re-arms.
         watcher.rearm_at_prompt();
         assert!(watcher.armed());
+        assert_eq!(watcher.confidence(), Some(Confidence::Exact));
         assert_eq!(watcher.line(), "");
         // The next line is a built-in: it is intercepted like any other.
         type_str(&mut watcher, ":settings");
@@ -1390,7 +1706,7 @@ mod tests {
         type_str(&mut watcher, "rm -rf build");
         assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
         assert_eq!(
-            watcher.take_submitted_line(),
+            watcher.take_submitted_line().map(|sub| sub.line),
             Some("rm -rf build".to_owned())
         );
         type_str(&mut watcher, "half typed");
@@ -1439,7 +1755,7 @@ mod tests {
         // Enter reports the whole pasted line, not a fragment.
         assert!(watcher.observe(&press(KeyCode::Enter)).is_none());
         assert_eq!(
-            watcher.take_submitted_line(),
+            watcher.take_submitted_line().map(|sub| sub.line),
             Some("can you read README.md".to_owned())
         );
     }
@@ -1471,10 +1787,23 @@ mod tests {
     #[test]
     fn a_paste_into_a_disarmed_mirror_stays_disarmed() {
         let mut watcher = LineWatcher::new();
-        assert!(watcher.observe(&press(KeyCode::Esc)).is_none());
+        watcher.disarm();
         assert!(!watcher.armed());
         watcher.observe_paste(":settings");
         assert!(!watcher.armed());
         assert_eq!(watcher.line(), "");
+    }
+
+    #[test]
+    fn a_paste_into_a_stale_mirror_appends_at_the_cursor() {
+        // Task 107: a Stale mirror keeps the best-known text and still
+        // accepts a paste (best effort).
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "ls");
+        assert!(watcher.observe(&press(KeyCode::Tab)).is_none());
+        assert_eq!(watcher.confidence(), Some(Confidence::Stale));
+        watcher.observe_paste(" -la");
+        assert_eq!(watcher.line(), "ls -la");
+        assert_eq!(watcher.confidence(), Some(Confidence::Stale));
     }
 }
