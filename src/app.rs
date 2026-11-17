@@ -414,6 +414,13 @@ enum TKind {
     ToolRun,
     /// An inline loop notice (dim).
     Notice,
+    /// The user's own live line in the human lane (`> you: …`, task 110,
+    /// DC-095): the same accent as the prompt, because it is the user's
+    /// words — never the shell's.
+    Lane,
+    /// A queued assistant line (`> queued: …`, task 110): the user's words
+    /// too, dim because they are waiting their turn.
+    Queue,
     /// A failed turn's final line (red).
     Error,
     /// The inline approval prompt (reverse video).
@@ -1808,6 +1815,14 @@ struct TurnHead<'a> {
     /// DC-094): their steps show `(pid …, …s)`. Empty on the commit path —
     /// by then every command has finished, been killed, or been reported.
     running: &'a [RunningCommand],
+    /// The human lane's live line, already display-composed (the cursor mark
+    /// included), or `""` when the lane is empty (task 110, DC-095). It is
+    /// painted directly under the prompt — the user's own words, wrapping
+    /// rather than eliding (requirement 9).
+    lane: &'a str,
+    /// The queued assistant lines, in order (task 110): one `> queued: …`
+    /// row each, directly under the lane.
+    queued: &'a [String],
 }
 
 impl<'a> TurnHead<'a> {
@@ -1828,6 +1843,11 @@ impl<'a> TurnHead<'a> {
             spinner_pending: false,
             reasoning_stream: "",
             running: &[],
+            // The commit path never carries the lane (task 110, DC-095): the
+            // lane's text stays in the lane, and the committed transcript is
+            // exactly what it was before the lane existed (requirement 7).
+            lane: "",
+            queued: &[],
         }
     }
 }
@@ -1847,6 +1867,14 @@ fn compose_turn_head(width: usize, head: &TurnHead<'_>) -> (Vec<Line<'static>>, 
         head.frame,
         head.running,
     );
+    // The human lane (task 110, DC-095): the user's own live line and the
+    // queued prompts ride directly under the prompt, so the transcript reads
+    // `> you: git status▌` where the user is typing. Spliced *before* the
+    // marker arithmetic below, so the reasoning row stays correct.
+    if !head.lane.is_empty() || !head.queued.is_empty() {
+        let at = usize::from(tl.first().is_some_and(|line| line.kind == TKind::Prompt));
+        tl.splice(at..at, lane_head_lines(head.lane, head.queued));
+    }
     let marker_pos = tl.iter().position(|l| l.kind == TKind::Reasoning);
     if let Some(marker) = tl.iter_mut().find(|l| l.kind == TKind::Reasoning) {
         if head.spinner_pending {
@@ -1873,6 +1901,43 @@ fn compose_turn_head(width: usize, head: &TurnHead<'_>) -> (Vec<Line<'static>>, 
     }
     debug_assert_fit(width, "head", &out);
     (out, marker_row)
+}
+
+/// The human lane's head lines (task 110, DC-095): the live line the user is
+/// typing (`> you: …`) and the queued assistant prompts (`> queued: …`), in
+/// that order — the queue is what happens *next*, so it reads below the line
+/// being typed.
+///
+/// The text is the user's own: the shared composer wraps it (never elides —
+/// requirement 9), and the commit path never calls this (an empty lane is
+/// byte-neutral).
+#[must_use]
+fn lane_head_lines(lane: &str, queued: &[String]) -> Vec<TLine> {
+    let mut lines = Vec::new();
+    if !lane.is_empty() {
+        lines.push(TLine {
+            text: format!("> you: {lane}"),
+            kind: TKind::Lane,
+        });
+    }
+    for line in queued {
+        lines.push(TLine {
+            text: format!("> queued: {line}"),
+            kind: TKind::Queue,
+        });
+    }
+    lines
+}
+
+/// The offer line for a queue that was kept back (task 110, DC-095): a stop,
+/// a denial or an error leaves the queued prompts in the user's hands —
+/// `2 queued — Enter runs the next, Esc drops`.
+#[must_use]
+fn queue_offer_line(queued: usize) -> String {
+    format!(
+        "· {queued} queued — Enter runs the next, Esc drops {}",
+        if queued == 1 { "it" } else { "them" }
+    )
 }
 
 /// The shared approval-gate rows (DC-091): the describe row (`┆ describing…`
@@ -2062,6 +2127,14 @@ fn style_for(kind: TKind) -> Style {
         TKind::Notice => Style::default()
             .fg(theme::ansi(8))
             .add_modifier(Modifier::DIM),
+        // The lane is the user's live line: the prompt's accent (it is their
+        // words, and it must never read as the shell's line).
+        TKind::Lane => panel_prompt_style(),
+        // A queued line is the user's words waiting their turn: dim, so the
+        // live lane stays the brightest of the two.
+        TKind::Queue => Style::default()
+            .fg(theme::ansi(8))
+            .add_modifier(Modifier::DIM),
         TKind::Error => Style::default().fg(theme::ansi(1)),
         TKind::Approval => Style::default()
             .fg(theme::fg())
@@ -2248,6 +2321,188 @@ fn cancel_kill_plan(
         .collect()
 }
 
+/// How many assistant lines the human lane's queue holds (task 110, DC-095):
+/// a cap, not a setting — the queue exists to hold what the user typed while
+/// the agent worked, and five lines is already more than one turn's worth of
+/// follow-ups. Beyond it the lane says so rather than dropping text silently.
+const QUEUE_MAX: usize = 5;
+
+/// How long the lane waits before giving up on a prompt-return signal that
+/// never comes (task 110, DC-095): a shell *builtin* (`cd`, `export`,
+/// `echo`) never yields the tty, so `sync_foreground` never sees a job — the
+/// bounded wait is its fallback, and the agent's own bounded wait is the
+/// second one.
+const HUMAN_LEASE_FALLBACK: Duration = Duration::from_secs(2);
+
+/// The human lane (task 110, DC-095): a Basher-owned line editor painted
+/// under the prompt while a turn runs, plus the FIFO queue of assistant
+/// lines typed there.
+///
+/// The lane is *Basher's* buffer, never raw keystrokes into bash: bash's
+/// line discipline and the turn's commit paint cannot share one row safely
+/// (the commit erases the rows below the cursor and then sends a newline).
+/// The lane owns the text, so the shell's line stays empty and the commit is
+/// exactly as safe as it was before the lane existed.
+#[derive(Debug, Default)]
+struct HumanLane {
+    /// The line being typed (`> you: …`).
+    editor: AiEditor,
+    /// The assistant lines typed in the lane, in the order they arrived.
+    queue: std::collections::VecDeque<String>,
+}
+
+impl HumanLane {
+    /// Whether the lane holds anything at all — the text being typed or a
+    /// queued prompt. An empty lane is invisible and byte-neutral.
+    #[must_use]
+    fn is_active(&self) -> bool {
+        !self.editor.is_empty() || !self.queue.is_empty()
+    }
+
+    /// Queue one assistant line, capped at [`QUEUE_MAX`] (task 110, DC-095).
+    /// Returns `false` when the queue is full: the caller says so — the lane
+    /// never drops the user's text silently.
+    fn push(&mut self, line: String) -> bool {
+        if self.queue.len() >= QUEUE_MAX {
+            return false;
+        }
+        self.queue.push_back(line);
+        true
+    }
+
+    /// The next queued line, in arrival order (FIFO).
+    fn pop(&mut self) -> Option<String> {
+        self.queue.pop_front()
+    }
+}
+
+/// Whether a finished turn hands the next queued prompt over (task 110,
+/// DC-095): a clean end does. A stop, a denial or an error does not — the
+/// queue is kept and offered (`N queued — Enter runs the next, Esc drops`),
+/// so the user decides whether the next prompt is still worth a turn. A turn
+/// already running is never pre-empted, and a quitting app drains nothing.
+#[must_use]
+fn should_drain_queue(failed: bool, queued: usize, quit: bool, turn_running: bool) -> bool {
+    !failed && !quit && !turn_running && queued > 0
+}
+
+/// The lease a human shell command holds (task 110, DC-095): set when the
+/// lane submits a shell line, cleared when the shell is back at its prompt.
+/// `run_command` reads the shared flag; this side keeps the bookkeeping that
+/// decides when the flag is honest.
+#[derive(Debug, Clone, Copy)]
+struct HumanLease {
+    /// When the line was submitted (the fallback timer's origin).
+    since: Instant,
+    /// The shell has lost the foreground at least once since — the command
+    /// really started. A builtin never does, and the fallback covers it.
+    seen_job: bool,
+}
+
+/// What one key press does in the human lane (task 110, DC-095) — one pure
+/// policy, so the precedence (the gate's keys, then Enter, then Tab, then
+/// the line editor) is a unit test rather than a chain of `if`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneKey {
+    /// The lane's editor consumes the key (printable, Backspace, arrows …).
+    Edit,
+    /// `Enter`: submit the lane. It never answers a pending approval.
+    Submit,
+    /// `Tab` on an empty lane: toggle the reasoning (or the compaction note).
+    Toggle,
+    /// Not the lane's key.
+    Pass,
+}
+
+/// The lane's key policy (task 110, DC-095).
+///
+/// - `Enter` always belongs to the lane and **never** resolves a pending
+///   approval (requirement 5): the gate is answered with `y`/`n`/`d`/`a` (or
+///   `Esc`), and the strip says so.
+/// - A pending approval keeps its own answer keys — `y`/`n`/`d`/`a` and `Esc`
+///   — so those are never lane text while it is up.
+/// - `Tab` toggles the reasoning while the lane is empty (requirement 6); a
+///   non-empty lane keeps it, so the user's text is never truncated by it.
+/// - Everything else that can edit a line edits the lane (requirement 1):
+///   no keystroke reaches the PTY while the lane is being edited.
+#[must_use]
+fn lane_key_action(key: &KeyEvent, approval_pending: bool, lane_empty: bool) -> LaneKey {
+    if key.code == KeyCode::Enter {
+        return LaneKey::Submit;
+    }
+    if approval_pending && is_approval_answer_key(key) {
+        return LaneKey::Pass;
+    }
+    if key.code == KeyCode::Tab {
+        return if lane_empty {
+            LaneKey::Toggle
+        } else {
+            LaneKey::Pass
+        };
+    }
+    if is_lane_edit_key(key) {
+        LaneKey::Edit
+    } else {
+        LaneKey::Pass
+    }
+}
+
+/// The approval's own answer keys (task 110, DC-095): the set
+/// [`classify_approval_key`] reads, minus `Enter` — which the lane owns, so
+/// a pending approval can never be declined by submitting the lane.
+#[must_use]
+fn is_approval_answer_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Esc
+        || matches!(
+            key.code,
+            KeyCode::Char(c) if matches!(c.to_ascii_lowercase(), 'y' | 'n' | 'd' | 'a')
+        )
+}
+
+/// Whether a key edits a single-line buffer (task 110, DC-095). `Ctrl`/`Alt`
+/// chords are never lane text: they belong to Basher's own bindings
+/// (`Ctrl+C`'s stop, `Ctrl+Q`, the topbar hotkeys) or to readline.
+#[must_use]
+fn is_lane_edit_key(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char(_) => !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
+        KeyCode::Backspace
+        | KeyCode::Delete
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Home
+        | KeyCode::End => true,
+        _ => false,
+    }
+}
+
+/// The lane's display text with the cursor mark inserted (task 110): the
+/// composer draws `> you: {…▌…}`, and the mark is where the user's cursor is
+/// — the lane is a real editor, so the mark must be honest.
+#[must_use]
+fn lane_display(buffer: &str, cursor: usize) -> String {
+    if buffer.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (index, ch) in buffer.chars().enumerate() {
+        if index == cursor {
+            out.push(LANE_CURSOR);
+        }
+        out.push(ch);
+    }
+    if cursor >= buffer.chars().count() {
+        out.push(LANE_CURSOR);
+    }
+    out
+}
+
+/// The lane's cursor mark (U+258C, the half block every terminal has): the
+/// same glyph the AI-mode editor's prompt uses for the same purpose.
+const LANE_CURSOR: char = '▌';
+
 /// A running agent turn: the thread, its stop flag, and everything the
 /// panel renders from the events received so far.
 struct ActiveTurn {
@@ -2338,6 +2593,10 @@ struct ActiveTurn {
     /// thread owns `App::ai` for the whole turn, so a mid-turn cancel reads
     /// the id from here, not from `App::ai`.
     session_id: String,
+    /// The user declined an approval during this turn (task 110, DC-095):
+    /// the queued assistant lines are *kept* and offered rather than drained
+    /// — the user said no to something, so the next prompt is their call.
+    denied: bool,
 }
 
 /// Which pane owns the keyboard while the side panel is open (task 058,
@@ -2648,6 +2907,18 @@ struct App {
     /// The panel's prompt line (a separate editor from AI mode's: the two
     /// surfaces never share a buffer).
     panel_editor: AiEditor,
+    /// The human lane (task 110, DC-095): the user's own line and the queued
+    /// assistant prompts, painted under the prompt while the agent works.
+    human: HumanLane,
+    /// The lane's lease, shared with the tools (task 110, DC-095): set while
+    /// a shell command the *user* typed in the lane is running, so the
+    /// agent's next `run_command` waits instead of racing it. The
+    /// `Arc<AtomicBool>` is handed to the turn's agent thread.
+    human_busy: Arc<AtomicBool>,
+    /// The lease's UI-side bookkeeping (task 110): when it was taken and
+    /// whether the shell has really been busy since. `None` while no human
+    /// command is running.
+    human_lease: Option<HumanLease>,
     /// The finished turns shown in the panel, oldest first, capped at
     /// [`PANEL_HISTORY_MAX`]. Their transcripts are never injected into the
     /// app's PTY.
@@ -2893,6 +3164,9 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         panel_focus: PaneFocus::App,
         shell_foreground: true,
         panel_editor: AiEditor::new(),
+        human: HumanLane::default(),
+        human_busy: Arc::new(AtomicBool::new(false)),
+        human_lease: None,
         panel_history: Vec::new(),
         panel_scroll: 0,
         panel_scroll_base: None,
@@ -3534,6 +3808,15 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // alike (and, in app mode, F1 belongs to the app —
                         // the app-mode gate above handles that).
                         app.open_palette();
+                    } else if app.prompt_lane_owns(&key) {
+                        // The human lane at the shell prompt (task 110,
+                        // DC-095): the text the lane still owns after the turn
+                        // that typed it — the line being typed and the queued
+                        // prompts — keeps its own keys (Enter submits, Esc
+                        // drops, the editor keys edit). Nothing reaches the
+                        // PTY while the lane owns the line, and an empty lane
+                        // is invisible: without it this branch never runs.
+                        app.handle_prompt_lane_key(key);
                     } else if app.ai_mode {
                         // AI mode: Basher owns the input line — no key
                         // reaches the shell (the agent runs commands through
@@ -3705,60 +3988,13 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             // The line reaches the shell: record it for the
                             // AI-mode context injection (DC-021).
                             if let Some(line) = submitted {
-                                // The assistant is not answering this line, so
-                                // the next command-shaped line with a couple
-                                // of spaces is a command again (DC-080).
-                                app.last_was_ai = false;
-                                // A new command runs: the previous exit
-                                // code (if the seam knew one) is stale
-                                // (task 017).
-                                app.last_exit = None;
-                                app.push_shell_log(line.clone());
-                                // The prompt accent (task 103, DC-090): a
-                                // one-beat tint of the prompt row. Started
-                                // *after* the routing above has decided the
-                                // line is the shell's, so a keystroke that is
-                                // not a submission (a notice, the AI-mode
-                                // toggle, the ask gate) never fires it; and
-                                // the echo below is written regardless, so
-                                // the beat can never delay it.
-                                if !app.app_owns_screen
-                                    && app.animations.wants(crate::anim::EffectId::Prompt)
-                                {
-                                    let (row, _) = app.grid_cursor_row();
-                                    let grid = grid_rect(app.size.0, app.size.1);
-                                    app.animations.start(
-                                        crate::anim::EffectId::Prompt,
-                                        crate::anim::Goal::Prompt {
-                                            row: Rect::new(
-                                                0,
-                                                grid.y.saturating_add(row as u16),
-                                                app.app_pane().width,
-                                                1,
-                                            ),
-                                        },
-                                        Instant::now(),
-                                    );
-                                }
-                                // Journal + snapshots (DC-024): the
-                                // pre-command snapshot is taken
-                                // *synchronously* (bounded: files over 1
-                                // MiB are skipped) — that is the only
-                                // moment the pre-change state is
-                                // observable — and the record append
-                                // happens on a background thread. Any
-                                // journal error degrades silently (the
-                                // shell is never blocked).
-                                //
-                                // Task 029: the next Enter is the
-                                // observation point for the *previous*
-                                // op (it has finished by now); its
-                                // post-command fingerprint is hashed on
-                                // the journal thread, never here.
-                                crate::journal::spawn_fingerprint_previous();
-                                let cwd = app.pty.cwd();
-                                let snap = crate::journal::take_snapshot(&line, cwd.clone());
-                                crate::journal::record_human(&line, cwd, snap);
+                                // The one bookkeeping path for a human shell
+                                // line (task 110, DC-095): the same call the
+                                // lane's `run_human_now` makes, so the two
+                                // entry points cannot drift — the sticky
+                                // flags, the shell log, the prompt accent and
+                                // the journal (DC-024, `human`).
+                                app.note_human_command(&line);
                             }
                             match input::from_key(key) {
                                 InputAction::Quit => {
@@ -4726,6 +4962,18 @@ impl App {
                 turn_step_pending(turn)
                     .then(|| SPINNER_FRAMES[turn.spinner_frame % SPINNER_FRAMES.len()])
             }),
+            // The human lane (task 110, DC-095): how many assistant lines are
+            // waiting, whether a command the user typed is running (the strip
+            // derives `waiting for your command…` from that — no event
+            // needed), and whether an approval is up (so the two prompts can
+            // never be confused).
+            queued: self.human.queue.len(),
+            human_busy: self.human_busy.load(Ordering::Relaxed),
+            approval_pending: self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.approval_pending.is_some())
+                && !self.approval_deferred,
             // The state note (task 108, DC-093): what is possible right now.
             // Priority: a deferred gate, then what the viewport can do over an
             // app, then the lines that arrived below a scrolled-back viewport.
@@ -5002,6 +5250,10 @@ impl App {
         // Clear any half-typed shell line so display and shell agree (the
         // only PTY write AI mode makes).
         self.pty.writer().write(KILL_LINE)?;
+        // Re-arm the mirror at that empty line (task 110, DC-095): the shell's
+        // line is known-empty, and a mirror still holding the killed line
+        // would make the turn's commit look like it erased live text.
+        self.watcher.rearm_at_prompt();
         self.ai_mode = true;
         self.editor.clear();
         self.ai_prompt.clear();
@@ -5044,6 +5296,24 @@ impl App {
                 "foreground: shell_owns_foreground {} → {}",
                 self.shell_foreground, shell_owns
             ));
+        }
+        // The human command's lease (task 110, DC-095) ends exactly when the
+        // shell is back at its prompt: the shell losing the tty is the job
+        // really starting, and the shell owning it again is the job finished
+        // (`seen_job` guards the window between the write and the fork, so a
+        // `ls` the shell has not started yet cannot release the lease early).
+        // A builtin never yields the tty, so the bounded fallback releases it.
+        if let Some(lease) = self.human_lease {
+            if !shell_owns {
+                self.human_lease = Some(HumanLease {
+                    seen_job: true,
+                    ..lease
+                });
+            } else if lease.seen_job {
+                self.clear_lease("the shell is back at its prompt");
+            } else if lease.since.elapsed() >= HUMAN_LEASE_FALLBACK {
+                self.clear_lease("the bounded fallback (a builtin never yields the tty)");
+            }
         }
         if shell_owns {
             if !self.shell_foreground {
@@ -5878,7 +6148,12 @@ impl App {
             push_panel_turn(&mut lines, turn, width);
         }
         let marker_index = self.turn.as_ref().and_then(|turn| {
-            let view = LivePanelTurn::from_active(turn, self.approval_deferred);
+            // The human lane belongs to the panel too (task 110, DC-095): a
+            // turn watched in the panel must show the user's own line and the
+            // queue, or the lane would be typeable but invisible.
+            let lane = lane_display(self.human.editor.buffer(), self.human.editor.cursor());
+            let queued: Vec<String> = self.human.queue.iter().cloned().collect();
+            let view = LivePanelTurn::from_active(turn, self.approval_deferred, &lane, &queued);
             push_live_panel_turn(&mut lines, &view, width)
         });
         if lines.is_empty() {
@@ -8591,7 +8866,12 @@ impl<'a> LivePanelTurn<'a> {
     /// The panel's view of a running turn: the answer is cut to its last 80
     /// lines (`PANEL_TURN_MAX_CHARS`-style cost bound) and the reasoning to
     /// the last 60 raw lines, exactly as the pre-composer code did.
-    fn from_active(turn: &'a ActiveTurn, deferred: bool) -> Self {
+    fn from_active(
+        turn: &'a ActiveTurn,
+        deferred: bool,
+        lane: &'a str,
+        queued: &'a [String],
+    ) -> Self {
         let answer = crate::ai::markdown::overlay_tail(&turn.answer, 80);
         let reasoning_stream = if turn.reasoning_expanded {
             last_raw_lines(&turn.reasoning_text, 60)
@@ -8608,6 +8888,8 @@ impl<'a> LivePanelTurn<'a> {
                 spinner_pending: turn_spinner_pending(turn),
                 reasoning_stream,
                 running: &turn.running,
+                lane,
+                queued,
             },
             answer,
             answer_truncated: answer.len() != turn.answer.len(),
@@ -9067,6 +9349,9 @@ impl App {
         let (sidecar_info_sender, sidecar_info_receiver) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
+        // The human lane's lease (task 110, DC-095): the same flag the UI
+        // sets and clears travels to the agent thread's `run_command`.
+        let human_busy = self.human_busy.clone();
 
         let thread = AgentThread::spawn(move |tx| {
             // The agent thread never touches the terminal/stdout: every
@@ -9386,7 +9671,10 @@ impl App {
             // read-only ones never reach the gate (they auto-run).
             let mut agent = Agent::new(config, policy, read_only)
                 .with_afk(afk)
-                .with_cwd(pty_cwd.clone());
+                .with_cwd(pty_cwd.clone())
+                // The human lane's lease (task 110, DC-095): a `run_command`
+                // waits while the user's own command holds the working tree.
+                .with_human_lease(Some(human_busy.clone()));
             let result = agent.run(
                 AgentDeps {
                     transport: &mut *transport,
@@ -9439,6 +9727,7 @@ impl App {
             cancel: None,
             sidecar_info_rx: Some(sidecar_info_receiver),
             session_id,
+            denied: false,
         });
         // The prompt accent (task 103, DC-090): the strip's turn segment gets
         // a beat, marking the hand-off to the assistant. The approval/ask
@@ -9482,28 +9771,55 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return;
         }
-        let Some(command) = self
+        let approval_pending = self
             .turn
             .as_ref()
-            .and_then(|t| t.approval_pending.as_ref())
-            .map(|(_, c)| c.clone())
-        else {
-            // No prompt: Tab toggles the compaction note's full summary
-            // (task 022) while one is present, otherwise the reasoning
-            // stream; Esc and Ctrl+C stop the run — and with a command
-            // running they cancel it too (task 111, DC-094): the key sets
-            // the flag and the UI thread sends the `kill_process`, because
-            // the tool is blocked in a status poll. Every other key is
-            // ignored. (Ctrl+C is never forwarded to the shell mid-turn.)
-            if let Some(turn) = &mut self.turn {
-                if key.code == KeyCode::Tab {
+            .is_some_and(|turn| turn.approval_pending.is_some());
+        let lane_empty = self.human.editor.is_empty();
+        // The human lane's keys come first (task 110, DC-095): typing during a
+        // turn edits the lane and never reaches the PTY (requirement 1), Enter
+        // submits it and never answers a pending approval (requirement 5), and
+        // Tab still toggles the reasoning while the lane is empty
+        // (requirement 6). The gate's own answer keys (`y`/`n`/`d`/`a`, `Esc`)
+        // are left to the approval branch below — the approval stays the only
+        // key consumer for them.
+        match lane_key_action(&key, approval_pending, lane_empty) {
+            LaneKey::Submit => {
+                self.submit_lane_line();
+                return;
+            }
+            LaneKey::Edit => {
+                self.edit_lane(key);
+                return;
+            }
+            LaneKey::Toggle => {
+                if let Some(turn) = &mut self.turn {
                     if let Some(note) = &mut turn.compaction {
                         note.expanded = !note.expanded;
                     } else {
                         turn.reasoning_expanded = !turn.reasoning_expanded;
                     }
                     self.dirty = true;
-                } else if key.code == KeyCode::Esc
+                }
+                return;
+            }
+            LaneKey::Pass => {}
+        }
+        let Some(command) = self
+            .turn
+            .as_ref()
+            .and_then(|t| t.approval_pending.as_ref())
+            .map(|(_, c)| c.clone())
+        else {
+            // No prompt: Esc and Ctrl+C stop the run — and with a command
+            // running they cancel it too (task 111, DC-094): the key sets
+            // the flag and the UI thread sends the `kill_process`, because
+            // the tool is blocked in a status poll. Every other key was
+            // either the lane's (above) or is ignored. The stop keys never
+            // touch a command the *user* typed in the lane: `turn.running`
+            // holds the agent's own commands only (requirement 6).
+            if let Some(turn) = &mut self.turn {
+                if key.code == KeyCode::Esc
                     || (key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL))
                 {
@@ -9548,6 +9864,337 @@ impl App {
         }
     }
 
+    /// Whether the human lane holds anything (task 110, DC-095): the text
+    /// being typed or a queued prompt. An inactive lane is invisible and
+    /// byte-neutral — the pre-lane behaviour, exactly.
+    #[must_use]
+    fn lane_active(&self) -> bool {
+        self.human.is_active()
+    }
+
+    /// The lane's editor keys (task 110, DC-095): the panel editor's set,
+    /// because the two are the same kind of surface — a Basher-owned
+    /// single-line buffer that writes nothing to the PTY until it is
+    /// submitted.
+    fn edit_lane(&mut self, key: KeyEvent) {
+        let changed = match key.code {
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.human.editor.home();
+                true
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.human.editor.end();
+                true
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.human.editor.insert(c);
+                true
+            }
+            KeyCode::Backspace => {
+                self.human.editor.backspace();
+                true
+            }
+            KeyCode::Delete => {
+                self.human.editor.delete();
+                true
+            }
+            KeyCode::Left => {
+                self.human.editor.left();
+                true
+            }
+            KeyCode::Right => {
+                self.human.editor.right();
+                true
+            }
+            KeyCode::Home => {
+                self.human.editor.home();
+                true
+            }
+            KeyCode::End => {
+                self.human.editor.end();
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    /// `Enter` in the human lane (task 110, DC-095): route the line exactly
+    /// as the shell prompt does, then run it — now, if it is a shell command;
+    /// queued, if it is for the assistant (one turn at a time is a property
+    /// of the conversation and the overlay, not a resource limit).
+    ///
+    /// `Route::Ask` runs in the shell: the ask gate's own default is the
+    /// shell (`⏎/n = shell`), and raising a second modal under a running turn
+    /// would fight the approval prompt for the same keys.
+    fn submit_lane_line(&mut self) {
+        let Some(line) = self.human.editor.take_line() else {
+            // An empty lane at the prompt: Enter runs the next queued prompt
+            // (the offer line's promise). During a turn there is nothing to
+            // run, so the key is a no-op.
+            if self.turn.is_none() {
+                self.run_next_queued();
+            }
+            return;
+        };
+        let ai_on = AiAvailability::from_config(&self.config).is_enabled();
+        let route = input::intent::route(
+            &line,
+            &|word| self.known_commands.contains(word),
+            input::intent::Context {
+                ai_enabled: ai_on,
+                after_ai: self.last_was_ai,
+            },
+        );
+        let class = match route {
+            input::intent::Route::Ai => "assistant",
+            input::intent::Route::Shell => "shell",
+            input::intent::Route::Ask(_) => "ask→shell",
+        };
+        // Trace the length and the class, never the text (requirement 10).
+        crate::trace::log(format!(
+            "human lane: submitted a {class} line ({} chars, turn running {})",
+            line.chars().count(),
+            self.turn.is_some()
+        ));
+        match route {
+            input::intent::Route::Ai => {
+                if self.turn.is_some() {
+                    self.queue_line(line);
+                } else {
+                    // No turn running: the lane is a prompt, and an assistant
+                    // line is today's straight-to-the-assistant path.
+                    self.start_turn(line);
+                }
+            }
+            input::intent::Route::Shell | input::intent::Route::Ask(_) => {
+                self.run_human_now(&line);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Queue an assistant line typed in the lane (task 110, DC-095): FIFO,
+    /// capped at [`QUEUE_MAX`], with a notice when it is full — the lane
+    /// never drops the user's text silently.
+    fn queue_line(&mut self, line: String) {
+        if !self.human.push(line) {
+            self.notice = Some((
+                format!(
+                    "the prompt queue is full ({QUEUE_MAX}) — wait for the turn, or Esc clears it"
+                ),
+                Instant::now(),
+            ));
+            return;
+        }
+        crate::trace::log(format!(
+            "human lane: queued a prompt ({} waiting)",
+            self.human.queue.len()
+        ));
+    }
+
+    /// Run a line the user typed as a shell command, *now* (task 110,
+    /// DC-095): the lane never put bytes in the shell, so the kill-line is a
+    /// no-op that guarantees an empty line; then the line and its Enter go to
+    /// the shell, exactly as if they had been typed at the prompt.
+    ///
+    /// The journal, the shell log and the routing bookkeeping are the *same*
+    /// call the shell prompt makes ([`App::note_human_command`]), so the two
+    /// entry points cannot drift. The line is traced by length and class only.
+    fn run_human_now(&mut self, line: &str) {
+        let _ = self.pty.writer().write(KILL_LINE);
+        let _ = self.pty.writer().write(line.as_bytes());
+        let _ = self.pty.writer().write(b"\n");
+        // The shell's line is empty again (it just read the Enter): the mirror
+        // must agree, or the next `:`-command would leak to bash.
+        self.watcher.rearm_at_prompt();
+        self.note_human_command(line);
+        self.take_lease();
+        self.dirty = true;
+    }
+
+    /// The bookkeeping a human shell line gets, wherever it was submitted
+    /// from (task 110, DC-095): the sticky-conversation flags, the shell log
+    /// the next turn's context is built from, the prompt accent, and the
+    /// journal + snapshot (DC-024) — the line is journaled as `human`.
+    fn note_human_command(&mut self, line: &str) {
+        // The assistant is not answering this line, so the next
+        // command-shaped line with a couple of spaces is a command again
+        // (DC-080).
+        self.last_was_ai = false;
+        // A new command runs: the previous exit code (if the seam knew one)
+        // is stale (task 017).
+        self.last_exit = None;
+        self.push_shell_log(line.to_owned());
+        // The prompt accent (task 103, DC-090): a one-beat tint of the prompt
+        // row, only where the prompt is Basher's to tint.
+        if !self.app_owns_screen && self.animations.wants(crate::anim::EffectId::Prompt) {
+            let (row, _) = self.grid_cursor_row();
+            let grid = grid_rect(self.size.0, self.size.1);
+            self.animations.start(
+                crate::anim::EffectId::Prompt,
+                crate::anim::Goal::Prompt {
+                    row: Rect::new(
+                        0,
+                        grid.y.saturating_add(row as u16),
+                        self.app_pane().width,
+                        1,
+                    ),
+                },
+                Instant::now(),
+            );
+        }
+        // Journal + snapshots (DC-024): the pre-command snapshot is taken
+        // *synchronously* (bounded: files over 1 MiB are skipped) — the only
+        // moment the pre-change state is observable — and the record append
+        // happens on a background thread. Any journal error degrades silently.
+        crate::journal::spawn_fingerprint_previous();
+        let cwd = self.pty.cwd();
+        let snap = crate::journal::take_snapshot(line, cwd.clone());
+        crate::journal::record_human(line, cwd, snap);
+    }
+
+    /// Take the human command's lease (task 110, DC-095): the agent's next
+    /// `run_command` waits for it, so the two lanes cannot race the same
+    /// working tree.
+    fn take_lease(&mut self) {
+        self.human_busy.store(true, Ordering::Relaxed);
+        self.human_lease = Some(HumanLease {
+            since: Instant::now(),
+            seen_job: false,
+        });
+        crate::trace::log(
+            "human lane: the lease is held — the agent's next command waits".to_owned(),
+        );
+    }
+
+    /// Release the lease (task 110, DC-095). The exact signal is the shell
+    /// taking the tty back ([`App::sync_foreground`]): the prompt the shell
+    /// prints when its foreground job ends.
+    fn clear_lease(&mut self, reason: &str) {
+        if self.human_busy.swap(false, Ordering::Relaxed) {
+            crate::trace::log(format!("human lane: the lease is released ({reason})"));
+            self.dirty = true;
+        }
+        self.human_lease = None;
+    }
+
+    /// Whether the human lane owns this key at the *shell prompt* (task 110,
+    /// DC-095): the lane is active, no panel or full-screen app owns the
+    /// screen, AI mode is off (its own editor owns the prompt row), and the
+    /// key is one of the lane's — Enter, Esc, or an editing key. A `:` typed
+    /// into an empty lane is left to the built-in dispatch, so `:settings`
+    /// and the command list stay reachable while a queue is waiting.
+    #[must_use]
+    fn prompt_lane_owns(&self, key: &KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press
+            || self.panel_open
+            || self.app_owns_screen
+            || self.ai_mode
+            || !self.lane_active()
+        {
+            return false;
+        }
+        if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+            return true;
+        }
+        if self.human.editor.is_empty()
+            && matches!(key.code, KeyCode::Char(':'))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return false;
+        }
+        is_lane_edit_key(key)
+    }
+
+    /// The lane's keys at the shell prompt (task 110, DC-095). `Esc` is the
+    /// documented drop: it clears the line being typed first, then the queue
+    /// — most-local first, one step per press.
+    fn handle_prompt_lane_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => self.submit_lane_line(),
+            KeyCode::Esc => self.lane_escape(),
+            _ => self.edit_lane(key),
+        }
+    }
+
+    /// `Esc` on an active lane at the prompt (task 110, DC-095): clear the
+    /// line being typed, or — when it is already empty — drop the queue. The
+    /// queue is only ever dropped explicitly, and the offer line names this
+    /// key.
+    fn lane_escape(&mut self) {
+        if !self.human.editor.is_empty() {
+            self.human.editor.clear();
+            self.dirty = true;
+            return;
+        }
+        let dropped = self.human.queue.len();
+        if dropped > 0 {
+            self.human.queue.clear();
+            crate::trace::log(format!("human lane: dropped {dropped} queued prompt(s)"));
+            self.notice = Some((
+                format!("dropped {dropped} queued prompt(s)"),
+                Instant::now(),
+            ));
+            self.dirty = true;
+        }
+    }
+
+    /// Run the next queued assistant prompt (task 110, DC-095): the offer's
+    /// `Enter` at the prompt, and the automatic drain after a clean commit.
+    fn run_next_queued(&mut self) {
+        if self.turn.is_some() {
+            return;
+        }
+        let Some(line) = self.human.pop() else {
+            return;
+        };
+        crate::trace::log(format!(
+            "human lane: draining a queued prompt ({} chars, {} left)",
+            line.chars().count(),
+            self.human.queue.len()
+        ));
+        if self.panel_open && !self.panel_app {
+            // The panel is the turn's surface (DC-076): its prompt is the
+            // one the transcript belongs to.
+            self.start_panel_turn(line.clone(), line);
+        } else {
+            self.start_turn(line);
+        }
+        self.dirty = true;
+    }
+
+    /// Drain one queued prompt after a turn ends (task 110, DC-095).
+    ///
+    /// A clean end hands the next prompt over immediately — that is what the
+    /// queue is for. A stop, a denial or an error does **not**: the queue is
+    /// kept and offered (`N queued — Enter runs the next, Esc drops`), so the
+    /// user decides whether the next prompt is still worth a turn. A
+    /// full-screen app also keeps it (an inline turn cannot paint over it,
+    /// DC-072).
+    fn drain_human_queue(&mut self, failed: bool) {
+        if !should_drain_queue(
+            failed,
+            self.human.queue.len(),
+            self.quit_requested,
+            self.turn.is_some(),
+        ) {
+            return;
+        }
+        if self.app_owns_screen {
+            return;
+        }
+        self.run_next_queued();
+    }
+
     /// Send the user's decision down the gate channel and close the prompt,
     /// cancelling any in-flight describe call (its generation advances).
     fn resolve_approval(&mut self, decision: ApprovalDecision) {
@@ -9564,6 +10211,12 @@ impl App {
             turn.approval_pending = None;
             turn.describe = DescribeState::Idle;
             turn.describe_gen += 1;
+            // A denial is a decision the user made about this turn's work
+            // (task 110, DC-095): the queued prompts are kept and offered
+            // rather than drained — the next prompt is the user's call.
+            if decision == ApprovalDecision::Deny {
+                turn.denied = true;
+            }
         }
         self.sync_gate();
         self.dirty = true;
@@ -10029,6 +10682,15 @@ impl App {
 
         // A failed turn leaves a persistent `> error: …` line in the
         // committed transcript (replacing the old one-line notice flash).
+        //
+        // The queue (task 110, DC-095): a clean end hands the next queued
+        // prompt over now, in order. A stop, a denial or an error keeps the
+        // queue and offers it instead, so the user decides whether the next
+        // prompt is still worth a turn.
+        let failed = matches!(reason, Some(FinishReason::Stopped))
+            || error_of(reason.as_ref()).is_some()
+            || turn.denied;
+        self.drain_human_queue(failed);
         self.dirty = true;
     }
 
@@ -10116,7 +10778,26 @@ impl App {
 
         // bash executes the empty line and prints a fresh prompt below the
         // transcript (validated: it writes sequentially at the real cursor).
-        let _ = self.pty.writer().write(b"\n");
+        //
+        // The lane owns the text (task 110, DC-095): while a turn runs every
+        // key goes to the lane and never to readline, so the shell's line is
+        // empty here and `\r\x1b[J` + `\n` are exactly as safe as they were
+        // before the lane existed. The mirror is Basher's model of that line;
+        // when it holds text the erase could destroy a live line, so the
+        // newline is skipped (defence in depth) and a debug build says so.
+        let mirror = self.watcher.line().to_owned();
+        if mirror.is_empty() {
+            let _ = self.pty.writer().write(b"\n");
+        } else {
+            crate::trace::log(format!(
+                "commit: the mirror line is not empty ({} chars) — the trailing newline is skipped",
+                mirror.chars().count()
+            ));
+            debug_assert!(
+                mirror.is_empty(),
+                "the mirror line is not empty at commit: {mirror:?}"
+            );
+        }
 
         // The shell is now at a fresh, empty line. Re-arm the builtin mirror
         // unconditionally: keys pressed while the turn or a choice owned the
@@ -10932,6 +11613,7 @@ impl App {
             && self.palette.is_none()
             && !self.compact_open
             && self.compact_note.is_none()
+            && !self.human.is_active()
         {
             return None;
         }
@@ -11044,17 +11726,48 @@ impl App {
         // reverse-video prompt below the fresh prompt (DC-020), wrapped so
         // the `[y/N]` answer stays visible at narrow widths (~44 cols). The
         // quit confirmation (task 084) is the same shape and wins the slot
-        // when both are open (it is the one that can end the session).
+        // when both are open (it is the one that can end the session). With
+        // neither choice open, the human lane still owns whatever it holds
+        // (task 110, DC-095): the text typed during the last turn and the
+        // queued prompts are painted under the prompt, so a commit can never
+        // erase the user's own words (requirement 7).
         let Some(turn) = self.turn.as_ref() else {
-            let prompt = self
+            if let Some(prompt) = self
                 .exit_choice
                 .as_ref()
                 .map(|choice| &choice.prompt)
-                .or_else(|| self.quote_choice.as_ref().map(|choice| &choice.prompt))?;
-            let lines = wrapped_reasoning_lines(prompt, term_area.width as usize)
+                .or_else(|| self.quote_choice.as_ref().map(|choice| &choice.prompt))
+            {
+                let lines = wrapped_reasoning_lines(prompt, term_area.width as usize)
+                    .into_iter()
+                    .map(|text| Line::styled(text, style_for(TKind::Approval)))
+                    .collect();
+                return Some(Overlay {
+                    anchor_row,
+                    lines,
+                    reasoning_row: None,
+                });
+            }
+            if !self.human.is_active() {
+                return None;
+            }
+            let width = usize::from(self.config.ui.content_width(term_area.width)).max(1);
+            let lane_text = lane_display(self.human.editor.buffer(), self.human.editor.cursor());
+            let queued: Vec<String> = self.human.queue.iter().cloned().collect();
+            let mut lines: Vec<Line<'static>> = lane_head_lines(&lane_text, &queued)
                 .into_iter()
-                .map(|text| Line::styled(text, style_for(TKind::Approval)))
+                .flat_map(|line| wrap_head_line(head_line_to_line(&line), HEAD_INDENT, width))
                 .collect();
+            // The offer (task 110, DC-095): a stop, a denial or an error keeps
+            // the queue in the user's hands, and this line says which keys.
+            if !queued.is_empty() {
+                lines.extend(wrap_head_line(
+                    Line::styled(queue_offer_line(queued.len()), auto_tag_style()),
+                    HEAD_INDENT,
+                    width,
+                ));
+            }
+            debug_assert_fit(width, "lane", &lines);
             return Some(Overlay {
                 anchor_row,
                 lines,
@@ -11080,6 +11793,12 @@ impl App {
         } else {
             ""
         };
+        // The human lane (task 110, DC-095): the line the user is typing
+        // (with its cursor mark) and the queued assistant prompts. Both are
+        // owned copies, so the borrow of the lane ends here — the grid may be
+        // scrolled below.
+        let lane_text = lane_display(self.human.editor.buffer(), self.human.editor.cursor());
+        let queued: Vec<String> = self.human.queue.iter().cloned().collect();
         let head = TurnHead {
             prompt: &turn.prompt,
             reasoning: turn.reasoning,
@@ -11089,6 +11808,10 @@ impl App {
             spinner_pending: turn_spinner_pending(turn),
             reasoning_stream,
             running: &turn.running,
+            // The human lane (task 110, DC-095): the user's live line, painted
+            // under the prompt exactly as the design shows it.
+            lane: &lane_text,
+            queued: &queued,
         };
         let (mut lines, mut reasoning_row) = compose_turn_head(width, &head);
         // The compaction that ran before this turn (task 022): the one
@@ -13080,6 +13803,243 @@ mod tests {
         );
     }
 
+    /// Task 110 (DC-095): the lane's key policy in one table. Enter is always
+    /// the lane's and never answers a pending approval; the gate's own answer
+    /// keys are never lane text; Tab toggles only an empty lane; every plain
+    /// printable and every editing key edits the lane.
+    #[test]
+    fn the_lane_key_policy_is_the_card_table() {
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        // Enter submits the lane, approval or not — never the gate.
+        assert_eq!(
+            lane_key_action(&plain(KeyCode::Enter), true, true),
+            LaneKey::Submit
+        );
+        assert_eq!(
+            lane_key_action(&plain(KeyCode::Enter), false, false),
+            LaneKey::Submit
+        );
+        // The gate's own keys, minus Enter.
+        for c in ['y', 'Y', 'n', 'N', 'd', 'D', 'a', 'A'] {
+            assert_eq!(
+                lane_key_action(&plain(KeyCode::Char(c)), true, true),
+                LaneKey::Pass,
+                "`{c}` answers the approval"
+            );
+            assert_eq!(
+                lane_key_action(&plain(KeyCode::Char(c)), false, true),
+                LaneKey::Edit,
+                "`{c}` is lane text with no gate up"
+            );
+        }
+        assert_eq!(
+            lane_key_action(&plain(KeyCode::Esc), true, true),
+            LaneKey::Pass
+        );
+        assert_eq!(
+            lane_key_action(&plain(KeyCode::Esc), false, false),
+            LaneKey::Pass,
+            "Esc is the stop key, handled after the lane"
+        );
+        // Tab: the reasoning toggle only while the lane is empty.
+        assert_eq!(
+            lane_key_action(&plain(KeyCode::Tab), false, true),
+            LaneKey::Toggle
+        );
+        assert_eq!(
+            lane_key_action(&plain(KeyCode::Tab), false, false),
+            LaneKey::Pass,
+            "a non-empty lane keeps Tab"
+        );
+        // The editor keys.
+        for code in [
+            KeyCode::Char('g'),
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+        ] {
+            assert_eq!(
+                lane_key_action(&plain(code), false, true),
+                LaneKey::Edit,
+                "{code:?} edits the lane"
+            );
+        }
+        // A control chord is never lane text: it is Basher's or readline's.
+        assert_eq!(
+            lane_key_action(
+                &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                false,
+                true
+            ),
+            LaneKey::Pass,
+            "Ctrl+C stays the stop/cancel key"
+        );
+        assert_eq!(
+            lane_key_action(
+                &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                false,
+                false
+            ),
+            LaneKey::Pass
+        );
+    }
+
+    /// Task 110 (DC-095): the lane's cursor mark is honest — at the end, in
+    /// the middle, and never on an empty lane (which draws nothing at all).
+    #[test]
+    fn the_lane_mark_sits_where_the_cursor_is() {
+        assert_eq!(lane_display("", 0), "");
+        assert_eq!(lane_display("git status", 10), "git status▌");
+        assert_eq!(lane_display("git status", 0), "▌git status");
+        assert_eq!(lane_display("git status", 3), "git▌ status");
+        // A cursor past the end (a stale index) still marks the end.
+        assert_eq!(lane_display("ab", 9), "ab▌");
+    }
+
+    /// Task 110 (DC-095): the queue is FIFO and capped. The cap is the whole
+    /// point — the lane says so instead of dropping the user's text.
+    #[test]
+    fn the_queue_is_fifo_and_capped() {
+        let mut lane = HumanLane::default();
+        assert!(!lane.is_active());
+        for i in 0..QUEUE_MAX {
+            assert!(lane.push(format!("prompt {i}")), "line {i} fits");
+        }
+        assert!(!lane.push("one too many".to_owned()), "the cap refuses");
+        assert_eq!(lane.queue.len(), QUEUE_MAX);
+        assert!(lane.is_active());
+        // FIFO: the first line in is the first line out.
+        assert_eq!(lane.pop().as_deref(), Some("prompt 0"));
+        assert_eq!(lane.pop().as_deref(), Some("prompt 1"));
+        // A slot freed by the drain takes the next line.
+        assert!(lane.push("after the drain".to_owned()));
+        assert_eq!(
+            lane.queue.back().map(String::as_str),
+            Some("after the drain")
+        );
+        while lane.pop().is_some() {}
+        assert!(!lane.is_active(), "an empty lane is inactive again");
+    }
+
+    /// Task 110 (DC-095): the drain rule — a clean end hands the next prompt
+    /// over; a stop, a denial or an error keeps the queue and offers it.
+    #[test]
+    fn the_drain_rule_keeps_the_queue_after_a_failure() {
+        assert!(should_drain_queue(false, 2, false, false));
+        assert!(
+            !should_drain_queue(true, 2, false, false),
+            "a failure keeps it"
+        );
+        assert!(
+            !should_drain_queue(false, 0, false, false),
+            "nothing to drain"
+        );
+        assert!(
+            !should_drain_queue(false, 2, false, true),
+            "never pre-empt a running turn"
+        );
+        assert!(
+            !should_drain_queue(false, 2, true, false),
+            "a quitting app drains nothing"
+        );
+    }
+
+    /// Task 110 (DC-095): the offer names the keys the queue answers to, and
+    /// reads correctly for one line and for several.
+    #[test]
+    fn the_queue_offer_names_its_keys() {
+        assert_eq!(
+            queue_offer_line(1),
+            "· 1 queued — Enter runs the next, Esc drops it"
+        );
+        assert_eq!(
+            queue_offer_line(2),
+            "· 2 queued — Enter runs the next, Esc drops them"
+        );
+    }
+
+    /// Task 110 (DC-095), requirement 9: the composer renders the lane under
+    /// the prompt and the queue under the lane, and both are the user's own
+    /// text — wrapped, never elided.
+    #[test]
+    fn the_composer_paints_the_lane_under_the_prompt() {
+        let head = TurnHead {
+            prompt: "install the toolchain and make the build pass",
+            reasoning: true,
+            activity: &[],
+            notes: &[],
+            frame: None,
+            spinner_pending: false,
+            reasoning_stream: "",
+            running: &[],
+            lane: "git status▌",
+            queued: &["now explain that".to_owned(), "and that too".to_owned()],
+        };
+        let (lines, marker) = compose_turn_head(60, &head);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts[0], "> install the toolchain and make the build pass");
+        assert_eq!(texts[1], "> you: git status▌");
+        assert_eq!(texts[2], "> queued: now explain that");
+        assert_eq!(texts[3], "> queued: and that too");
+        assert_eq!(texts[4], "> Reasoning…");
+        // The marker's row follows the four extra lines.
+        assert_eq!(marker, Some(4));
+        // Wrapping, not eliding (requirement 9): a long line keeps every word.
+        let long =
+            "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".to_owned();
+        let head = TurnHead {
+            prompt: "",
+            reasoning: false,
+            activity: &[],
+            notes: &[],
+            frame: None,
+            spinner_pending: false,
+            reasoning_stream: "",
+            running: &[],
+            lane: &long,
+            queued: &[],
+        };
+        let (lines, _) = compose_turn_head(40, &head);
+        assert!(lines.len() > 1, "the lane line wrapped");
+        // The wrap inserts the hanging indent on continuation rows: compare
+        // the words, which is what "never elided" is about.
+        let joined = lines.iter().map(line_text).collect::<Vec<_>>().join(" ");
+        let words: Vec<&str> = joined.split_whitespace().skip(2).collect();
+        assert_eq!(
+            words,
+            long.split_whitespace().collect::<Vec<&str>>(),
+            "every word of the user's own text survives the wrap"
+        );
+    }
+
+    /// Task 110 (DC-095), requirement 7: the commit path never carries the
+    /// lane — an empty lane commits exactly the head it always did.
+    #[test]
+    fn the_commit_head_is_lane_free() {
+        let static_head = TurnHead::static_head("why is the build slow?", true, &[], &[]);
+        let (committed, _) = compose_turn_head(60, &static_head);
+        let with_empty_lane = TurnHead {
+            lane: "",
+            queued: &[],
+            ..TurnHead::static_head("why is the build slow?", true, &[], &[])
+        };
+        let (other, _) = compose_turn_head(60, &with_empty_lane);
+        assert_eq!(
+            committed.iter().map(line_text).collect::<Vec<_>>(),
+            other.iter().map(line_text).collect::<Vec<_>>(),
+            "an empty lane adds nothing"
+        );
+        assert!(
+            committed
+                .iter()
+                .all(|line| !line_text(line).contains("> you:")),
+            "the committed transcript never carries the lane"
+        );
+    }
+
     /// DC-060: the user's prompt is the transcript's first line, in its own
     /// (accent) style, followed by the reasoning marker — so it can never be
     /// mistaken for the shell prompt. An empty prompt adds no line.
@@ -14983,6 +15943,7 @@ mod tests {
                 cancel: None,
                 sidecar_info_rx: None,
                 session_id: "conv-test".to_owned(),
+                denied: false,
             },
             ready_rx,
         )

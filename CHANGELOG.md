@@ -9,6 +9,43 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Work while the agent works: a human lane and a prompt queue (task 110,
+  DC-095).** While a turn runs the keyboard is no longer thrown away: typing
+  opens a Basher-owned lane under the prompt (`> you: git status▌`), and
+  `Enter` routes the line through the same `intent::route` as always — a
+  shell command **runs now** (journaled `human`, pushed to the shell log), an
+  assistant line is **queued** (FIFO, `QUEUE_MAX = 5`, with a notice when it
+  is full). The queue is visible (`assistant: working… · 2 queued · Esc
+  stops` in the strip, `> queued: …` in the head), drains in order after the
+  turn commits, survives a stop/denial/error — where it is offered instead
+  (`2 queued — Enter runs the next, Esc drops`) — and can be dropped
+  explicitly with `Esc`.
+  - **The step lease.** A shell command the *user* typed in the lane holds a
+    shared `human busy` flag; the agent's next `run_command` waits for it
+    (bounded at 30 s, traced, `waiting for your command…` in the strip) so
+    the two lanes cannot race the same working tree, index or ports. The
+    lease never covers the agent's own commands: `Esc` still cancels those
+    (DC-094) and never kills the user's line.
+  - **The lane never touches the PTY until Enter.** No keystroke typed in the
+    lane reaches the shell, so the shell's line is empty at the commit: an
+    empty lane commits byte-for-byte what it always did, and a non-empty one
+    is never erased — it is painted under the fresh prompt instead.
+  - **The approval stays unambiguous.** `y`/`n`/`d`/`a` (and `Esc`) still
+    answer a pending gate, `Enter` in the lane submits the lane and never
+    resolves it, and the strip says `approval waiting — y/n` so the two
+    prompts cannot be confused.
+  - Verified by `scripts/smoke_human_lane.py` (14 checks on a PTY: the lane
+    echo with nothing reaching the PTY, a shell command running *during* the
+    turn, the lease proved by a marker file only the user's command writes,
+    the strip's queue count, the FIFO drain, a stop keeping the queue, and
+    the committed rows of a lane-used turn being byte-identical to a turn
+    with no lane at all), by 10 new unit tests (the lane key table, the
+    cursor mark, the FIFO/capped queue, the drain rule, the offer line, the
+    composer's lane rows, the commit head being lane-free, the bounded lease
+    wait and its stop path) and by the four turn/terminal smokes
+    (`smoke_turn_control` 7/7, `smoke_cancel_command` 5/5,
+    `smoke_gate_ownership` 22/22, `smoke_foreground_passthrough` 4/4).
+
 - **Stop cancels the work, not only the thinking (task 111, DC-094).**
   An `Esc` (or `Ctrl+C`) during a turn whose `run_command` is still running
   now cancels the *command*, not just the model: the key sets the stop flag
@@ -364,6 +401,17 @@ and this project adheres to semantic versioning.
   master (a macOS `select` may report readable before `read` can proceed),
   BSD `ls` wording, and a `/tmp` temp root for the memory smoke's one-line
   listing.
+
+### Changed
+
+- **Basher 0.18.0.** A new capability: the turn model gains a second input
+  lane and a step lease between the user's shell command and the agent's
+  `run_command` (feature → minor).
+- **The mirror is re-armed when AI mode takes the line** (`toggle_ai_mode`):
+  the kill-line leaves the shell's line empty, and a mirror still holding the
+  erased text would have made a turn's commit look like it destroyed live
+  input. The commit itself now says so out loud: a non-empty mirror line
+  skips the trailing newline (defence in depth) and trips a `debug_assert!`.
 
 ### Changed
 
@@ -4530,3 +4578,86 @@ names the pid left to the OS. The automatic SIGKILL escalation is a one-shot
 (`CancelState.force_attempted`): a *user* second press can still retry, but
 the loop's timer never hammers a dead service. `:kill` is unchanged and
 remains the tool for user-started commands.
+
+### Session — 2026-11-17 (task 110: a human lane and a prompt queue; 0.18.0)
+
+**What.** The lockout is gone (DC-095). While a turn runs the keys are no
+longer thrown away: a **Basher-owned lane** is painted under the prompt
+(`> you: git status▌`), and `Enter` routes the line through the same
+`intent::route` as always — a shell command runs **now** (kill-line + line +
+`\n` to the PTY, journaled `human`, pushed to the shell log so the next turn
+still gets it as context), an assistant line is **queued** (FIFO,
+`QUEUE_MAX = 5`, a notice when it is full). The lane is a buffer and not raw
+keystrokes on purpose: bash's line discipline and the commit's paint cannot
+share a row (the commit erases the rows below the cursor and then sends a
+newline), and a key the mirror never saw would desynchronise it — card 107's
+bug class, from the other side. The queue is visible
+(`assistant: working… · 2 queued · Esc stops`, `> queued: …` in the head),
+drains in order at a clean commit, survives a stop/denial/error — where it is
+**offered** instead (`2 queued — Enter runs the next, Esc drops`) — and is
+dropped explicitly with `Esc` (the line first, then the queue). The lane
+survives the commit: it keeps being painted under the fresh prompt, so a
+commit can never erase the user's own words.
+
+**The step lease.** A shell command the user typed in the lane sets a shared
+`Arc<AtomicBool>` that travels to `run_command` through a new
+`ToolContext::human_busy` (`Agent::with_human_lease`, `None` outside the
+loop). `run_command` waits for it *before* the journal snapshot and the
+command — bounded at `HUMAN_LEASE_WAIT = 30 s`, polled every 100 ms, traced
+on timeout, and ended at once by the turn's stop flag (which then starts
+nothing). The flag is set when the lane submits and cleared by the exact
+signal the prompt accent already trusts: `sync_foreground`'s
+`shell_owns_foreground` transition — the shell losing the tty proves the job
+started (`seen_job`), the shell owning it again proves it finished; a builtin
+never yields the tty, so `HUMAN_LEASE_FALLBACK = 2 s` releases that case. The
+strip derives `waiting for your command…` from the turn plus that flag — no
+new event. The lease never covers the agent's own commands: card 111's cancel
+is untouched and `turn.running` holds only the agent's pids.
+
+**Keys.** `lane_key_action` is one pure policy: `Enter` always submits the
+lane and **never** answers a pending approval; `y`/`n`/`d`/`a` (and `Esc`)
+still answer the gate, so the approval stays the only consumer for them, and
+the strip says `approval waiting — y/n`; `Tab` toggles the reasoning only
+while the lane is empty; printable and editing keys edit the lane; `Esc`/
+`Ctrl+C` keep card 111's meanings. DC-093's `key_ownership` branches
+(scroll/bottom/reset/deferred) keep their priority above all of it, and a
+foreground job's keys are still the job's (DC-083) — which is exactly why the
+lease exists rather than a bigger key grab. At the prompt, an active lane
+owns `Enter`/`Esc`/the editing keys (a `:` typed into an *empty* lane falls
+through, so `:settings` stays reachable).
+
+**Commit safety.** With the lane owning the text the shell's line is empty at
+the commit: a `debug_assert!` on the mirror line plus a release-mode skip of
+the trailing newline when it is not (defence in depth), and `toggle_ai_mode`
+now re-arms the mirror after its kill-line (the stale-mirror half of the same
+hazard). An empty lane commits exactly what it always did.
+
+**Verification.** `cargo test` **1429 passed / 0 failed / 3 ignored** (ten
+new: the lane key table, the cursor mark, the FIFO/capped queue, the drain
+rule, the offer line, the composer's lane/queue rows with the marker row
+arithmetic, the never-elided long lane line, the commit head being lane-free,
+the bounded lease wait with its stop path, and the lease's constants);
+`cargo fmt --check` clean; `cargo build --release` clean. New
+`scripts/smoke_human_lane.py` **14/14** on a PTY (stub LLM + the pinned
+service): typing echoes in the lane with the shell's line untouched, a shell
+command runs *during* the turn, the lease is proved by a marker file only the
+user's command writes (the agent's `cat` reads it, and the strip says
+`waiting for your command…`), the strip counts the queue, the queue drains in
+order, a stop keeps the queue and offers it (and an `Esc` while the user's own
+job runs never kills it — the job's key, DC-083), and the committed rows of a
+lane-used turn are **byte-identical** to the same turn with no lane at all.
+Regressions: `smoke_turn_control.py` 7/7, `smoke_cancel_command.py` 5/5,
+`smoke_gate_ownership.py` 22/22, `smoke_foreground_passthrough.py` 4/4.
+Version 0.17.0 → 0.18.0. Card →
+`tasks/done/110-human-lane-and-prompt-queue.md`.
+
+**Deviations & residual.** The lease is a *constant* (30 s) with no setting,
+so DC-050 parity has nothing to add; it is traced, and the model is told
+nothing (it never asked to wait). The lane does not model readline: no
+completion and no shell history inside it (`↑`/`↓` walking the queue is left
+open). A sub-agent's `run_command` carries no lease handle (sub-agents have no
+lane), and a foreground job's keys stay the job's by DC-083 — a human command
+running in the shell is exactly the case the lease covers instead. The
+`Enter`-at-the-gate change (it submits the lane instead of declining) is
+deliberate and requirement 5's, and the strip's `approval waiting — y/n` names
+the keys that still answer it.

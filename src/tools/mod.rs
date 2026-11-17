@@ -86,6 +86,13 @@ pub struct ToolContext<'a> {
     /// the tool emits can be paired with the `ToolStarted`/`ToolFinished`
     /// the loop emits around it. `None` outside the agent loop.
     pub call_id: Option<String>,
+    /// The human lane's lease (task 110, DC-095): set while a shell command
+    /// the *user* typed in the lane is running. `run_command` waits while it
+    /// is set — bounded — so the agent's command cannot race the user's on
+    /// the same working tree, index or ports. It never covers the agent's
+    /// own commands (card 111's cancel is untouched). `None` outside the
+    /// agent loop.
+    pub human_busy: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl<'a> std::fmt::Debug for ToolContext<'a> {
@@ -99,6 +106,7 @@ impl<'a> std::fmt::Debug for ToolContext<'a> {
             .field("on_event", &self.on_event.is_some())
             .field("stop", &self.stop.is_some())
             .field("call_id", &self.call_id)
+            .field("human_busy", &self.human_busy.is_some())
             .finish()
     }
 }
@@ -114,6 +122,7 @@ impl<'a> Clone for ToolContext<'a> {
             on_event: self.on_event,
             stop: self.stop.clone(),
             call_id: self.call_id.clone(),
+            human_busy: self.human_busy.clone(),
         }
     }
 }
@@ -132,6 +141,7 @@ impl<'a> ToolContext<'a> {
             on_event: None,
             stop: None,
             call_id: None,
+            human_busy: None,
         }
     }
 }

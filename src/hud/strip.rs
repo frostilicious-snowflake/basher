@@ -52,6 +52,19 @@ pub struct StripState {
     /// `approval waits for the program to exit`, or the flood's
     /// `↓ N new lines`. `None` when there is nothing to explain.
     pub note: Option<String>,
+    /// Assistant lines waiting in the human lane's queue (task 110, DC-095).
+    /// While a turn runs the count rides in the turn segment
+    /// (`working… · 1 queued`); at the prompt it is its own segment.
+    pub queued: usize,
+    /// A shell command the *user* typed in the human lane is running (task
+    /// 110, DC-095): the turn segment then reads
+    /// `waiting for your command…`, because the agent's next `run_command`
+    /// waits for it (the step lease).
+    pub human_busy: bool,
+    /// An approval prompt is up and answerable (task 110, DC-095): the strip
+    /// says so next to the lane, so `y/n` can never be confused with lane
+    /// text. A *deferred* gate is the state note's case instead.
+    pub approval_pending: bool,
 }
 
 /// The AFK banner label (task 025): what auto-runs and what still asks.
@@ -69,6 +82,11 @@ pub const SHIFT_WHEEL: &str = "Shift+wheel to scroll";
 /// A gate cannot be answered while a program or an app owns the tty
 /// (task 108, DC-093): the prompt waits for the shell to come back.
 pub const APPROVAL_WAITS: &str = "approval waits for the program to exit";
+
+/// An approval is up and answerable (task 110, DC-095): the keys that answer
+/// it, spelled out next to the human lane — whose `Enter` submits the lane and
+/// never resolves the gate.
+pub const APPROVAL_WAITING: &str = "approval waiting — y/n";
 
 /// The flood affordance: how many lines arrived below a scrolled-back
 /// viewport. Thousands are grouped with a space (`↓ 1 234 new lines`), the way
@@ -225,21 +243,57 @@ fn items(state: &StripState) -> Vec<StripItem> {
     // The live turn (task 086, DC-073): the assistant is still working, and
     // this is where the user finds out how to stop it. It rides right after
     // the mode — the transcript may be covered by a modal, the strip is not.
+    // The lane (task 110, DC-095) adds two facts to the same segment: a
+    // command the user typed is running (`waiting for your command…`, the
+    // step lease) and how many prompts are queued behind the turn.
     if let Some(steps) = state.turn_steps {
         // A running step (task 105): the same spinner frame the head
         // animates, so the bottom line and the head agree; without one the
         // segment keeps its static text.
-        let label = match state.turn_step_frame {
-            Some(frame) if steps > 0 => {
-                format!("assistant: {frame} working… · {steps} steps · Esc stops")
-            }
-            Some(frame) => format!("assistant: {frame} working… · Esc stops"),
-            None if steps > 0 => format!("assistant: working… · {steps} steps · Esc stops"),
-            None => "assistant: working… · Esc stops".to_owned(),
+        let verb = if state.human_busy {
+            "waiting for your command"
+        } else {
+            "working"
+        };
+        let spinner = match state.turn_step_frame {
+            Some(frame) if steps > 0 => format!("{frame} "),
+            _ => String::new(),
+        };
+        let step_part = if steps > 0 {
+            format!(" · {steps} steps")
+        } else {
+            String::new()
+        };
+        let queue_part = if state.queued > 0 {
+            format!(" · {} queued", state.queued)
+        } else {
+            String::new()
         };
         out.push(StripItem {
-            label,
+            label: format!("assistant: {spinner}{verb}…{step_part}{queue_part} · Esc stops"),
             style: dim(theme::ansi(6)),
+            start: 0,
+            end: 0,
+        });
+    } else if state.queued > 0 {
+        // No turn running and prompts still waiting (task 110, DC-095): a
+        // stop, a denial or an error kept them. The head carries the offer
+        // (`Enter runs the next, Esc drops`); the strip carries the count.
+        out.push(StripItem {
+            label: format!("{} queued", state.queued),
+            style: dim(theme::ansi(6)),
+            start: 0,
+            end: 0,
+        });
+    }
+
+    // An answerable approval (task 110, DC-095): the lane is typeable next to
+    // it, so the strip names the keys that *do* answer the gate — `Enter`
+    // submits the lane and never resolves it.
+    if state.approval_pending {
+        out.push(StripItem {
+            label: APPROVAL_WAITING.to_owned(),
+            style: dim(theme::ansi(1)),
             start: 0,
             end: 0,
         });
@@ -339,10 +393,15 @@ fn drop_rank(item: &StripItem) -> Option<u8> {
         // The live turn segment (task 086) is the affordance for stopping:
         // it drops after the cwd.
         Some(5)
+    } else if item.label.ends_with(" queued") {
+        // The queue count at the prompt (task 110, DC-095) is the same kind
+        // of affordance: the user's own waiting text, and how to reach it.
+        Some(5)
     } else if item.label.starts_with('↓')
         || item.label == APP_NO_SCROLLBACK
         || item.label == SHIFT_WHEEL
         || item.label == APPROVAL_WAITS
+        || item.label == APPROVAL_WAITING
     {
         // The state note (task 108, DC-093) is the explanation of what is
         // possible: it survives every droppable item, and only the always-kept
@@ -421,6 +480,9 @@ mod tests {
             turn_steps: None,
             turn_step_frame: None,
             note: None,
+            queued: 0,
+            human_busy: false,
+            approval_pending: false,
         }
     }
 
@@ -779,6 +841,75 @@ mod tests {
             label(&segs, "assistant:").expect("turn segment").label,
             "assistant: working… · 2 steps · Esc stops"
         );
+    }
+
+    /// Task 110 (DC-095): the lane's facts in the strip — the queue count
+    /// rides in the turn segment, a human command turns the verb into
+    /// `waiting for your command…` (the step lease), a queue with no turn is
+    /// its own segment, and an answerable approval names the keys that answer
+    /// it. With the lane untouched, every label is exactly what it was.
+    #[test]
+    fn the_lane_shows_its_queue_and_its_wait_in_the_strip() {
+        // The queue rides in the turn segment (the card's `working… · 1 queued`).
+        let segs = segments(
+            140,
+            &StripState {
+                turn_steps: Some(0),
+                queued: 2,
+                ..state()
+            },
+        );
+        assert_eq!(
+            label(&segs, "assistant:").expect("turn segment").label,
+            "assistant: working… · 2 queued · Esc stops"
+        );
+        // A human command's lease: the agent is waiting for it.
+        let segs = segments(
+            140,
+            &StripState {
+                turn_steps: Some(2),
+                human_busy: true,
+                queued: 1,
+                ..state()
+            },
+        );
+        assert_eq!(
+            label(&segs, "assistant:").expect("turn segment").label,
+            "assistant: waiting for your command… · 2 steps · 1 queued · Esc stops"
+        );
+        // No turn, a queue kept back by a stop: its own segment.
+        let segs = segments(
+            140,
+            &StripState {
+                queued: 3,
+                ..state()
+            },
+        );
+        assert_eq!(
+            label(&segs, "queued").expect("queue segment").label,
+            "3 queued"
+        );
+        assert!(label(&segs, "assistant:").is_none());
+        // An answerable approval names its keys next to the lane.
+        let segs = segments(
+            140,
+            &StripState {
+                turn_steps: Some(0),
+                approval_pending: true,
+                ..state()
+            },
+        );
+        assert_eq!(
+            label(&segs, "approval waiting")
+                .expect("gate segment")
+                .label,
+            APPROVAL_WAITING
+        );
+        // Untouched: byte-identical to the pre-lane strip.
+        let segs = segments(140, &state());
+        assert!(label(&segs, "queued").is_none());
+        assert!(label(&segs, "approval waiting").is_none());
+        assert!(label(&segs, "waiting for your command").is_none());
     }
 
     /// The turn segment survives the drops that cost, the AFK banner, the gauge

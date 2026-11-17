@@ -201,6 +201,7 @@ mod tests {
             on_event: None,
             stop: None,
             call_id: None,
+            human_busy: None,
         }
     }
 

@@ -619,6 +619,11 @@ pub struct Agent {
     cwd: Option<std::path::PathBuf>,
     /// Monotonic counter for [`AgentEvent::ApprovalRequested`] ids.
     approval_ids: u64,
+    /// The human lane's lease (task 110, DC-095), handed to `run_command`
+    /// through the [`ToolContext`]: set while a shell command the user typed
+    /// in the lane is running. `None` when the caller has no lane (tests,
+    /// sub-agents).
+    human_busy: Option<Arc<AtomicBool>>,
 }
 
 impl Agent {
@@ -633,7 +638,18 @@ impl Agent {
             gate_all: false,
             cwd: None,
             approval_ids: 0,
+            human_busy: None,
         }
+    }
+
+    /// Hand the human lane's lease to the tools (task 110, DC-095): a
+    /// `run_command` waits while it is set, so the agent's command cannot
+    /// race the user's own on the same working tree. `None` (the default)
+    /// means there is no lane to wait for.
+    #[must_use]
+    pub fn with_human_lease(mut self, human_busy: Option<Arc<AtomicBool>>) -> Self {
+        self.human_busy = human_busy;
+        self
     }
 
     /// Set the working directory the conversation's commands run in (the
@@ -973,6 +989,7 @@ impl Agent {
         let mut ctx = ToolContext::new(&state.session_id, self.config.clone());
         ctx.read_only = self.read_only;
         ctx.cwd = self.cwd.clone();
+        ctx.human_busy = self.human_busy.clone();
         ctx
     }
 }

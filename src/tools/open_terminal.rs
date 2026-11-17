@@ -48,6 +48,17 @@ pub const CANCEL_ESCALATE: std::time::Duration = std::time::Duration::from_secs(
 /// `wait` for the status read after `send_input` (task 087): long enough for
 /// a prompt answer to take effect, short enough not to stall the turn.
 const INPUT_SETTLE_WAIT: u32 = 2;
+/// How long the agent's `run_command` waits for a human command's lease
+/// (task 110, DC-095) before it gives up and runs anyway. The lease is a
+/// *decision about ordering*, not a lock: a stuck `sudo` the user left in
+/// the lane must never wedge the turn, so the wait is bounded, and the
+/// timeout is traced (the model is told nothing — it never asked to wait).
+/// A constant, not a setting: it is a property of the two lanes, not a
+/// preference.
+pub const HUMAN_LEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often the bounded lease wait re-reads the flag (task 110): short
+/// enough that a finished human command releases the agent promptly.
+const HUMAN_LEASE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// Maximum grep matches to fetch.
 const SEARCH_MAX_RESULTS: u32 = 50;
 
@@ -628,6 +639,53 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
 
+/// Wait while the human lane's lease is held (task 110, DC-095): the user's
+/// own shell command is running on the same working tree, so the agent's
+/// command waits for it instead of racing it (files, the git index, ports).
+///
+/// Bounded by [`HUMAN_LEASE_WAIT`] — a human command that never returns (a
+/// `sudo` waiting for a password, a REPL) can never wedge the turn — and the
+/// turn's stop flag ends the wait immediately. Returns `false` when the turn
+/// was stopped while waiting (the caller must start nothing).
+fn wait_for_human_lease(ctx: &ToolContext) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let Some(busy) = &ctx.human_busy else {
+        return true; // Outside the loop, or a sub-agent: no lane to wait for.
+    };
+    if !busy.load(Ordering::Relaxed) {
+        return true;
+    }
+    let started = Instant::now();
+    crate::trace::log(
+        "human lane: the agent's run_command waits for the user's command".to_owned(),
+    );
+    while busy.load(Ordering::Relaxed) && started.elapsed() < HUMAN_LEASE_WAIT {
+        if let Some(stop) = &ctx.stop {
+            if stop.load(Ordering::Relaxed) {
+                crate::trace::log(
+                    "human lane: the lease wait was stopped by the turn's stop flag".to_owned(),
+                );
+                return false;
+            }
+        }
+        std::thread::sleep(HUMAN_LEASE_POLL);
+    }
+    if busy.load(Ordering::Relaxed) {
+        crate::trace::log(format!(
+            "human lane: the lease timed out after {:.0}s — the command runs anyway",
+            HUMAN_LEASE_WAIT.as_secs_f64()
+        ));
+    } else {
+        crate::trace::log(format!(
+            "human lane: the lease cleared after {:.1}s",
+            started.elapsed().as_secs_f64()
+        ));
+    }
+    true
+}
+
 /// `run_command` — run a shell command in the conversation's working
 /// directory.
 pub struct RunCommandTool {
@@ -682,6 +740,18 @@ impl Tool for RunCommandTool {
             .get("wait_seconds")
             .and_then(Value::as_f64)
             .filter(|w| *w >= 0.0 && *w <= MAX_WAIT_SECONDS);
+        // The step lease (task 110, DC-095): a shell command the *user* typed
+        // in the human lane holds the working tree. Wait for it — bounded —
+        // before the snapshot, so both the journal's pre-state and the
+        // command itself see the user's command finished. A stop during the
+        // wait is honoured: nothing is started.
+        if !wait_for_human_lease(ctx) {
+            return Ok(ToolResult::fail(
+                "stopped by the user: the turn was cancelled while waiting for the user's own \
+                 command to finish — nothing was started."
+                    .to_owned(),
+            ));
+        }
         // Journal + snapshots (DC-024): the pre-command snapshot is taken
         // *synchronously* (bounded: files over 1 MiB are skipped) *before*
         // the command runs — that is the only moment the pre-change state
@@ -1718,6 +1788,68 @@ mod tests {
         assert!(result.output.contains("do not retry it"), "{result:?}");
         assert!(result.output.contains("output so far"), "{result:?}");
         assert!(result.output.contains("working\nmore"), "{result:?}");
+    }
+
+    /// Task 110 (DC-095): the step lease. A human shell command holds the
+    /// working tree, so `run_command` waits for the flag — and it waits
+    /// *bounded*: a flag that is never cleared still lets the command run
+    /// (a stuck `sudo` must not wedge the turn). A stop during the wait ends
+    /// it at once, and nothing is started.
+    #[test]
+    fn run_command_waits_for_the_human_lease_and_never_wedges() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // Clear: no wait at all.
+        let mut c = ctx_with();
+        c.human_busy = Some(Arc::new(AtomicBool::new(false)));
+        assert!(wait_for_human_lease(&c));
+
+        // Held and released by the UI thread: the wait returns true.
+        let busy = Arc::new(AtomicBool::new(true));
+        let released = Arc::clone(&busy);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            released.store(false, Ordering::Relaxed);
+        });
+        let mut c = ctx_with();
+        c.human_busy = Some(Arc::clone(&busy));
+        assert!(wait_for_human_lease(&c));
+        releaser.join().expect("releaser");
+
+        // Held forever and the turn stopped: the wait ends immediately.
+        let mut c = ctx_with();
+        c.human_busy = Some(Arc::new(AtomicBool::new(true)));
+        c.stop = Some(Arc::new(AtomicBool::new(true)));
+        let started = std::time::Instant::now();
+        assert!(
+            !wait_for_human_lease(&c),
+            "a stop during the lease wait starts nothing"
+        );
+        assert!(
+            started.elapsed() < HUMAN_LEASE_WAIT,
+            "the stop did not wait for the bound"
+        );
+
+        // No lane at all (a sub-agent, a standalone dispatch): no wait.
+        let mut c = ctx_with();
+        c.human_busy = None;
+        assert!(wait_for_human_lease(&c));
+    }
+
+    /// Task 110 (DC-095): the lease's bound is a constant, and the wait
+    /// polls — a long bound must not turn into a busy loop.
+    #[test]
+    fn the_human_lease_is_bounded_and_polled() {
+        assert_eq!(
+            HUMAN_LEASE_WAIT.as_secs(),
+            30,
+            "the bound is a constant, and a timeout is traced"
+        );
+        assert!(
+            HUMAN_LEASE_POLL < HUMAN_LEASE_WAIT,
+            "the wait polls the flag, and each poll is a fraction of the bound"
+        );
     }
 
     /// Task 111 (DC-094): a late cancel — the settle read finds the command

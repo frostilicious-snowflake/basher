@@ -2,7 +2,7 @@
 
 - **Type**: feature (turn model + input routing)
 - **Phase**: Phase 3 — routing, with the turn lifecycle.
-- **Status**: **Open**.
+- **Status**: **Done (0.18.0).**
 - **Origin**: owner — *"when the AI agent runs a command, i'm locked out of the
   terminal, meaning I can't type anything. Is there any reasonable way to let
   the agent to run commands in the background, so that the user can keep in
@@ -218,3 +218,83 @@ safely (hazards 1 and 2). The lane is painted in the head, under the prompt:
   parity).
 - Cards 105 (liveness), 106 (panel/head rendering), 107 (unmirrored lines),
   108 (gate precedence), 109 (go mode) — same session.
+
+## Landed
+
+- **Status**: **Done (0.18.0).** DC-095. Verified by `cargo test` **1429
+  passed / 0 failed / 3 ignored** (10 new), `cargo fmt --check` clean, `cargo
+  build --release` clean, and `scripts/smoke_human_lane.py` **14/14** on a PTY
+  (stub LLM + the pinned service); regressions green: `smoke_turn_control.py`
+  7/7, `smoke_cancel_command.py` 5/5, `smoke_gate_ownership.py` 22/22,
+  `smoke_foreground_passthrough.py` 4/4.
+- **Req 1 — typing opens the lane, nothing reaches the PTY.** `HumanLane` on
+  `App` (an `AiEditor` plus the queue); the `turn.is_some()` branch now runs
+  `lane_key_action` first: printable + `Backspace`/`Delete`/arrows/`Home`/`End`
+  edit the lane, `Enter` submits it. `smoke_human_lane.py` types
+  `echo HUMAN-LANE-OK` mid-turn, sees `> you: echo HUMAN-LANE-OK`, and asserts
+  the shell's own row never carried it (and that its output is absent until
+  `Enter`).
+- **Req 2 — one router, two destinations.** `Enter` calls the same
+  `intent::route` with the live `Context { ai_enabled, after_ai }`. A shell
+  command (or `Route::Ask`, whose default *is* the shell) runs now:
+  `KILL_LINE` + line + `\n`, journaled `human` via the shared
+  `note_human_command` (the shell prompt's own path — the two cannot drift),
+  pushed to the shell log. An assistant line is queued: FIFO, `QUEUE_MAX = 5`,
+  a notice when full.
+- **Req 3 — visible, capped, ordered, surviving.** `assistant: working… · 2
+  queued · Esc stops` in the strip, `> queued: …` in the head, drained FIFO at
+  a clean commit; a stop/denial/error keeps the queue and offers it (`2 queued
+  — Enter runs the next, Esc drops`); `Esc` drops it (line first, then queue).
+  The smoke queues two lines, counts them, and asserts the two answers arrive
+  in order after the commit — and that a stop keeps the queue, offers it, and
+  that `Enter` then runs it.
+- **Req 4 — the step lease.** `ToolContext::human_busy` (a shared
+  `Arc<AtomicBool>`, `None` outside the loop, set by
+  `Agent::with_human_lease`) is set when the lane submits a shell line and
+  cleared when the shell takes the tty back (`sync_foreground`'s
+  `shell_owns_foreground` transition; `seen_job` guards the write-to-fork
+  window; a builtin never yields the tty, so a 2 s fallback releases it).
+  `run_command` waits before its snapshot, bounded at 30 s, polled, traced,
+  and ended at once by the stop flag. The strip derives `waiting for your
+  command…` from the turn plus that flag. Proved on the PTY with a marker file
+  only the user's command writes: the agent's `cat` reads it (and the strip
+  says the agent is waiting).
+- **Req 5 — the approval stays unambiguous.** `y`/`n`/`d`/`a` (and `Esc`)
+  still answer a pending gate; `Enter` in the lane submits the lane and never
+  resolves it; the strip says `approval waiting — y/n`. A unit test pins the
+  whole table (`the_lane_key_policy_is_the_card_table`).
+- **Req 6 — `Esc`/`Ctrl+C` unchanged, `Tab` scoped.** The stop/cancel branch
+  is untouched (card 111's cancel signals `turn.running` — the agent's own
+  pids — only), the queue is never lost, and `Tab` toggles the reasoning only
+  while the lane is empty. The smoke's session B presses `Esc` while the
+  *user's* job holds the tty: the key is the job's (DC-083), the job finishes
+  untouched, and the turn is still running.
+- **Req 7 — the commit is byte-neutral.** The commit path passes
+  `lane: ""`/`queued: &[]`, so an empty lane adds nothing; a
+  `debug_assert!` pins the mirror line, and a non-empty one skips the trailing
+  newline in release. The smoke compares the committed rows of a lane-used
+  turn with the same turn and no lane at all: identical. A non-empty lane is
+  never erased — it is painted under the fresh prompt (the lane-only overlay).
+- **Req 8 — the overlay re-anchors.** `compose_overlay` re-derives
+  `cursor_viewport_row`/`overlay_anchor_row` every frame (nothing cached), so
+  the user's command output moving the cursor moves the transcript with it;
+  the smoke's mid-turn shell output leaves the lane and the transcript intact,
+  and the commit lands on the right rows.
+- **Req 9 — one composer, wrapping, no ellipsis.** `TurnHead` gains `lane` and
+  `queued`; `compose_turn_head` splices `> you: …▌` and `> queued: …` under the
+  prompt (before the marker arithmetic), so the overlay, the panel and the
+  commit share the composer. A long lane line is asserted to keep every word.
+- **Req 10 — trace + journal.** Lane submissions trace the class and the
+  length (never the text), the drain is traced, and the lease's hold/release/
+  timeout are traced; a lane shell line is journaled `human` like any other.
+- **Req 11 — no new config.** `QUEUE_MAX` and the lease bound are constants
+  (traced), so DC-050 has nothing to mirror; the card's option was not taken.
+- **What changed beyond the card's list.** `Enter` at a pending approval no
+  longer declines (requirement 5's own words: the lane's `Enter` never resolves
+  the gate) — the one deliberate amendment to the approval key set, recorded in
+  DC-095; and `toggle_ai_mode` re-arms the mirror after its kill-line, because
+  the commit guard exposed the same stale-mirror hazard on that path.
+- **Residuals.** The lane models no readline (no completion, no shell history
+  inside it; `↑`/`↓` walking the queue is left open); a foreground job's keys
+  remain the job's (DC-083) — the lease orders the two lanes, it does not take
+  the keyboard; a sub-agent's `run_command` carries no lease handle.
