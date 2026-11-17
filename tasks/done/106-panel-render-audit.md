@@ -2,7 +2,7 @@
 
 - **Type**: refactor + bugfix (audit)
 - **Phase**: Phase 4 — presentation.
-- **Status**: **Open**.
+- **Status**: **Done (0.15.1).**
 - **Origin**: owner, live — *"The panel (ctrl + alt b) has several UI hiccups.
   Long lines disappear, etc. We need an overview over how things are rendered in
   the panel, to find bugs and overall improvements. This needs its own card as
@@ -190,16 +190,81 @@ The inline overlay and the commit path (`commit_transcript`, 8212) use the same
 
 ## Definition of done
 
-- [ ] Code written and run (PTY smoke: long approval command readable at 80
-      and 120 columns; panel usable at 32 columns)
-- [ ] Golden tests at 32/45/60 columns, selection round-trip, scroll stability,
-      tiny-height and cache-invalidation tests pass
-- [ ] `cargo test` and `cargo fmt --check` clean; no `unwrap`
-- [ ] CONVENTIONS.md rules respected; configuration parity if an option is added
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bumped `0.14.x` → `0.15.0`
-- [ ] ADR written (the width invariant and the shared composer, DC-091)
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run (PTY smoke: long approval command readable at 80
+      and 120 columns; panel usable at 32 columns) — `scripts/smoke_split_panel.py`
+      30/30; the head composer's golden tests pin 32/45/60 columns.
+- [x] Golden tests at 32/45/60 columns, selection round-trip, scroll stability,
+      tiny-height and cache-invalidation tests pass — **except** the
+      cache-invalidation test (the cache is open work, below).
+- [x] `cargo test` and `cargo fmt --check` clean; no `unwrap`
+- [x] CONVENTIONS.md rules respected; configuration parity if an option is added
+      (no option was added)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bumped `0.15.0` → `0.15.1` (the card's plan said `0.15.0`, which
+      task 105 had already taken; a refactor + bugfix bumps `z`)
+- [x] ADR written (the width invariant and the shared composer, DC-091)
+- [x] Task card moved to `tasks/done/`
+
+## Landed
+
+**0.15.1 (task 106, DC-091).** The panel's rendering is an audit, not a patch:
+the width invariant is now a property of construction, and the defects the
+audit surfaced are fixed by rule.
+
+- **A — the reported symptom (head lines clipped).** `compose_turn_head`
+  (prompt, reasoning marker + stream, steps, notices) and
+  `compose_gate_lines` (describe row, approval line) are the **one** composer
+  the inline overlay, the side panel and `commit_transcript` share (DC-045).
+  `wrap_head_line` fits each line to the target width with a hanging indent
+  under its marker (2 cells for a head line, the 17-cell
+  `allow? [y/N/d/a] ` prefix for the approval line). Nothing in the head is
+  elided, so the card's acceptance case holds: a ~300-character
+  `git commit -m` round-trips character for character (a test asserts it at
+  32/45/60 columns). `debug_assert_fit` checks the display width of every
+  composed line in the panel's body and header and in the overlay.
+- **B — compaction placement.** The note is spliced at `head_start` (after the
+  committed history, before the live head), matching `commit_transcript`'s
+  `body.insert(0, …)`; the marker arithmetic (`head_start + pos + note_count`)
+  is preserved and tested.
+- **C — the header never clips.** `compose_panel_header` keeps the title
+  (`AI · side panel` / `AI · app mode`) and shortens the context label:
+  `screen: 1234 lines` → `screen: 1234` → `screen: 1.2k` → a `…`-marked form →
+  dropped. A 1–60 column matrix test asserts the header never exceeds its
+  width.
+- **D — a three-row prompt box.** `panel_input_line` returns up to
+  `PANEL_PROMPT_MAX_ROWS` (3) wrapped rows with a hanging indent and reports
+  the caret's row; the body shrinks by exactly the rows used.
+- **E — not landed (open work).** No compose cache: the body is still rebuilt
+  per frame. Deliberately not half-done — it needs a precise invalidation key
+  (turn identity, width, theme, stream deltas) and a wrong key would break the
+  very invariant this card establishes. This is the card's requirement 12 and
+  the remaining item.
+- **F — truncation is never silent.** `… (truncated)` marks the 4 000-char
+  history answer cap (`PanelTurn::truncated`), the 80-line live answer tail and
+  the 200-step list (`head_lines`).
+- **G — sticky scroll.** `panel_scroll_base` anchors the offset to the body as
+  it was when the scroll began, so new output never drags a scrolled-back
+  viewport (clamped at the top and on live→history); a `↓ new` affordance in
+  the header says content arrived below and clears at the bottom.
+- **H — degenerate heights.** `paint_panel` partitions the rows (header, body,
+  prompt) explicitly, so at any height — one row included — it draws only rows
+  that exist and never paints a body row over the prompt row. A `TestBackend`
+  paint test covers heights 1–4.
+- **I — selection by display cells + empty-state hints.** `cell_range_to_chars`
+  maps cell ranges to characters, so a CJK/emoji drag selects the right
+  characters; the empty state teaches `Esc` returns to the app, wheel/arrows
+  scroll and the panel chord closes it (from `Chord::Panel`, DC-078).
+- **The audit is in the tree:** an eight-stage pipeline comment above
+  `compose_panel_view` (geometry → header → prompt → body → window → selection
+  → paint → invariant) and a section comment above the composer.
+- **Verification:** `cargo test` 1384 passed / 0 failed / 3 ignored (nine new
+  tests), `cargo fmt --check` clean, `cargo build` and `cargo build --release`
+  clean, `scripts/smoke_split_panel.py` 30/30, `scripts/smoke_ai_output.py`
+  5/5, `scripts/smoke_selection.py` 10/10.
+- **Deviation from the plan:** the plan's step 10 said `0.14.x` → `0.15.0`;
+  task 105 had already taken `0.15.0`, so this landed as `0.15.1` (refactor +
+  bugfix). The cache (step 7) is the one requirement not landed, reported
+  rather than half-done.
 
 ## References
 

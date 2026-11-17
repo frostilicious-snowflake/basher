@@ -37,6 +37,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Terminal;
+use unicode_width::UnicodeWidthChar;
 
 use crate::agent::{
     prompt::{system_prompt, system_prompt_with_skills_and_notes},
@@ -151,6 +152,20 @@ const PANEL_HISTORY_MAX: usize = 6;
 const PANEL_TURN_MAX_CHARS: usize = 4_000;
 /// PageUp/PageDown step in the panel transcript, in lines.
 const PANEL_SCROLL_STEP: usize = 5;
+/// The panel's prompt box grows up to this many wrapped rows (defect D): a
+/// long prompt is readable while it is typed, and the body shrinks by exactly
+/// the rows used.
+const PANEL_PROMPT_MAX_ROWS: usize = 3;
+/// The hanging indent of a wrapped head line's continuations: the width of
+/// the two-cell marker (`> `, `· `) every head line starts with (DC-091).
+const HEAD_INDENT: usize = 2;
+/// The approval line's marker (`allow? [y/N/d/a] `): the hanging indent a
+/// wrapped approval command's continuations align under, so the command you
+/// are being asked to approve is always fully readable (DC-091).
+const APPROVAL_INDENT: usize = 17;
+/// The visible marker a clipped tail carries, so a silent truncation can
+/// never read as the whole answer (defect F).
+const TRUNCATED_MARKER: &str = "… (truncated)";
 
 /// The outcome of a key the ghost-text feature consumes (task 018): the key
 /// never reaches the shell.
@@ -1091,9 +1106,15 @@ fn apply_event_to_turn(
 
 /// The transcript's head lines, in display order: the user's prompt (if
 /// non-empty), the reasoning marker (if any), one line per tool step, one
-/// line per notice. The model's answer is rendered separately as markdown
-/// (see [`crate::ai::markdown`]) and the error line comes after it (see
-/// [`tail_line`]).
+/// line per notice. When the step list is at its cap ([`MAX_ACTIVITY`]) a dim
+/// `… (truncated)` marker leads the steps, so a shortened list is never
+/// silent (task 106, defect F). The model's answer is rendered separately as
+/// markdown (see [`crate::ai::markdown`]) and the error line comes after it
+/// (see [`tail_line`]).
+///
+/// The lines are plain text at their natural width; the shared, width-aware
+/// composer [`compose_turn_head`] is what wraps them to a surface's width
+/// (DC-091).
 ///
 /// `frame` is the turn's current spinner frame (task 105): while a step is
 /// running, the *last* running step's leading glyph shows
@@ -1127,6 +1148,15 @@ fn head_lines(
     // chronological, so two spinners would read as two running commands. An
     // earlier `ok: None` left behind by a bug still reads as running — its
     // static `>` glyph keeps the `…` mark — just without the spin.
+    if activity.len() >= MAX_ACTIVITY {
+        // The step list was capped ([`MAX_ACTIVITY`]): older steps were
+        // dropped, so say so rather than showing a silently shortened list
+        // (defect F).
+        lines.push(TLine {
+            text: format!("· {TRUNCATED_MARKER}"),
+            kind: TKind::Notice,
+        });
+    }
     let spinning = frame.and_then(|frame| {
         activity
             .iter()
@@ -1545,6 +1575,413 @@ fn approval_line(command: &str) -> Line<'static> {
     Line::from(spans)
 }
 
+// ---------------------------------------------------------------------------
+// The shared, width-aware head composer (task 106, DC-091)
+//
+// One invariant holds the panel's rendering together: **every composed line
+// fits its target width**. Before this, only the answer body was width-aware —
+// every head line (`> {prompt}`, `> ran: {command}`, `· {note}`) and the
+// approval line were emitted at natural width and painted by a `Paragraph`
+// without `.wrap()`, so anything wider than the panel was silently clipped at
+// the right edge. The worst case was the approval prompt: the command you were
+// being asked to approve lost its tail.
+//
+// The fix is structural, not a call site at a time: `compose_turn_head` (the
+// prompt, the reasoning marker, the steps, the notices) and
+// `compose_gate_lines` (the describe row and the approval line) are the *one*
+// composer the inline overlay, the side panel and the commit path share, and
+// they wrap every line with a hanging indent under its marker. Head content is
+// never elided — the owner's decision was wrapping, not ellipsis — so the
+// approval command is fully readable however long it is. A `debug_assert!` in
+// the compose path checks the invariant for every line.
+// ---------------------------------------------------------------------------
+
+/// The display-cell width of one character (East-Asian wide characters and
+/// emoji take two cells, combining marks zero) — the unit every width check
+/// and the panel's selection use (DC-091).
+#[must_use]
+fn cell_width(ch: char) -> usize {
+    UnicodeWidthChar::width(ch).unwrap_or(0)
+}
+
+/// The display-cell width of a plain string.
+#[must_use]
+fn str_cells(text: &str) -> usize {
+    text.chars().map(cell_width).sum()
+}
+
+/// The display-cell width of a transcript line (all its spans, in order).
+#[must_use]
+fn line_display_width(line: &Line<'_>) -> usize {
+    line_chars(line).map(cell_width).sum()
+}
+
+/// A composed line's plain text (all its spans, in order) — the commit path's
+/// view of a head line.
+#[must_use]
+fn line_text(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+/// Group per-cell `(char, style)` runs into spans, merging neighbours with an
+/// equal style so a wrap does not fragment a styled run per character.
+#[must_use]
+fn cells_to_spans(cells: &[(char, Style)]) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (ch, style) in cells {
+        match spans.last_mut() {
+            Some(last) if last.style == *style => last.content.to_mut().push(*ch),
+            _ => spans.push(Span::styled(ch.to_string(), *style)),
+        }
+    }
+    spans
+}
+
+/// Wrap one composed head/gate line to `width` display cells with a hanging
+/// indent (DC-091): the line's first `indent` cells (its marker) stay on the
+/// first row and every continuation row is prefixed with `indent` spaces, so
+/// the text aligns under the marker and **no cell is ever elided**. Words
+/// break at spaces; a word longer than a row is hard-broken. The marker cells
+/// keep their own style, so the approval line keeps its reverse-video base and
+/// its red danger tokens.
+#[must_use]
+fn wrap_head_line(line: Line<'static>, indent: usize, width: usize) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    // Reserve at least two cells for the body on every row: a hanging indent
+    // wider than that leaves no room for a two-cell glyph, which cannot be
+    // split across rows.
+    let indent = indent.min(width.saturating_sub(2));
+    let cells: Vec<(char, Style)> = line
+        .spans
+        .iter()
+        .flat_map(|span| {
+            let style = span.style;
+            span.content.chars().map(move |ch| (ch, style))
+        })
+        .collect();
+    let split = indent.min(cells.len());
+    let (marker, body) = cells.split_at(split);
+    let body_width = width - indent;
+    let mut rows: Vec<Vec<(char, Style)>> = Vec::new();
+    let mut row: Vec<(char, Style)> = Vec::new();
+    let mut row_width = 0usize;
+    let mut index = 0usize;
+    while index < body.len() {
+        let mut spaces = 0usize;
+        while index < body.len() && body[index].0 == ' ' {
+            spaces += 1;
+            index += 1;
+        }
+        let start = index;
+        while index < body.len() && body[index].0 != ' ' {
+            index += 1;
+        }
+        let word = &body[start..index];
+        if word.is_empty() {
+            // A trailing run of spaces: layout, not content — dropped.
+            break;
+        }
+        let word_width: usize = word.iter().map(|(ch, _)| cell_width(*ch)).sum();
+        if row_width > 0 && row_width + spaces + word_width > body_width {
+            rows.push(std::mem::take(&mut row));
+            row_width = 0;
+        }
+        if row_width > 0 {
+            for _ in 0..spaces {
+                if row_width >= body_width {
+                    break;
+                }
+                row.push((' ', Style::default()));
+                row_width += 1;
+            }
+        }
+        for (ch, style) in word {
+            let w = cell_width(*ch);
+            if row_width > 0 && row_width + w > body_width {
+                rows.push(std::mem::take(&mut row));
+                row_width = 0;
+            }
+            row.push((*ch, *style));
+            row_width += w;
+        }
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    if rows.is_empty() {
+        rows.push(Vec::new());
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, cells)| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            if i == 0 {
+                spans.extend(cells_to_spans(marker));
+            } else if indent > 0 {
+                spans.push(Span::raw(" ".repeat(indent)));
+            }
+            spans.extend(cells_to_spans(&cells));
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// The render-relevant head of a live or committed turn, fed to the one
+/// shared composer (DC-091) so the inline overlay, the side panel and the
+/// commit path cannot drift (DC-045/DC-019).
+struct TurnHead<'a> {
+    /// The user's prompt (`""` when there is none).
+    prompt: &'a str,
+    /// Whether the turn produced reasoning (the `> Reasoning…` marker).
+    reasoning: bool,
+    /// The tool steps, in event order.
+    activity: &'a [ActivityEntry],
+    /// The inline loop notices.
+    notes: &'a [String],
+    /// The live turn's spinner frame (task 105); `None` renders every glyph
+    /// static (the commit path and the committed panel turns).
+    frame: Option<usize>,
+    /// Whether the marker shows its spinner (the turn has produced nothing
+    /// visible yet).
+    spinner_pending: bool,
+    /// The streamed reasoning to show, already cut to the caller's tail bound
+    /// (`""` when the marker is collapsed).
+    reasoning_stream: &'a str,
+}
+
+impl<'a> TurnHead<'a> {
+    /// A static head with no reasoning stream — the commit path and the
+    /// committed panel turns (deterministic, no spinner frame).
+    fn static_head(
+        prompt: &'a str,
+        reasoning: bool,
+        activity: &'a [ActivityEntry],
+        notes: &'a [String],
+    ) -> Self {
+        Self {
+            prompt,
+            reasoning,
+            activity,
+            notes,
+            frame: None,
+            spinner_pending: false,
+            reasoning_stream: "",
+        }
+    }
+}
+
+/// The one width-aware head composer (DC-091): the turn's head lines — the
+/// prompt, the reasoning marker (with its uncollapsed stream), the tool steps
+/// and the notices — wrapped to `width` with a hanging indent under each
+/// marker. Returns the lines and the row of the live `> Reasoning…` marker
+/// within them (the click target, DC-060).
+#[must_use]
+fn compose_turn_head(width: usize, head: &TurnHead<'_>) -> (Vec<Line<'static>>, Option<usize>) {
+    let mut tl = head_lines(
+        head.prompt,
+        head.reasoning,
+        head.activity,
+        head.notes,
+        head.frame,
+    );
+    let marker_pos = tl.iter().position(|l| l.kind == TKind::Reasoning);
+    if let Some(marker) = tl.iter_mut().find(|l| l.kind == TKind::Reasoning) {
+        if head.spinner_pending {
+            *marker = reasoning_head_line(head.frame.unwrap_or(0));
+        }
+    }
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut marker_row: Option<usize> = None;
+    for (i, t) in tl.iter().enumerate() {
+        if Some(i) == marker_pos {
+            marker_row = Some(out.len());
+        }
+        out.extend(wrap_head_line(head_line_to_line(t), HEAD_INDENT, width));
+    }
+    // The uncollapsed reasoning stream rides directly below its marker.
+    if let Some(row) = marker_row {
+        if !head.reasoning_stream.is_empty() {
+            let wrapped: Vec<Line<'static>> = wrapped_reasoning_lines(head.reasoning_stream, width)
+                .into_iter()
+                .map(|text| Line::styled(text, style_for(TKind::Reasoning)))
+                .collect();
+            out.splice(row + 1..row + 1, wrapped);
+        }
+    }
+    debug_assert_fit(width, "head", &out);
+    (out, marker_row)
+}
+
+/// The shared approval-gate rows (DC-091): the describe row (`┆ describing…`
+/// or the ready text) and the `allow? [y/N/d/a] {command}` line, both wrapped
+/// with the hanging indent so the command being approved is fully readable —
+/// the card's acceptance case. One composer for the overlay and the panel.
+#[must_use]
+fn compose_gate_lines(
+    width: usize,
+    approval: &str,
+    describe: &DescribeState,
+) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    match describe {
+        DescribeState::Pending => out.extend(wrap_head_line(
+            Line::styled("┆ describing…".to_owned(), auto_tag_style()),
+            HEAD_INDENT,
+            width,
+        )),
+        DescribeState::Ready(text) => out.extend(wrap_head_line(
+            Line::styled(format!("┆ {text}"), auto_tag_style()),
+            HEAD_INDENT,
+            width,
+        )),
+        DescribeState::Idle => {}
+    }
+    out.extend(wrap_head_line(
+        approval_line(approval),
+        APPROVAL_INDENT,
+        width,
+    ));
+    debug_assert_fit(width, "gate", &out);
+    out
+}
+
+/// The debug-only guard of the render invariant (DC-091): every composed line
+/// fits its target width, so `paint_panel`'s `Paragraph` (which never wraps)
+/// can never clip. Compiled out of release builds.
+fn debug_assert_fit(width: usize, what: &str, lines: &[Line<'_>]) {
+    // A content width below two cells cannot hold a two-cell glyph at all
+    // (and cannot be split), so the check has nothing to say there.
+    if width < 2 {
+        return;
+    }
+    debug_assert!(
+        lines.iter().all(|line| line_display_width(line) <= width),
+        "{what} line exceeds {width} cells: {:?}",
+        lines.iter().map(line_text).find(|t| str_cells(t) > width)
+    );
+}
+
+/// `text` shortened to at most `width` display cells, ending in a visible `…`
+/// when anything was dropped — a truncation is never silent (defect C).
+#[must_use]
+fn truncate_with_marker(text: &str, width: usize) -> String {
+    if str_cells(text) <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = cell_width(ch);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// A count abbreviated for a narrow header (`1234` → `1.2k`), so the context
+/// label keeps its meaning instead of being clipped (defect C).
+#[must_use]
+fn compact_count(n: usize) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    if n < 10_000 {
+        let tenths = n / 100;
+        return format!("{}.{}k", tenths / 10, tenths % 10);
+    }
+    format!("{}k", (n + 500) / 1_000)
+}
+
+/// The panel's context label (`screen: N lines`) shortened to fit `budget`
+/// cells: the full form, then without `lines`, then with an abbreviated count
+/// (`screen: 1.2k`), then a truncated form with a visible `…`. An empty string
+/// means there was no room for a label at all (defect C).
+#[must_use]
+fn context_label_for(screen_lines: usize, budget: usize) -> String {
+    if screen_lines == 0 {
+        return truncate_with_marker("no screen", budget);
+    }
+    let candidates = [
+        format!("screen: {screen_lines} lines"),
+        format!("screen: {screen_lines}"),
+        format!("screen: {}", compact_count(screen_lines)),
+    ];
+    for candidate in &candidates {
+        if str_cells(candidate) <= budget {
+            return candidate.clone();
+        }
+    }
+    truncate_with_marker(&candidates[2], budget)
+}
+
+/// The panel's header row at `width` (defect C, DC-091): the title is never
+/// dropped — the context label is shortened to fit, and dropped when there is
+/// no room — so the header never wraps and the title never loses meaning. When
+/// the transcript has grown below a scrolled-back viewport, a `↓ new`
+/// affordance is appended (defect G) and the label yields the cells to it.
+#[must_use]
+fn compose_panel_header(
+    width: usize,
+    app_mode: bool,
+    screen_lines: usize,
+    new_below: bool,
+    title_style: Style,
+    label_style: Style,
+) -> Line<'static> {
+    let title = if app_mode {
+        "AI · app mode"
+    } else {
+        "AI · side panel"
+    };
+    let title_cells = str_cells(title);
+    if width <= title_cells {
+        return Line::styled(truncate_with_marker(title, width), title_style);
+    }
+    // Two cells separate the title from whatever follows.
+    let mut rest = width.saturating_sub(title_cells).saturating_sub(2);
+    let tail = new_below && rest >= 7;
+    if tail {
+        rest -= 7; // "  ↓ new"
+    }
+    let label = context_label_for(screen_lines, rest);
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(title.to_owned(), title_style)];
+    if !label.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(label, label_style));
+    }
+    if tail {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled("↓ new", label_style));
+    }
+    Line::from(spans)
+}
+
+/// The panel's empty-state hints (defect I): the three things a fresh panel
+/// cannot teach by itself — `Esc` returns to the app, the wheel or the arrows
+/// scroll the transcript, and the panel's own chord closes it. The chord text
+/// comes from the platform policy (DC-078), never a hardcoded key.
+#[must_use]
+fn empty_state_lines() -> [String; 3] {
+    [
+        "Ask about what is on screen.".to_owned(),
+        "Esc returns to the app · wheel or arrows scroll".to_owned(),
+        format!(
+            "Shift+wheel over an app scrolls too · {} closes",
+            crate::input::Chord::Panel.label()
+        ),
+    ]
+}
+
 /// The overlay style for a transcript line (theme colors, no background
 /// blocks).
 #[must_use]
@@ -1765,6 +2202,10 @@ struct PanelTurn {
     /// The user stopped this turn (task 086, DC-073): the panel shows the same
     /// dim `> stopped` line as the inline transcript.
     stopped: bool,
+    /// The answer was clipped to its last [`PANEL_TURN_MAX_CHARS`] characters:
+    /// the panel renders a visible `… (truncated)` marker (defect F), so a
+    /// clipped tail can never read as the whole answer.
+    truncated: bool,
 }
 
 /// The side panel's composed frame for one draw (task 058).
@@ -1773,8 +2214,9 @@ struct PanelView {
     header: Line<'static>,
     /// The transcript (already windowed to the visible tail).
     body: Vec<Line<'static>>,
-    /// The prompt editor row (`> …` with the reverse-video caret).
-    input: Line<'static>,
+    /// The prompt editor rows (`> …` with the reverse-video caret), bottom
+    /// aligned in the panel.
+    input: Vec<Line<'static>>,
     /// The caret's `(column, row)` relative to the panel area.
     cursor: (u16, u16),
     /// The row (within `body`, 0-based) of the live turn's `> Reasoning…`
@@ -2042,6 +2484,17 @@ struct App {
     /// How many transcript lines the panel is scrolled back from the live
     /// tail (PageUp/PageDown).
     panel_scroll: usize,
+    /// The body length when `panel_scroll` was last anchored (`None` = the
+    /// viewport follows the newest lines). New output below an anchored
+    /// viewport must not drag it (defect G), so the window counts from this
+    /// stable bottom.
+    panel_scroll_base: Option<usize>,
+    /// The composed body length of the last panel frame (used to anchor
+    /// `panel_scroll` at the moment of a scroll).
+    panel_body_len: usize,
+    /// New output arrived below a scrolled-back viewport (defect G): the
+    /// header shows a `↓ new` affordance until the user returns to the bottom.
+    panel_new_below: bool,
     /// The visible rows captured by the last panel submit — what the panel's
     /// `screen: N lines` indicator reports. `0` = nothing captured yet
     /// (`no screen`).
@@ -2249,6 +2702,9 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
         panel_editor: AiEditor::new(),
         panel_history: Vec::new(),
         panel_scroll: 0,
+        panel_scroll_base: None,
+        panel_body_len: 0,
+        panel_new_below: false,
         panel_screen_lines: 0,
     };
 
@@ -4044,7 +4500,12 @@ impl App {
     fn handle_panel_selection_mouse(&mut self, mouse: &MouseEvent, area: Rect) {
         let body_height = usize::from(area.height.saturating_sub(2));
         let lines_len = self.panel_lines().len();
-        let window = panel_body_window(lines_len, body_height, self.panel_scroll);
+        let window = panel_body_window(
+            lines_len,
+            body_height,
+            self.panel_scroll,
+            self.panel_scroll_base,
+        );
         let Some((line, column)) = panel_body_point(area, mouse, window) else {
             if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
                 self.selection_dragging = false;
@@ -4289,7 +4750,7 @@ impl App {
         if self.panel_open && panel_width(self.size.0).is_none() {
             self.panel_open = false;
             self.panel_focus = PaneFocus::App;
-            self.panel_scroll = 0;
+            self.reset_panel_scroll();
         }
         let (width, height) = self.size;
         let (cols, rows) = terminal_area(width, height);
@@ -4336,7 +4797,7 @@ impl App {
         let transcript = self.capture_overlay();
         self.panel_open = true;
         self.panel_focus = PaneFocus::Panel;
-        self.panel_scroll = 0;
+        self.reset_panel_scroll();
         // Task 089 (DC-076): remember what the panel was opened *for* — an
         // app's split (collapsed when the app exits, DC-048) or the shell
         // prompt's own surface (which stays).
@@ -4402,7 +4863,7 @@ impl App {
     /// up.
     fn collapse_panel(&mut self) -> Result<(), AppError> {
         self.panel_focus = PaneFocus::App;
-        self.panel_scroll = 0;
+        self.reset_panel_scroll();
         self.panel_app = false;
         if !self.panel_open {
             self.dirty = true;
@@ -4605,14 +5066,28 @@ impl App {
             self.pty.cwd().as_deref(),
             (main.width, main.height),
         );
-        self.panel_scroll = 0;
+        self.reset_panel_scroll();
         self.start_panel_turn(input, line);
         self.dirty = true;
+    }
+
+    /// Reset the panel's scroll to the bottom and clear its anchor and the
+    /// `↓ new` affordance (defect G): called on open, close, submit and a
+    /// resize that collapses the split.
+    fn reset_panel_scroll(&mut self) {
+        self.panel_scroll = 0;
+        self.panel_scroll_base = None;
+        self.panel_new_below = false;
     }
 
     /// Scroll the panel transcript by `delta` lines (positive = older).
     /// The upper clamp is applied at compose time, where the rendered line
     /// count is known.
+    ///
+    /// The first step back anchors the offset to the body as it is *now*
+    /// (defect G), so output arriving below a scrolled-back viewport never
+    /// drags it; returning to the bottom resumes following the newest lines
+    /// and clears the `↓ new` affordance.
     fn panel_scroll_by(&mut self, delta: isize) {
         let next = if delta >= 0 {
             self.panel_scroll.saturating_add(delta.unsigned_abs())
@@ -4620,7 +5095,14 @@ impl App {
             self.panel_scroll.saturating_sub(delta.unsigned_abs())
         };
         if next != self.panel_scroll {
+            if self.panel_scroll == 0 && next > 0 {
+                self.panel_scroll_base = Some(self.panel_body_len);
+            }
             self.panel_scroll = next;
+            if next == 0 {
+                self.panel_scroll_base = None;
+                self.panel_new_below = false;
+            }
             self.dirty = true;
         }
     }
@@ -4631,7 +5113,8 @@ impl App {
     /// and the per-frame markdown parse must stay flat).
     fn record_panel_turn(&mut self, turn: &ActiveTurn, reason: Option<&FinishReason>) {
         let total = turn.answer.chars().count();
-        let answer = if total > PANEL_TURN_MAX_CHARS {
+        let truncated = total > PANEL_TURN_MAX_CHARS;
+        let answer = if truncated {
             turn.answer
                 .chars()
                 .skip(total - PANEL_TURN_MAX_CHARS)
@@ -4647,26 +5130,39 @@ impl App {
             notes: turn.notes.clone(),
             error: error_of(reason).map(str::to_owned),
             stopped: matches!(reason, Some(FinishReason::Stopped)),
+            truncated,
         });
         while self.panel_history.len() > PANEL_HISTORY_MAX {
             self.panel_history.remove(0);
         }
     }
 
-    /// The panel's context indicator: the visible lines captured by the last
-    /// submit, or `no screen` before the first one.
-    fn panel_context_label(&self) -> String {
-        if self.panel_screen_lines == 0 {
-            "no screen".to_owned()
-        } else {
-            format!("screen: {} lines", self.panel_screen_lines)
-        }
-    }
-
     /// Compose the panel's frame for one draw (task 058): the header, the
     /// transcript windowed to its visible tail (honoring the scroll offset),
-    /// and the prompt row with its caret.
-    fn compose_panel_view(&self, area: Rect) -> PanelView {
+    /// and the prompt rows with the caret.
+    ///
+    /// The eight stages, in order, and where each width comes from (task 106's
+    /// audit):
+    ///
+    /// 1. **Geometry** — the caller ([`App::draw`]) splits the grid with
+    ///    [`split_areas`]; `area` is the panel's rect, `width` is it minus one
+    ///    padding column on each side.
+    /// 2. **Header** — [`compose_panel_header`], which never wraps: the title
+    ///    is kept and the context label yields cells to it.
+    /// 3. **Prompt** — [`panel_input_line`] at `width`, up to
+    ///    [`PANEL_PROMPT_MAX_ROWS`] rows; the body shrinks by the rows used.
+    /// 4. **Body** — [`App::panel_body_lines`] at `width`: the committed turns,
+    ///    then the live turn.
+    /// 5. **Window** — [`panel_body_window`] maps the scroll offset to the
+    ///    visible slice, anchored so new output cannot drag it.
+    /// 6. **Selection** — the visible lines are re-styled by display cells
+    ///    ([`selected_line`]).
+    /// 7. **Paint** — [`paint_panel`] partitions the rows (header, body,
+    ///    prompt) and renders each with a `Paragraph` that never wraps.
+    /// 8. **Invariant** — every composed line fits `width`, checked by
+    ///    [`debug_assert_fit`]; clipping in `paint_panel` is impossible, not
+    ///    just unlikely (DC-091).
+    fn compose_panel_view(&mut self, area: Rect) -> PanelView {
         let focused = self.panel_focus == PaneFocus::Panel;
         let width = usize::from(area.width.saturating_sub(2)).max(1);
         let title_style = if focused {
@@ -4676,24 +5172,57 @@ impl App {
         } else {
             auto_tag_style()
         };
-        let header = Line::from(vec![
-            Span::styled(
-                if self.app_owns_screen {
-                    "AI · app mode"
-                } else {
-                    "AI · side panel"
-                },
-                title_style,
-            ),
-            Span::raw("  "),
-            Span::styled(self.panel_context_label(), auto_tag_style()),
-        ]);
+
+        // The prompt grows up to three rows (defect D); the body shrinks by
+        // exactly the rows it uses and the prompt never paints over the
+        // header (defect H).
+        let total = usize::from(area.height);
+        let (mut input, cursor_rel) = panel_input_line(
+            self.panel_editor.buffer(),
+            self.panel_editor.cursor(),
+            width,
+            focused,
+            PANEL_PROMPT_MAX_ROWS,
+        );
+        let prompt_rows = input.len().min(total.saturating_sub(1));
+        let body_height = total.saturating_sub(1 + prompt_rows);
+        // When the height allows fewer rows than the prompt needs, keep the
+        // rows around the caret (the caret's row is the one that matters).
+        let mut caret_row = usize::from(cursor_rel.1);
+        if prompt_rows == 0 {
+            input.clear();
+        } else if input.len() > prompt_rows {
+            let start = caret_row
+                .saturating_sub(prompt_rows - 1)
+                .min(input.len() - prompt_rows);
+            input = input.split_off(start);
+            caret_row -= start;
+        }
 
         let (mut lines, marker_index) = self.panel_body_lines(width);
-        let body_height = usize::from(area.height.saturating_sub(2));
+        let full_len = lines.len();
+        // Sticky scroll (defect G): new output below an anchored viewport
+        // raises the `↓ new` affordance; at the bottom we follow again.
+        if self.panel_scroll > 0 && self.panel_body_len > 0 && full_len > self.panel_body_len {
+            self.panel_new_below = true;
+        }
+        self.panel_body_len = full_len;
+        let header = compose_panel_header(
+            width,
+            self.app_owns_screen,
+            self.panel_screen_lines,
+            self.panel_new_below,
+            title_style,
+            auto_tag_style(),
+        );
+
         // The window into the body, shared with the mouse (task 090).
-        let (window_start, window_count) =
-            panel_body_window(lines.len(), body_height, self.panel_scroll);
+        let (window_start, window_count) = panel_body_window(
+            full_len,
+            body_height,
+            self.panel_scroll,
+            self.panel_scroll_base,
+        );
         // The marker's row within the visible body window (DC-060), tracked
         // through the tail windowing below.
         let mut reasoning_row = marker_index;
@@ -4706,31 +5235,33 @@ impl App {
             reasoning_row = reasoning_row.and_then(|i| i.checked_sub(window_start));
         }
         // Task 090 (DC-077): paint the transcript selection on the visible
-        // lines, mapped through the same window the mouse used.
+        // lines, mapped through the same window the mouse used (defect I:
+        // columns are display cells).
         if let Some(selection) = self.panel_selection {
             for (offset, line) in lines.iter_mut().enumerate() {
                 let index = window_start + offset;
                 if index >= window_start + window_count {
                     break;
                 }
-                let count = line_char_count(line);
+                let count = line_display_width(line);
                 if let Some((from, to)) = selection.columns_on(index, count) {
                     *line = selected_line(line, from, to);
                 }
             }
         }
+        // The render invariant (DC-091): nothing composed here may exceed the
+        // panel's content width.
+        debug_assert_fit(width, "panel header", std::slice::from_ref(&header));
+        debug_assert_fit(width, "panel body", &lines);
 
-        let (input, cursor_col) = panel_input_line(
-            self.panel_editor.buffer(),
-            self.panel_editor.cursor(),
-            width,
-            focused,
-        );
         PanelView {
             header,
             body: lines,
             input,
-            cursor: (cursor_col, area.height.saturating_sub(1)),
+            cursor: (
+                cursor_rel.0,
+                (total.saturating_sub(prompt_rows) as u16).saturating_add(caret_row as u16),
+            ),
             reasoning_row,
         }
     }
@@ -4745,85 +5276,20 @@ impl App {
         for turn in &self.panel_history {
             push_panel_turn(&mut lines, turn, width);
         }
-        let mut marker_index: Option<usize> = None;
-        if let Some(turn) = &self.turn {
-            let error = error_of(turn.reason.as_ref());
-            let head_start = lines.len();
-            let mut head = head_lines(
-                &turn.prompt,
-                turn.reasoning,
-                &turn.activity,
-                &turn.notes,
-                Some(turn.spinner_frame),
-            );
-            // The marker's position within the head: it is no longer index 0
-            // now that the prompt line comes first (DC-060).
-            let marker_pos = head.iter().position(|l| l.kind == TKind::Reasoning);
-            if let Some(marker) = head.iter_mut().find(|l| l.kind == TKind::Reasoning) {
-                if turn_spinner_pending(turn) {
-                    *marker = reasoning_head_line(turn.spinner_frame);
-                }
-            }
-            if let Some(pos) = marker_pos {
-                if turn.reasoning_expanded && !turn.reasoning_text.is_empty() {
-                    let wrapped =
-                        wrapped_reasoning_lines(last_raw_lines(&turn.reasoning_text, 60), width)
-                            .into_iter()
-                            .map(|text| TLine {
-                                text,
-                                kind: TKind::Reasoning,
-                            });
-                    head.splice(pos + 1..pos + 1, wrapped);
-                }
-            }
-            lines.extend(head.iter().map(head_line_to_line));
-            let note_count = turn.compaction.as_ref().map(|note| {
-                let mut count = 1;
-                if note.expanded {
-                    count += wrapped_reasoning_lines(&note.summary, width).len();
-                }
-                count
-            });
-            if let Some(note) = &turn.compaction {
-                let mut note_lines = vec![Line::styled(note.line(), auto_tag_style())];
-                if note.expanded {
-                    for piece in wrapped_reasoning_lines(&note.summary, width) {
-                        note_lines.push(Line::styled(piece, auto_tag_style()));
-                    }
-                }
-                lines.splice(0..0, note_lines);
-            }
-            marker_index = marker_pos.map(|pos| head_start + pos + note_count.unwrap_or(0));
-            // Only the tail of a streaming answer is ever visible; parse a
-            // bounded suffix (the same streaming-cost rule as the overlay).
-            let answer_tail = crate::ai::markdown::overlay_tail(&turn.answer, 80);
-            push_panel_answer(&mut lines, answer_tail, width);
-            if let Some(tail) = tail_line(error) {
-                lines.push(Line::styled(tail.text, style_for(tail.kind)));
-            }
-            // The approval prompt (and the describe line above it) is always
-            // at the bottom of the live turn — impossible to miss.
-            if let Some((_, command)) = &turn.approval_pending {
-                match &turn.describe {
-                    DescribeState::Pending => {
-                        lines.push(Line::styled("┆ describing…".to_owned(), auto_tag_style()));
-                    }
-                    DescribeState::Ready(text) => {
-                        for piece in wrapped_reasoning_lines(&format!("┆ {text}"), width) {
-                            lines.push(Line::styled(piece, auto_tag_style()));
-                        }
-                    }
-                    DescribeState::Idle => {}
-                }
-                lines.push(approval_line(command));
-            }
-            lines.push(Line::default());
-        }
+        let marker_index = self.turn.as_ref().and_then(|turn| {
+            let view = LivePanelTurn::from_active(turn);
+            push_live_panel_turn(&mut lines, &view, width)
+        });
         if lines.is_empty() {
-            lines.push(Line::styled(
-                "Ask about what is on screen. Esc returns to the app.",
-                auto_tag_style(),
-            ));
+            // The empty state earns its space (defect I): the hints a fresh
+            // panel cannot teach by itself.
+            for text in empty_state_lines() {
+                lines.extend(wrap_head_line(
+                    Line::styled(text, auto_tag_style()),
+                    0,
+                    width,
+                ));
+            }
         }
         (lines, marker_index)
     }
@@ -6877,36 +7343,63 @@ fn line_chars<'a>(line: &'a Line<'a>) -> impl Iterator<Item = char> + 'a {
     line.spans.iter().flat_map(|span| span.content.chars())
 }
 
-/// The number of characters a transcript line holds.
-fn line_char_count(line: &Line<'_>) -> usize {
-    line.spans
-        .iter()
-        .map(|span| span.content.chars().count())
-        .sum()
+/// The character range a display-cell range `[from, to)` covers (defect I,
+/// DC-091): a character is covered when its cells overlap the range, so a drag
+/// over a wide character selects the whole character and a click inside one
+/// selects it rather than nothing.
+#[must_use]
+fn cell_range_to_chars(line: &Line<'_>, from: usize, to: usize) -> (usize, usize) {
+    let mut acc = 0usize;
+    let mut first: Option<usize> = None;
+    let mut last = 0usize;
+    for (index, ch) in line_chars(line).enumerate() {
+        let start = acc;
+        let end = acc + cell_width(ch);
+        acc = end;
+        if end <= from || start >= to {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(index);
+        }
+        last = index + 1;
+    }
+    match first {
+        Some(f) => (f, last),
+        None => (0, 0),
+    }
 }
 
 /// The text a line selection covers (task 090, DC-077), or `None` when it is
 /// empty (or only whitespace). Trailing blanks are trimmed — they are the
-/// renderer's padding, not something the user selected.
+/// renderer's padding, not something the user selected. The selection's
+/// columns are display cells (defect I, DC-091), so a drag over CJK/emoji
+/// maps to the right characters.
 #[must_use]
 fn line_selection_text(lines: &[Line<'_>], selection: LineSelection) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        let Some((from, to)) = selection.columns_on(index, line_char_count(line)) else {
+        let Some((from, to)) = selection.columns_on(index, line_display_width(line)) else {
             continue;
         };
-        let piece: String = line_chars(line).skip(from).take(to - from).collect();
+        let (from_char, to_char) = cell_range_to_chars(line, from, to);
+        let piece: String = line_chars(line)
+            .skip(from_char)
+            .take(to_char.saturating_sub(from_char))
+            .collect();
         parts.push(piece.trim_end().to_owned());
     }
     let text = parts.join("\n");
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// `line` with the character range `[from, to)` in reverse video (task 090):
-/// the spans are split at those character boundaries, so the highlight covers
-/// exactly the selected characters whatever spans the renderer produced.
+/// `line` with the display-cell range `[from, to)` in reverse video (task
+/// 090): the range is mapped to characters (defect I) and the spans are split
+/// at those boundaries, so the highlight covers exactly the selected
+/// characters whatever spans the renderer produced.
 #[must_use]
 fn selected_line(line: &Line<'static>, from: usize, to: usize) -> Line<'static> {
+    let (from, to) = cell_range_to_chars(line, from, to);
     if from >= to {
         return line.clone();
     }
@@ -6945,18 +7438,32 @@ fn selected_line(line: &Line<'static>, from: usize, to: usize) -> Line<'static> 
 
 /// The visible window of the panel's body (task 090): `(start, count)` into the
 /// body lines for a viewport of `body_height` rows and a scroll offset
-/// (`panel_scroll`, 0 = the newest lines). One function so the composer and the
-/// mouse agree on which body line a screen row holds.
+/// (`scroll`, 0 = the newest lines). One function so the composer, the mouse
+/// and the selection agree on which body line a screen row holds.
+///
+/// `base` is the body length when the offset was anchored (`None` = follow the
+/// newest lines): while the user is scrolled back the window counts from that
+/// stable bottom, so output arriving below never drags the viewport (defect G).
 #[must_use]
-fn panel_body_window(lines_len: usize, body_height: usize, scroll: usize) -> (usize, usize) {
+fn panel_body_window(
+    lines_len: usize,
+    body_height: usize,
+    scroll: usize,
+    base: Option<usize>,
+) -> (usize, usize) {
     if body_height == 0 || lines_len == 0 {
         return (lines_len, 0);
     }
-    if lines_len <= body_height {
-        return (0, lines_len);
+    let max_start = lines_len.saturating_sub(body_height);
+    let count = body_height.min(lines_len);
+    let Some(base) = base else {
+        return (max_start, count);
+    };
+    if scroll == 0 {
+        return (max_start, count);
     }
-    let scroll = scroll.min(lines_len - body_height);
-    (lines_len - body_height - scroll, body_height)
+    let anchor = base.saturating_sub(body_height).saturating_sub(scroll);
+    (anchor.min(max_start), count)
 }
 
 /// The body `(line, column)` a pointer position inside the panel points at
@@ -6980,27 +7487,154 @@ fn panel_body_point(
     Some((start + row, usize::from(mouse.column - body_x)))
 }
 
+/// One committed panel turn (task 058, DC-045): the shared head composer, the
+/// answer, and the error/stopped tail — all fitted to `width`.
 fn push_panel_turn(lines: &mut Vec<Line<'static>>, turn: &PanelTurn, width: usize) {
     // A committed panel turn: no spinner frame (the turn is over).
-    let head = head_lines(
-        &turn.input,
-        turn.reasoning,
-        &turn.activity,
-        &turn.notes,
-        None,
-    );
-    lines.extend(head.iter().map(head_line_to_line));
+    let head = TurnHead::static_head(&turn.input, turn.reasoning, &turn.activity, &turn.notes);
+    lines.extend(compose_turn_head(width, &head).0);
+    if turn.truncated {
+        // The 4 000-character cap dropped the head of this answer: say so
+        // instead of letting the tail read as the whole answer (defect F).
+        lines.extend(truncated_line(width));
+    }
     push_panel_answer(lines, &turn.answer, width);
     if let Some(tail) = tail_line(turn.error.as_deref()) {
-        lines.push(Line::styled(tail.text, style_for(tail.kind)));
+        lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
     } else if turn.stopped {
         // Task 086 (DC-073): a stopped panel turn says so, like the inline one.
-        lines.push(Line::styled(
-            "> stopped".to_owned(),
-            style_for(TKind::Notice),
+        lines.extend(wrap_head_line(
+            Line::styled("> stopped".to_owned(), style_for(TKind::Notice)),
+            HEAD_INDENT,
+            width,
         ));
     }
     lines.push(Line::default());
+}
+
+/// The visible truncation marker line (defect F), dim like a notice.
+#[must_use]
+fn truncated_line(width: usize) -> Vec<Line<'static>> {
+    wrap_head_line(
+        Line::styled(TRUNCATED_MARKER.to_owned(), auto_tag_style()),
+        HEAD_INDENT,
+        width,
+    )
+}
+
+/// The render-relevant slice of a *live* turn, fed to
+/// [`push_live_panel_turn`] — a plain struct so the live-turn layout (the
+/// compaction note's placement above all, defect B) is unit-testable without
+/// an `App` (which needs a terminal and a PTY).
+struct LivePanelTurn<'a> {
+    head: TurnHead<'a>,
+    /// The streamed answer, already cut to the caller's tail bound.
+    answer: &'a str,
+    /// Whether that bound clipped the answer (defect F).
+    answer_truncated: bool,
+    error: Option<&'a str>,
+    stopped: bool,
+    /// The compaction that ran before this turn started.
+    compaction: Option<&'a CompactionNote>,
+    /// The pending approval command, when a gate is up.
+    approval: Option<&'a str>,
+    describe: &'a DescribeState,
+}
+
+impl<'a> LivePanelTurn<'a> {
+    /// The panel's view of a running turn: the answer is cut to its last 80
+    /// lines (`PANEL_TURN_MAX_CHARS`-style cost bound) and the reasoning to
+    /// the last 60 raw lines, exactly as the pre-composer code did.
+    fn from_active(turn: &'a ActiveTurn) -> Self {
+        let answer = crate::ai::markdown::overlay_tail(&turn.answer, 80);
+        let reasoning_stream = if turn.reasoning_expanded {
+            last_raw_lines(&turn.reasoning_text, 60)
+        } else {
+            ""
+        };
+        Self {
+            head: TurnHead {
+                prompt: &turn.prompt,
+                reasoning: turn.reasoning,
+                activity: &turn.activity,
+                notes: &turn.notes,
+                frame: Some(turn.spinner_frame),
+                spinner_pending: turn_spinner_pending(turn),
+                reasoning_stream,
+            },
+            answer,
+            answer_truncated: answer.len() != turn.answer.len(),
+            error: error_of(turn.reason.as_ref()),
+            stopped: matches!(turn.reason, Some(FinishReason::Stopped)),
+            compaction: turn.compaction.as_ref(),
+            approval: turn
+                .approval_pending
+                .as_ref()
+                .map(|(_, command)| command.as_str()),
+            describe: &turn.describe,
+        }
+    }
+}
+
+/// The compaction note's rows at `width` (task 022): the one-line marker plus
+/// the wrapped summary when expanded. A separate function so the *placement*
+/// rule (defect B) is visible: the note goes at the top of its own turn's
+/// body, never above all history.
+#[must_use]
+fn compaction_note_lines(note: &CompactionNote, width: usize) -> Vec<Line<'static>> {
+    let mut out = wrap_head_line(
+        Line::styled(note.line(), auto_tag_style()),
+        HEAD_INDENT,
+        width,
+    );
+    if note.expanded {
+        for piece in wrapped_reasoning_lines(&note.summary, width) {
+            out.push(Line::styled(piece, auto_tag_style()));
+        }
+    }
+    out
+}
+
+/// Append a live turn's body to the panel's lines (task 058) and return the
+/// row of its `> Reasoning…` marker within the *whole* body (DC-060). The
+/// compaction note is inserted at the top of **this turn's** body — after the
+/// committed history, before the head — matching `commit_transcript`'s
+/// `body.insert(0, …)` placement rather than splicing above all history
+/// (defect B). The marker arithmetic (`head_start + pos + note_count`) is
+/// preserved: the note still shifts the head down by exactly `note_count`.
+fn push_live_panel_turn(
+    lines: &mut Vec<Line<'static>>,
+    turn: &LivePanelTurn<'_>,
+    width: usize,
+) -> Option<usize> {
+    let head_start = lines.len();
+    let (head_lines, head_marker) = compose_turn_head(width, &turn.head);
+    lines.extend(head_lines);
+    let note_count = turn
+        .compaction
+        .map_or(0, |note| compaction_note_lines(note, width).len());
+    if let Some(note) = turn.compaction {
+        lines.splice(head_start..head_start, compaction_note_lines(note, width));
+    }
+    let marker = head_marker.map(|pos| head_start + pos + note_count);
+    if turn.answer_truncated {
+        lines.extend(truncated_line(width));
+    }
+    push_panel_answer(lines, turn.answer, width);
+    if let Some(tail) = tail_line(turn.error) {
+        lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
+    } else if turn.stopped {
+        lines.extend(wrap_head_line(
+            Line::styled("> stopped".to_owned(), style_for(TKind::Notice)),
+            HEAD_INDENT,
+            width,
+        ));
+    }
+    if let Some(command) = turn.approval {
+        lines.extend(compose_gate_lines(width, command, turn.describe));
+    }
+    lines.push(Line::default());
+    marker
 }
 
 /// Append an answer's Markdown, indented like the inline transcript (task
@@ -7015,20 +7649,26 @@ fn push_panel_answer(lines: &mut Vec<Line<'static>>, answer: &str, width: usize)
     ));
 }
 
-/// The panel's prompt row (task 058): a `> ` prefix, the editor buffer
-/// word-wrapped and windowed around the caret, and a reverse-video caret
-/// cell. Returns the line and the caret's column within the panel's content
-/// width.
+/// The panel's prompt rows (task 058, defect D): a `> ` prefix, the editor
+/// buffer word-wrapped and windowed around the caret, and a reverse-video
+/// caret cell. Up to `max_rows` rows (`PANEL_PROMPT_MAX_ROWS` = 3) so a long
+/// prompt is readable while it is typed; the caret's row is reported so the
+/// paint can place the hardware cursor. Returns the rows and the caret's
+/// `(column, row)` within them.
 fn panel_input_line(
     buffer: &str,
     cursor: usize,
     width: usize,
     focused: bool,
-) -> (Line<'static>, u16) {
+    max_rows: usize,
+) -> (Vec<Line<'static>>, (u16, u16)) {
     const PROMPT: &str = "> ";
     let prefix_len = PROMPT.chars().count();
     if width <= prefix_len {
-        return (Line::from(vec![Span::styled(" ", ai_cursor_style())]), 0);
+        return (
+            vec![Line::from(vec![Span::styled(" ", ai_cursor_style())])],
+            (0, 0),
+        );
     }
     let prompt_style = if focused {
         ai_prefix_style()
@@ -7043,12 +7683,20 @@ fn panel_input_line(
         cursor,
         width - prefix_len,
         width - prefix_len,
-        1,
+        max_rows,
     );
-    let mut spans = vec![Span::styled(PROMPT.to_owned(), prompt_style)];
-    if let Some(&(start, end)) = wrapped.rows.first() {
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for (row_index, &(start, end)) in wrapped.rows.iter().enumerate() {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        // The marker leads the first row; continuations get a hanging indent
+        // so the typed text aligns under itself (defect D).
+        if row_index == 0 {
+            spans.push(Span::styled(PROMPT.to_owned(), prompt_style));
+        } else {
+            spans.push(Span::raw(" ".repeat(prefix_len)));
+        }
         for (j, ch) in buf[start..end].iter().enumerate() {
-            let is_caret = !trailing && j == cursor - start;
+            let is_caret = !trailing && row_index == wrapped.cursor_row && j == cursor - start;
             spans.push(Span::styled(
                 ch.to_string(),
                 if is_caret {
@@ -7058,18 +7706,32 @@ fn panel_input_line(
                 },
             ));
         }
+        if trailing && row_index == wrapped.cursor_row {
+            spans.push(Span::styled(" ", ai_cursor_style()));
+        }
+        rows.push(Line::from(spans));
     }
-    if trailing {
-        spans.push(Span::styled(" ", ai_cursor_style()));
+    if rows.is_empty() {
+        // An empty buffer: one row, the marker and the caret cell.
+        rows.push(Line::from(vec![
+            Span::styled(PROMPT.to_owned(), prompt_style),
+            Span::styled(" ", ai_cursor_style()),
+        ]));
     }
+    let caret_row = wrapped.cursor_row.min(rows.len().saturating_sub(1));
     let column = (prefix_len + wrapped.cursor_col) as u16;
-    (Line::from(spans), column)
+    (rows, (column, caret_row as u16))
 }
 
 /// Paint the side panel (task 058): a Basher-owned surface in the chrome
-/// background (DC-046), a header row, the transcript, and the prompt row.
+/// background (DC-046), a header row, the transcript, and the prompt rows.
 /// One column of padding on each side keeps the text off the edges; while
 /// the panel has focus the hardware cursor sits on its caret.
+///
+/// The rows are partitioned explicitly — header (row one), body, prompt (the
+/// bottom rows) — so a degenerate height can never paint a body row over the
+/// prompt row or the prompt over the header (defect H): the prompt takes at
+/// most `total - 1` rows and the body gets exactly what is left.
 fn paint_panel(f: &mut ratatui::Frame, area: Rect, view: PanelView, focused: bool) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -7085,25 +7747,38 @@ fn paint_panel(f: &mut ratatui::Frame, area: Rect, view: PanelView, focused: boo
         area.width.saturating_sub(2),
         area.height,
     );
+    let total = usize::from(area.height);
+    let prompt_rows = view.input.len().min(total.saturating_sub(1));
+    let body_rows = view.body.len().min(total.saturating_sub(1 + prompt_rows));
     f.render_widget(
         Paragraph::new(view.header).style(panel_bg),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
-    if inner.height > 2 {
+    if body_rows > 0 {
+        let body: Vec<Line<'static>> = view.body.into_iter().take(body_rows).collect();
         f.render_widget(
-            Paragraph::new(view.body).style(panel_bg),
-            Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 2),
+            Paragraph::new(body).style(panel_bg),
+            Rect::new(
+                inner.x,
+                inner.y.saturating_add(1),
+                inner.width,
+                body_rows as u16,
+            ),
         );
     }
-    f.render_widget(
-        Paragraph::new(view.input).style(panel_bg),
-        Rect::new(
-            inner.x,
-            area.y + area.height.saturating_sub(1),
-            inner.width,
-            1,
-        ),
-    );
+    if prompt_rows > 0 {
+        let input: Vec<Line<'static>> = view.input.into_iter().take(prompt_rows).collect();
+        f.render_widget(
+            Paragraph::new(input).style(panel_bg),
+            Rect::new(
+                inner.x,
+                area.y
+                    .saturating_add(area.height.saturating_sub(prompt_rows as u16)),
+                inner.width,
+                prompt_rows as u16,
+            ),
+        );
+    }
     if focused {
         let x = inner
             .x
@@ -8291,21 +8966,24 @@ impl App {
         );
         // No spinner frame: the turn is over, so the committed head is
         // deterministic (a step stopped mid-flight stays `> …`, never a
-        // stray frame — task 105).
-        let mut body: Vec<String> = head_lines(
-            &turn.prompt,
-            turn.reasoning,
-            &turn.activity,
-            &turn.notes,
-            None,
-        )
-        .into_iter()
-        .map(|line| line.text)
-        .collect();
-        // The compaction that ran before this turn (task 022): committed
-        // as a plain line at the top of the transcript.
+        // stray frame — task 105). The shared composer wraps the head with
+        // its hanging indent (DC-091), so the scrollback copy agrees with the
+        // overlay and the panel row for row (DC-045/DC-019).
+        let head = TurnHead::static_head(&turn.prompt, turn.reasoning, &turn.activity, &turn.notes);
+        let mut body: Vec<String> = compose_turn_head(width, &head)
+            .0
+            .iter()
+            .map(line_text)
+            .collect();
+        // The compaction that ran before this turn (task 022): committed at
+        // the top of the transcript, wrapped like a head line so it agrees
+        // with the panel's placement (defect B).
         if let Some(note) = &turn.compaction {
-            body.insert(0, note.line());
+            let note_lines: Vec<String> = compaction_note_lines(note, width)
+                .iter()
+                .map(line_text)
+                .collect();
+            body.splice(0..0, note_lines);
         }
         // Task 011: the answer block is indented (the head's tool-step and
         // reasoning markers are not — the indent marks the model's text). The
@@ -9301,59 +9979,37 @@ impl App {
 
         // The transcript as ratatui lines: the styled head (reasoning marker,
         // tool steps, notices), the model's answer rendered as markdown, and —
-        // on a failed turn — the final error line.
+        // on a failed turn — the final error line. The head comes from the one
+        // shared width-aware composer (DC-091), so the overlay, the panel and
+        // the commit path agree and nothing in the head is clipped.
         let width = usize::from(self.config.ui.content_width(term_area.width)).max(1);
         let error = error_of(turn.reason.as_ref());
         // DC-060: the user's prompt is the transcript's first line, so the
         // user's own words stay visible for the whole turn. The live frame
-        // animates the running step's leading glyph (task 105).
-        let mut head = head_lines(
-            &turn.prompt,
-            turn.reasoning,
-            &turn.activity,
-            &turn.notes,
-            Some(turn.spinner_frame),
-        );
-        // The marker's position within the head: it is no longer index 0
-        // now that the prompt line comes first (DC-060).
-        let marker_pos = head.iter().position(|l| l.kind == TKind::Reasoning);
-        if let Some(marker) = head.iter_mut().find(|l| l.kind == TKind::Reasoning) {
-            // While the turn has produced nothing visible yet, the reasoning
-            // marker animates a spinner so feedback is immediate.
-            if turn_spinner_pending(turn) {
-                *marker = reasoning_head_line(turn.spinner_frame);
-            }
-        }
-        if let Some(pos) = marker_pos {
-            // Uncollapsed reasoning (Tab): the streamed reasoning text
-            // (wrapped, dim) inserted right after the marker. Only the last
-            // few raw lines can ever be visible (the overlay shows a tail),
-            // so wrap just those — a full re-wrap per frame is O(text).
-            if turn.reasoning_expanded && !turn.reasoning_text.is_empty() {
-                let text = last_raw_lines(&turn.reasoning_text, capacity.saturating_add(2));
-                let wrapped = wrapped_reasoning_lines(text, width)
-                    .into_iter()
-                    .map(|text| TLine {
-                        text,
-                        kind: TKind::Reasoning,
-                    });
-                head.splice(pos + 1..pos + 1, wrapped);
-            }
-        }
-        let mut lines: Vec<Line<'static>> = head.iter().map(head_line_to_line).collect();
-        // The marker's index within the transcript lines, tracked through the
-        // compaction splice and the tail cap below (the click target, DC-060).
-        let mut reasoning_row = marker_pos;
+        // animates the running step's leading glyph (task 105). Only the last
+        // few raw reasoning lines can ever be visible (the overlay shows a
+        // tail), so just those are wrapped — a full re-wrap per frame is
+        // O(text).
+        let reasoning_stream = if turn.reasoning_expanded && !turn.reasoning_text.is_empty() {
+            last_raw_lines(&turn.reasoning_text, capacity.saturating_add(2))
+        } else {
+            ""
+        };
+        let head = TurnHead {
+            prompt: &turn.prompt,
+            reasoning: turn.reasoning,
+            activity: &turn.activity,
+            notes: &turn.notes,
+            frame: Some(turn.spinner_frame),
+            spinner_pending: turn_spinner_pending(turn),
+            reasoning_stream,
+        };
+        let (mut lines, mut reasoning_row) = compose_turn_head(width, &head);
         // The compaction that ran before this turn (task 022): the one
         // line at the top of the transcript, the full summary when
         // expanded (Tab).
         if let Some(note) = &turn.compaction {
-            let mut note_lines = vec![Line::styled(note.line(), auto_tag_style())];
-            if note.expanded {
-                for piece in wrapped_reasoning_lines(&note.summary, width) {
-                    note_lines.push(Line::styled(piece, auto_tag_style()));
-                }
-            }
+            let note_lines = compaction_note_lines(note, width);
             reasoning_row = reasoning_row.map(|i| i + note_lines.len());
             lines.splice(0..0, note_lines);
         }
@@ -9384,26 +10040,15 @@ impl App {
             crate::ai::markdown::to_ratatui_lines(&answer_md, render_width),
         ));
         if let Some(tail) = tail_line(error).or_else(|| stopped_line(turn.reason.as_ref())) {
-            lines.push(Line::styled(tail.text, style_for(tail.kind)));
+            lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
         }
-        // The inline approval prompt (always visible, at the bottom).
+        // The inline approval prompt (always visible, at the bottom): the
+        // shared gate composer wraps it so the command is fully readable
+        // (DC-091).
         if let Some((_, command)) = &turn.approval_pending {
-            // The describe call's result (task 021): inline above the
-            // prompt, dim — `┆ describing…` while in flight, the one-line
-            // description once ready.
-            match &turn.describe {
-                DescribeState::Pending => {
-                    lines.push(Line::styled("┆ describing…".to_owned(), auto_tag_style()));
-                }
-                DescribeState::Ready(text) => {
-                    for piece in wrapped_reasoning_lines(&format!("┆ {text}"), width) {
-                        lines.push(Line::styled(piece, auto_tag_style()));
-                    }
-                }
-                DescribeState::Idle => {}
-            }
-            lines.push(approval_line(command));
+            lines.extend(compose_gate_lines(width, command, &turn.describe));
         }
+        debug_assert_fit(width, "overlay", &lines);
         // Task 043: make the streaming transcript behave like real output.
         // When the text needs more rows than are free below the shell cursor,
         // scroll the terminal content (the shell prompt included) up instead
@@ -10159,31 +10804,350 @@ mod tests {
         assert!(panel_width(79).is_none());
     }
 
-    /// The panel's prompt row keeps its caret visible (task 058) and never
-    /// loses the cursor cell at degenerate widths.
+    /// The panel's prompt rows keep the caret visible (task 058) and never
+    /// lose the cursor cell at degenerate widths. The box grows up to three
+    /// wrapped rows (defect D) and reports the caret's row.
     #[test]
     fn the_panel_input_line_keeps_the_caret() {
-        let (line, column) = panel_input_line("hello", 5, 20, true);
-        let text: String = line
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert_eq!(text, "> hello ");
-        assert_eq!(column, 7);
+        let (rows, cursor) = panel_input_line("hello", 5, 20, true, PANEL_PROMPT_MAX_ROWS);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(line_text(&rows[0]), "> hello ");
+        assert_eq!(cursor, (7, 0));
         // A caret inside the buffer is a reverse-video cell at its position.
-        let (line, column) = panel_input_line("hello", 2, 20, true);
-        assert_eq!(column, 4);
-        let styles: Vec<Style> = line.spans.iter().map(|span| span.style).collect();
+        let (rows, cursor) = panel_input_line("hello", 2, 20, true, PANEL_PROMPT_MAX_ROWS);
+        assert_eq!(cursor, (4, 0));
+        let styles: Vec<Style> = rows[0].spans.iter().map(|span| span.style).collect();
         assert!(
             styles
                 .iter()
                 .any(|style| style.add_modifier.contains(Modifier::REVERSED)),
             "the caret must be visible: {styles:?}"
         );
+        // A long prompt wraps into up to three rows, each within the width,
+        // and the caret's row is reported.
+        let buffer = "one two three four five six seven eight nine ten eleven";
+        let (rows, cursor) =
+            panel_input_line(buffer, buffer.len(), 24, true, PANEL_PROMPT_MAX_ROWS);
+        assert_eq!(rows.len(), PANEL_PROMPT_MAX_ROWS, "three rows at most");
+        assert!(
+            rows.iter().all(|row| line_display_width(row) <= 24),
+            "prompt rows must fit: {rows:?}"
+        );
+        assert_eq!(
+            usize::from(cursor.1),
+            PANEL_PROMPT_MAX_ROWS - 1,
+            "the caret keeps the bottom row"
+        );
+        assert_eq!(rows[0].spans[0].content.as_ref(), "> ");
+        assert_eq!(rows[1].spans[0].content.as_ref(), "  ", "a hanging indent");
         // Degenerate width: still a caret cell, no panic.
-        let (line, _) = panel_input_line("hello", 5, 2, true);
-        assert_eq!(line.spans.len(), 1);
+        let (rows, _) = panel_input_line("hello", 5, 2, true, PANEL_PROMPT_MAX_ROWS);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].spans.len(), 1);
+    }
+
+    /// A composed line list's text with the wrapping whitespace normalized —
+    /// how a test asserts "nothing was elided" across rows (DC-091).
+    fn flat_text(lines: &[Line<'static>]) -> String {
+        lines
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Task 106, defect A: the one shared head composer wraps the head at
+    /// every panel width with a hanging indent, no line exceeds the width, and
+    /// no head content is elided — the reported "long lines disappear".
+    #[test]
+    fn the_head_composer_wraps_at_every_panel_width() {
+        let prompt = "please explain why this deployment script keeps failing when the systemd timer runs it on the production host";
+        let command = "ran: git commit -m \"fix: the panel wraps long head lines with a hanging indent so nothing is ever clipped\"";
+        let note = "the model asked for a longer timeout than the default";
+        let steps = activity(&[(command, Some(true))]);
+        let notes = vec![note.to_owned()];
+        for width in [32usize, 45, 60] {
+            let head = TurnHead::static_head(prompt, false, &steps, &notes);
+            let (lines, marker) = compose_turn_head(width, &head);
+            assert!(marker.is_none(), "no reasoning marker at {width}");
+            for line in &lines {
+                assert!(
+                    line_display_width(line) <= width,
+                    "width {width}: {:?}",
+                    line_text(line)
+                );
+            }
+            let flat = flat_text(&lines);
+            assert!(
+                flat.contains(&format!("> {prompt}")),
+                "the prompt survives whole at {width}: {flat}"
+            );
+            assert!(flat.contains(command), "the command survives at {width}");
+            assert!(flat.contains(note), "the note survives at {width}");
+            // The marker leads row one; continuations align under the text.
+            assert_eq!(lines[0].spans[0].content.as_ref(), "> ");
+            assert!(
+                lines.iter().skip(1).all(|line| {
+                    let first = line.spans[0].content.as_ref();
+                    first == "  " || first == "> " || first == "· "
+                }),
+                "every row starts with its marker or the hanging indent"
+            );
+        }
+    }
+
+    /// Task 106, defect A: the card's acceptance case — a ~300-character
+    /// approval command is fully readable, character for character.
+    #[test]
+    fn the_approval_command_is_never_elided() {
+        let command = format!(
+            "git commit -m \"{}\"",
+            "fix the deployment script for the panel renderer "
+                .repeat(6)
+                .trim()
+        );
+        assert!(command.chars().count() > 250, "a long command");
+        for width in [32usize, 45, 60] {
+            let lines = compose_gate_lines(width, &command, &DescribeState::Idle);
+            for line in &lines {
+                assert!(
+                    line_display_width(line) <= width,
+                    "width {width}: {:?}",
+                    line_text(line)
+                );
+            }
+            assert_eq!(
+                flat_text(&lines),
+                format!("allow? [y/N/d/a] {command}"),
+                "the whole command and its marker, nothing dropped, at {width}"
+            );
+            // The reverse-video base survives the wrap (the gate stays legible).
+            assert!(lines[0]
+                .spans
+                .iter()
+                .any(|span| span.style.add_modifier.contains(Modifier::REVERSED)));
+        }
+        // The describe row rides above the command, also fitted.
+        let describe = DescribeState::Ready("commits the staged changes".to_owned());
+        let lines = compose_gate_lines(32, &command, &describe);
+        assert!(line_text(&lines[0]).starts_with("┆ commits"));
+        assert!(line_display_width(&lines[0]) <= 32);
+    }
+
+    /// Task 106, defect B: the compaction note goes at the top of the *live
+    /// turn's* body — after the committed history, before the head — not above
+    /// all history, and the marker arithmetic still accounts for it.
+    #[test]
+    fn the_compaction_note_sits_above_the_live_turn_not_above_history() {
+        let note = CompactionNote {
+            before: 1_000,
+            after: 100,
+            summary: "a summary of what happened".to_owned(),
+            expanded: false,
+        };
+        let mut lines = vec![Line::from("history one"), Line::from("history two")];
+        let turn = LivePanelTurn {
+            head: TurnHead::static_head("what happened?", true, &[], &[]),
+            answer: "an answer",
+            answer_truncated: false,
+            error: None,
+            stopped: false,
+            compaction: Some(&note),
+            approval: None,
+            describe: &DescribeState::Idle,
+        };
+        let marker = push_live_panel_turn(&mut lines, &turn, 40);
+        let note_rows = compaction_note_lines(&note, 40).len();
+        let text: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(text[0], "history one");
+        assert_eq!(text[1], "history two");
+        assert!(
+            text[2].contains("compacted"),
+            "the note leads the live turn: {text:?}"
+        );
+        assert!(
+            text[2 + note_rows].starts_with("> what happened?"),
+            "the prompt follows the note: {text:?}"
+        );
+        // The reasoning marker's row is shifted by the note's rows (the
+        // preserved `head_start + pos + note_count` arithmetic).
+        assert_eq!(marker, Some(2 + note_rows + 1));
+        assert!(text[2 + note_rows + 1].contains("Reasoning"), "{text:?}");
+    }
+
+    /// Task 106, defect F: a clipped answer tail carries a visible marker.
+    #[test]
+    fn a_clipped_answer_tail_says_so() {
+        let turn = LivePanelTurn {
+            head: TurnHead::static_head("why", false, &[], &[]),
+            answer: "the visible tail",
+            answer_truncated: true,
+            error: None,
+            stopped: false,
+            compaction: None,
+            approval: None,
+            describe: &DescribeState::Idle,
+        };
+        let mut lines = Vec::new();
+        push_live_panel_turn(&mut lines, &turn, 40);
+        let text: Vec<String> = lines.iter().map(line_text).collect();
+        assert!(
+            text.iter().any(|line| line.contains(TRUNCATED_MARKER)),
+            "a truncated tail is announced: {text:?}"
+        );
+        // A committed turn that lost its head to the 4 000-char cap says so too.
+        let committed = PanelTurn {
+            input: "why".to_owned(),
+            answer: "a tail".to_owned(),
+            reasoning: false,
+            activity: Vec::new(),
+            notes: Vec::new(),
+            error: None,
+            stopped: false,
+            truncated: true,
+        };
+        let mut lines = Vec::new();
+        push_panel_turn(&mut lines, &committed, 40);
+        let text: Vec<String> = lines.iter().map(line_text).collect();
+        assert!(
+            text.iter().any(|line| line.contains(TRUNCATED_MARKER)),
+            "a capped history answer is announced: {text:?}"
+        );
+    }
+
+    /// Task 106, defect C: the header never wraps and never clips the title —
+    /// the context label is shortened (and dropped when there is no room).
+    #[test]
+    fn the_panel_header_keeps_the_title_and_shortens_the_label() {
+        let plain = Style::default();
+        for width in [1usize, 8, 12, 14, 16, 20, 30, 45, 60] {
+            for lines in [0usize, 1234, 123_456] {
+                for app_mode in [false, true] {
+                    let header = compose_panel_header(width, app_mode, lines, false, plain, plain);
+                    assert!(
+                        line_display_width(&header) <= width,
+                        "width {width}: {:?}",
+                        line_text(&header)
+                    );
+                }
+            }
+        }
+        let header = compose_panel_header(30, false, 1234, false, plain, plain);
+        assert!(line_text(&header).starts_with("AI · side panel"));
+        assert!(
+            !line_text(&header).contains("1234 lines"),
+            "the full label does not fit 30 columns: {:?}",
+            line_text(&header)
+        );
+        assert!(
+            line_text(&header).contains("screen: 1234"),
+            "a shortened label keeps the count: {:?}",
+            line_text(&header)
+        );
+        let roomy = compose_panel_header(60, false, 1234, false, plain, plain);
+        assert!(line_text(&roomy).contains("screen: 1234 lines"));
+        let narrow = compose_panel_header(16, false, 1234, false, plain, plain);
+        assert_eq!(line_text(&narrow), "AI · side panel", "title only");
+        let app = compose_panel_header(30, true, 0, false, plain, plain);
+        assert!(line_text(&app).starts_with("AI · app mode"));
+        // The `↓ new` affordance (defect G) yields cells to the label.
+        let with_new = compose_panel_header(30, false, 1234, true, plain, plain);
+        assert!(
+            line_text(&with_new).ends_with("↓ new"),
+            "{:?}",
+            line_text(&with_new)
+        );
+        assert!(line_display_width(&with_new) <= 30);
+    }
+
+    /// Task 106, defect H: at a degenerate panel height the paint draws only
+    /// rows that exist — never a body row over the prompt row, never a prompt
+    /// over the header.
+    #[test]
+    fn the_panel_paint_never_overlaps_at_a_degenerate_height() {
+        use ratatui::backend::TestBackend;
+        for height in 1u16..=4 {
+            let area = Rect::new(0, 0, 32, height);
+            let backend = TestBackend::new(32, height);
+            let mut terminal = Terminal::new(backend).expect("terminal");
+            terminal
+                .draw(|f| {
+                    paint_panel(
+                        f,
+                        area,
+                        PanelView {
+                            header: Line::from("H"),
+                            body: (0..5).map(|i| Line::from(format!("b{i}"))).collect(),
+                            input: vec![Line::from("> p")],
+                            cursor: (2, 0),
+                            reasoning_row: None,
+                        },
+                        false,
+                    );
+                })
+                .expect("draw");
+            let buf = terminal.backend().buffer();
+            let row = |y: u16| -> String {
+                (0..32)
+                    .map(|x| buf[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            };
+            assert!(row(0).starts_with(" H"), "header row: {:?}", row(0));
+            if height == 1 {
+                assert_eq!(row(0).trim(), "H", "only the header fits at height 1");
+            } else {
+                assert_eq!(
+                    row(height - 1).trim(),
+                    "> p",
+                    "the prompt owns the last row at height {height}"
+                );
+            }
+            if height >= 3 {
+                assert!(row(1).contains("b0"), "the body row: {:?}", row(1));
+            } else {
+                assert!(
+                    !row(height - 1).contains('b'),
+                    "no body row over the prompt at height {height}"
+                );
+            }
+        }
+    }
+
+    /// Task 106, defect I: a selection's columns are display cells, so a drag
+    /// over wide characters maps to the right characters.
+    #[test]
+    fn a_selection_uses_display_cells_for_wide_characters() {
+        // Cells: 0-1 `日`, 2-3 `本`, 4 ` `, 5 `a`, 6 `b`.
+        let lines = vec![Line::from("日本 ab")];
+        assert_eq!(line_display_width(&lines[0]), 7);
+        let mut inside = LineSelection::new(0, 1);
+        inside.drag_to(0, 1);
+        assert_eq!(
+            line_selection_text(&lines, inside).as_deref(),
+            Some("日"),
+            "a click inside a wide character selects the whole character"
+        );
+        let mut both = LineSelection::new(0, 0);
+        both.drag_to(0, 3);
+        assert_eq!(line_selection_text(&lines, both).as_deref(), Some("日本"));
+        let mut tail = LineSelection::new(0, 5);
+        tail.drag_to(0, 6);
+        assert_eq!(line_selection_text(&lines, tail).as_deref(), Some("ab"));
+        // The highlight covers exactly those characters.
+        let selected = selected_line(&lines[0], 0, 4);
+        let text: String = selected
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(text, "日本 ab");
+        assert!(selected
+            .spans
+            .iter()
+            .any(|span| span.style.add_modifier.contains(Modifier::REVERSED)));
     }
 
     /// The panel's transcript uses the inline path's renderer (task 058): the
@@ -10199,6 +11163,7 @@ mod tests {
             notes: Vec::new(),
             error: None,
             stopped: false,
+            truncated: false,
         };
         let mut lines = Vec::new();
         push_panel_turn(&mut lines, &turn, 60);
@@ -10310,20 +11275,40 @@ mod tests {
         assert_eq!(selected_line(&line, 3, 3).spans.len(), line.spans.len());
     }
 
-    /// The window the composer and the mouse share (task 090): the tail by
-    /// default, shifted by the scroll offset, and never out of range.
+    /// The window the composer, the mouse and the selection share (task 090):
+    /// the tail by default, shifted by the scroll offset, never out of range,
+    /// and anchored to a stable bottom while scrolled back (defect G).
     #[test]
     fn the_panel_body_window_is_the_tail_shifted_by_the_scroll() {
-        assert_eq!(panel_body_window(10, 4, 0), (6, 4), "the newest four");
-        assert_eq!(panel_body_window(10, 4, 2), (4, 4), "scrolled up two");
+        assert_eq!(panel_body_window(10, 4, 0, None), (6, 4), "the newest four");
         assert_eq!(
-            panel_body_window(10, 4, 99),
+            panel_body_window(10, 4, 2, Some(10)),
+            (4, 4),
+            "scrolled up two"
+        );
+        assert_eq!(
+            panel_body_window(10, 4, 99, Some(10)),
             (0, 4),
             "the scroll clamps at the top"
         );
-        assert_eq!(panel_body_window(3, 4, 0), (0, 3), "short bodies take all");
-        assert_eq!(panel_body_window(10, 0, 0), (10, 0), "no rows, no window");
-        assert_eq!(panel_body_window(0, 4, 0), (0, 0), "an empty body");
+        assert_eq!(
+            panel_body_window(3, 4, 0, None),
+            (0, 3),
+            "short bodies take all"
+        );
+        assert_eq!(
+            panel_body_window(10, 0, 0, None),
+            (10, 0),
+            "no rows, no window"
+        );
+        assert_eq!(panel_body_window(0, 4, 0, None), (0, 0), "an empty body");
+        // Anchored: output arriving below the viewport does not drag it — the
+        // window counts from the bottom as it was when the scroll began.
+        assert_eq!(
+            panel_body_window(14, 4, 2, Some(10)),
+            (4, 4),
+            "new lines below do not move the anchored window"
+        );
     }
 
     /// The pointer maps into the body through the same window (task 090).
@@ -10374,6 +11359,7 @@ mod tests {
             notes: Vec::new(),
             error: Some("boom".to_owned()),
             stopped: false,
+            truncated: false,
         };
         let mut lines = Vec::new();
         push_panel_turn(&mut lines, &turn, 40);
@@ -10404,6 +11390,7 @@ mod tests {
             notes: Vec::new(),
             error: None,
             stopped: true,
+            truncated: false,
         };
         let mut lines = Vec::new();
         push_panel_turn(&mut lines, &turn, 40);

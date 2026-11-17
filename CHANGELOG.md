@@ -304,6 +304,27 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.15.1.** The crate version moves to `0.15.1` — a *bugfix* bump
+  under the rule in `AGENTS.md` § Versioning (a fix bumps `z`, and this is a
+  refactor that fixes a rendering defect class). The side panel's rendering
+  audit (task 106, DC-091) makes the width invariant a property of
+  construction instead of a hope: one shared composer fits every composed
+  line, so the head — an approval command above all — can never be clipped
+  again.
+
+- **One width-aware head composer for the overlay, the panel and the commit
+  (task 106, DC-091).** The prompt, the reasoning marker, the tool steps, the
+  notices, the describe row and the approval line are now produced by one
+  composer (`compose_turn_head` / `compose_gate_lines`) that the inline
+  overlay, the side panel **and** the commit path share (DC-045's two-target
+  agreement, extended). Head lines wrap with a hanging indent under their
+  marker — the owner's decision was wrapping, not ellipsis — so nothing in the
+  head is ever shortened and a 300-character `git commit -m` is fully
+  readable. A debug-only check asserts that every composed line's display
+  width fits its target, which makes clipping in the paint impossible rather
+  than unlikely. The panel's pipeline is documented as one eight-stage
+  comment above `compose_panel_view`.
+
 - **Basher 0.15.0.** The crate version moves to `0.15.0` — a *feature* bump
   under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets
   `z` to 0). A running command step now animates its leading glyph in the
@@ -495,6 +516,47 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **The side panel's rendering: long lines no longer disappear (task 106,
+  DC-091).** The owner reported that the panel (`Ctrl+Alt+B`) had "several UI
+  hiccups — long lines disappear". The audit found the class: only the answer
+  body was width-aware, while every head line (`> {prompt}`, `> ran: {command}`,
+  `· {note}`) and the approval line were emitted at natural width and painted
+  by a `Paragraph` **without** `.wrap()`, so anything wider than the panel was
+  silently clipped at the right edge — worst of all the command you were being
+  asked to approve, which lost its tail. Fixed by construction (A) with the
+  shared composer above, plus the defects the audit surfaced:
+  - **B — the compaction note** goes at the top of *its own turn's* body (after
+    the committed history, before the head), matching `commit_transcript`'s
+    placement, instead of being spliced above all history; the reasoning
+    marker's index arithmetic is preserved.
+  - **C — the header never clips**: `AI · side panel` / `AI · app mode` is
+    always kept and the context label yields cells to it (`screen: 1 234 lines`
+    → `screen: 1234` → `screen: 1.2k` → a `…`-marked short form → dropped),
+    so a 30-column header still says what the panel is.
+  - **D — the prompt box grows to three wrapped rows** (bottom-aligned, with a
+    hanging indent and the caret's own row reported) and the body shrinks by
+    exactly the rows used, so a long prompt is readable while it is typed
+    instead of showing only the caret's row.
+  - **F — silent truncation is over**: a history answer capped at 4 000
+    characters, the live answer tail (80 lines) and a capped step list (200)
+    each carry a visible `… (truncated)` marker.
+  - **G — sticky scroll**: while the user is scrolled back the window counts
+    from the bottom as it was when the scroll began, so new output never drags
+    the viewport; a `↓ new` affordance in the header says content arrived below
+    and clears when the user returns to the bottom.
+  - **H — degenerate heights**: the paint partitions the rows (header, body,
+    prompt) explicitly, so at any panel height — one row included — it draws
+    only rows that exist and never paints a body row over the prompt row.
+  - **I — selection by display cells**: a drag over CJK/emoji maps to the right
+    characters (not character counts), and the panel's empty state teaches the
+    three things it could not before (`Esc` returns to the app, wheel/arrows
+    scroll, the panel chord closes it — read from the platform's `Chord`
+    policy, DC-078).
+  - **E — the compose cache remains open work** (see the task card's Landed
+    section): the composer is still rebuilt per frame; a cache keyed on the
+    composed turn's identity and width is the next step, deliberately not
+    half-done here.
 
 - **A foreground program's input never reaches the assistant — the `scp`
   password leak (task 098, DC-083).** The owner reported a serious bug: after
@@ -4040,3 +4102,80 @@ quadratic-ease-out rather than linear, so the brightest instant is the
 hand-off itself; and the accent is deliberately **not** tied to the ask
 gate (DC-080) — a gate must stay instant and legible.
 
+
+### Session — 2026-11-17 (task 106: the panel render audit; 0.15.1)
+
+**Goal.** The owner's report — *"the panel (ctrl + alt b) has several UI
+hiccups. Long lines disappear … We need an overview over how things are
+rendered in the panel, to find bugs and overall improvements."* Card 106 is
+that audit: document the pipeline, fix the width class of bugs by
+construction, then the smaller defects the audit surfaced.
+
+**The audit (what the pipeline does, now written down).** Eight stages, in
+call order, with the width each uses: geometry (`split_areas`, the panel rect
+minus one padding column each side) → header → prompt (up to three rows) →
+body (`panel_body_lines` at the content width) → window (`panel_body_window`
+maps the scroll offset) → selection (re-styled by display cells) → paint
+(`paint_panel` partitions header/body/prompt; every `Paragraph` is
+**without** `.wrap()`) → the invariant (`debug_assert_fit`). The whole thing
+is a doc comment above `compose_panel_view` plus the section comment above
+the composer.
+
+**Defect A — the reported symptom.** Only the answer body was width-aware;
+every head line and the approval line were emitted at natural width and
+clipped by the un-wrapped `Paragraph`. Fixed with **one** composer:
+`compose_turn_head` (prompt, reasoning marker + stream, steps, notices) and
+`compose_gate_lines` (describe row, approval line), both wrapping with a
+hanging indent under their marker and shared by the inline overlay, the panel
+and `commit_transcript` (DC-045). Nothing in the head is elided — the owner's
+decision was wrapping — so the card's acceptance case holds: a 300-character
+`git commit -m` is readable character for character (a unit test asserts the
+exact round-trip at 32/45/60 columns). `debug_assert_fit` checks the display
+width of every composed line in the panel body/header and the overlay, so
+clipping is impossible in debug builds rather than merely unlikely.
+
+**Defects B–I.** B: the compaction note now goes at the top of *its own
+turn's* body (after history, before the head), like `commit_transcript`, with
+the marker arithmetic preserved. C: `compose_panel_header` keeps the title
+and shortens the context label (`screen: 1234 lines` → `screen: 1234` →
+`screen: 1.2k` → `…` → dropped), so a 30-column header never clips the title.
+D: `panel_input_line` returns up to `PANEL_PROMPT_MAX_ROWS` (3) rows and the
+caret's row; the body shrinks by exactly the rows used. F: the 4 000-char
+history cap, the 80-line live answer tail and the 200-step cap each render a
+visible `… (truncated)` marker. G: `panel_scroll_base` anchors the offset to
+the body as it was when the scroll began, so new output never drags a
+scrolled-back viewport; a `↓ new` affordance in the header says content
+arrived below and clears at the bottom. H: `paint_panel` partitions the rows
+explicitly, so at any height (one row included) it draws only rows that exist
+and never paints a body row over the prompt. I: the selection's columns are
+display cells (`cell_range_to_chars`), so a drag over CJK maps to the right
+characters, and the empty state teaches `Esc` returns to the app, wheel/arrows
+scroll and the panel chord closes it (the chord read from `Chord::Panel`,
+DC-078 — never hardcoded).
+
+**E — remaining work (reported, not half-done).** The composer still rebuilds
+per frame; a cache keyed on the composed turn's identity and width (invalidated
+on a stream delta, a step change, a resize or a theme change) is the next step
+and is deliberately left open rather than shipped half-correct. Requirement 12
+of the card is therefore **not** landed.
+
+**Verification.** `cargo test` **1384 passed / 0 failed / 3 ignored** (nine new
+tests: the head composer at 32/45/60, the never-elided approval command, the
+compaction placement, the truncation markers, the header no-clip matrix, the
+degenerate-height paint on a `TestBackend`, the display-cell selection, the
+anchored window, and the extended three-row prompt test), `cargo fmt --check`
+clean, `cargo build` and `cargo build --release` clean (one pre-existing
+warning in `sidecar/gpu.rs`). `scripts/smoke_split_panel.py` **30/30**,
+`scripts/smoke_ai_output.py` 5/5, `scripts/smoke_selection.py` 10/10 — the
+panel's title is unchanged, so the harnesses' self-calibrating `in_panel`
+column detection still holds. Version 0.15.0 → 0.15.1. Card →
+`tasks/done/106-panel-render-audit.md`.
+
+**Failures & notes.** None. Judgement calls, recorded in DC-091: the head
+wraps instead of eliding (the owner's decision, and the only way an approval
+command stays readable); the hanging indent is the *marker's* width (2 cells
+for a head line, the full `allow? [y/N/d/a] ` prefix for the approval line);
+the panel's selection model moves from character columns (DC-077) to display
+cells, which DC-091 amends; and the `↓ new` affordance lives in the header
+rather than as a floating row, because the header is the one row the paint
+always owns.
