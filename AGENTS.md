@@ -24,6 +24,7 @@
 | `tasks/NNN-*.md` | Active task cards (sequential numbering) |
 | `tasks/done/` | Completed task cards |
 | `tasks/MALL.md` | Template for new task cards |
+| `BUG_REPORTS.md` | Bug inbox — capture first, triage into `tasks/`, delete the row |
 | `plans/` | Feature plans for larger work items |
 | `scripts/tokens.py` | Token counter — reads opencode's storage, writes `data/tokens.json` |
 | `scripts/smoke_*.py` | PTY E2E harnesses (stub LLM, isolated config); run the ones you touch |
@@ -70,6 +71,21 @@ after the bump; the release binary is what the smoke harnesses run.
 When in doubt about process: read `CONVENTIONS.md` first.
 When in doubt about architecture: check `DECISIONS.md`. If no decision exists yet, make one and write it as a DC-xxx entry.
 Adding a configurable option? It must land in the settings panel too — configuration parity is a hard rule (`CONVENTIONS.md`); see DC-050.
+
+## Bug Intake
+
+> A report from the owner is an observation, not a work item yet. It goes into
+> `BUG_REPORTS.md` the moment it is heard — before any investigation — and it
+> leaves the file the moment it becomes a card, a fix, or a dismissal.
+
+- "X doesn't work" → append a row with the next free `BR-NNN`, then triage.
+  Do not diagnose first; capture is cheap, a lost observation is not.
+- Triage: reproduce, then either card it (`tasks/NNN-*.md`, cite `BR-NNN` in
+  the card's **Origin**), fix it in one line, or dismiss it with a reason —
+  and **delete the row in the same commit**.
+- Rows never outlive their card: a row pointing at a card is a duplicate
+  waiting to drift. The file is an inbox; git history is the ledger.
+- Keep it under about ten rows. More than that means triage is behind.
 
 ## Token Tracking
 
