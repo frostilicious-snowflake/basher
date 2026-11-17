@@ -9,6 +9,20 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **A running command shows life (task 105).** While the agent runs a
+  command, that step's leading `>` glyph in the transcript head animates
+  with the reasoning spinner's braille frames at the same 100 ms cadence —
+  the inline overlay, the side panel and the committed transcript all share
+  the head, so they agree, and the status strip's `assistant: working…`
+  segment carries the same frame. Only the *last* running step spins (two
+  spinners would read as two running commands); the trailing `…` mark stays
+  as the state indicator. The shared spinner clock runs while *either* the
+  reasoning line or a command step is pending and stops when both are gone —
+  idle stays idle, no permanent 100 ms wakeups. The committed transcript
+  never carries a stray frame (a step stopped mid-flight commits as `> …`).
+  No new setting: it follows the reasoning spinner's existing rules, and
+  DC-084 keeps live status indicators outside the effect registry.
+
 - **A prompt accent marks the hand-off (task 103, DC-090).**
   Two surfaces Basher owns get a one-beat tint that says *the machine heard
   you*: the prompt row flashes as a submitted line is handed to the shell,
@@ -289,6 +303,12 @@ and this project adheres to semantic versioning.
   listing.
 
 ### Changed
+
+- **Basher 0.15.0.** The crate version moves to `0.15.0` — a *feature* bump
+  under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets
+  `z` to 0). A running command step now animates its leading glyph in the
+  transcript head, the panel and the strip on the shared spinner clock
+  (task 105), so a slow command no longer reads as a hang.
 
 - **Basher 0.14.0.** The crate version moves to `0.14.0` — a *feature* bump
   under the rule in `AGENTS.md` § Versioning (a feature bumps `y` and resets

@@ -43,6 +43,10 @@ pub struct StripState {
     /// segment is the live affordance that the assistant is still working and
     /// how to stop it — visible even while a modal covers the transcript.
     pub turn_steps: Option<usize>,
+    /// A step of the running turn is in flight (task 105): the turn's
+    /// current spinner frame, so the segment agrees with the animated
+    /// transcript head. `None` (no step running) keeps the segment static.
+    pub turn_step_frame: Option<&'static str>,
 }
 
 /// The AFK banner label (task 025): what auto-runs and what still asks.
@@ -147,10 +151,16 @@ fn items(state: &StripState) -> Vec<StripItem> {
     // this is where the user finds out how to stop it. It rides right after
     // the mode — the transcript may be covered by a modal, the strip is not.
     if let Some(steps) = state.turn_steps {
-        let label = if steps > 0 {
-            format!("assistant: working… · {steps} steps · Esc stops")
-        } else {
-            "assistant: working… · Esc stops".to_owned()
+        // A running step (task 105): the same spinner frame the head
+        // animates, so the bottom line and the head agree; without one the
+        // segment keeps its static text.
+        let label = match state.turn_step_frame {
+            Some(frame) if steps > 0 => {
+                format!("assistant: {frame} working… · {steps} steps · Esc stops")
+            }
+            Some(frame) => format!("assistant: {frame} working… · Esc stops"),
+            None if steps > 0 => format!("assistant: working… · {steps} steps · Esc stops"),
+            None => "assistant: working… · Esc stops".to_owned(),
         };
         out.push(StripItem {
             label,
@@ -311,6 +321,7 @@ mod tests {
             cwd: Some("~/dev/basher".to_owned()),
             afk: false,
             turn_steps: None,
+            turn_step_frame: None,
         }
     }
 
@@ -638,6 +649,37 @@ mod tests {
         );
         // No turn, no segment.
         assert!(label(&segments(120, &state()), "assistant:").is_none());
+    }
+
+    /// Task 105: while a step of the turn is in flight, the segment carries
+    /// the turn's spinner frame, so the bottom line and the animated head
+    /// agree; without a running step the segment stays static.
+    #[test]
+    fn a_running_step_shows_the_spinner_frame_in_the_turn_segment() {
+        let segs = segments(
+            120,
+            &StripState {
+                turn_steps: Some(2),
+                turn_step_frame: Some("⠙"),
+                ..state()
+            },
+        );
+        assert_eq!(
+            label(&segs, "assistant:").expect("turn segment").label,
+            "assistant: ⠙ working… · 2 steps · Esc stops"
+        );
+        // No running step: no frame in the label.
+        let segs = segments(
+            120,
+            &StripState {
+                turn_steps: Some(2),
+                ..state()
+            },
+        );
+        assert_eq!(
+            label(&segs, "assistant:").expect("turn segment").label,
+            "assistant: working… · 2 steps · Esc stops"
+        );
     }
 
     /// The turn segment survives the drops that cost, the AFK banner, the gauge

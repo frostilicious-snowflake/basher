@@ -1094,12 +1094,21 @@ fn apply_event_to_turn(
 /// line per notice. The model's answer is rendered separately as markdown
 /// (see [`crate::ai::markdown`]) and the error line comes after it (see
 /// [`tail_line`]).
+///
+/// `frame` is the turn's current spinner frame (task 105): while a step is
+/// running, the *last* running step's leading glyph shows
+/// `SPINNER_FRAMES[frame % 10]` instead of the static `>`, and the trailing
+/// `…` mark stays — the glyph is the animation, the mark is the state.
+/// `None` renders every glyph static: the commit path and the committed
+/// panel turns pass it, so the scrollback never carries a stray spinner
+/// frame (a step stopped mid-flight commits as `> …`, deterministic).
 #[must_use]
 fn head_lines(
     prompt: &str,
     reasoning: bool,
     activity: &[ActivityEntry],
     notes: &[String],
+    frame: Option<usize>,
 ) -> Vec<TLine> {
     let mut lines = Vec::new();
     if !prompt.is_empty() {
@@ -1114,7 +1123,17 @@ fn head_lines(
             kind: TKind::Reasoning,
         });
     }
-    for step in activity {
+    // Only the last running step animates (task 105): the head is
+    // chronological, so two spinners would read as two running commands. An
+    // earlier `ok: None` left behind by a bug still reads as running — its
+    // static `>` glyph keeps the `…` mark — just without the spin.
+    let spinning = frame.and_then(|frame| {
+        activity
+            .iter()
+            .rposition(|step| step.ok.is_none())
+            .map(|idx| (idx, frame % SPINNER_FRAMES.len()))
+    });
+    for (idx, step) in activity.iter().enumerate() {
         let (mark, kind) = match step.ok {
             Some(true) => ("✓", TKind::ToolOk),
             Some(false) => ("✗", TKind::ToolFail),
@@ -1129,8 +1148,12 @@ fn head_lines(
         } else {
             ""
         };
+        let glyph = match spinning {
+            Some((spin_idx, f)) if spin_idx == idx => SPINNER_FRAMES[f],
+            _ => ">",
+        };
         lines.push(TLine {
-            text: format!("> {} {mark}{auto_tag}", step.display),
+            text: format!("{glyph} {} {mark}{auto_tag}", step.display),
             kind,
         });
     }
@@ -1153,6 +1176,27 @@ fn turn_spinner_pending(turn: &ActiveTurn) -> bool {
         && turn.answer.is_empty()
         && turn.approval_pending.is_none()
         && !turn.activity.iter().any(|step| step.ok.is_none())
+}
+
+/// Whether the turn is waiting on a running command (task 105): true while
+/// at least one tool step is still in flight (`ok == None`). The two
+/// spinner states are disjoint — `turn_spinner_pending` is *waiting on the
+/// model* (nothing visible yet), this is *waiting on a command* (a step has
+/// started and reads as alive). An unanswered approval is not "running"
+/// (it waits for the user), so it counts as neither.
+#[must_use]
+fn turn_step_pending(turn: &ActiveTurn) -> bool {
+    turn.approval_pending.is_none() && turn.activity.iter().any(|step| step.ok.is_none())
+}
+
+/// Whether the shared spinner clock should run for this turn (task 105):
+/// while the reasoning line is animating *or* a command step is running.
+/// One clock ([`SPINNER_TICK`]), two states — the mid-loop tick advances
+/// `spinner_frame` and repaints while this holds, and the loop returns to
+/// `POLL_TIMEOUT` (idle stays idle) the moment both are false.
+#[must_use]
+fn turn_spinner_running(turn: &ActiveTurn) -> bool {
+    turn_spinner_pending(turn) || turn_step_pending(turn)
 }
 
 /// The animated reasoning marker line: `> Reasoning <spinner frame>`. The
@@ -2401,11 +2445,13 @@ fn run_inner(typeahead: &[u8], config: &Config) -> Result<(), AppError> {
             app.dirty = true;
         }
 
-        // Advance the reasoning spinner while the turn is still waiting for
-        // its first visible feedback (the animation is mid-loop, so no
-        // event-driven redraw would otherwise happen between frames).
+        // Advance the turn's spinner while it has something to show as
+        // alive: the reasoning line (nothing visible yet) or a running
+        // command step (task 105). The animation is mid-loop, so no
+        // event-driven redraw would otherwise happen between frames; once
+        // both states are gone no `dirty` is set and the loop stays idle.
         if let Some(turn) = &mut app.turn {
-            if turn_spinner_pending(turn) && app.spinner_at.elapsed() >= SPINNER_TICK {
+            if turn_spinner_running(turn) && app.spinner_at.elapsed() >= SPINNER_TICK {
                 app.spinner_at = Instant::now();
                 turn.spinner_frame = (turn.spinner_frame + 1) % SPINNER_FRAMES.len();
                 app.dirty = true;
@@ -3807,6 +3853,14 @@ impl App {
             // runs, so the strip can say the assistant is still working and
             // that Esc stops it.
             turn_steps: self.turn.as_ref().map(|turn| turn.activity.len()),
+            // A step of the live turn is in flight (task 105): the turn's
+            // current spinner frame, so the strip's segment agrees with the
+            // animated head. `None` while the turn only thinks (no step
+            // running) — the segment stays static then.
+            turn_step_frame: self.turn.as_ref().and_then(|turn| {
+                turn_step_pending(turn)
+                    .then(|| SPINNER_FRAMES[turn.spinner_frame % SPINNER_FRAMES.len()])
+            }),
         }
     }
 
@@ -4695,7 +4749,13 @@ impl App {
         if let Some(turn) = &self.turn {
             let error = error_of(turn.reason.as_ref());
             let head_start = lines.len();
-            let mut head = head_lines(&turn.prompt, turn.reasoning, &turn.activity, &turn.notes);
+            let mut head = head_lines(
+                &turn.prompt,
+                turn.reasoning,
+                &turn.activity,
+                &turn.notes,
+                Some(turn.spinner_frame),
+            );
             // The marker's position within the head: it is no longer index 0
             // now that the prompt line comes first (DC-060).
             let marker_pos = head.iter().position(|l| l.kind == TKind::Reasoning);
@@ -6921,7 +6981,14 @@ fn panel_body_point(
 }
 
 fn push_panel_turn(lines: &mut Vec<Line<'static>>, turn: &PanelTurn, width: usize) {
-    let head = head_lines(&turn.input, turn.reasoning, &turn.activity, &turn.notes);
+    // A committed panel turn: no spinner frame (the turn is over).
+    let head = head_lines(
+        &turn.input,
+        turn.reasoning,
+        &turn.activity,
+        &turn.notes,
+        None,
+    );
     lines.extend(head.iter().map(head_line_to_line));
     push_panel_answer(lines, &turn.answer, width);
     if let Some(tail) = tail_line(turn.error.as_deref()) {
@@ -8222,11 +8289,19 @@ impl App {
                 .ui
                 .content_width(self.terminal.size().map(|s| s.width).unwrap_or(80)),
         );
-        let mut body: Vec<String> =
-            head_lines(&turn.prompt, turn.reasoning, &turn.activity, &turn.notes)
-                .into_iter()
-                .map(|line| line.text)
-                .collect();
+        // No spinner frame: the turn is over, so the committed head is
+        // deterministic (a step stopped mid-flight stays `> …`, never a
+        // stray frame — task 105).
+        let mut body: Vec<String> = head_lines(
+            &turn.prompt,
+            turn.reasoning,
+            &turn.activity,
+            &turn.notes,
+            None,
+        )
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
         // The compaction that ran before this turn (task 022): committed
         // as a plain line at the top of the transcript.
         if let Some(note) = &turn.compaction {
@@ -9230,8 +9305,15 @@ impl App {
         let width = usize::from(self.config.ui.content_width(term_area.width)).max(1);
         let error = error_of(turn.reason.as_ref());
         // DC-060: the user's prompt is the transcript's first line, so the
-        // user's own words stay visible for the whole turn.
-        let mut head = head_lines(&turn.prompt, turn.reasoning, &turn.activity, &turn.notes);
+        // user's own words stay visible for the whole turn. The live frame
+        // animates the running step's leading glyph (task 105).
+        let mut head = head_lines(
+            &turn.prompt,
+            turn.reasoning,
+            &turn.activity,
+            &turn.notes,
+            Some(turn.spinner_frame),
+        );
         // The marker's position within the head: it is no longer index 0
         // now that the prompt line comes first (DC-060).
         let marker_pos = head.iter().position(|l| l.kind == TKind::Reasoning);
@@ -10620,7 +10702,8 @@ mod tests {
         width: usize,
     ) -> Vec<String> {
         let error = error_of(reason);
-        let mut body: Vec<String> = head_lines(prompt, reasoning, activity, notes)
+        // The commit path: no spinner frame (deterministic head).
+        let mut body: Vec<String> = head_lines(prompt, reasoning, activity, notes, None)
             .into_iter()
             .map(|line| line.text)
             .collect();
@@ -10763,6 +10846,7 @@ mod tests {
             true,
             &activity(&[("ran: ls", Some(true))]),
             &[],
+            None,
         );
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].text, "> why is the build slow?");
@@ -10774,7 +10858,7 @@ mod tests {
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.style, panel_prompt_style());
         // An empty prompt adds no line (the old layout).
-        let lines = head_lines("", true, &[], &[]);
+        let lines = head_lines("", true, &[], &[], None);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "> Reasoning…");
     }
@@ -10937,6 +11021,63 @@ mod tests {
             reasoning_head_line(SPINNER_FRAMES.len()).text,
             reasoning_head_line(0).text
         );
+    }
+
+    /// Task 105: a running step's leading glyph is the spinner frame (the
+    /// `…` mark stays — the glyph is the animation, the mark is the state),
+    /// and the frame index drives it deterministically.
+    #[test]
+    fn head_lines_animates_the_running_step_with_the_spinner_frame() {
+        let entry = activity(&[("ran: cargo build", None)]);
+        let lines = head_lines("", false, &entry, &[], Some(3));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0].text,
+            format!("{} ran: cargo build …", SPINNER_FRAMES[3]),
+            "the frame replaces the leading glyph, the `…` mark stays"
+        );
+        assert_eq!(lines[0].kind, TKind::ToolRun);
+        // An out-of-range index wraps modulo the frame count.
+        let lines = head_lines("", false, &entry, &[], Some(3 + SPINNER_FRAMES.len()));
+        assert_eq!(
+            lines[0].text,
+            format!("{} ran: cargo build …", SPINNER_FRAMES[3])
+        );
+    }
+
+    /// Task 105: finished steps keep the static `>` glyph and their mark,
+    /// even with a frame in play; the auto tag is untouched by the glyph.
+    #[test]
+    fn head_lines_keeps_finished_steps_static_with_a_frame() {
+        let entry = activity(&[("ran: ls", Some(true)), ("ran: apt", Some(false))]);
+        let lines = head_lines("", false, &entry, &[], Some(5));
+        assert_eq!(lines[0].text, "> ran: ls ✓");
+        assert_eq!(lines[1].text, "> ran: apt ✗");
+    }
+
+    /// Task 105: only the *last* running step animates — two spinners would
+    /// read as two running commands; an earlier stuck `ok: None` stays
+    /// visibly running with the static glyph and the `…` mark.
+    #[test]
+    fn head_lines_only_the_last_running_step_spins() {
+        let entry = activity(&[("ran: git fetch", None), ("ran: git push", None)]);
+        let lines = head_lines("", false, &entry, &[], Some(2));
+        assert_eq!(lines[0].text, "> ran: git fetch …");
+        assert_eq!(
+            lines[1].text,
+            format!("{} ran: git push …", SPINNER_FRAMES[2])
+        );
+    }
+
+    /// Task 105: with no frame (the commit path, the committed panel turns)
+    /// a running step renders deterministically — the scrollback never
+    /// carries a stray spinner frame.
+    #[test]
+    fn head_lines_without_a_frame_never_spins() {
+        let entry = activity(&[("ran: cargo build", None)]);
+        let lines = head_lines("", false, &entry, &[], None);
+        assert_eq!(lines[0].text, "> ran: cargo build …");
+        assert_eq!(lines[0].kind, TKind::ToolRun);
     }
 
     #[test]
@@ -11687,7 +11828,7 @@ mod tests {
             &mut compaction,
             AgentEvent::ContentDelta("a sequence from 1 to 5".into()),
         );
-        let head = head_lines("", reasoning, &activity, &notes);
+        let head = head_lines("", reasoning, &activity, &notes, None);
         assert_eq!(head.first().map(|l| l.text.as_str()), Some("> Reasoning…"));
         assert_eq!(answer, "a sequence from 1 to 5");
 
@@ -12452,6 +12593,49 @@ mod tests {
         )
     }
 
+    /// Task 105: the shared clock runs while a step is in flight and the
+    /// loop goes idle again once it finishes — no permanent 100 ms
+    /// wakeups. An approval is not "running" (it waits for the user).
+    #[test]
+    fn the_step_spinner_runs_while_a_step_runs_and_stops_after() {
+        let (mut turn, ready) = scripted_turn(vec![]);
+        ready.recv().expect("thread ran");
+        // A fresh turn: only the reasoning state is pending.
+        assert!(turn_spinner_pending(&turn));
+        assert!(!turn_step_pending(&turn));
+        assert!(turn_spinner_running(&turn));
+        // A step starts: the reasoning predicate gives up (a step exists),
+        // the step predicate takes over — the clock keeps running.
+        turn.activity.push(ActivityEntry {
+            call_id: "c1".into(),
+            display: "ran: cargo build".into(),
+            ok: None,
+            auto: false,
+            afk_auto: false,
+        });
+        assert!(!turn_spinner_pending(&turn));
+        assert!(turn_step_pending(&turn));
+        assert!(turn_spinner_running(&turn));
+        // An unanswered approval is not "running".
+        turn.approval_pending = Some((1, "git push".to_owned()));
+        assert!(!turn_step_pending(&turn));
+        assert!(!turn_spinner_running(&turn));
+        // The step finishes and the approval is answered: the turn goes
+        // back to waiting on the model — the reasoning state is pending
+        // again, so the clock keeps running (the model is still working).
+        turn.approval_pending = None;
+        turn.activity[0].ok = Some(true);
+        assert!(!turn_step_pending(&turn));
+        assert!(turn_spinner_pending(&turn));
+        assert!(turn_spinner_running(&turn));
+        // The turn ends: both states are gone — the tick sets no `dirty`,
+        // the loop returns to `POLL_TIMEOUT` (idle stays idle).
+        turn.reason = Some(FinishReason::FinalAnswer);
+        assert!(!turn_spinner_pending(&turn));
+        assert!(!turn_step_pending(&turn));
+        assert!(!turn_spinner_running(&turn));
+    }
+
     #[test]
     fn drain_events_auto_approves_a_trusted_prefix_without_a_prompt() {
         let (gate_tx, gate_rx) = channel();
@@ -12635,7 +12819,7 @@ mod tests {
         assert!(turn.approval_pending.is_none());
         assert_eq!(turn.activity.len(), 1);
         assert!(turn.activity[0].afk_auto, "the step is tagged");
-        let line = head_lines("", false, &turn.activity, &[]);
+        let line = head_lines("", false, &turn.activity, &[], None);
         assert!(line[0].text.ends_with(AFK_TAG), "{}", line[0].text);
     }
 
@@ -12785,7 +12969,7 @@ mod tests {
             auto: false,
             afk_auto: true,
         };
-        let lines = head_lines("", false, std::slice::from_ref(&entry), &[]);
+        let lines = head_lines("", false, std::slice::from_ref(&entry), &[], None);
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.spans.len(), 2, "{line:?}");
         assert!(line.spans[1].style.add_modifier.contains(Modifier::DIM));
@@ -12796,7 +12980,7 @@ mod tests {
             afk_auto: true,
             ..entry
         };
-        let lines = head_lines("", false, std::slice::from_ref(&entry), &[]);
+        let lines = head_lines("", false, std::slice::from_ref(&entry), &[], None);
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.spans[1].content.as_ref(), AUTO_TAG);
     }
@@ -12968,7 +13152,7 @@ mod tests {
             auto: true,
             afk_auto: false,
         }];
-        let lines = head_lines("", false, &entries, &[]);
+        let lines = head_lines("", false, &entries, &[], None);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].text.starts_with("> ran: git status ✓"));
         assert!(lines[0].text.ends_with(AUTO_TAG));
@@ -12988,7 +13172,7 @@ mod tests {
             auto: false,
             afk_auto: false,
         }];
-        let lines = head_lines("", false, &entries, &[]);
+        let lines = head_lines("", false, &entries, &[], None);
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.spans.len(), 1);
     }

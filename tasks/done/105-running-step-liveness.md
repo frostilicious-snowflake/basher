@@ -2,7 +2,7 @@
 
 - **Type**: feature (small)
 - **Phase**: Phase 4 — presentation / animation.
-- **Status**: **Open**.
+- **Status**: **Done (0.15.0).**
 - **Origin**: owner, live — *"When the agent is running commands, there is no
   visual indication that things are still running (as there is with Reasoning).
   Maybe add an animation to the `>` while something is running?"*
@@ -133,6 +133,48 @@ explicitly not for live status indicators, so this work must not add a
 - [ ] Version bumped `0.14.0` → `0.15.0`
 - [ ] ADR written if the clock rule changed (otherwise cite DC-084)
 - [ ] Task card moved to `tasks/done/`
+
+## Landed
+
+**0.15.0 (task 105, cites DC-084 — no new ADR: live status indicators stay
+outside the effect registry, and the clock rule is a local generalisation of
+the existing reasoning spinner, not a new binding decision).**
+
+- **The predicates** (`src/app.rs`): `turn_step_pending(turn)` — true while
+  any activity step is `ok == None` and no approval is pending (an approval
+  waits for the user, it is not "running") — and `turn_spinner_running(turn)`
+  = reasoning-pending **or** step-pending: one clock (`SPINNER_TICK`), two
+  states. The mid-loop tick now runs on `turn_spinner_running`, so the
+  running step repaints at the 100 ms cadence and the loop returns to
+  `POLL_TIMEOUT` the moment both states are gone (idle stays idle).
+- **The glyph** (`src/app.rs` `head_lines`): takes `frame: Option<usize>`.
+  The *last* running step's leading glyph is `SPINNER_FRAMES[frame % 10]`
+  (only the last — two spinners would read as two running commands; an
+  earlier stuck `ok: None` keeps the static `>` plus the `…` mark); the
+  trailing `…` mark stays — the glyph is the animation, the mark is the
+  state. The overlay and the panel pass `Some(turn.spinner_frame)`; the
+  commit path and the committed panel turns pass `None`, so the scrollback
+  is deterministic (a step stopped mid-flight commits as `> …`, never a
+  stray frame).
+- **The strip** (`src/hud/strip.rs`): `StripState.turn_step_frame:
+  Option<&'static str>` — the same frame while a step runs, so
+  `assistant: ⠙ working… · N steps · Esc stops` agrees with the head;
+  static text otherwise. No new plumbing, no second clock.
+- **Tests**: `head_lines` glyph (running step animates with an explicit
+  frame, wraps modulo 10; finished steps stay `>`; only the last running
+  step spins; `None` never spins); the predicates (step-pending true with
+  `ok: None`, false with an approval pending; `turn_spinner_running` true
+  while a step runs and false once the turn ends — the idle-loop assertion
+  at unit level, since the tick condition *is* the predicate); the strip's
+  frame segment. `cargo test` 1377 passed / 0 failed / 3 ignored;
+  `cargo fmt --check` clean.
+- **Files**: `src/app.rs`, `src/hud/strip.rs`, `CHANGELOG.md`,
+  `Cargo.toml`, `Cargo.lock`.
+- **Not done from the card's plan**: the PTY smoke extension (plan item 7)
+  was not added — the unit tests cover the glyph, the predicate and the
+  idle rule deterministically; a timing-sensitive smoke sample is flaky by
+  nature and can be added with card 106's per-draw work. No new setting
+  (DC-050: none introduced).
 
 ## References
 
