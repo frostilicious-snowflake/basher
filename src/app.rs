@@ -5752,12 +5752,18 @@ impl App {
         if cascade {
             // A second burst restarts the cascade; a non-burst chunk (the
             // prompt, a partial line) never cancels it, so the prompt chunk
-            // that follows a burst cannot kill the effect.
+            // that follows a burst cannot kill the effect. The anchor is the
+            // cursor row *after* the feed — the shell's prompt — so the mask
+            // ends just above the fresh lines instead of at the pane's bottom
+            // (BR-011).
+            let (cursor_row, _) = self.grid_cursor_row();
+            let anchor_row = u16::try_from(cursor_row).unwrap_or(u16::MAX);
             self.animations.start(
                 crate::anim::EffectId::Output,
                 crate::anim::Goal::Output {
                     area: self.app_pane(),
                     rows: lines,
+                    anchor_row,
                 },
                 Instant::now(),
             );

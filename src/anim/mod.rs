@@ -152,8 +152,15 @@ pub enum Goal {
     /// The screen was erased (`clear`): the pre-clear screen, sampled by the
     /// surface *before* the erase bytes reached the grid (card 100).
     Clear { snapshot: clear::Snapshot },
-    /// New output arrived: `rows` fresh lines at `area` (card 101).
-    Output { area: Rect, rows: u16 },
+    /// New output arrived: `rows` fresh lines at `area` (card 101), sitting
+    /// **above the cursor row** `anchor_row` (pane-relative) — the shell's
+    /// prompt. The mask ends there, so the prompt itself is never blanked
+    /// (task 112, BR-011).
+    Output {
+        area: Rect,
+        rows: u16,
+        anchor_row: u16,
+    },
     /// A Basher-owned surface opened (`open = true`) or closed (card 102).
     /// `cells` is the surface's own cells, snapshotted by the surface at the
     /// transition (origin at (0, 0)) — the frame cannot be the effect's
@@ -614,8 +621,8 @@ mod tests {
             effect.start(goal(), Instant::now());
             let started = Instant::now();
             let mut settled = false;
-            for _ in 0..8 {
-                let step = effect.tick(started + std::time::Duration::from_millis(200));
+            for step_ms in 1..=10 {
+                let step = effect.tick(started + std::time::Duration::from_millis(100 * step_ms));
                 if !step.active {
                     settled = true;
                     break;

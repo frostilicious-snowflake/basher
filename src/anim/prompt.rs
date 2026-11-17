@@ -32,8 +32,9 @@ use crate::theme;
 
 use super::{Effect, Goal, Step};
 
-/// How long the beat runs (the card's "≤ ~120 ms").
-const DURATION: Duration = Duration::from_millis(120);
+/// How long the beat runs (task 112, BR-011: the card's ~120 ms was below
+/// the threshold of noticing — a beat you can actually see, still a beat).
+const DURATION: Duration = Duration::from_millis(260);
 
 /// The prompt accent. Inert until started with a [`Goal::Prompt`].
 #[derive(Default)]

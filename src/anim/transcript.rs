@@ -28,8 +28,9 @@ use crate::theme;
 
 use super::{Effect, Goal, Step};
 
-/// How long the cross-fade runs (the card's "~150 ms").
-const DURATION: Duration = Duration::from_millis(150);
+/// How long the cross-fade runs (task 112, BR-011: paired with the panel's
+/// longer wipe, so the hand-off reads as one movement).
+const DURATION: Duration = Duration::from_millis(260);
 
 /// The transcript hand-off. Inert until started with a [`Goal::Transcript`].
 #[derive(Default)]

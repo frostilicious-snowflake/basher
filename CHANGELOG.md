@@ -9,6 +9,25 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.19.2.** A bugfix and a retune: the animations were below the
+  threshold of noticing (BR-011). The owner: *"Most animations are too quick to
+  be noticed. Output: impossible to see the lines drop. Prompt - nothing. Clear
+  is visible but a tiny tad too slow. Haven't seen any wiping out of the side
+  panel either."* Two causes:
+  - **The output cascade was masking the wrong rows.** It anchored at the app
+    pane's bottom row on the premise that the shell's cursor is always there —
+    it is not, so on a screen that is not full it blanked the empty rows *under*
+    the prompt and left the fresh lines untouched (the effect was invisible).
+    The mask is now anchored at the cursor row read after the feed and ends one
+    row above it, so the prompt is never blanked and each line lands in order.
+  - **The durations were below perception.** Retuned: panel 140 → 300 ms,
+    transcript 150 → 260, clear 320 → 260 (the "tad too slow"), output
+    140 → 320, modal 120 → 180, prompt 120 → 260.
+  Verified by `cargo test` 1454 passed / 0 failed / 3 ignored (a new test pins
+  the cursor anchor and the untouched prompt row), `cargo fmt --check` clean,
+  `cargo build --release` clean, and `scripts/smoke_animation_settings.py`
+  27/27. DC-084 and DC-088 record the amendment.
+
 - **Basher 0.19.1.** A bugfix: a `:`-command typed in the human lane runs its
   built-in again (BR-009). The lane now dispatches `builtins::parse_line`
   **before** `intent::route`, whose `:` arm assumes that dispatch already ran
@@ -2236,6 +2255,29 @@ and this project adheres to semantic versioning.
   - Defensive anchors: the overlay can never paint past the grid bottom
     (out-of-range anchor draws nothing), the AI row skips an out-of-range row,
     and the cursor is only positioned inside the area.
+
+### Session — 2026-11-17 (BR-011: the animations were below the threshold of noticing)
+
+The owner: *"Most animations are too quick to be noticed. Output: impossible to
+see the lines drop. Prompt - nothing. Clear is visible but a tiny tad too slow.
+Haven't seen any wiping out of the side panel either."* The prompt and panel
+effects were running (traced: 120/140 ms of frames), so the honest first finding
+is that duration was the problem — but the output cascade was **broken**, not
+just fast: it anchored its mask at the app pane's bottom row on DC-088's
+premise that the shell's cursor is always there. The cursor is only at the
+bottom when the screen is full, so on the owner's screen the mask blanked the
+empty rows *below* the prompt and left every fresh line untouched. `Goal::Output`
+now carries `anchor_row`, read from `grid_cursor_row()` after the feed, the mask
+ends one row above it (the prompt is never blanked), and a unit test pins both
+halves. The durations are retuned for perception: panel 300 ms, transcript 260,
+clear 260 (the "tad too slow" made faster), output 320, modal 180, prompt 260 —
+the cards' 120–150 ms values were below the threshold at which motion reads.
+Verified: `cargo test` **1454 passed** / 0 failed / 3 ignored, `cargo fmt
+--check` clean, `cargo build --release` clean, `scripts/smoke_animation_settings.py`
+27/27. 0.19.2. **Residuals**: no PTY smoke asserts the cascade *visibly* masks
+(it is timing-sensitive by nature; the unit test pins the anchor); the modal and
+transcript durations are nudged, not driven by a fresh owner report; and the
+clear vacuum is still a paint-only overlay, so a very large burst can outrun it.
 
 ### Session — 2026-11-17 (BR-009: a `:`-command typed in the lane runs its built-in)
 

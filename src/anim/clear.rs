@@ -20,8 +20,9 @@ use crate::theme;
 
 use super::{Effect, Goal, Step};
 
-/// How long the vacuum runs (the card's "~300 ms").
-const DURATION: Duration = Duration::from_millis(320);
+/// How long the vacuum runs (task 112, BR-011: the card's ~300 ms was a
+/// touch slow in use — quicker, still visible).
+const DURATION: Duration = Duration::from_millis(260);
 
 /// How far a cell rotates on its way in, in radians. A true rotation matrix per
 /// frame is unnecessary at this scale: the pull dominates and this bias reads

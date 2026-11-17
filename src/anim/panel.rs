@@ -21,8 +21,9 @@ use crate::theme;
 
 use super::{Effect, Goal, Step};
 
-/// How long the wipe runs (the card's "~140 ms").
-const DURATION: Duration = Duration::from_millis(140);
+/// How long the wipe runs (task 112, BR-011: the card's ~140 ms was never
+/// seen — a wipe needs long enough to read the edge travel across the panel).
+const DURATION: Duration = Duration::from_millis(300);
 
 /// The panel wipe. Inert until started with a [`Goal::Panel`].
 #[derive(Default)]

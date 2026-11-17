@@ -34,8 +34,9 @@ use crate::theme;
 
 use super::{Effect, Goal, Step};
 
-/// How long the entrance (and the reverse exit) runs (the card's "~120 ms").
-const DURATION: Duration = Duration::from_millis(120);
+/// How long the entrance (and the reverse exit) runs (task 112, BR-011:
+/// nudged up from the card's ~120 ms — visible without feeling sluggish).
+const DURATION: Duration = Duration::from_millis(180);
 
 /// How many rows the surface slides: enough to read as depth, not enough
 /// to move the text (the card's "1–2 rows").

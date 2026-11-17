@@ -1,11 +1,11 @@
 //! The output cascade (task 101, DC-088).
 //!
 //! When a burst of new lines lands at the prompt, the rows do not all appear
-//! at once: they are revealed top-to-bottom over ~140 ms. The grid underneath
+//! at once: they are revealed top-to-bottom over ~320 ms. The grid underneath
 //! is *already* correct — this is a paint-only mask, so the burst can never be
 //! held back longer than the duration, a keypress or a resize snaps it to the
-//! settled frame, and the shell's prompt row is never masked (the prompt
-//! appears instantly).
+//! settled frame, and the shell's prompt row is never masked (the mask is
+//! anchored at the cursor and ends one row above it, task 112/BR-011).
 //!
 //! The gates live on the surface (DC-084): the effect runs only when the
 //! shell owns the screen, no turn owns the pane, and the drain is a genuine
@@ -28,8 +28,10 @@ use super::{Effect, Goal, Step};
 /// echo, a prompt) is instant, so typing never feels delayed.
 pub const BURST: u16 = 3;
 
-/// How long the cascade runs (the card's "~100–150 ms").
-const DURATION: Duration = Duration::from_millis(140);
+/// How long the cascade runs (task 112, BR-011: the card's ~140 ms read as
+/// instant — long enough to see each line land, short enough not to hold the
+/// screen).
+const DURATION: Duration = Duration::from_millis(320);
 
 /// The number of newline-terminated lines in `bytes` (pure).
 ///
@@ -59,10 +61,13 @@ pub fn hidden_rows(rows: u16, eased: f32) -> u16 {
 /// The output cascade.
 #[derive(Default)]
 pub struct Output {
-    /// The app pane at `start` (the burst sits at its bottom).
+    /// The app pane at `start` (the burst sits above its cursor row).
     area: Option<Rect>,
     /// The burst's number of fresh rows.
     rows: u16,
+    /// The cursor's row inside [`Self::area`] (the shell's prompt row): the
+    /// mask stops one row above it, so the prompt is never blanked.
+    anchor_row: u16,
     /// When the cascade started.
     started: Option<Instant>,
 }
@@ -82,9 +87,15 @@ fn ease(t: f32) -> f32 {
 
 impl Effect for Output {
     fn start(&mut self, goal: Goal, now: Instant) {
-        if let Goal::Output { area, rows } = goal {
+        if let Goal::Output {
+            area,
+            rows,
+            anchor_row,
+        } = goal
+        {
             self.area = Some(area);
             self.rows = rows;
+            self.anchor_row = anchor_row;
             self.started = Some(now);
         }
     }
@@ -123,13 +134,16 @@ impl Effect for Output {
         if hidden == 0 {
             return;
         }
-        // The burst sits at the grid's bottom, so mask from the pane's bottom
-        // up — and never its bottom row: that is the shell's cursor row, and
-        // the prompt must appear instantly.
-        let hidden = hidden.min(area.height.saturating_sub(1));
-        let bottom = area.y.saturating_add(area.height);
+        // The burst sits just above the shell's cursor row (the prompt), so
+        // the mask ends one row above the anchor and grows *up* from there —
+        // anchoring at the pane's bottom masked the blank rows underneath the
+        // prompt and left the fresh lines untouched (BR-011). The anchor row
+        // itself is never masked: the prompt appears instantly.
+        let anchor_y = area.y.saturating_add(self.anchor_row);
+        let available = anchor_y.saturating_sub(area.y);
+        let hidden = hidden.min(available);
         for row in 0..hidden {
-            let y = bottom.saturating_sub(1).saturating_sub(row);
+            let y = anchor_y.saturating_sub(1).saturating_sub(row);
             if y < area.y {
                 break;
             }
@@ -212,6 +226,7 @@ mod tests {
             Goal::Output {
                 area: Rect::new(0, 0, 10, 5),
                 rows: 5,
+                anchor_row: 4,
             },
             started,
         );
@@ -229,13 +244,21 @@ mod tests {
     }
 
     /// The mask stays inside the recorded pane, leaves cells outside it
-    /// untouched, and never masks the pane's bottom row (the prompt).
+    /// untouched, and never masks the anchor row (the shell's prompt).
     #[test]
-    fn paint_masks_only_its_recorded_region() {
+    fn paint_masks_only_the_rows_above_the_anchor() {
         let started = Instant::now();
         let mut effect = Output::default();
         let area = Rect::new(2, 1, 8, 5);
-        effect.start(Goal::Output { area, rows: 5 }, started);
+        effect.start(
+            Goal::Output {
+                area,
+                rows: 5,
+                anchor_row: 4,
+            },
+            started,
+        );
+        let anchor_y = area.y + 4;
 
         let frame = Rect::new(0, 0, 12, 8);
         let mut buf = Buffer::empty(frame);
@@ -245,35 +268,37 @@ mod tests {
             }
         }
 
-        // At the start the four rows above the bottom row are masked.
+        // At the start the four rows above the anchor are masked.
         effect.paint(&mut buf, frame, started);
         for x in 2..10 {
             assert_eq!(
-                buf[(x, 5)].symbol(),
+                buf[(x, anchor_y - 1)].symbol(),
                 " ",
                 "the row above the prompt is masked"
             );
             assert_eq!(
-                buf[(x, 2)].symbol(),
+                buf[(x, area.y)].symbol(),
                 " ",
                 "the top-most masked row is masked"
             );
-            assert_eq!(buf[(x, 1)].symbol(), "x", "the top row is revealed at once");
             assert_eq!(
-                buf[(0, 4)].symbol(),
+                buf[(0, anchor_y)].symbol(),
                 "x",
                 "outside the pane's columns is untouched"
             );
         }
-        assert_eq!(buf[(6, 0)].symbol(), "x", "above the pane is untouched");
-        assert_eq!(buf[(6, 6)].symbol(), "x", "below the pane is untouched");
         assert_eq!(
-            buf[(5, 4)].bg,
+            buf[(5, anchor_y)].symbol(),
+            "x",
+            "the prompt row is never masked"
+        );
+        assert_eq!(
+            buf[(5, anchor_y - 1)].bg,
             theme::bg(),
             "the mask is the frame's background"
         );
 
-        // Mid-flight fewer rows are hidden.
+        // Mid-flight fewer rows are hidden — still ending above the anchor.
         let mut buf = Buffer::empty(frame);
         for y in 0..frame.height {
             for x in 0..frame.width {
@@ -282,11 +307,21 @@ mod tests {
         }
         effect.paint(&mut buf, frame, started + DURATION / 2);
         assert_eq!(
-            buf[(5, 5)].symbol(),
+            buf[(5, anchor_y - 1)].symbol(),
             " ",
-            "the bottom-most row is still masked"
+            "the row nearest the prompt is masked last"
         );
-        assert_eq!(buf[(5, 3)].symbol(), "x", "more rows have been revealed");
+        assert_eq!(
+            buf[(5, anchor_y - 2)].symbol(),
+            " ",
+            "the second row above the prompt is still masked"
+        );
+        assert_eq!(
+            buf[(5, anchor_y - 3)].symbol(),
+            "x",
+            "more rows have been revealed"
+        );
+        assert_eq!(buf[(5, anchor_y)].symbol(), "x", "the prompt stays visible");
 
         // Settled: nothing is drawn (the grid shows through).
         let mut buf = Buffer::empty(frame);
@@ -303,6 +338,43 @@ mod tests {
         }
     }
 
+    /// BR-011: the mask is anchored at the cursor, not the pane's bottom. A
+    /// burst high on the screen used to mask the blank rows below the prompt
+    /// and leave the fresh lines untouched — the effect was invisible.
+    #[test]
+    fn paint_masks_the_lines_above_the_cursor_not_the_pane_bottom() {
+        let started = Instant::now();
+        let mut effect = Output::default();
+        let area = Rect::new(0, 0, 10, 10);
+        effect.start(
+            Goal::Output {
+                area,
+                rows: 4,
+                anchor_row: 3,
+            },
+            started,
+        );
+        let frame = Rect::new(0, 0, 10, 10);
+        let mut buf = Buffer::empty(frame);
+        for y in 0..frame.height {
+            for x in 0..frame.width {
+                buf[(x, y)].set_char('x');
+            }
+        }
+        effect.paint(&mut buf, frame, started);
+        for y in 0..3 {
+            assert_eq!(buf[(0, y)].symbol(), " ", "the fresh lines are masked");
+        }
+        assert_eq!(buf[(0, 3)].symbol(), "x", "the prompt row is untouched");
+        for y in 4..10 {
+            assert_eq!(
+                buf[(0, y)].symbol(),
+                "x",
+                "the blank rows below the prompt are untouched (row {y})"
+            );
+        }
+    }
+
     /// A recorded pane reaching past the frame clips cell by cell — no panic,
     /// no out-of-range write.
     #[test]
@@ -313,6 +385,7 @@ mod tests {
             Goal::Output {
                 area: Rect::new(8, 3, 10, 6),
                 rows: 6,
+                anchor_row: 1,
             },
             started,
         );
@@ -324,13 +397,13 @@ mod tests {
             }
         }
         effect.paint(&mut buf, frame, started);
-        assert_eq!(buf[(8, 4)].symbol(), " ", "the shared bottom row is masked");
-        assert_eq!(buf[(9, 4)].symbol(), " ", "and its neighbour");
         assert_eq!(
             buf[(8, 3)].symbol(),
-            "x",
-            "rows outside the frame are untouched"
+            " ",
+            "the row above the anchor is masked"
         );
+        assert_eq!(buf[(9, 3)].symbol(), " ", "and its neighbour");
+        assert_eq!(buf[(8, 4)].symbol(), "x", "the anchor row is untouched");
         assert_eq!(
             buf[(0, 0)].symbol(),
             "x",
