@@ -83,12 +83,13 @@ The inline overlay and the commit path (`commit_transcript`, 8212) use the same
    `width`; a `debug_assert!` in the compose path checks display width
    (`unicode-width`, already a dependency) for *every* line in the body and
    the header. Clipping in `paint_panel` becomes impossible, not just unlikely.
-3. **Head wrapping policy**: `> {prompt}`, `> ran: {command}`, `· {note}` and
-   the approval line wrap with a hanging indent under the marker (the answer's
-   convention), or truncate with a visible `…` where a value is expected to be
-   short. The approval command must always be fully readable — that is the
-   acceptance case: approve a 300-character `git commit -m` and see every
-   character.
+3. **Head lines wrap** (owner decision, this session — "wrapping is fine"):
+   `> {prompt}`, `> ran: {command}`, `· {note}` and the approval line wrap with
+   a hanging indent under the marker (the answer's convention), so no head
+   content is ever shortened. The approval command must be fully readable —
+   that is the acceptance case: approve a 300-character `git commit -m` and see
+   every character. A step that runs a *huge* command may take several rows;
+   that is the accepted cost of never hiding what ran.
 4. **Compaction note placement**: `panel_body_lines` must insert the note at
    the top of *the live turn's* body (as `commit_transcript` does with
    `body.insert(0, note.line())` at 8233), not `splice(0..0)` above all
@@ -176,10 +177,8 @@ The inline overlay and the commit path (`commit_transcript`, 8212) use the same
 
 ## Open questions
 
-- Head lines: **wrap** or **truncate with `…`**? Recommendation: wrap the
-  prompt, the approval command and notes (content the user must read); truncate
-  step displays to one line with `…` (a 300-character `ran:` line crowds out
-  the answer). Either way the invariant is width ≤ width.
+- ~~Head lines: wrap or truncate with `…`?~~ **Resolved by the owner: wrapping.**
+  Every head line wraps with a hanging indent; nothing in the head is elided.
 - Should the panel and the overlay share the *entire* composer, or only the
   head? Recommendation: start with the head; the answer renderer already
   agrees, and unifying further is a second refactor.
