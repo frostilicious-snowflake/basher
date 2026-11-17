@@ -151,6 +151,22 @@ Copy this block, fill it in, and append it under **Open reports**:
 - **Reproduce**: `python3 scripts/smoke_split_panel.py`.
 - **Status**: `captured`
 
+### BR-010 — `smoke_settings_parity.py` A3 fails on a broken fixture
+
+- **Captured**: 2026-11-17 · while verifying BR-009 (fails identically on 0.19.0)
+- **Severity**: S3 (a suite we trust is reporting red)
+- **Component**: `scripts/smoke_settings_parity.py`, `scripts/smoke_ai_output.py` (`Session`)
+- **What happens**: the fixture passes a *whole config object* as `Session`'s
+  `llm` argument (`{"llm": {"mode": "disabled"}, "tools": …, "ui": …}`), and
+  `Session` wraps it again (`{"llm": llm}`), so `llm.mode` is absent and the
+  app starts with the default AI on. A3 waits for `AI — off` and fails; A2b
+  passes only because it checks for text that is absent either way, and the
+  fixture's `tools.fetch`/`ui.splash` settings are never written at all.
+- **What should happen**: `Session` takes `llm`, `tools` and `ui` separately (or
+  the smoke writes the config itself), so A2b/A3 test the off state they name.
+- **Reproduce**: `python3 scripts/smoke_settings_parity.py` (A3 red).
+- **Status**: `captured`
+
 ### BR-008 — Every build warns about `Vendor::Apple` never being constructed
 
 - **Captured**: 2026-11-17 · noticed in every verification build this sprint

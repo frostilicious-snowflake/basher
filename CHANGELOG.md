@@ -7,6 +7,23 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- **Basher 0.19.1.** A bugfix: a `:`-command typed in the human lane runs its
+  built-in again (BR-009). The lane now dispatches `builtins::parse_line`
+  **before** `intent::route`, whose `:` arm assumes that dispatch already ran
+  — so `:settings` no longer reaches bash, whose `command not found` the 127
+  seam turned into an assistant turn (the model then opened the panel as a
+  `basher` action, *after* its reply). The old `:` fall-through is gone too: it
+  sent the colon to bash and the rest of the word to the lane, splitting the
+  command. The lane owns the whole line whenever it is active, and `Enter` runs
+  the built-in (or its unknown-name notice) — never the shell, never the model.
+  `:undo` mid-turn now refuses with a notice, like `:resume`, because the lane
+  can reach built-ins while a turn runs. Verified by 1 new unit test and the
+  two new checks (g/g2) in `scripts/smoke_human_lane.py` (16/16), with
+  `smoke_go_mode.py` 24/24 and `smoke_quit.py` 5/5; `cargo test` 1453 passed /
+  0 failed / 3 ignored.
+
 ### Added
 
 - **"Just go": explicit trust and session-wide AUTO (task 109, DC-096).** The
@@ -2219,6 +2236,34 @@ and this project adheres to semantic versioning.
   - Defensive anchors: the overlay can never paint past the grid bottom
     (out-of-range anchor draws nothing), the AI row skips an out-of-range row,
     and the cursor is only positioned inside the area.
+
+### Session — 2026-11-17 (BR-009: a `:`-command typed in the lane runs its built-in)
+
+The owner: *"After writing commands, they're sent to the AI instead of running.
+Typing :settings, routs to the AI first, and after the AI's reply the setting
+panel is opened up."* The root cause was the lane's submit path calling
+`intent::route` without the built-in dispatch the router's `:` arm documents:
+the line went to bash as `:settings`, bash answered 127, and the seam started
+an assistant turn with it — the model then opened the panel through its
+`basher` tool, after the reply. The empty-lane `:` fall-through made it worse
+by splitting the word: the colon reached bash and the rest of the line landed
+in the lane. `submit_lane_line` now runs `builtins::parse_line` first (the same
+dispatch AI mode uses, shared through `apply_builtin` so the unknown-name
+notice cannot drift), `:` is lane text whenever the lane is active, and the
+built-ins that would open a surface invisible under a live turn (`:undo`,
+`:exit`, `:go`'s confirmation, `:explain`) refuse with a notice instead of
+swallowing keys behind the transcript. Verified: `cargo test` **1453 passed** /
+0 failed / 3 ignored, `cargo fmt --check` clean, `cargo build --release` clean,
+`smoke_human_lane.py` **16/16** (new checks g/g2 prove the built-in runs, that
+`:settings` opens the panel directly, and that no assistant turn starts),
+`smoke_go_mode.py` 24/24, `smoke_quit.py` 5/5;
+`smoke_intent_routing.py` 9/11 (the two documented environmental failures) and
+`smoke_settings_parity.py` 14/15 (A3's broken fixture, pre-existing and
+captured as BR-010). 0.19.1. **Residuals**: the lane still has no paste path
+(BR-002); `:kill` mid-turn still cannot see the turn's commands because the
+conversation state belongs to the agent thread; and a built-in that opens a
+full-screen surface (`:settings`) is refused mid-turn exactly as Alt+S is —
+the lane made it reachable, not reachable *through* the turn.
 
 ### Session — 2026-11-17 (task 109: "just go" — explicit trust and AUTO)
 

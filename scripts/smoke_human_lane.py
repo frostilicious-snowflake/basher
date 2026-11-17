@@ -16,7 +16,9 @@ Four sessions, one per surface:
      creates, which the agent's `cat` reads; two assistant lines are queued,
      counted in the strip, and run after the commit in order (c).
   B. A stop: the queue survives it and is offered (`> queued: …` + the strip
-     count), and `Esc` never kills the command the *user* is running (d).
+     count), `Esc` never kills the command the *user* is running (d), and a
+     `:`-command typed into the active lane runs its built-in instead of
+     reaching the shell or the assistant (g, task 112/BR-009).
   C. The control: the scripted turn with the lane never touched — the rows
      the commit writes.
   D. The lane used and emptied: the *same* rows as C, byte for byte — the
@@ -410,6 +412,46 @@ def run_session_b(checks):
                 "d: a stop keeps the queue and offers it",
                 offered and not_drained,
                 text[-600:],
+            )
+        )
+
+        # (g) A `:`-command typed while the queue keeps the lane active runs
+        # Basher's own dispatch (task 112, BR-009): it is never a shell line
+        # (bash's 127 would hand it to the assistant) and never chat, and the
+        # queued prompt is untouched.
+        session.send(":ro\r")
+        readonly = session.wait_for(
+            lambda s: "read-only mode on" in s.text(), timeout=10
+        )
+        session.pump(0.5)
+        text = session.text()
+        checks.append(
+            (
+                "g: a `:`-command in the lane runs its built-in, not the assistant",
+                readonly
+                and not has_row(session, "> :ro")
+                and "> queued: kept prompt" in text,
+                text[-500:],
+            )
+        )
+        # Put read-only back so the rest of the session is unchanged.
+        session.send(":ro\r")
+        session.wait_for(lambda s: "read-only mode off" in s.text(), timeout=10)
+
+        # (g2) The reported command itself: `:settings` typed while the queue
+        # keeps the lane active opens the panel directly. Before the fix it
+        # reached bash, the 127 seam started a turn, and the panel opened only
+        # after the model's reply (as its `basher` action).
+        session.send(":settings\r")
+        opened = session.wait_for(lambda s: "basher — settings" in s.text(), timeout=20)
+        session.send("\x1b")
+        session.pump(1.0)
+        text = session.text()
+        checks.append(
+            (
+                "g2: a `:settings` in the lane opens the panel with no assistant turn",
+                opened and "> :settings" not in text,
+                text[-500:],
             )
         )
 

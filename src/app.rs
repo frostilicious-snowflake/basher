@@ -2421,6 +2421,44 @@ fn should_drain_queue(failed: bool, queued: usize, quit: bool, turn_running: boo
     !failed && !quit && !turn_running && queued > 0
 }
 
+/// Where one submitted lane line goes (task 112, amending DC-095's `:`
+/// fall-through): a built-in `:`-command is the lane's own dispatch, because
+/// [`input::intent::route`] assumes that dispatch already happened (its `:`
+/// arm returns `Shell`); everything else keeps the shared router.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LaneSubmit {
+    /// A `:`-command (a known one, or `Unknown`): run it, never the shell and
+    /// never the model.
+    Builtin(builtins::Builtin),
+    /// The assistant's line: queued, or a turn when none is running.
+    Ai,
+    /// The shell's line: run it now. `ask` keeps the trace honest — an ask
+    /// gate's default is the shell, so it is not a separate destination.
+    Shell { ask: bool },
+}
+
+/// Decide where a lane line goes **before** it can touch the PTY (task 112,
+/// BR-009). The built-in check comes first: `intent::route`'s `:` arm is a
+/// documented no-op ("the built-in dispatch runs before this"), and without
+/// it the lane sent `:settings` to bash, whose `command not found` the 127
+/// seam answered with an assistant turn — whose model then opened the
+/// settings panel as a `basher` action, after the reply.
+#[must_use]
+fn lane_submit(
+    line: &str,
+    is_command: &dyn Fn(&str) -> bool,
+    ctx: input::intent::Context,
+) -> LaneSubmit {
+    if let Some(builtin) = builtins::parse_line(line) {
+        return LaneSubmit::Builtin(builtin);
+    }
+    match input::intent::route(line, is_command, ctx) {
+        input::intent::Route::Ai => LaneSubmit::Ai,
+        input::intent::Route::Shell => LaneSubmit::Shell { ask: false },
+        input::intent::Route::Ask(_) => LaneSubmit::Shell { ask: true },
+    }
+}
+
 /// The lease a human shell command holds (task 110, DC-095): set when the
 /// lane submits a shell line, cleared when the shell is back at its prompt.
 /// `run_command` reads the shared flag; this side keeps the bookkeeping that
@@ -6925,6 +6963,17 @@ impl App {
     /// model's `basher` tool). Nothing else about the app changes: quitting
     /// happens only if the user answers `y`.
     fn confirm_exit(&mut self, source: Option<&str>) {
+        // A turn owns the overlay (task 112): a confirmation opened from the
+        // lane would be invisible behind the live transcript while still
+        // eating `y`/`n`. Refuse it with a notice, like `:settings`.
+        if self.turn.is_some() {
+            self.notice = Some((
+                "a turn is running — Esc stops it first, then quit".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
         self.exit_choice = Some(ExitChoice {
             prompt: exit_choice_line(source),
         });
@@ -6937,6 +6986,17 @@ impl App {
     /// the observation points, and the restore guard needs it. A notice
     /// for the degenerate cases (no journal, nothing undoable).
     fn open_undo(&mut self) {
+        // A turn owns the overlay (task 112): the lane can now reach `:undo`
+        // mid-turn, but the list would fight the live transcript for the same
+        // rows — say so instead, exactly as `:resume` does.
+        if self.turn.is_some() {
+            self.notice = Some((
+                "a turn is running — :undo is unavailable until it ends".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
         let Some(journal) = crate::journal::get() else {
             self.notice = Some((
                 "journal: not initialized — nothing to undo".to_owned(),
@@ -7620,10 +7680,28 @@ impl App {
         std::mem::take(&mut self.quit_requested)
     }
 
-    /// Submit an AI-mode line to the AI (DC-021): echo it into the grid (the
-    /// shell never receives it) so the prompt row reads like the shell had
-    /// echoed the input, then start the turn. The committed transcript lands
-    /// directly below it, and the fresh prompt reappears under that.
+    /// Dispatch one built-in and fold its one-bit "leave" outcome into
+    /// `quit_requested` (task 112): AI mode, the human lane and the palette
+    /// all end here, so the unknown-name notice cannot drift between them.
+    fn apply_builtin(&mut self, builtin: builtins::Builtin) {
+        match builtin {
+            builtins::Builtin::Unknown(name) => {
+                self.notice = Some((
+                    format!("unknown built-in command '{name}' — press F1 for the command list"),
+                    Instant::now(),
+                ));
+                self.dirty = true;
+            }
+            builtin => {
+                if self.run_builtin(builtin) {
+                    // The built-in asked to leave (the settings panel's quit):
+                    // the event loop takes the teardown.
+                    self.quit_requested = true;
+                }
+            }
+        }
+    }
+
     /// Run a built-in `:`-command (task 046). One dispatch serves both
     /// input paths: the shell prompt (a `:`-line intercepted by
     /// `LineWatcher`, DC-011) and AI mode (where the line would otherwise be
@@ -8170,30 +8248,19 @@ impl App {
         self.dirty = true;
     }
 
+    /// Submit an AI-mode line to the AI (DC-021): echo it into the grid (the
+    /// shell never receives it) so the prompt row reads like the shell had
+    /// echoed the input, then start the turn. The committed transcript lands
+    /// directly below it, and the fresh prompt reappears under that.
     fn submit_ai_line(&mut self, line: String) {
         // Task 046: a built-in `:`-command runs in AI mode too. Without this
         // the line went to the model as chat — which is how `:compress`
         // produced "a summary of the conversation" and evicted nothing.
+        // Task 112: the dispatch itself is `apply_builtin`, shared with the
+        // human lane, so the two paths cannot drift.
         if let Some(builtin) = builtins::parse_line(&line) {
             self.state.feed(format!("{line}\r\n").as_bytes());
-            match builtin {
-                builtins::Builtin::Unknown(name) => {
-                    self.notice = Some((
-                        format!(
-                            "unknown built-in command '{name}' — press F1 for the command list"
-                        ),
-                        Instant::now(),
-                    ));
-                    self.dirty = true;
-                }
-                builtin => {
-                    if self.run_builtin(builtin) {
-                        // The built-in asked to leave (the settings panel's
-                        // quit): the event loop takes the teardown.
-                        self.quit_requested = true;
-                    }
-                }
-            }
+            self.apply_builtin(builtin);
             return;
         }
         // `exit`/`quit`/`logout` typed in AI mode (task 084): here the words
@@ -9386,7 +9453,13 @@ impl App {
     fn explain_last_output(&mut self) {
         if self.turn.is_some() {
             // A running turn owns the keyboard (the routing gate already
-            // excludes this; the guard keeps the method safe standalone).
+            // excludes this; the guard keeps the method safe standalone and
+            // now speaks — the lane can reach `:explain` mid-turn, task 112).
+            self.notice = Some((
+                "a turn is running — Esc stops it first, then :explain".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
             return;
         }
         // Task 057: the rolling capture is a byte stream and cannot represent
@@ -10194,9 +10267,10 @@ impl App {
     }
 
     /// `Enter` in the human lane (task 110, DC-095): route the line exactly
-    /// as the shell prompt does, then run it — now, if it is a shell command;
-    /// queued, if it is for the assistant (one turn at a time is a property
-    /// of the conversation and the overlay, not a resource limit).
+    /// as the shell prompt does, then run it — a built-in `:`-command runs
+    /// Basher's own dispatch (task 112), a shell command runs now, and an
+    /// assistant line is queued (one turn at a time is a property of the
+    /// conversation and the overlay, not a resource limit).
     ///
     /// `Route::Ask` runs in the shell: the ask gate's own default is the
     /// shell (`⏎/n = shell`), and raising a second modal under a running turn
@@ -10212,7 +10286,7 @@ impl App {
             return;
         };
         let ai_on = AiAvailability::from_config(&self.config).is_enabled();
-        let route = input::intent::route(
+        let destination = lane_submit(
             &line,
             &|word| self.known_commands.contains(word),
             input::intent::Context {
@@ -10220,10 +10294,11 @@ impl App {
                 after_ai: self.last_was_ai,
             },
         );
-        let class = match route {
-            input::intent::Route::Ai => "assistant",
-            input::intent::Route::Shell => "shell",
-            input::intent::Route::Ask(_) => "ask→shell",
+        let class = match &destination {
+            LaneSubmit::Builtin(_) => "built-in",
+            LaneSubmit::Ai => "assistant",
+            LaneSubmit::Shell { ask: false } => "shell",
+            LaneSubmit::Shell { ask: true } => "ask→shell",
         };
         // Trace the length and the class, never the text (requirement 10).
         crate::trace::log(format!(
@@ -10231,8 +10306,11 @@ impl App {
             line.chars().count(),
             self.turn.is_some()
         ));
-        match route {
-            input::intent::Route::Ai => {
+        match destination {
+            // A `:`-command belongs to Basher, wherever it was typed (task
+            // 112): the lane is not a shell line and must never become one.
+            LaneSubmit::Builtin(builtin) => self.apply_builtin(builtin),
+            LaneSubmit::Ai => {
                 if self.turn.is_some() {
                     self.queue_line(line);
                 } else {
@@ -10241,7 +10319,7 @@ impl App {
                     self.start_turn(line);
                 }
             }
-            input::intent::Route::Shell | input::intent::Route::Ask(_) => {
+            LaneSubmit::Shell { .. } => {
                 self.run_human_now(&line);
             }
         }
@@ -10356,9 +10434,10 @@ impl App {
     /// Whether the human lane owns this key at the *shell prompt* (task 110,
     /// DC-095): the lane is active, no panel or full-screen app owns the
     /// screen, AI mode is off (its own editor owns the prompt row), and the
-    /// key is one of the lane's — Enter, Esc, or an editing key. A `:` typed
-    /// into an empty lane is left to the built-in dispatch, so `:settings`
-    /// and the command list stay reachable while a queue is waiting.
+    /// key is one of the lane's — Enter, Esc, or an editing key. `:` is lane
+    /// text too (task 112): the submit path runs the built-in, so
+    /// `:settings` and the command list stay reachable while a queue waits,
+    /// and a line is never split between bash and the lane.
     #[must_use]
     fn prompt_lane_owns(&self, key: &KeyEvent) -> bool {
         if key.kind != KeyEventKind::Press
@@ -10371,14 +10450,6 @@ impl App {
         }
         if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
             return true;
-        }
-        if self.human.editor.is_empty()
-            && matches!(key.code, KeyCode::Char(':'))
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            return false;
         }
         is_lane_edit_key(key)
     }
@@ -11204,6 +11275,17 @@ impl App {
     /// - A confirmation already open → this repeat `:go` is the confirmation.
     /// - Otherwise → open the gate and explain what it means.
     fn request_go(&mut self) {
+        // A turn owns the overlay (task 112): the confirmation would be
+        // invisible behind the live transcript while its keys still reached
+        // the gate. `:go off` stays live — it removes a mode, never adds one.
+        if self.turn.is_some() {
+            self.notice = Some((
+                "a turn is running — Esc stops it first, then :go".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
                 "AI is not configured — :go needs it".to_owned(),
@@ -11924,9 +12006,7 @@ impl App {
         self.palette = None;
         self.dirty = true;
         if let Some(builtin) = builtins::parse_line(command.unwrap_or_default()) {
-            if self.run_builtin(builtin) {
-                self.quit_requested = true;
-            }
+            self.apply_builtin(builtin);
         }
     }
 
@@ -14359,6 +14439,56 @@ mod tests {
         assert_eq!(
             lane_edit(&KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)),
             Some(LaneEdit::Insert('A'))
+        );
+    }
+
+    /// Task 112 / BR-009: the lane's submit destination. A `:`-line is the
+    /// lane's own built-in dispatch and never reaches `intent::route`'s
+    /// `Shell` arm (which assumes that dispatch already ran) — the regression
+    /// that sent `:settings` to bash, whose `command not found` the 127 seam
+    /// then handed to the assistant.
+    #[test]
+    fn a_lane_builtin_is_dispatched_before_the_router_br_009() {
+        let none = |_: &str| false;
+        let ctx = input::intent::Context {
+            ai_enabled: true,
+            after_ai: false,
+        };
+        assert_eq!(
+            lane_submit(":settings", &none, ctx),
+            LaneSubmit::Builtin(builtins::Builtin::Settings)
+        );
+        assert_eq!(
+            lane_submit("  :ro  ", &none, ctx),
+            LaneSubmit::Builtin(builtins::Builtin::ReadOnly),
+            "the parser trims, exactly as the shell prompt's watcher does"
+        );
+        assert_eq!(
+            lane_submit(":nope", &none, ctx),
+            LaneSubmit::Builtin(builtins::Builtin::Unknown("nope".to_owned())),
+            "an unknown `:`-line is still Basher's: a notice, never chat"
+        );
+        // Everything else keeps the shared router exactly as before.
+        assert_eq!(
+            lane_submit("git status", &|word| word == "git", ctx),
+            LaneSubmit::Shell { ask: false }
+        );
+        assert_eq!(
+            lane_submit("explain the widget", &none, ctx),
+            LaneSubmit::Ai
+        );
+        // With the assistant off, a non-command line is the shell's — the
+        // pre-AI behaviour — and `:`-lines are still built-ins.
+        assert_eq!(
+            lane_submit(
+                "explain the widget",
+                &none,
+                input::intent::Context {
+                    ai_enabled: false,
+                    after_ai: false,
+                }
+            ),
+            LaneSubmit::Shell { ask: false }
         );
     }
 
