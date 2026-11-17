@@ -276,6 +276,56 @@ mod tests {
     }
 
     #[test]
+    fn a_flood_does_not_drag_a_scrolled_back_viewport() {
+        // Task 108 (DC-093): while the user is scrolled back, new output must
+        // not drag the view. alacritty keeps the *visible lines* fixed when the
+        // grid scrolls under a non-zero display offset, so Basher's shell path
+        // (a plain `feed`) needs no special case — this pins that guarantee,
+        // which the `↓ N new lines` affordance is built on.
+        let mut state = TerminalState::new(6, 20);
+        for i in 0..40 {
+            state.feed(format!("line {i}\r\n").as_bytes());
+        }
+        state
+            .term()
+            .scroll_display(alacritty_terminal::grid::Scroll::Delta(5));
+        assert!(
+            state.term().grid().display_offset() > 0,
+            "the viewport is scrolled back"
+        );
+        let before = viewport_text(&mut state);
+        for i in 0..5_000 {
+            state.feed(format!("flood {i}\r\n").as_bytes());
+        }
+        assert_eq!(
+            viewport_text(&mut state),
+            before,
+            "5000 lines arrived and the viewport must not have moved"
+        );
+        // And the explicit way back to the live output (the `End` key).
+        state
+            .term()
+            .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+        assert_eq!(state.term().grid().display_offset(), 0);
+        assert_ne!(viewport_text(&mut state), before);
+    }
+
+    /// The visible grid as text — through the same renderer the frame uses.
+    fn viewport_text(state: &mut TerminalState) -> String {
+        let area = ratatui::layout::Rect::new(0, 0, 20, 6);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        crate::terminal::render::draw(&mut buf, state.term(), area);
+        let mut out = String::new();
+        for y in 0..6 {
+            for x in 0..20 {
+                out.push(buf[(x, y)].symbol().chars().next().unwrap_or(' '));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
     fn pty_size_floors_degenerate_sizes_at_the_grid_minimum() {
         // Degenerate sizes are floored to 2x2, matching the grid minimum.
         assert_eq!(pty_size(0, 0), (2, 2));

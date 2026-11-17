@@ -9,6 +9,36 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **A gate, a scrollback and an escape of Basher's own (task 108, DC-093).**
+  Basher's modals now outrank a program's keyboard. While an approval (or a
+  quote/exit choice) is pending and a foreground program or a full-screen app
+  owns the tty, the gate is **deferred**: it is queued until the shell owns the
+  tty again, its line stops advertising `[y/N/d/a]` (it reads `⏸ approval waits
+  for the program to exit · <command>` instead, no reverse video), the strip
+  says the same, and **printable keys are swallowed** so a `y` can never
+  confirm something inside that program. `Ctrl+C` still reaches the program, so
+  it can always be interrupted and the shell — and the gate — regained. Three
+  new surfaces come with it:
+  - **The scrollback is always Basher's.** `Ctrl+Alt+↑/↓` (macOS
+    `Ctrl+Shift+↑/↓`) and `PageUp`/`PageDown` scroll Basher's viewport in
+    **every** mode — app mode, over a foreground program, during a turn, with
+    the panel closed — and are never forwarded. This deliberately amends
+    DC-047, which had handed those keys to the app: "can't scroll" was
+    structural without it. `Shift`+wheel and the plain-wheel rule (DC-022) are
+    unchanged. The classification is one pure, unit-tested function
+    (`input::key_ownership`) consulted before the passthrough branches.
+  - **The strip says what is possible.** Over an alt-screen app it reads
+    `app owns the screen · no scrollback`; once the app tracks the mouse it
+    names the one gesture the app never receives (`Shift+wheel to scroll`).
+  - **`:reset` and `Ctrl+Alt+X`** (macOS `Ctrl+Shift+X`) — the ownership
+    escape. It sends `Ctrl+C` to the foreground job, then `reset` + `stty sane`
+    + a newline to the shell, and clears a **stuck alternate screen** (a
+    program that died inside it and never sent `ESC[?1049l`) in the state
+    machine as well as locally, so the interface is usable again. It never
+    types anything a password prompt could read, and it refuses while a turn
+    runs (Esc stops the turn first). Listed in `F1` and reachable from the
+    panel, so it is discoverable exactly where it is needed.
+
 - **A running command shows life (task 105).** While the agent runs a
   command, that step's leading `>` glyph in the transcript head animates
   with the reasoning spinner's braille frames at the same 100 ms cadence —
@@ -304,6 +334,13 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.16.0.** The crate version moves to `0.16.0` — a *feature* bump
+  under the rule in `AGENTS.md` § Versioning (a new capability bumps `y` and
+  resets `z`). Task 108 (DC-093) adds a new built-in (`:reset`), a new chord
+  (`Ctrl+Alt+X`) and a new piece of user-visible state (the strip's note), so
+  the digit that moves is the feature digit even though the card is a bugfix:
+  a fix that arrives with a new surface is one bump, and it is the higher one.
+
 - **Basher 0.15.2.** The crate version moves to `0.15.2` — a *bugfix* bump
   under the rule in `AGENTS.md` § Versioning (a fix bumps `z`). It closes the
   hole task 107 (DC-092) found: a prose line typed at the prompt could be run
@@ -522,6 +559,36 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **A `y` meant for the gate can no longer land in a program (task 108,
+  DC-093).** The owner answered an approval with `y` and the screen filled with
+  `y` lines instead of the command running once. The gate was classified
+  *after* the `app_owns_screen` (DC-047) and `!shell_foreground` (DC-083)
+  passthrough branches, so while a full-screen app owned the screen — or a
+  foreground program owned the tty — **every** key was forwarded byte-for-byte
+  and the approval handler was never reached. The panel was the only exception,
+  and only while it had focus: `Esc` handed the keyboard back to the app with
+  the approval still pending, and the prompt was visible but unanswerable. The
+  gate now outranks both branches (see **Added**), so the key set can never be
+  advertised where it cannot reach the gate.
+
+- **A command that floods the screen no longer takes the viewport hostage
+  (task 108, DC-093).** Shell output was fed straight to the grid and nothing
+  contained a burst: a `yes`, a `while read` loop, a program echoing stdin, or
+  a package manager spamming progress could fill the screen faster than the
+  user could react. While the viewport is scrolled back the arriving lines are
+  now counted instead of dragging the view — the viewport stays pinned (DC-038's
+  rule, extended from the model's stream to the shell path), the strip says
+  what arrived (`↓ 1 234 new lines`), and `End` returns to the live output.
+  There is never an automatic yank to the bottom.
+
+- **A dead full-screen app no longer strands Basher in app mode (task 108,
+  DC-093).** `app_owns_screen` is read from the grid's alt-screen bit, which is
+  fed only by PTY output: a program killed while inside the alternate screen
+  never sends `ESC[?1049l`, so Basher kept believing an app owned the screen —
+  keys were forwarded as app keys, the wheel had no scrollback, and the mode
+  never cleared. `Ctrl+Alt+X` / `:reset` clears the bit in the state machine as
+  well as locally (see **Added**).
 
 - **A prose line can no longer reach bash without being routed (task 107,
   DC-092).** The owner typed a long prose sentence at the prompt and bash tried
@@ -4279,3 +4346,72 @@ DC-080 ask gate, so nothing is forwarded blind. Residuals: a shell in vi mode
 sequence *inside* the typed text of a wrapped continuation row could mis-anchor
 the prompt-character fallback (the settled-`ai_prompt` path avoids it; the ask
 gate catches the empty result).
+
+### Session — 2026-11-17 (task 108: the gate owns its keys, and a flood cannot take the viewport; 0.16.0)
+
+**Goal.** The owner's report — *"After some back-and-forth all of a sudden
+after pressing `y` to confirm a command, the screen was filled with `y` and I
+can't scroll anymore."* Card 108 treats "identify the program that echoed the
+`y`s" as part of the work: a reproduction harness first, then the fix.
+
+**What the harness found.** `scripts/smoke_gate_ownership.py` (new, 22 checks,
+stub LLM + isolated config, pyte for every screen assertion) reproduces each of
+the card's four facts on its own: (a) a stub turn raises an approval while a
+foreground program owns the tty, (b) the same while an alt-screen app owns the
+screen with the panel unfocused, (c) a command printing 5 000 lines while the
+viewport is scrolled back, (d) an app that dies inside the alt screen. Against
+the pre-fix build (`0.15.2`, HEAD `b6c25b2`) **10 of 22 checks fail**: the
+deferral and its strip notice (a, b), the `y` reaching the program and the app
+(the incident itself), `PageUp` scrolling and the flood pin (c), the two
+strip notes and the flood affordance, and — the real discriminator for (d) —
+*"the panel is the shell's again after the reset"*. The two ownership probes
+(`EV:7a`), the `Ctrl+C` forwarding control, the gate becoming answerable after
+the program exits, and the app-mode stranding itself pass on both builds: they
+are the reproduction, not the fix.
+
+**The fix.** Basher's own keys are classified **before** the `app_owns_screen`
+(DC-047) and `!shell_foreground` (DC-083) passthrough branches, in one pure
+function (`input::key_ownership`, order: scroll → bottom → reset → deferred
+gate → ordinary routing; `input::gate_state` is the deferral state machine).
+A pending gate while a program or an app owns the tty is *deferred*: the
+approval line swaps its marker for `⏸ approval waits for the program to exit ·`
+(no reverse video, no `[y/N/d/a]`), the strip says the same, printable keys are
+swallowed (so a `y` can never confirm something inside the program), `Ctrl+C`
+is still forwarded, and the gate becomes answerable the moment the shell owns
+the tty again. `Ctrl+Alt+↑/↓` (macOS `Ctrl+Shift+↑/↓`) and `PageUp`/`PageDown`
+now scroll Basher's viewport in every mode and are never forwarded — a
+deliberate amendment of DC-047, recorded in DC-093. `feed_grid` counts the
+lines that arrive while the viewport is scrolled back (alacritty already keeps
+the *visible* lines fixed) and the strip shows `↓ 1 234 new lines` until `End`
+returns to the live output. `Ctrl+Alt+X` / `:reset` (`input::RESET_SEQUENCE` =
+`\x03reset\nstty sane\n`) interrupts the foreground job, resets the terminal,
+and feeds `ESC[?1049l` into the state machine so a stuck alt-screen bit cannot
+survive; it refuses while a turn runs. Under `BASHER_TRACE=1`: every foreground
+transition, every `app_owns_screen` transition, every key *class* forwarded
+(code + modifiers, never the character), every approval decision, the deferral
+transitions, and the output rate with a `FLOOD` marker.
+
+**Verification.** `cargo test` **1412 passed / 0 failed / 3 ignored** (12 new:
+the key-order policy, the deferral state machine, the answer/interrupt sets,
+the scroll chords and bottom key, the reset chord and its byte sequence, the
+deferred gate line, the note priority, the thousands grouping, `:reset`'s
+parse, and the flood pin against a real `TerminalState`); `cargo fmt --check`
+clean; `cargo build --release` clean; `python3 scripts/i18n_check.py` OK (2
+locales, 510 keys). `scripts/smoke_gate_ownership.py` **22/22**. Existing
+smokes: `smoke_foreground_passthrough.py` 4/4 (DC-083's password rule intact),
+`smoke_palette.py` 7/7, `smoke_ai_output.py` 5/5, `smoke_turn_control.py` 7/7,
+`smoke_selection.py` 10/10; `smoke_split_panel.py` 27/30 and
+`smoke_app_mode.py` 17/20 — the same failures on the pre-fix build (the
+pre-existing ones; 3 in each). Version 0.15.2 → 0.16.0. Card →
+`tasks/done/108-gate-keys-and-flood-recovery.md`.
+
+**Deviations & residual.** `:reset` refuses while a turn runs (a visible notice,
+`Esc` stops the turn first) — the card's "guard against a running turn"; the
+card's own recovery case (a dead app with no turn) is unaffected. The bottom
+key is `End`, and only while the viewport is scrolled back, so `End` stays
+readline's at the live prompt. `PageUp`/`PageDown` scroll a whole page while
+`Ctrl+Alt+↑/↓` scrolls a wheel-sized step. Residuals: `PageUp`/`PageDown` are
+Basher's in app mode too, so an app that binds them for its own paging (vim,
+less) loses them — `Ctrl+Alt+↑/↓` and the wheel remain the app's paths, and
+DC-093 records the trade; and the flood count is per-drain, so a chunk with no
+newline (a progress bar) is not counted.

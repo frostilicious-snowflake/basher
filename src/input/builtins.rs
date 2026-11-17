@@ -87,6 +87,10 @@ pub enum Builtin {
     /// mouse drag, or `Shift`+drag over an app that tracks the mouse) to the
     /// host clipboard via OSC 52. The copy key `Ctrl+Shift+C` does the same.
     Copy,
+    /// `:reset` (task 108, DC-093) — the ownership escape: send `Ctrl+C` to
+    /// the foreground job, then `reset` + `stty sane` to the shell, and clear
+    /// a stuck alt-screen bit locally. The `Ctrl+Alt+X` chord does the same.
+    Reset,
     /// A `:`-prefixed line that is not a known built-in. Carries the trimmed
     /// name *without* the leading colon (empty for a bare `:`).
     Unknown(String),
@@ -476,6 +480,10 @@ impl LineWatcher {
                         } else if rest == "copy" {
                             // Copy the mouse selection (task 088, DC-075).
                             Some(Builtin::Copy)
+                        } else if rest == "reset" {
+                            // The ownership escape (task 108, DC-093): the
+                            // `Ctrl+Alt+X` chord as a typed command.
+                            Some(Builtin::Reset)
                         } else if let Some(args) = rest.strip_prefix("kill ") {
                             // `:kill <id|all> [force]`: stop one command (a
                             // unique fragment of its id is enough) or all of
@@ -810,6 +818,34 @@ mod tests {
         }
         // A longer word that merely starts with it is not a match.
         for line in [":quitter", ":exit now", ":quiet"] {
+            let mut watcher = LineWatcher::new();
+            type_str(&mut watcher, line);
+            assert!(
+                matches!(
+                    watcher.observe(&press(KeyCode::Enter)),
+                    Some(Builtin::Unknown(_))
+                ),
+                "{line} must stay unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_command_is_intercepted_and_swallows_its_enter() {
+        // Task 108 (DC-093): the ownership escape as a typed command.
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":reset");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Reset)
+        );
+        assert_eq!(
+            watcher.take_submitted_line(),
+            None,
+            "a built-in's Enter never reaches the shell"
+        );
+        // A longer word that merely starts with it is not a match.
+        for line in [":resetter", ":reset now", ":reset all"] {
             let mut watcher = LineWatcher::new();
             type_str(&mut watcher, line);
             assert!(

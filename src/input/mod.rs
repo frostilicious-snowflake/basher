@@ -29,7 +29,7 @@ pub enum InputAction {
 }
 
 /// Mouse-wheel scroll step (lines per notch).
-const WHEEL_STEP: usize = 3;
+pub const WHEEL_STEP: usize = 3;
 
 // ---- Basher's chords (tasks 057/058/091, DC-047/DC-076/DC-078) -------------
 //
@@ -62,6 +62,14 @@ pub enum Chord {
     AiMode,
     /// The topbar's read-only segment.
     ReadOnly,
+    /// The scrollback (task 108, DC-093): `Ctrl+Alt+↑/↓`, plus
+    /// `Ctrl+Shift+↑/↓` on macOS (DC-078). This chord is Basher's in *every*
+    /// mode and is never forwarded to a program or an app.
+    Scroll,
+    /// The ownership escape (task 108, DC-093): `Ctrl+Alt+X`, plus
+    /// `Ctrl+Shift+X` on macOS. Sends `Ctrl+C` to the foreground job, then
+    /// `reset` + `stty sane` to the shell, and clears a stuck alt-screen bit.
+    Reset,
 }
 
 /// The panel's chord text, chosen at compile time (task 091): the palette's
@@ -72,8 +80,10 @@ pub const PANEL_CHORD_TEXT: &str = if MACOS { "F12" } else { "Ctrl+Alt+B" };
 impl Chord {
     /// The chord in prose (`Ctrl+Alt+B`, `F12`, `Ctrl+Shift+↑/↓`) — for
     /// notices, the palette and documentation.
+    ///
+    /// `const` so the palette's static table can read it (task 108, DC-093).
     #[must_use]
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Panel => PANEL_CHORD_TEXT,
             Self::Settings => {
@@ -91,6 +101,20 @@ impl Chord {
                     "Alt+R"
                 }
             }
+            Self::Scroll => {
+                if MACOS {
+                    "Ctrl+Shift+↑/↓"
+                } else {
+                    "Ctrl+Alt+↑/↓"
+                }
+            }
+            Self::Reset => {
+                if MACOS {
+                    "Ctrl+Shift+X"
+                } else {
+                    "Ctrl+Alt+X"
+                }
+            }
         }
     }
 
@@ -98,7 +122,7 @@ impl Chord {
     /// platform's *default* terminal cannot deliver the chord (the mouse and
     /// the palette are the paths there, so a hint would be a lie).
     #[must_use]
-    pub fn hint(self) -> &'static str {
+    pub const fn hint(self) -> &'static str {
         match self {
             Self::Panel => {
                 if MACOS {
@@ -128,6 +152,10 @@ impl Chord {
                     "(R)"
                 }
             }
+            // No topbar segment advertises these two: the hint stays empty
+            // rather than naming a chord in a place that has no room for it
+            // (the palette and the notices carry the `label`).
+            Self::Scroll | Self::Reset => "",
         }
     }
 }
@@ -186,8 +214,11 @@ pub fn from_key(event: KeyEvent) -> InputAction {
         return InputAction::Quit;
     }
 
-    // Scrollback: `Ctrl+Alt+Up/Down` (chosen to avoid common shell and vim
-    // bindings), or `Ctrl+Shift+Up/Down` on macOS (task 091, DC-078).
+    // Scrollback: `Ctrl+Alt+↑/↓` (chosen to avoid common shell and vim
+    // bindings), or `Ctrl+Shift+↑/↓` on macOS (task 091, DC-078). The
+    // `PageUp`/`PageDown` forms are the loop's policy (task 108, DC-093) and
+    // are deliberately not part of this byte-level translator: a page needs
+    // the grid's height, which only the app knows.
     if is_chord(&event, KeyCode::Up, MACOS) {
         return InputAction::ScrollUp(WHEEL_STEP);
     }
@@ -200,6 +231,201 @@ pub fn from_key(event: KeyEvent) -> InputAction {
         Some(bytes) => InputAction::Raw(bytes),
         None => InputAction::None,
     }
+}
+
+// ---- Basher's own keys vs. a program's keyboard (task 108, DC-093) ---------
+//
+// Basher's modals and its viewport outrank a program's or a full-screen app's
+// keyboard. The classification lives here — pure and unit-tested — so the
+// event loop can consult it *before* the `app_owns_screen` / `!shell_foreground`
+// passthrough branches (DC-047/DC-083) instead of re-deriving the order.
+
+/// A Basher scrollback gesture (task 108, DC-093): the direction and how far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollGesture {
+    /// `Ctrl+Alt+↑` (macOS `Ctrl+Shift+↑`): one wheel-sized step towards older
+    /// output.
+    Up(usize),
+    /// `Ctrl+Alt+↓`: one wheel-sized step towards the live prompt.
+    Down(usize),
+    /// `PageUp`: a whole page towards older output.
+    PageUp,
+    /// `PageDown`: a whole page towards the live prompt.
+    PageDown,
+}
+
+/// Basher's scrollback chords (task 108, DC-093): `Ctrl+Alt+↑/↓` (macOS
+/// `Ctrl+Shift+↑/↓`, DC-078) and `PageUp`/`PageDown`.
+///
+/// These are Basher's in **every** mode — app mode, over a foreground program,
+/// during a turn and with the panel closed — and are never forwarded. This
+/// deliberately amends DC-047, which had forwarded them to the app: "can't
+/// scroll" was structural without it.
+#[must_use]
+pub fn scroll_key_action(key: &KeyEvent) -> Option<ScrollGesture> {
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    if is_chord(key, KeyCode::Up, MACOS) {
+        return Some(ScrollGesture::Up(WHEEL_STEP));
+    }
+    if is_chord(key, KeyCode::Down, MACOS) {
+        return Some(ScrollGesture::Down(WHEEL_STEP));
+    }
+    match key.code {
+        KeyCode::PageUp => Some(ScrollGesture::PageUp),
+        KeyCode::PageDown => Some(ScrollGesture::PageDown),
+        _ => None,
+    }
+}
+
+/// Whether `key` is the ownership escape (task 108, DC-093): `Ctrl+Alt+X`
+/// everywhere, plus `Ctrl+Shift+X` on macOS (DC-078). It never reaches the
+/// program or the app.
+#[must_use]
+pub fn is_reset_key(key: &KeyEvent) -> bool {
+    is_chord_char(key, 'x', MACOS)
+}
+
+/// The ownership escape's byte sequence (task 108, DC-093), written to the
+/// shell's PTY verbatim.
+///
+/// `Ctrl+C` first: it interrupts whatever foreground job owns the tty — a
+/// password prompt, a stuck `cat`, a program that never left the alternate
+/// screen — and never types anything, so no secret can be echoed. Then
+/// `reset` (ncurses: restores the terminal and clears the screen) and
+/// `stty sane` (the modes `reset` may not cover), each on its own line, so the
+/// shell runs them at its fresh prompt.
+pub const RESET_SEQUENCE: &[u8] = b"\x03reset\nstty sane\n";
+
+/// `Ctrl+C` — the one key a deferred gate still forwards, so the foreground
+/// program can always be interrupted and the shell (and the gate) regained
+/// (task 108, DC-093).
+#[must_use]
+pub fn is_interrupt_key(key: &KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+}
+
+/// The `End` key — "return to live output" while the viewport is scrolled
+/// back (task 108, DC-093). The caller gates it on a non-zero display offset,
+/// so at the live prompt `End` stays readline's end-of-line.
+#[must_use]
+pub fn is_bottom_key(key: &KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && key.code == KeyCode::End
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// Who owns the terminal right now, from Basher's point of view
+/// (DC-047/DC-083), for the gate precedence of DC-093.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtyOwner {
+    /// The shell's readline: Basher's keyboard is live.
+    Shell,
+    /// A foreground program owns the tty (DC-083) — `scp`, `ssh`, `sudo`,
+    /// `cat`, a REPL, a script.
+    Program,
+    /// A full-screen app owns the alternate screen (DC-047).
+    App,
+}
+
+/// The gate's state (task 108, DC-093): answerable only while the shell owns
+/// the tty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateState {
+    /// No Basher gate is waiting.
+    Idle,
+    /// A gate is pending and Basher owns the keyboard: answerable.
+    Answerable,
+    /// A gate is pending but a program or an app owns the tty: queued. The
+    /// prompt must not be shown as answerable, and printable keys must not
+    /// reach the owner.
+    Deferred,
+}
+
+/// The deferral state machine (task 108, DC-093): `Idle` → (`Answerable` ⇄
+/// `Deferred`) → `Idle`. Pure, so "defer → the shell returns → answerable" is
+/// a unit test.
+#[must_use]
+pub fn gate_state(pending: bool, owner: TtyOwner) -> GateState {
+    if !pending {
+        GateState::Idle
+    } else if owner == TtyOwner::Shell {
+        GateState::Answerable
+    } else {
+        GateState::Deferred
+    }
+}
+
+/// Whether this press is an *answer* a pending gate must keep away from a
+/// program or an app (task 108, DC-093): a printable character or `Enter`.
+///
+/// `Ctrl+C` is deliberately not one — it must always reach the program.
+#[must_use]
+pub fn is_gate_answer_key(key: &KeyEvent) -> bool {
+    if key.kind != KeyEventKind::Press {
+        return false;
+    }
+    match key.code {
+        KeyCode::Enter => true,
+        KeyCode::Char(_) => !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
+        _ => false,
+    }
+}
+
+/// Who owns one key press, in the order Basher must consult **before** its
+/// program/app passthrough branches (task 108, DC-093).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOwnership {
+    /// Basher's scrollback chord: the viewport scrolls, the key is never
+    /// forwarded.
+    Scroll(ScrollGesture),
+    /// `End` while the viewport is scrolled back: return to the live output
+    /// (task 108, DC-093). At the live prompt `End` stays readline's.
+    Bottom,
+    /// Basher's ownership escape: interrupt the foreground job and reset.
+    Reset,
+    /// A Basher gate is pending and a program or an app owns the tty: this
+    /// key is an answer, so it is swallowed.
+    GateDeferred,
+    /// Nothing above applies: the ordinary routing, including DC-047's and
+    /// DC-083's passthrough, is unchanged.
+    Normal,
+}
+
+/// The precedence of Basher's own keys over a program's or an app's keyboard
+/// (task 108, DC-093): **scroll** (always Basher's, and it can never confirm
+/// anything) → **the bottom key while scrolled back** → **the ownership
+/// escape** → **a pending gate** → the ordinary routing. One pure function, so
+/// the order is unit-tested rather than spread across the event loop's
+/// branches.
+#[must_use]
+pub fn key_ownership(
+    key: &KeyEvent,
+    gate_pending: bool,
+    owner: TtyOwner,
+    scrolled_back: bool,
+) -> KeyOwnership {
+    if let Some(gesture) = scroll_key_action(key) {
+        return KeyOwnership::Scroll(gesture);
+    }
+    if scrolled_back && is_bottom_key(key) {
+        return KeyOwnership::Bottom;
+    }
+    if is_reset_key(key) {
+        return KeyOwnership::Reset;
+    }
+    if gate_state(gate_pending, owner) == GateState::Deferred && is_gate_answer_key(key) {
+        return KeyOwnership::GateDeferred;
+    }
+    KeyOwnership::Normal
 }
 
 /// Translate a paste event into an [`InputAction`].
@@ -1493,5 +1719,224 @@ mod tests {
         let mut release = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
         release.kind = KeyEventKind::Release;
         assert_eq!(panel_key_action(&release, false), PanelKeyAction::Ignore);
+    }
+
+    /// Task 108 (DC-093): the key-order policy, in one place.
+    ///
+    /// Gate beats app mode; scroll beats passthrough; the ownership escape is
+    /// never forwarded; a plain key with no gate is still the app's.
+    #[test]
+    fn key_ownership_orders_the_gate_scroll_and_passthrough() {
+        let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let ctrl_alt_up = KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let page_down = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
+        let ctrl_alt_x = KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+
+        // Gate beats app mode: an answer is swallowed, never forwarded.
+        assert_eq!(
+            key_ownership(&y, true, TtyOwner::App, false),
+            KeyOwnership::GateDeferred
+        );
+        assert_eq!(
+            key_ownership(&enter, true, TtyOwner::App, false),
+            KeyOwnership::GateDeferred
+        );
+        // ... and the same over a foreground program.
+        assert_eq!(
+            key_ownership(&y, true, TtyOwner::Program, false),
+            KeyOwnership::GateDeferred
+        );
+        // With no gate, the app keeps its key (DC-047 unchanged).
+        assert_eq!(
+            key_ownership(&y, false, TtyOwner::App, false),
+            KeyOwnership::Normal
+        );
+        // Ctrl+C is never an answer: the program can always be interrupted.
+        assert_eq!(
+            key_ownership(&ctrl_c, true, TtyOwner::Program, false),
+            KeyOwnership::Normal
+        );
+        // Scroll beats passthrough, in every mode and even under a gate.
+        assert_eq!(
+            key_ownership(&ctrl_alt_up, false, TtyOwner::App, false),
+            KeyOwnership::Scroll(ScrollGesture::Up(WHEEL_STEP))
+        );
+        assert_eq!(
+            key_ownership(&page_down, true, TtyOwner::Program, false),
+            KeyOwnership::Scroll(ScrollGesture::PageDown)
+        );
+        // The ownership escape outranks a deferred gate and the app.
+        assert_eq!(
+            key_ownership(&ctrl_alt_x, true, TtyOwner::App, false),
+            KeyOwnership::Reset
+        );
+        assert_eq!(
+            key_ownership(&ctrl_alt_x, false, TtyOwner::Program, false),
+            KeyOwnership::Reset
+        );
+        // `End` is Basher's only while the viewport is scrolled back.
+        let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(
+            key_ownership(&end, false, TtyOwner::App, true),
+            KeyOwnership::Bottom
+        );
+        assert_eq!(
+            key_ownership(&end, false, TtyOwner::App, false),
+            KeyOwnership::Normal
+        );
+    }
+
+    /// Task 108 (DC-093): the deferral state machine — defer, the shell
+    /// returns, answerable again.
+    #[test]
+    fn the_gate_defers_only_while_a_program_or_an_app_owns_the_tty() {
+        assert_eq!(gate_state(false, TtyOwner::Shell), GateState::Idle);
+        assert_eq!(gate_state(false, TtyOwner::App), GateState::Idle);
+        assert_eq!(gate_state(true, TtyOwner::Shell), GateState::Answerable);
+        assert_eq!(gate_state(true, TtyOwner::Program), GateState::Deferred);
+        assert_eq!(gate_state(true, TtyOwner::App), GateState::Deferred);
+        // The transition the card asks for: deferred → the shell returns →
+        // answerable (nothing about the gate itself changed).
+        assert_eq!(gate_state(true, TtyOwner::App), GateState::Deferred);
+        assert_eq!(gate_state(true, TtyOwner::Shell), GateState::Answerable);
+    }
+
+    /// Task 108 (DC-093): what counts as an answer, and what is always the
+    /// program's.
+    #[test]
+    fn answers_are_printable_keys_and_enter_but_never_ctrl_c() {
+        assert!(is_gate_answer_key(&KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE
+        )));
+        assert!(is_gate_answer_key(&KeyEvent::new(
+            KeyCode::Char(' '),
+            KeyModifiers::NONE
+        )));
+        assert!(is_gate_answer_key(&KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE
+        )));
+        assert!(!is_gate_answer_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_gate_answer_key(&KeyEvent::new(
+            KeyCode::Up,
+            KeyModifiers::NONE
+        )));
+        assert!(is_interrupt_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_interrupt_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE
+        )));
+    }
+
+    /// Task 108 (DC-093): the scrollback chords and the bottom key.
+    #[test]
+    fn the_scroll_chords_and_the_bottom_key() {
+        assert_eq!(
+            scroll_key_action(&KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)),
+            Some(ScrollGesture::PageUp)
+        );
+        assert_eq!(
+            scroll_key_action(&KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+            Some(ScrollGesture::PageDown)
+        );
+        // The `Ctrl+Alt` form is a wheel-sized step, and the macOS
+        // `Ctrl+Shift` form is the same gesture (DC-078).
+        assert_eq!(
+            scroll_key_action(&KeyEvent::new(
+                KeyCode::Up,
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            Some(ScrollGesture::Up(WHEEL_STEP))
+        );
+        let ctrl_shift_down =
+            KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert_eq!(
+            scroll_key_action(&ctrl_shift_down),
+            if MACOS {
+                Some(ScrollGesture::Down(WHEEL_STEP))
+            } else {
+                None
+            },
+            "Ctrl+Shift+↓ is the scrollback only on macOS"
+        );
+        // A plain arrow is not a scrollback chord.
+        assert_eq!(
+            scroll_key_action(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            None
+        );
+        // The bottom key: a plain End, never a modified one.
+        assert!(is_bottom_key(&KeyEvent::new(
+            KeyCode::End,
+            KeyModifiers::NONE
+        )));
+        assert!(!is_bottom_key(&KeyEvent::new(
+            KeyCode::End,
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_bottom_key(&KeyEvent::new(
+            KeyCode::Home,
+            KeyModifiers::NONE
+        )));
+    }
+
+    /// Task 108 (DC-093): the ownership escape's chord, and that a *plain*
+    /// `Ctrl+X` (explain) is never it.
+    #[test]
+    fn the_reset_chord_is_ctrl_alt_x_never_plain_ctrl_x() {
+        assert!(is_reset_key(&KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        )));
+        assert!(is_reset_key(&KeyEvent::new(
+            KeyCode::Char('X'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        )));
+        // A default macOS terminal collapses `Ctrl+Shift+X` into the plain
+        // control byte, so only a terminal that reports SHIFT matches — the
+        // explain key is never stolen.
+        assert!(!is_reset_key(&KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_reset_key(&KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE
+        )));
+        // A release is never a chord.
+        let mut release = KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        release.kind = KeyEventKind::Release;
+        assert!(!is_reset_key(&release));
+    }
+
+    /// Task 108 (DC-093): the ownership escape's byte sequence — `Ctrl+C`
+    /// first (the foreground job is interrupted and no secret is ever typed),
+    /// then `reset` and `stty sane`, each on its own line, so the shell runs
+    /// them at its fresh prompt.
+    #[test]
+    fn the_reset_sequence_interrupts_first_and_never_types_a_password() {
+        assert_eq!(RESET_SEQUENCE, b"\x03reset\nstty sane\n");
+        // The first byte is Ctrl+C: the foreground job is interrupted before
+        // anything is written that the shell could read as input.
+        assert_eq!(RESET_SEQUENCE.first(), Some(&0x03));
+        // `reset` and `stty sane` are complete lines, never one run-together
+        // word, so the shell executes them.
+        assert!(RESET_SEQUENCE.ends_with(b"\n"));
+        let text = std::str::from_utf8(&RESET_SEQUENCE[1..]).unwrap_or_default();
+        assert_eq!(text.lines().collect::<Vec<_>>(), vec!["reset", "stty sane"]);
     }
 }

@@ -47,10 +47,85 @@ pub struct StripState {
     /// current spinner frame, so the segment agrees with the animated
     /// transcript head. `None` (no step running) keeps the segment static.
     pub turn_step_frame: Option<&'static str>,
+    /// A Basher state note (task 108, DC-093): what is possible *right now* —
+    /// `app owns the screen · no scrollback`, `Shift+wheel to scroll`,
+    /// `approval waits for the program to exit`, or the flood's
+    /// `↓ N new lines`. `None` when there is nothing to explain.
+    pub note: Option<String>,
 }
 
 /// The AFK banner label (task 025): what auto-runs and what still asks.
 pub const AFK_BANNER: &str = "⚠ AFK: read-only auto-run, writes need y";
+
+/// Over a full-screen app the alternate screen has no history, so the wheel
+/// scrolls nothing (task 108, DC-093): naming that beats silently ignoring the
+/// gesture.
+pub const APP_NO_SCROLLBACK: &str = "app owns the screen · no scrollback";
+
+/// Over a mouse-tracking app the wheel belongs to the app (DC-022): the one
+/// gesture the app never receives is the escape, and the strip names it.
+pub const SHIFT_WHEEL: &str = "Shift+wheel to scroll";
+
+/// A gate cannot be answered while a program or an app owns the tty
+/// (task 108, DC-093): the prompt waits for the shell to come back.
+pub const APPROVAL_WAITS: &str = "approval waits for the program to exit";
+
+/// The flood affordance: how many lines arrived below a scrolled-back
+/// viewport. Thousands are grouped with a space (`↓ 1 234 new lines`), the way
+/// the card reads.
+#[must_use]
+pub fn new_lines_note(count: usize) -> String {
+    format!(
+        "↓ {} new line{}",
+        group_thousands(count),
+        if count == 1 { "" } else { "s" }
+    )
+}
+
+/// `1234` → `1 234`. Local and tiny: the strip's other number format
+/// ([`format_tokens`]) rounds, and this one must not.
+fn group_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 && (bytes.len() - index) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(char::from(*byte));
+    }
+    out
+}
+
+/// The strip's state note for the current state (task 108, DC-093), in
+/// priority order: a deferred gate explains why the prompt is unanswerable,
+/// then what the viewport can do over an app, then the lines that arrived
+/// below a scrolled-back viewport. Pure, so the priority is a unit test.
+#[must_use]
+pub fn state_note(
+    approval_deferred: bool,
+    app_owns_screen: bool,
+    mouse_tracking: bool,
+    new_lines_below: usize,
+) -> Option<String> {
+    if approval_deferred {
+        return Some(APPROVAL_WAITS.to_owned());
+    }
+    if app_owns_screen {
+        return Some(
+            if mouse_tracking {
+                SHIFT_WHEEL
+            } else {
+                APP_NO_SCROLLBACK
+            }
+            .to_owned(),
+        );
+    }
+    if new_lines_below > 0 {
+        return Some(new_lines_note(new_lines_below));
+    }
+    None
+}
 
 /// One painted strip cell: a label at columns `[start, end)` (characters)
 /// and its style.
@@ -219,6 +294,20 @@ fn items(state: &StripState) -> Vec<StripItem> {
         });
     }
 
+    // The state note (task 108, DC-093): the one line that explains what the
+    // viewport can do right now — a full-screen app's missing scrollback, the
+    // `Shift+wheel` escape, a gate waiting for a program to exit, or the
+    // lines that arrived below a scrolled-back viewport. Amber-dim, so it
+    // reads as an explanation and never as the cwd.
+    if let Some(note) = &state.note {
+        out.push(StripItem {
+            label: note.clone(),
+            style: dim(theme::ansi(3)),
+            start: 0,
+            end: 0,
+        });
+    }
+
     out
 }
 
@@ -250,6 +339,15 @@ fn drop_rank(item: &StripItem) -> Option<u8> {
         // The live turn segment (task 086) is the affordance for stopping:
         // it drops after the cwd.
         Some(5)
+    } else if item.label.starts_with('↓')
+        || item.label == APP_NO_SCROLLBACK
+        || item.label == SHIFT_WHEEL
+        || item.label == APPROVAL_WAITS
+    {
+        // The state note (task 108, DC-093) is the explanation of what is
+        // possible: it survives every droppable item, and only the always-kept
+        // pair outlives it.
+        Some(6)
     } else {
         Some(4) // then the cwd
     }
@@ -322,6 +420,7 @@ mod tests {
             afk: false,
             turn_steps: None,
             turn_step_frame: None,
+            note: None,
         }
     }
 
@@ -706,5 +805,64 @@ mod tests {
         assert!(turn < narrowest(" tok"), "cost");
         // And the segment is there at the full width.
         assert!(has(full, "assistant:"));
+    }
+
+    /// Task 108 (DC-093): the flood note groups thousands with a space and
+    /// keeps the singular/plural honest.
+    #[test]
+    fn the_new_lines_note_groups_thousands() {
+        assert_eq!(new_lines_note(1), "↓ 1 new line");
+        assert_eq!(new_lines_note(2), "↓ 2 new lines");
+        assert_eq!(new_lines_note(999), "↓ 999 new lines");
+        assert_eq!(new_lines_note(1_000), "↓ 1 000 new lines");
+        assert_eq!(new_lines_note(1_234), "↓ 1 234 new lines");
+        assert_eq!(new_lines_note(1_234_567), "↓ 1 234 567 new lines");
+    }
+
+    /// Task 108 (DC-093): the note priority — a deferred gate first, then what
+    /// the app leaves possible, then the flood.
+    #[test]
+    fn the_state_note_prioritises_the_gate_then_the_app_then_the_flood() {
+        // Nothing to explain.
+        assert_eq!(state_note(false, false, false, 0), None);
+        // A scrolled-back viewport with new output below it.
+        assert_eq!(
+            state_note(false, false, false, 42).as_deref(),
+            Some("↓ 42 new lines")
+        );
+        // Over an app: no scrollback without mouse tracking, the escape with
+        // it (DC-022).
+        assert_eq!(
+            state_note(false, true, false, 0).as_deref(),
+            Some(APP_NO_SCROLLBACK)
+        );
+        assert_eq!(
+            state_note(false, true, true, 0).as_deref(),
+            Some(SHIFT_WHEEL)
+        );
+        // A deferred gate outranks both.
+        assert_eq!(
+            state_note(true, true, true, 7).as_deref(),
+            Some(APPROVAL_WAITS)
+        );
+    }
+
+    /// Task 108 (DC-093): the note survives every droppable item.
+    #[test]
+    fn the_state_note_drops_after_the_cwd_and_the_turn_segment() {
+        let st = StripState {
+            note: Some(APPROVAL_WAITS.to_owned()),
+            ..state()
+        };
+        let has = |w: usize, needle: &str| label(&segments(w, &st), needle).is_some();
+        let full = total_width(&items(&st)) as usize;
+        let narrowest = |needle: &str| {
+            (0..=full)
+                .find(|w| has(*w, needle))
+                .unwrap_or_else(|| panic!("{needle} never fits"))
+        };
+        assert!(narrowest(APPROVAL_WAITS) < narrowest("~/dev/basher"));
+        assert!(narrowest(APPROVAL_WAITS) < narrowest("ctx "));
+        assert!(has(full, APPROVAL_WAITS));
     }
 }

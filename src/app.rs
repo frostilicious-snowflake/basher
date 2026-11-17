@@ -96,6 +96,11 @@ const COMPRESS_KEEP_TURNS: usize = 1;
 const HUD_TICK: Duration = Duration::from_millis(1000);
 /// How long a one-line notice (e.g. an unknown `:`-command) stays visible.
 const NOTICE_DURATION: Duration = Duration::from_millis(1500);
+
+/// The line count in one second that the trace marks as a flood (task 108,
+/// DC-093). A screenful is ~30 lines: 200 in a second is a command the user
+/// cannot read as it arrives.
+const FLOOD_LINES: usize = 200;
 /// The readline kill-line byte (Ctrl+U): erases the half-typed built-in
 /// command from the shell's line editor after Basher swallows the Enter.
 const KILL_LINE: &[u8] = &[0x15];
@@ -1535,20 +1540,47 @@ fn head_line_to_line(t: &TLine) -> Line<'static> {
     ])
 }
 
+/// The approval line's marker while the gate is answerable (DC-028).
+const APPROVAL_MARKER: &str = "allow? [y/N/d/a] ";
+
+/// The approval line's marker while the gate is *deferred* (task 108,
+/// DC-093): a program or a full-screen app owns the tty, so the prompt is
+/// queued — the key set is never advertised where it cannot reach the gate.
+const APPROVAL_DEFERRED_MARKER: &str = "⏸ approval waits for the program to exit · ";
+
 /// The inline approval prompt as styled spans (task 021): the reverse-video
 /// base with the command's dangerous tokens (the [`crate::agent::is_destructive`]
 /// set) in red.
+///
+/// `deferred` (task 108, DC-093) swaps the answerable marker for the queued
+/// one and drops the reverse video: a prompt that cannot be answered must not
+/// look like one that can.
 #[must_use]
-fn approval_line(command: &str) -> Line<'static> {
-    let base = Style::default()
-        .fg(theme::fg())
-        .add_modifier(Modifier::REVERSED);
-    let danger = Style::default()
-        .fg(theme::ansi(1))
-        .add_modifier(Modifier::REVERSED)
-        .bold();
+fn approval_line(command: &str, deferred: bool) -> Line<'static> {
+    let base = if deferred {
+        Style::default()
+            .fg(theme::ansi(3))
+            .add_modifier(Modifier::DIM)
+    } else {
+        Style::default()
+            .fg(theme::fg())
+            .add_modifier(Modifier::REVERSED)
+    };
+    let danger = if deferred {
+        base.bold()
+    } else {
+        Style::default()
+            .fg(theme::ansi(1))
+            .add_modifier(Modifier::REVERSED)
+            .bold()
+    };
     let dangers = crate::agent::danger_tokens(command);
-    let mut spans = vec![Span::styled("allow? [y/N/d/a] ".to_owned(), base)];
+    let marker = if deferred {
+        APPROVAL_DEFERRED_MARKER
+    } else {
+        APPROVAL_MARKER
+    };
+    let mut spans = vec![Span::styled(marker.to_owned(), base)];
     let mut rest = command;
     while !rest.is_empty() {
         let Some(token) = rest.split_whitespace().next() else {
@@ -1824,6 +1856,7 @@ fn compose_gate_lines(
     width: usize,
     approval: &str,
     describe: &DescribeState,
+    deferred: bool,
 ) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     match describe {
@@ -1840,7 +1873,7 @@ fn compose_gate_lines(
         DescribeState::Idle => {}
     }
     out.extend(wrap_head_line(
-        approval_line(approval),
+        approval_line(approval, deferred),
         APPROVAL_INDENT,
         width,
     ));
@@ -2499,6 +2532,21 @@ struct App {
     /// `screen: N lines` indicator reports. `0` = nothing captured yet
     /// (`no screen`).
     panel_screen_lines: usize,
+    /// The pending gate is deferred (task 108, DC-093): an approval (or a
+    /// choice) is waiting while a program or a full-screen app owns the tty,
+    /// so it must not be shown as answerable and printable keys must not reach
+    /// the owner. Kept in step with the tty's owner by [`App::sync_gate`].
+    approval_deferred: bool,
+    /// Lines that arrived while the user was scrolled back (task 108,
+    /// DC-093). The viewport stays pinned (alacritty keeps `display_offset`
+    /// fixed when the grid scrolls), and the strip says `↓ N new lines` until
+    /// the user returns to the live output. Never reset by output itself.
+    scrollback_new_lines: usize,
+    /// Lines counted in the current trace window (task 108, DC-093) — the
+    /// output-rate line under `BASHER_TRACE=1`.
+    output_window_lines: usize,
+    /// When the current trace window opened.
+    output_window_at: Instant,
 }
 
 /// Run the Basher terminal application until the user quits.
@@ -2713,6 +2761,10 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         panel_body_len: 0,
         panel_new_below: false,
         panel_screen_lines: 0,
+        approval_deferred: false,
+        scrollback_new_lines: 0,
+        output_window_lines: 0,
+        output_window_at: Instant::now(),
     };
 
     // Pre-warm the terminal-service sidecar at startup (so a first turn never
@@ -2863,6 +2915,10 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         // disarm/re-arm bookkeeping) is applied here, before any key can be
         // routed against a stale mode.
         app.sync_app_mode();
+        // The gate's answerability follows the tty's owner (task 108, DC-093):
+        // an approval raised while an app owns the screen is queued, not shown
+        // as answerable.
+        app.sync_gate();
 
         // A full-screen app owns the screen (DC-072): its frames are not ours
         // to animate, so a vacuum that started on the entering frame is
@@ -3042,6 +3098,19 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     app.dirty = true;
                 }
                 Event::Key(key) => {
+                    // Basher's own keys outrank a program's or an app's
+                    // keyboard (task 108, DC-093). One pure policy — scroll,
+                    // the bottom key, the ownership escape, a deferred gate —
+                    // consulted here, *before* the `app_owns_screen` and
+                    // `!shell_foreground` passthrough branches below. The
+                    // modals above still own their keys first (the chain's
+                    // order is the precedence).
+                    let ownership = input::key_ownership(
+                        &key,
+                        app.gate_pending(),
+                        app.tty_owner(),
+                        app.scrolled_back(),
+                    );
                     // The undo list owns the keyboard while open (DC-024):
                     // Esc/q close, ↑/↓/j/k move, Enter previews, r restores.
                     if app.undo_view.is_some() {
@@ -3092,6 +3161,43 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             app.cleanup();
                             return Ok(());
                         }
+                    } else if let input::KeyOwnership::Scroll(gesture) = ownership {
+                        // Scrolling is always Basher's (task 108, DC-093):
+                        // `Ctrl+Alt+↑/↓` (macOS `Ctrl+Shift+↑/↓`) and
+                        // `PageUp`/`PageDown` scroll the viewport in every
+                        // mode — app mode, over a foreground program, during a
+                        // turn, panel closed — and are never forwarded. This
+                        // deliberately amends DC-047 (which had forwarded them
+                        // to the app) and sits after the panel branch, which
+                        // keeps `PageUp`/`PageDown` for its own transcript.
+                        match gesture {
+                            input::ScrollGesture::Up(n) => app.scroll_up(n),
+                            input::ScrollGesture::Down(n) => app.scroll_down(n),
+                            input::ScrollGesture::PageUp => app.scroll_page(true),
+                            input::ScrollGesture::PageDown => app.scroll_page(false),
+                        }
+                    } else if matches!(ownership, input::KeyOwnership::Bottom) {
+                        // `End` while the viewport is scrolled back (task 108,
+                        // DC-093): return to the live output. At the live
+                        // prompt `End` stays readline's end-of-line, and over a
+                        // full-screen app the alt screen has no scrollback, so
+                        // this branch is unreachable there.
+                        app.scroll_to_bottom();
+                    } else if matches!(ownership, input::KeyOwnership::Reset) {
+                        // The ownership escape (task 108, DC-093):
+                        // `Ctrl+Alt+X` is Basher's in every mode — it is the
+                        // way out of a stuck alternate screen, so it must
+                        // outrank the passthrough branches below.
+                        app.reset_terminal();
+                    } else if matches!(ownership, input::KeyOwnership::GateDeferred) {
+                        // A Basher gate is pending but a program or an app owns
+                        // the tty (task 108, DC-093): the key is an answer, so
+                        // it is swallowed rather than confirmed inside that
+                        // program (a `y` per line is exactly the incident this
+                        // card fixes). `Ctrl+C` is excluded by the policy, so
+                        // the program can always be interrupted and the shell —
+                        // and the gate — regained; the panel chord, the
+                        // scrollback and the reset chord are all handled above.
                     } else if app.app_owns_screen {
                         // A full-screen app owns the keyboard (task 057,
                         // DC-047). The whole Basher keyboard surface above
@@ -3117,6 +3223,11 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             // closing it and restoring the full-width app.
                             input::AppKeyAction::PanelToggle => app.toggle_panel()?,
                             input::AppKeyAction::Forward(bytes) => {
+                                crate::trace::log(format!(
+                                    "forward: app mode {} ({} bytes)",
+                                    key_class(&key),
+                                    bytes.len()
+                                ));
                                 writer.write(&bytes)?;
                             }
                             input::AppKeyAction::None => {}
@@ -3139,6 +3250,16 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         match input::app_mode_key_action(&key) {
                             input::AppKeyAction::PanelToggle => app.toggle_panel()?,
                             input::AppKeyAction::Forward(bytes) => {
+                                crate::trace::log(format!(
+                                    "forward: foreground program {}{} ({} bytes)",
+                                    key_class(&key),
+                                    if input::is_interrupt_key(&key) {
+                                        " [interrupt]"
+                                    } else {
+                                        ""
+                                    },
+                                    bytes.len()
+                                ));
                                 writer.write(&bytes)?;
                             }
                             input::AppKeyAction::None => {}
@@ -3488,10 +3609,15 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     }
                 }
                 Event::Paste(text) => {
-                    if app.exit_choice.is_some() || app.quote_choice.is_some() {
-                        // An open choice owns the keyboard (DC-020, task 084):
-                        // text pasted under it must not land in the shell line
-                        // or the AI editor the choice is holding.
+                    if app.exit_choice.is_some()
+                        || app.quote_choice.is_some()
+                        || app.approval_deferred
+                    {
+                        // An open choice owns the keyboard (DC-020, task 084),
+                        // and a deferred gate must not let pasted text confirm
+                        // something inside a program or an app (task 108,
+                        // DC-093): text pasted under either must not land in
+                        // the shell line, the AI editor or the owner's PTY.
                     } else if app.turn.is_none() {
                         if app.panel_open && app.panel_focus == PaneFocus::Panel {
                             // The panel has focus (task 058): the paste goes
@@ -4065,6 +4191,19 @@ fn forwards_to_a_running_turn(kind: MouseEventKind) -> bool {
     matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
 }
 
+/// The key *class* for the trace log (task 108, DC-093): the code and the
+/// modifiers, and for a character only the fact that it was one — never the
+/// character itself. A log of what a program received must not become a log of
+/// what the user typed (a password prompt's answer included).
+#[must_use]
+fn key_class(key: &KeyEvent) -> String {
+    let code = match key.code {
+        KeyCode::Char(_) => "Char".to_owned(),
+        other => format!("{other:?}"),
+    };
+    format!("{code}+{:?}", key.modifiers)
+}
+
 /// Apply one agent event to the running turn; returns `true` when the view
 /// should be redrawn. The transcript/answer updates go through the pure
 /// [`apply_event_to_turn`]; only the approval prompt and the terminal reason
@@ -4242,6 +4381,18 @@ impl App {
         self.dirty = true;
     }
 
+    /// Scroll a whole page (task 108, DC-093): `PageUp`/`PageDown`, the page
+    /// step of the scrollback chord. alacritty owns the page size (the screen
+    /// height minus one), so the seam never guesses it.
+    fn scroll_page(&mut self, up: bool) {
+        self.state.term().scroll_display(if up {
+            alacritty_terminal::grid::Scroll::PageUp
+        } else {
+            alacritty_terminal::grid::Scroll::PageDown
+        });
+        self.dirty = true;
+    }
+
     /// Scroll the terminal grid up by `rows` (task 043): the streaming AI
     /// transcript grows downward like real output, so the content above it
     /// (the shell prompt included) moves up and the freed rows carry the
@@ -4293,6 +4444,10 @@ impl App {
         if now == self.app_owns_screen {
             return;
         }
+        crate::trace::log(format!(
+            "app_owns_screen: {} → {} (panel {})",
+            self.app_owns_screen, now, self.panel_open
+        ));
         self.app_owns_screen = now;
         if now {
             self.watcher.disarm();
@@ -4383,6 +4538,15 @@ impl App {
                 turn_step_pending(turn)
                     .then(|| SPINNER_FRAMES[turn.spinner_frame % SPINNER_FRAMES.len()])
             }),
+            // The state note (task 108, DC-093): what is possible right now.
+            // Priority: a deferred gate, then what the viewport can do over an
+            // app, then the lines that arrived below a scrolled-back viewport.
+            note: hud::strip::state_note(
+                self.approval_deferred,
+                self.app_owns_screen,
+                self.state.mouse_mode().intersects(TermMode::MOUSE_MODE),
+                self.scrollback_new_lines,
+            ),
         }
     }
 
@@ -4685,6 +4849,14 @@ impl App {
     /// `shell_foreground`.
     fn sync_foreground(&mut self) {
         let shell_owns = self.pty.shell_owns_foreground();
+        if shell_owns != self.shell_foreground {
+            // The next incident's first line (task 108, DC-093): who owns
+            // typed input, before and after.
+            crate::trace::log(format!(
+                "foreground: shell_owns_foreground {} → {}",
+                self.shell_foreground, shell_owns
+            ));
+        }
         if shell_owns {
             if !self.shell_foreground {
                 // The command finished and the shell is at a fresh prompt.
@@ -4697,6 +4869,126 @@ impl App {
             self.ghost.abort();
         }
         self.shell_foreground = shell_owns;
+        self.sync_gate();
+    }
+
+    /// Who owns the tty right now (task 108, DC-093): the alternate screen
+    /// first (DC-047), then a foreground job (DC-083), then the shell.
+    #[must_use]
+    fn tty_owner(&self) -> input::TtyOwner {
+        if self.app_owns_screen {
+            input::TtyOwner::App
+        } else if !self.shell_foreground {
+            input::TtyOwner::Program
+        } else {
+            input::TtyOwner::Shell
+        }
+    }
+
+    /// Whether a Basher gate is waiting for a key (task 108, DC-093): the
+    /// approval prompt of the running turn, or an open quote/exit choice.
+    #[must_use]
+    fn gate_pending(&self) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| turn.approval_pending.is_some())
+            || self.quote_choice.is_some()
+            || self.exit_choice.is_some()
+    }
+
+    /// Recompute [`App::approval_deferred`] from the gate and the tty's owner
+    /// (task 108, DC-093). Called whenever either can have changed — the
+    /// per-event foreground sync, the post-drain app-mode sync, and the
+    /// approval resolution — so the flag can never drift from the state it
+    /// describes.
+    fn sync_gate(&mut self) {
+        let owner = self.tty_owner();
+        let deferred = input::gate_state(self.gate_pending(), owner) == input::GateState::Deferred;
+        if deferred != self.approval_deferred {
+            crate::trace::log(format!(
+                "gate: deferred {} → {} (owner {owner:?}, approval {})",
+                self.approval_deferred,
+                deferred,
+                self.turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.approval_pending.is_some())
+            ));
+            self.approval_deferred = deferred;
+            self.dirty = true;
+        }
+    }
+
+    /// Whether Basher's viewport is scrolled back from the live output
+    /// (task 108, DC-093).
+    fn scrolled_back(&mut self) -> bool {
+        self.state.term().grid().display_offset() > 0
+    }
+
+    /// Return to the live output (task 108, DC-093): the `End` key's job while
+    /// the viewport is scrolled back. Nothing is yanked automatically, so this
+    /// is the one explicit way back to the bottom.
+    fn scroll_to_bottom(&mut self) {
+        self.state
+            .term()
+            .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+        self.scrollback_new_lines = 0;
+        self.dirty = true;
+    }
+
+    /// The ownership escape (task 108, DC-093): `Ctrl+Alt+X` / `:reset`.
+    ///
+    /// Sends `Ctrl+C` to the foreground job (so a password prompt or a stuck
+    /// program is interrupted — the password is never typed anywhere), then
+    /// `reset` and `stty sane` to the shell, and force-clears
+    /// [`App::app_owns_screen`] locally so a program that died *inside* the
+    /// alternate screen (and never sent `ESC[?1049l`) is recoverable.
+    ///
+    /// Refuses while a turn runs: the turn owns the keyboard and has its own
+    /// stop (Esc), and resetting the screen under a live transcript would only
+    /// hide it. Over a foreground program it works — the `Ctrl+C` is exactly
+    /// the guard.
+    fn reset_terminal(&mut self) {
+        if self.turn.is_some() {
+            self.notice = Some((
+                "a turn is running — Esc stops it before :reset".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        let sequence = crate::input::RESET_SEQUENCE;
+        crate::trace::log(format!(
+            "reset: {} bytes to the pty (app_owns_screen was {})",
+            sequence.len(),
+            self.app_owns_screen
+        ));
+        if let Err(err) = self.pty.writer().write(sequence) {
+            self.notice = Some((format!("reset: {err}"), Instant::now()));
+            self.dirty = true;
+            return;
+        }
+        // The local bit, cleared *after* the bytes go out. The app's own
+        // `ESC[?1049l` may never arrive (it died inside the alternate screen),
+        // so the state machine's bit is cleared here too: without that, the
+        // very next `sync_app_mode` would read the stale bit straight back and
+        // put Basher into app mode again. Feeding the sequence is the honest
+        // clear — the grid goes back to the primary screen and the normal
+        // transition (re-arming the mirror, collapsing an app's panel) runs.
+        if self.app_owns_screen {
+            self.state.feed(b"\x1b[?1049l");
+            self.sync_app_mode();
+        }
+        self.pending.take();
+        self.scrollback_new_lines = 0;
+        self.notice = Some((
+            format!(
+                "reset: interrupted the foreground job and reset the terminal ({})",
+                input::Chord::Reset.label()
+            ),
+            Instant::now(),
+        ));
+        self.sync_gate();
+        self.dirty = true;
     }
 
     /// Feed the grid, starting the `clear` vacuum first when these bytes erase
@@ -4711,6 +5003,15 @@ impl App {
     /// either; and an effect is only sampled when it is switched on, so a
     /// disabled effect costs nothing.
     fn feed_grid(&mut self, bytes: &[u8]) {
+        // Flood containment (task 108, DC-093): while the viewport is scrolled
+        // back, the arriving lines are counted instead of dragging the view.
+        // The pin itself is alacritty's (`Grid::scroll_up` keeps
+        // `display_offset` fixed when it is non-zero), so the shell path needs
+        // no special case — but the user is *told* what arrived, and never
+        // yanked to the bottom. Sampled before the feed: the offset is what
+        // the user was looking at when these bytes landed.
+        let pinned = self.scrolled_back();
+        let lines = crate::anim::output::burst_lines(bytes);
         let mut snapshot = None;
         if !self.app_owns_screen
             && self.animations.wants(crate::anim::EffectId::Clear)
@@ -4725,8 +5026,20 @@ impl App {
         let cascade = !self.app_owns_screen
             && self.turn.is_none()
             && self.animations.wants(crate::anim::EffectId::Output)
-            && crate::anim::output::burst_lines(bytes) >= crate::anim::output::BURST;
+            && lines >= crate::anim::output::BURST;
         self.state.feed(bytes);
+        if pinned {
+            // The viewport stays put; the affordance counts what is below it.
+            self.scrollback_new_lines =
+                self.scrollback_new_lines.saturating_add(usize::from(lines));
+            self.dirty = true;
+        } else {
+            self.scrollback_new_lines = 0;
+        }
+        // The output-rate trace is unconditional (and a no-op unless
+        // `BASHER_TRACE=1`): the incident's flood is just as likely with the
+        // viewport at the bottom, where nothing pins it.
+        self.trace_output_rate(usize::from(lines));
         if let Some(snapshot) = snapshot {
             self.animations.start(
                 crate::anim::EffectId::Clear,
@@ -4742,11 +5055,37 @@ impl App {
                 crate::anim::EffectId::Output,
                 crate::anim::Goal::Output {
                     area: self.app_pane(),
-                    rows: crate::anim::output::burst_lines(bytes),
+                    rows: lines,
                 },
                 Instant::now(),
             );
         }
+    }
+
+    /// The output-rate trace (task 108, DC-093): the lines per second, with a
+    /// flood marker when the drain is a burst. Only under `BASHER_TRACE=1`, and
+    /// only once a second, so the log stays readable and the incident is one
+    /// line away.
+    fn trace_output_rate(&mut self, lines: usize) {
+        if !crate::trace::enabled() || lines == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.output_window_lines = self.output_window_lines.saturating_add(lines);
+        let elapsed = now.duration_since(self.output_window_at);
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let rate = self.output_window_lines as f64 / elapsed.as_secs_f64();
+        let flood = self.output_window_lines >= FLOOD_LINES;
+        crate::trace::log(format!(
+            "output: {} lines in {:.2}s ({rate:.0} lines/s){}",
+            self.output_window_lines,
+            elapsed.as_secs_f64(),
+            if flood { " FLOOD" } else { "" }
+        ));
+        self.output_window_lines = 0;
+        self.output_window_at = now;
     }
 
     /// The app pane's rect for the **current** layout: the full grid while the
@@ -5103,6 +5442,14 @@ impl App {
                 builtins::Builtin::Copy => {
                     self.copy_selection();
                 }
+                // Task 108 (DC-093): `:reset` is the way out of a stuck
+                // full-screen app — the one surface that can still be reached
+                // when the alt-screen bit is wrong is the panel, so refusing it
+                // here would make the escape unreachable exactly when it is
+                // needed.
+                builtins::Builtin::Reset => {
+                    self.reset_terminal();
+                }
                 builtins::Builtin::Unknown(name) => {
                     self.notice = Some((
                         format!(
@@ -5343,7 +5690,7 @@ impl App {
             push_panel_turn(&mut lines, turn, width);
         }
         let marker_index = self.turn.as_ref().and_then(|turn| {
-            let view = LivePanelTurn::from_active(turn);
+            let view = LivePanelTurn::from_active(turn, self.approval_deferred);
             push_live_panel_turn(&mut lines, &view, width)
         });
         if lines.is_empty() {
@@ -6799,10 +7146,16 @@ impl App {
                 // sets its own notice (including "nothing is selected").
                 self.copy_selection();
             }
+            builtins::Builtin::Reset => {
+                // `:reset` (task 108, DC-093): the `Ctrl+Alt+X` chord as a
+                // typed command — the ownership escape out of a program or a
+                // stuck full-screen app. It sets its own notice.
+                self.reset_terminal();
+            }
             builtins::Builtin::Unknown(name) => {
                 self.notice = Some((
                                     format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :notes, :trust, :afk, :new, :compress, :kill, :exit"
+                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :notes, :trust, :afk, :new, :compress, :kill, :copy, :reset, :exit"
                                     ),
                                     Instant::now(),
                                 ));
@@ -7792,13 +8145,17 @@ struct LivePanelTurn<'a> {
     /// The pending approval command, when a gate is up.
     approval: Option<&'a str>,
     describe: &'a DescribeState,
+    /// Whether that gate is deferred (task 108, DC-093): a program or a
+    /// full-screen app owns the tty, so the prompt is queued and must not
+    /// advertise its answer keys.
+    deferred: bool,
 }
 
 impl<'a> LivePanelTurn<'a> {
     /// The panel's view of a running turn: the answer is cut to its last 80
     /// lines (`PANEL_TURN_MAX_CHARS`-style cost bound) and the reasoning to
     /// the last 60 raw lines, exactly as the pre-composer code did.
-    fn from_active(turn: &'a ActiveTurn) -> Self {
+    fn from_active(turn: &'a ActiveTurn, deferred: bool) -> Self {
         let answer = crate::ai::markdown::overlay_tail(&turn.answer, 80);
         let reasoning_stream = if turn.reasoning_expanded {
             last_raw_lines(&turn.reasoning_text, 60)
@@ -7825,6 +8182,7 @@ impl<'a> LivePanelTurn<'a> {
                 .as_ref()
                 .map(|(_, command)| command.as_str()),
             describe: &turn.describe,
+            deferred,
         }
     }
 }
@@ -7884,7 +8242,12 @@ fn push_live_panel_turn(
         ));
     }
     if let Some(command) = turn.approval {
-        lines.extend(compose_gate_lines(width, command, turn.describe));
+        lines.extend(compose_gate_lines(
+            width,
+            command,
+            turn.describe,
+            turn.deferred,
+        ));
     }
     lines.push(Line::default());
     marker
@@ -8716,6 +9079,12 @@ impl App {
     /// Send the user's decision down the gate channel and close the prompt,
     /// cancelling any in-flight describe call (its generation advances).
     fn resolve_approval(&mut self, decision: ApprovalDecision) {
+        // The next incident's evidence (task 108, DC-093): which decision, and
+        // whether the gate was answerable or deferred when it was made.
+        crate::trace::log(format!(
+            "approval: {decision:?} (deferred was {})",
+            self.approval_deferred
+        ));
         if let Some(sender) = &self.gate_sender {
             let _ = sender.send(decision);
         }
@@ -8724,6 +9093,7 @@ impl App {
             turn.describe = DescribeState::Idle;
             turn.describe_gen += 1;
         }
+        self.sync_gate();
         self.dirty = true;
     }
 
@@ -10299,7 +10669,12 @@ impl App {
         // shared gate composer wraps it so the command is fully readable
         // (DC-091).
         if let Some((_, command)) = &turn.approval_pending {
-            lines.extend(compose_gate_lines(width, command, &turn.describe));
+            lines.extend(compose_gate_lines(
+                width,
+                command,
+                &turn.describe,
+                self.approval_deferred,
+            ));
         }
         debug_assert_fit(width, "overlay", &lines);
         // Task 043: make the streaming transcript behave like real output.
@@ -11164,7 +11539,7 @@ mod tests {
         );
         assert!(command.chars().count() > 250, "a long command");
         for width in [32usize, 45, 60] {
-            let lines = compose_gate_lines(width, &command, &DescribeState::Idle);
+            let lines = compose_gate_lines(width, &command, &DescribeState::Idle, false);
             for line in &lines {
                 assert!(
                     line_display_width(line) <= width,
@@ -11185,9 +11560,43 @@ mod tests {
         }
         // The describe row rides above the command, also fitted.
         let describe = DescribeState::Ready("commits the staged changes".to_owned());
-        let lines = compose_gate_lines(32, &command, &describe);
+        let lines = compose_gate_lines(32, &command, &describe, false);
         assert!(line_text(&lines[0]).starts_with("┆ commits"));
         assert!(line_display_width(&lines[0]) <= 32);
+    }
+
+    /// Task 108 (DC-093): a deferred gate must not advertise answer keys it
+    /// cannot receive — the marker changes and the reverse video goes away.
+    #[test]
+    fn a_deferred_gate_line_says_it_is_waiting() {
+        let answerable = approval_line("rm -rf /tmp/x", false);
+        assert!(line_text(&answerable).starts_with(APPROVAL_MARKER));
+        assert!(answerable
+            .spans
+            .iter()
+            .all(|span| span.style.add_modifier.contains(Modifier::REVERSED)));
+
+        let deferred = approval_line("rm -rf /tmp/x", true);
+        let text = line_text(&deferred);
+        assert!(
+            text.starts_with(APPROVAL_DEFERRED_MARKER),
+            "the deferred marker: {text:?}"
+        );
+        assert!(
+            !text.contains("[y/N/d/a]"),
+            "no keys are advertised: {text:?}"
+        );
+        assert!(
+            text.ends_with("rm -rf /tmp/x"),
+            "the command stays: {text:?}"
+        );
+        assert!(
+            deferred
+                .spans
+                .iter()
+                .all(|span| !span.style.add_modifier.contains(Modifier::REVERSED)),
+            "a queued prompt is never reverse-video"
+        );
     }
 
     /// Task 106, defect B: the compaction note goes at the top of the *live
@@ -11211,6 +11620,7 @@ mod tests {
             compaction: Some(&note),
             approval: None,
             describe: &DescribeState::Idle,
+            deferred: false,
         };
         let marker = push_live_panel_turn(&mut lines, &turn, 40);
         let note_rows = compaction_note_lines(&note, 40).len();
@@ -11243,6 +11653,7 @@ mod tests {
             compaction: None,
             approval: None,
             describe: &DescribeState::Idle,
+            deferred: false,
         };
         let mut lines = Vec::new();
         push_live_panel_turn(&mut lines, &turn, 40);
@@ -14494,7 +14905,7 @@ mod tests {
 
     #[test]
     fn approval_line_highlights_destructive_tokens_in_red() {
-        let line = approval_line("rm -rf /tmp/x");
+        let line = approval_line("rm -rf /tmp/x", false);
         let danger = Style::default()
             .fg(theme::ansi(1))
             .add_modifier(Modifier::REVERSED)
@@ -14515,7 +14926,7 @@ mod tests {
 
     #[test]
     fn approval_line_without_danger_keeps_the_base_style() {
-        let line = approval_line("ls -la");
+        let line = approval_line("ls -la", false);
         let base = Style::default()
             .fg(theme::fg())
             .add_modifier(Modifier::REVERSED);

@@ -1,8 +1,8 @@
 # 108 — A "y" can land in a program instead of the gate, and the screen fills
 
-- **Type**: bugfix (input routing + recovery)
+- **Type**: bugfix (input routing + recovery) — with one new surface (a built-in and a chord), so the version is a *feature* bump
 - **Phase**: Phase 3 — routing/trust (the app-mode and foreground branches).
-- **Status**: **Open**.
+- **Status**: **Done (0.16.0).**
 - **Origin**: owner, live — *"After some back-and-forth all of a sudden after
   pressing `y` to confirm a command, the screen was filled with `y` and I can't
   scroll anymore."*
@@ -224,3 +224,122 @@ fixed or made impossible/diagnosable by this card.
   (`shell_owns_foreground`), `src/hud/strip.rs` (where a state note belongs).
 - Cards 107 (the same "input went to the wrong place" family), 109 (the "let
   the agent go" lever).
+
+## Landed
+
+- **Status**: **Done (0.16.0).**
+- **Reproduction first — `scripts/smoke_gate_ownership.py`** (new, 22 checks,
+  stub LLM + isolated config, pyte for every screen assertion; `BASHER_BIN`
+  overrides the binary so the same harness can be pointed at the pre-fix
+  build). It reproduces each fact on its own: **(a)** a stub turn raises an
+  approval while a foreground program owns the tty, **(b)** the same while an
+  alt-screen app owns the screen with the panel unfocused, **(c)** a command
+  printing 5 000 lines while the viewport is scrolled back, **(d)** an app that
+  dies inside the alt screen. The mocks are stdlib Python programs in raw mode
+  that report every chunk they read as `EV:<hex>`, so "did the key reach the
+  program" is a byte-level question (raw mode turns the PTY's echo off — a
+  substring search over the screen could not tell the two apart).
+- **Baseline (0.15.2, HEAD `b6c25b2`) — 10 of 22 checks fail:**
+
+  ```
+  [FAIL] (a) the gate is raised, deferred, and says why
+  [FAIL] (a) the strip carries the deferral notice
+  [FAIL] (a) `y` at a pending gate never reaches the foreground program
+  [FAIL] (b) the gate is raised, deferred, and says why
+  [FAIL] (b) `y` at a pending gate never reaches the app
+  [FAIL] (c) PageUp scrolls Basher's viewport into the history
+  [FAIL] (c) 5 000 lines of output do not drag the viewport
+  [FAIL] (c) the strip says what arrived (`↓ N new lines`)
+  [FAIL] (d) the app takes the alternate screen, with no scrollback
+  [FAIL] (d) a mouse-tracking app is told about Shift+wheel
+  [FAIL] (d) the panel is the shell's again after the reset
+  ```
+
+  The **incident itself** is `(a)`/`(b)`: with the gate up, `y` reaches the
+  program and the app (`EV:79`), the approval is shown as answerable
+  (`allow? [y/N/d/a]`) and no strip note explains it. `(c)` shows `PageUp`
+  forwarded to the shell (the viewport never moves) and the 5 000-line flood
+  dragging the viewport to the bottom. `(d)` shows the alt-screen bit
+  surviving the reset — the panel chord still opens an *app-mode* split after
+  it. The checks that pass on **both** builds are the reproduction, not the
+  fix: the `EV:7a` ownership probes, the `Ctrl+C` forwarding control, "the
+  gate is answerable once the program exits", "a program that dies inside the
+  alt screen strands app mode", and "the shell answers after the reset"
+  (which passes trivially pre-fix — the shell does answer; only the *mode* is
+  stuck, which is what the panel-header probe catches).
+- **After the fix: 22/22.** Recorded trace for the reproduced incident
+  (`BASHER_TRACE=1`, the harness's own run):
+
+  ```
+  app_owns_screen: false → true (panel false)
+  foreground: shell_owns_foreground true → false
+  gate: deferred false → true (owner App, approval true)
+  forward: app mode Char+KeyModifiers(CONTROL) (1 bytes)
+  ```
+
+  (the `Char` is the class only — the printable character is never logged).
+- **What landed**: Basher's own keys are classified **before** the
+  `app_owns_screen` (DC-047) and `!shell_foreground` (DC-083) passthrough
+  branches, in one pure function — `input::key_ownership(key, gate_pending,
+  owner, scrolled_back)`, order `Scroll → Bottom → Reset → GateDeferred →
+  Normal` — with `input::gate_state` as the deferral state machine and
+  `input::TtyOwner` as the owner. A pending gate over a program or an app is
+  **deferred**: the approval line swaps its marker for `⏸ approval waits for
+  the program to exit · <command>` (dim, no reverse video, no `[y/N/d/a]`),
+  the strip carries `approval waits for the program to exit`, printable keys
+  are swallowed, `Ctrl+C` is still forwarded, and the same gate is answerable
+  the moment the shell owns the tty again.
+- **Scroll is Basher's**: `Ctrl+Alt+↑/↓` (macOS `Ctrl+Shift+↑/↓`) and
+  `PageUp`/`PageDown` scroll the viewport in every mode and are never
+  forwarded (`PageUp`/`PageDown` a page, the chords a wheel step); the panel
+  branch stays ahead of it, so the panel keeps its own `PageUp`/`PageDown`.
+  `Shift`+wheel and DC-022's plain-wheel rule are unchanged.
+- **The strip says what is possible**: `hud::strip::state_note(deferred,
+  app_owns_screen, mouse_tracking, new_lines)` — the deferred notice, then
+  `app owns the screen · no scrollback`, then `Shift+wheel to scroll`, then
+  `↓ 1 234 new lines` (thousands grouped with a space, as the card reads).
+- **Flood containment**: `feed_grid` counts the newline-terminated lines that
+  arrive while the viewport is scrolled back and never touches the offset
+  (alacritty already keeps the *visible* lines fixed); `End` — only while
+  scrolled back, so it stays readline's end-of-line at the prompt — returns to
+  the live output (`Scroll::Bottom`) and clears the count. **Never an
+  automatic yank.** Pinned by a unit test against a real `TerminalState`.
+- **`:reset` + `Ctrl+Alt+X`** (macOS `Ctrl+Shift+X`, via `Chord::Reset`, so no
+  label is hardcoded): `input::RESET_SEQUENCE` = `\x03reset\nstty sane\n` —
+  `Ctrl+C` first (interrupts whatever owns the tty, types nothing, so a
+  password prompt is safe), then `reset` and `stty sane`, each on its own
+  line. It then feeds `ESC[?1049l` into the state machine and lets the normal
+  `sync_app_mode` transition run, so a **stuck** alt-screen bit is cleared for
+  real (a local-only clear would be read straight back on the next drain). It
+  refuses while a turn runs (visible notice; `Esc` stops the turn first), and
+  is reachable from the palette and from the panel — the panel being the one
+  surface still usable when the bit is wrong.
+- **Trace (`BASHER_TRACE=1`)**: foreground-group transitions,
+  `app_owns_screen` transitions, gate deferral transitions, every approval
+  decision (and whether it was made while deferred), every key *class*
+  forwarded (code + modifiers; `Char` never carries the character), and the
+  output rate per second with a `FLOOD` marker at 200 lines/s.
+- **Verification**: `cargo test` **1412 passed / 0 failed / 3 ignored** (12
+  new: the key-order policy, the deferral state machine, the answer/interrupt
+  sets, the scroll chords and the bottom key, the reset chord and its byte
+  sequence, the deferred gate line, the note priority, the thousands grouping,
+  `:reset`'s parse, and the flood pin); `cargo fmt --check` clean; `cargo
+  build --release` clean; `scripts/i18n_check.py` OK (2 locales, 510 keys).
+  Existing smokes unchanged: `smoke_foreground_passthrough.py` **4/4**
+  (DC-083's password rule intact), `smoke_palette.py` 7/7,
+  `smoke_ai_output.py` 5/5, `smoke_turn_control.py` 7/7,
+  `smoke_selection.py` 10/10; `smoke_split_panel.py` **27/30** and
+  `smoke_app_mode.py` **17/20** — the *same* failures as on the pre-fix build
+  (3 each, verified by running both smokes against a 0.15.2 binary).
+- **Deviations & risks**: `:reset` refuses while a turn runs — the card's
+  "guard against a running turn"; the card's own recovery case (a dead app,
+  no turn) is unaffected. The bottom key is `End` and only while scrolled
+  back. `PageUp`/`PageDown` are Basher's in app mode too, so an app that binds
+  them for its own paging (vim, less) loses them — `Ctrl+Alt+↑/↓` and the
+  wheel remain the app's paths, and DC-093 records the trade. The flood count
+  is per-drain, so a chunk with no newline (a progress bar) is not counted.
+  The deferral treats a shell *builtin* that reads the tty (`read -p`,
+  `select`) as the shell — the DC-083 residual this card inherits.
+- **ADR**: DC-093 (modal precedence over a program's keyboard; deferral
+  instead of an unanswerable prompt; the scrollback is always Basher's;
+  `:reset`'s contract).

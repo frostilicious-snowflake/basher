@@ -131,6 +131,13 @@ pub const ENTRIES: &[Entry] = &[
         command: Some(":kill"),
     },
     Entry {
+        keys: ":reset",
+        // Task 108 (DC-093): the ownership escape — the `Ctrl+Alt+X` chord as
+        // a typed command.
+        help_key: "palette-reset",
+        command: Some(":reset"),
+    },
+    Entry {
         keys: ":exit",
         // Task 084: the same help text as the Ctrl+Q row — `:exit`/`:quit`
         // and Ctrl+Q are the same gate.
@@ -167,6 +174,14 @@ pub const ENTRIES: &[Entry] = &[
         // row reads it from the one const the code (and the notices) use.
         keys: crate::input::PANEL_CHORD_TEXT,
         help_key: "palette-panel",
+        command: None,
+    },
+    Entry {
+        // Task 108 (DC-093): the scrollback is Basher's in every mode, so the
+        // chord is worth listing — it is the one key that still works over a
+        // full-screen app.
+        keys: crate::input::Chord::Scroll.label(),
+        help_key: "palette-scroll",
         command: None,
     },
     Entry {
@@ -394,6 +409,7 @@ mod tests {
                         | Some(crate::input::builtins::Builtin::Exit)
                         | Some(crate::input::builtins::Builtin::Kill { .. })
                         | Some(crate::input::builtins::Builtin::Copy)
+                        | Some(crate::input::builtins::Builtin::Reset)
                 ),
                 "palette row {command:?} is not a known built-in"
             );
