@@ -39,6 +39,11 @@ owns the screen (task 058), the panel can be open while a shell program owns the
 tty, and `Esc` deliberately returns focus to the app. A gate raised in that
 window is a Basher modal shown over a keyboard that isn't Basher's.
 
+> `Esc` therefore has three owners, and the card that defines each must agree:
+> *this card* (focus), card 111 (cancel a running command), and the approval
+> deny (unchanged). The precedence table belongs in 111; this card supplies the
+> rule that a gate is never shown where its keys cannot reach it.
+
 **Fact 2 — scrolling is unreachable exactly there.** `Ctrl+Alt+Up/Down`
 (`input::from_key` → `ScrollUp`/`ScrollDown`) and `PageUp/PageDown` are only
 handled in the shell path and in the focused panel; in app mode and over a

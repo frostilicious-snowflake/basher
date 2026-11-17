@@ -97,7 +97,9 @@ safely (hazards 1 and 2). The lane is painted in the head, under the prompt:
   that a human shell command holds until the shell is back at its prompt
   (`shell_owns_foreground`). The agent waits (`waiting for your command…` in
   the strip) instead of racing the same tree. The lease expires if the human's
-  command never returns, so a stuck `sudo` cannot wedge the turn.
+  command never returns, so a stuck `sudo` cannot wedge the turn. The lease
+  covers the **user's** command only: `Esc` cancels the agent's own command
+  (card 111) and must never kill the line the user is running.
 - **Approval and the lane coexist.** A pending approval stays the only key
   consumer for `y/n/d/a`; `Enter` in the lane submits the lane and never
   answers the gate; the strip says `approval waiting — y/n` so the two prompts
@@ -126,8 +128,9 @@ safely (hazards 1 and 2). The lane is painted in the head, under the prompt:
    running concurrently.
 5. The pending approval keeps priority for `y/n/d/a`; lane `Enter` never
    resolves it; the strip disambiguates.
-6. `Esc` still stops the turn; the queue is not lost. `Tab` still expands the
-   reasoning when the lane is empty.
+6. `Esc` still stops the turn (and, per card 111, cancels the agent's running
+   command); the queue is not lost. `Tab` still expands the reasoning when the
+   lane is empty.
 7. The commit is byte-identical to today whenever the lane is empty; with a
    non-empty lane nothing is erased, neither on screen nor in the shell line.
 8. A human command's output arriving mid-turn keeps the overlay anchored to the
