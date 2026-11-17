@@ -182,6 +182,63 @@ impl Default for NotesConfig {
     }
 }
 
+/// When the agent's `run_command` asks for approval (task 109, DC-096).
+///
+/// This is the config half of the runtime approval policy: the three
+/// agent-construction sites read it, `:go`/`:go off` are its runtime form
+/// (`auto`), and the settings panel has the matching row (DC-050). The
+/// spelling is the one the card pins; the default is [`Self::ConfirmRisky`],
+/// which is the safe one and the one nothing changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicyConfig {
+    /// Ask only for commands the destructive heuristic flags. The default.
+    #[default]
+    ConfirmRisky,
+    /// Ask for every command.
+    ConfirmAll,
+    /// Never ask — the runtime "go mode" (`:go`). The hard-deny set and
+    /// read-only mode still refuse (DC-096).
+    Auto,
+}
+
+impl ApprovalPolicyConfig {
+    /// The next value in the settings row's cycle: risky → all → auto.
+    #[must_use]
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::ConfirmRisky => Self::ConfirmAll,
+            Self::ConfirmAll => Self::Auto,
+            Self::Auto => Self::ConfirmRisky,
+        }
+    }
+
+    /// The catalogue key of the value's label (`settings-approval-policy-<key>`).
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::ConfirmRisky => "confirm-risky",
+            Self::ConfirmAll => "confirm-all",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Whether this value is the runtime "go mode" — the one the strip, the
+    /// prompt marker and the turn-end announcement all key on.
+    #[must_use]
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
+/// Agent behaviour settings (task 109, DC-096).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct AgentSettings {
+    /// When a command the agent wants to run asks for approval.
+    pub approval_policy: ApprovalPolicyConfig,
+}
+
 /// Per-tool toggles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
@@ -431,6 +488,9 @@ pub struct Config {
     pub llm: LlmConfig,
     pub tools: ToolsConfig,
     pub ui: UiConfig,
+    /// Agent behaviour (task 109, DC-096): the approval policy behind
+    /// `:go` and the settings row.
+    pub agent: AgentSettings,
 }
 
 /// An XDG override from the environment, when set and non-empty.
@@ -683,6 +743,65 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&round_trip);
+    }
+
+    /// Task 109 (DC-096): `agent.approval_policy` defaults to the safe
+    /// `confirm_risky`, round-trips, and an older config that carries no
+    /// `agent` section at all loads with the default (the tolerant rule).
+    #[test]
+    fn approval_policy_defaults_to_confirm_risky_and_round_trips() {
+        assert_eq!(
+            Config::default().agent.approval_policy,
+            ApprovalPolicyConfig::ConfirmRisky
+        );
+        assert_eq!(ApprovalPolicyConfig::default().key(), "confirm-risky");
+        // The cycle the settings row walks, and its catalogue keys.
+        assert_eq!(
+            ApprovalPolicyConfig::ConfirmRisky.cycle(),
+            ApprovalPolicyConfig::ConfirmAll
+        );
+        assert_eq!(
+            ApprovalPolicyConfig::ConfirmAll.cycle(),
+            ApprovalPolicyConfig::Auto
+        );
+        assert_eq!(
+            ApprovalPolicyConfig::Auto.cycle(),
+            ApprovalPolicyConfig::ConfirmRisky
+        );
+        assert_eq!(ApprovalPolicyConfig::ConfirmAll.key(), "confirm-all");
+        assert_eq!(ApprovalPolicyConfig::Auto.key(), "auto");
+        assert!(ApprovalPolicyConfig::Auto.is_auto());
+        assert!(!ApprovalPolicyConfig::ConfirmRisky.is_auto());
+
+        // The documented JSON spellings.
+        assert_eq!(
+            serde_json::to_string(&ApprovalPolicyConfig::Auto).unwrap(),
+            r#""auto""#
+        );
+        assert_eq!(
+            serde_json::from_str::<ApprovalPolicyConfig>(r#""confirm_all""#).unwrap(),
+            ApprovalPolicyConfig::ConfirmAll
+        );
+
+        // A config written before the field existed loads with the default.
+        let path = temp_path("approval-legacy.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"llm": {"model": "x"}}"#).unwrap();
+        assert_eq!(
+            Config::load_from(&path).unwrap().agent.approval_policy,
+            ApprovalPolicyConfig::ConfirmRisky
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // And the whole shape round-trips through the file.
+        let mut config = Config::default();
+        config.agent.approval_policy = ApprovalPolicyConfig::Auto;
+        let round_trip = temp_path("approval-round-trip.json");
+        config.save_to(&round_trip).unwrap();
+        let loaded = Config::load_from(&round_trip).unwrap();
+        assert_eq!(loaded, config);
+        assert_eq!(loaded.agent.approval_policy, ApprovalPolicyConfig::Auto);
         let _ = std::fs::remove_file(&round_trip);
     }
 

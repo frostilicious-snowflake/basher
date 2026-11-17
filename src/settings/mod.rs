@@ -36,7 +36,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 use ratatui::Terminal;
 
-use crate::config::{BannerMode, Config, LlmMode};
+use crate::config::{ApprovalPolicyConfig, BannerMode, Config, LlmMode};
 use crate::error::AppError;
 use crate::i18n::{t, ta};
 use crate::llm::Model;
@@ -210,6 +210,24 @@ pub struct SettingsPanel {
 /// The in-flight poll cadence (the panel repaints ~10 times a second while a
 /// background probe/install runs — the wizard modal's pattern).
 const MODAL_POLL_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// The approval policy row's value (task 109, DC-096): the catalogue word for
+/// the current value.
+#[must_use]
+fn approval_policy_label(value: ApprovalPolicyConfig) -> String {
+    t(&format!("settings-approval-policy-{}", value.key()))
+}
+
+/// The approval policy row's hint: what the value means, and — for `auto` —
+/// the same warning the runtime AUTO banner carries.
+#[must_use]
+fn approval_policy_hint(value: ApprovalPolicyConfig) -> String {
+    if value.is_auto() {
+        t("settings-approval-policy-auto-hint")
+    } else {
+        t("settings-approval-policy-hint")
+    }
+}
 
 /// The `ui.language` values the Language row cycles through, in order
 /// (task 078, DC-066). A new language is one entry here plus its
@@ -650,14 +668,28 @@ impl SettingsPanel {
                 },
                 Section {
                     title: t("settings-section-general"),
-                    rows: vec![SettingsRow::new(
-                        t("settings-read-only"),
-                        RowKind::Toggle,
-                        Some(RowAction::ToggleReadOnly),
-                        "",
-                        Some(t("settings-read-only-hint")),
-                        self.read_only,
-                    )],
+                    rows: vec![
+                        // The approval policy (task 109, DC-096): the
+                        // persistent form of `:go`. It sits with read-only
+                        // because both are command-gating switches, and it
+                        // carries the same warning the runtime mode does.
+                        SettingsRow::new(
+                            t("settings-approval-policy"),
+                            RowKind::Action,
+                            Some(RowAction::CycleApprovalPolicy),
+                            approval_policy_label(self.draft.agent.approval_policy),
+                            Some(approval_policy_hint(self.draft.agent.approval_policy)),
+                            false,
+                        ),
+                        SettingsRow::new(
+                            t("settings-read-only"),
+                            RowKind::Toggle,
+                            Some(RowAction::ToggleReadOnly),
+                            "",
+                            Some(t("settings-read-only-hint")),
+                            self.read_only,
+                        ),
+                    ],
                 },
             ],
             buttons: vec![
@@ -769,6 +801,7 @@ impl SettingsPanel {
             Some(RowAction::CycleTheme | RowAction::CycleBanner | RowAction::CycleLanguage) => {
                 t("settings-footer-cycle")
             }
+            Some(RowAction::CycleApprovalPolicy) => t("settings-footer-cycle"),
             Some(RowAction::ToggleSplash)
             | Some(RowAction::ToggleAnimations)
             | Some(RowAction::ToggleAnimation(_))
@@ -1238,6 +1271,12 @@ impl SettingsPanel {
             }
             Some(RowAction::ToggleReadOnly) => {
                 self.read_only = !self.read_only;
+                None
+            }
+            Some(RowAction::CycleApprovalPolicy) => {
+                // Task 109 (DC-096): draft-only, like the language row — Save
+                // applies it (and then flips the live policy too).
+                self.draft.agent.approval_policy = self.draft.agent.approval_policy.cycle();
                 None
             }
             Some(RowAction::Save) => Some(self.save_outcome()),
@@ -3326,6 +3365,73 @@ mod tests {
         assert_eq!(row(RowAction::ToggleFetch).value, "");
     }
 
+    /// Task 109 (DC-096), requirement 7: `agent.approval_policy` is a config
+    /// field *and* a settings row, and the two agree — the row shows the
+    /// config's value, its cycle is the field's cycle, the AUTO value carries
+    /// the warning, and Save writes it.
+    #[test]
+    fn the_approval_policy_row_agrees_with_the_config_field() {
+        let mut p = panel();
+        let find = |p: &SettingsPanel| {
+            p.model()
+                .flat_rows()
+                .into_iter()
+                .find(|r| r.action == Some(RowAction::CycleApprovalPolicy))
+                .expect("an approval policy row")
+        };
+        let row = find(&p);
+        assert_eq!(row.label, "Approval policy");
+        assert_eq!(
+            row.value, "Confirm risky",
+            "the row shows agent.approval_policy"
+        );
+        assert!(!row.on, "it is a cycling row, not a toggle");
+        assert!(
+            row.hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("destructive")),
+            "{:?}",
+            row.hint
+        );
+
+        // The row's cycle walks the config field's values, in order.
+        enter_on_action(&mut p, RowAction::CycleApprovalPolicy);
+        assert_eq!(
+            p.draft.agent.approval_policy,
+            ApprovalPolicyConfig::ConfirmAll
+        );
+        assert_eq!(find(&p).value, "Confirm all");
+        enter_on_action(&mut p, RowAction::CycleApprovalPolicy);
+        assert_eq!(p.draft.agent.approval_policy, ApprovalPolicyConfig::Auto);
+        let auto_row = find(&p);
+        assert_eq!(auto_row.value, "Auto (AUTO)");
+        // The warning lives on the row itself, not only in the runtime banner.
+        assert!(
+            auto_row
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("AUTO")),
+            "{:?}",
+            auto_row.hint
+        );
+        enter_on_action(&mut p, RowAction::CycleApprovalPolicy);
+        assert_eq!(
+            p.draft.agent.approval_policy,
+            ApprovalPolicyConfig::ConfirmRisky,
+            "the cycle wraps"
+        );
+
+        // Save carries it, and the config round-trips through the file shape.
+        enter_on_action(&mut p, RowAction::CycleApprovalPolicy);
+        enter_on_action(&mut p, RowAction::CycleApprovalPolicy);
+        match p.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)) {
+            Some(SettingsOutcome::Saved { config, .. }) => {
+                assert_eq!(config.agent.approval_policy, ApprovalPolicyConfig::Auto);
+            }
+            other => panic!("expected Saved, got {other:?}"),
+        }
+    }
+
     #[test]
     fn every_wizard_writable_field_has_a_panel_surface() {
         // DC-050: the parity invariant. Each field the wizard can set must be
@@ -3352,6 +3458,7 @@ mod tests {
             ("ui.theme", RowAction::CycleTheme),
             ("ui.splash", RowAction::ToggleSplash),
             ("ui.text_width", RowAction::EditTextWidth),
+            ("agent.approval_policy", RowAction::CycleApprovalPolicy),
         ] {
             assert!(
                 actions.contains(&action),
@@ -3456,6 +3563,7 @@ mod tests {
             RowAction::ToggleSplash,
             RowAction::EditTextWidth,
             RowAction::ToggleReadOnly,
+            RowAction::CycleApprovalPolicy,
             RowAction::Save,
             RowAction::Cancel,
         ] {

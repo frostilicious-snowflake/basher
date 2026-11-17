@@ -37,6 +37,10 @@ settings-splash = Splash-intro
 settings-startup-banner = Startup-banner
 settings-text-width = Textbredd
 settings-read-only = Skrivskydd
+settings-approval-policy = Godkännandepolicy
+settings-approval-policy-confirm-risky = Bekräfta riskfyllda
+settings-approval-policy-confirm-all = Bekräfta alla
+settings-approval-policy-auto = Auto (AUTO)
 
 # ── Row hints ──
 settings-endpoint-hint = serverns /v1-adress
@@ -53,6 +57,8 @@ settings-splash-hint = logotypen vid startup
 settings-banner-hint = logotypen ovanför första prompten
 settings-text-width-hint = 0 = full bredd
 settings-read-only-hint = AI svarar, men kör aldrig ett kommando
+settings-approval-policy-hint = fråga före destruktiva kommandon
+settings-approval-policy-auto-hint = ⚠ AUTO: kör kommandon utan prompt — hårdspärrlistan och skrivskyddat läge nekar fortfarande
 
 # ── Animeringar (task 097, DC-084): huvudväxeln och en rad per effekt ──
 settings-animations = Animeringar

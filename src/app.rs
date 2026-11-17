@@ -14,7 +14,7 @@
 //! (approval) are handled.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -665,7 +665,7 @@ fn undo_view_lines(view: &UndoView, capacity: usize) -> Vec<Line<'static>> {
                 )
             };
             let mut text = format!("{}. {}  {}  ({files})", i + 1, op.line, op.time);
-            if op.author == crate::journal::Author::Ai {
+            if op.author.is_agent() {
                 text.push_str("  ⚙");
             }
             if op.partial {
@@ -841,8 +841,7 @@ fn history_view_lines(view: &HistoryView, width: usize, capacity: usize) -> Vec<
                 .as_deref()
                 .map(|c| crate::history::shorten_cwd(c, &home, 24))
                 .unwrap_or_else(|| "—".to_owned());
-            let marks_len = (entry.author == crate::journal::Author::Ai) as usize
-                + entry.exit.is_some() as usize;
+            let marks_len = (entry.author.is_agent()) as usize + entry.exit.is_some() as usize;
             // Room left for the command: header parts + marks + one cell of
             // slack. Truncated with an ellipsis (head kept), never wrapped.
             let room = width.saturating_sub(
@@ -861,7 +860,7 @@ fn history_view_lines(view: &HistoryView, width: usize, capacity: usize) -> Vec<
                 Span::styled("  ", base),
                 Span::styled(cmd, base),
             ];
-            if entry.author == crate::journal::Author::Ai {
+            if entry.author.is_agent() {
                 spans.push(Span::styled(" ⚙", dim));
             }
             match entry.exit {
@@ -1538,6 +1537,12 @@ const AUTO_TAG: &str = " ⚙ auto-approved";
 /// (task 025, DC-030); rendered like [`AUTO_TAG`].
 const AFK_TAG: &str = " ⚙ auto:";
 
+/// The prompt marker's AUTO prefix (task 109, DC-096): the `>` of the prompt
+/// and lane lines is preceded by this, so a turn that runs without prompts is
+/// unmistakable in the transcript itself. Deliberately the same glyph family
+/// as [`AUTO_TAG`]'s `⚙` and the strip's `⚠`.
+const GO_MARKER: &str = "⚡";
+
 /// The dim style of the auto-approval tag (and the describe line).
 #[must_use]
 fn auto_tag_style() -> Style {
@@ -1823,6 +1828,10 @@ struct TurnHead<'a> {
     /// The queued assistant lines, in order (task 110): one `> queued: …`
     /// row each, directly under the lane.
     queued: &'a [String],
+    /// AUTO is on (task 109, DC-096): the prompt's `>` marker and the lane's
+    /// `you:` marker become the loud `⚡` form, so a turn that is running
+    /// without prompts is unmistakable in the transcript itself.
+    go: bool,
 }
 
 impl<'a> TurnHead<'a> {
@@ -1848,6 +1857,10 @@ impl<'a> TurnHead<'a> {
             // exactly what it was before the lane existed (requirement 7).
             lane: "",
             queued: &[],
+            // The commit path never carries AUTO (task 109, DC-096): the
+            // committed transcript is exactly what it was before the mode
+            // existed, byte for byte.
+            go: false,
         }
     }
 }
@@ -1873,7 +1886,20 @@ fn compose_turn_head(width: usize, head: &TurnHead<'_>) -> (Vec<Line<'static>>, 
     // marker arithmetic below, so the reasoning row stays correct.
     if !head.lane.is_empty() || !head.queued.is_empty() {
         let at = usize::from(tl.first().is_some_and(|line| line.kind == TKind::Prompt));
-        tl.splice(at..at, lane_head_lines(head.lane, head.queued));
+        tl.splice(at..at, lane_head_lines(head.lane, head.queued, head.go));
+    }
+    // AUTO (task 109, DC-096): the prompt marker changes while the mode is
+    // on, so a turn running with no prompts says so on its own first line —
+    // in the live overlay, in the side panel, and in the transcript the user
+    // scrolls back through. The glyph rides *after* the two-character `> `
+    // marker, because the wrapper splits the marker off by character count
+    // (a wide glyph in the marker itself would break the fit invariant).
+    if head.go {
+        if let Some(line) = tl.first_mut() {
+            if line.kind == TKind::Prompt {
+                line.text = format!("> {GO_MARKER}{}", &line.text[1..]);
+            }
+        }
     }
     let marker_pos = tl.iter().position(|l| l.kind == TKind::Reasoning);
     if let Some(marker) = tl.iter_mut().find(|l| l.kind == TKind::Reasoning) {
@@ -1912,17 +1938,26 @@ fn compose_turn_head(width: usize, head: &TurnHead<'_>) -> (Vec<Line<'static>>, 
 /// requirement 9), and the commit path never calls this (an empty lane is
 /// byte-neutral).
 #[must_use]
-fn lane_head_lines(lane: &str, queued: &[String]) -> Vec<TLine> {
+fn lane_head_lines(lane: &str, queued: &[String], go: bool) -> Vec<TLine> {
+    // AUTO (task 109, DC-096): the lane's marker changes with the mode, so
+    // the line the user is typing into says what mode it is typing into.
+    // The glyph rides after the `> ` marker for the same reason the prompt
+    // line's does (the wrapper splits the marker by character count).
+    let prefix = if go {
+        format!("> {GO_MARKER} ")
+    } else {
+        "> ".to_owned()
+    };
     let mut lines = Vec::new();
     if !lane.is_empty() {
         lines.push(TLine {
-            text: format!("> you: {lane}"),
+            text: format!("{prefix}you: {lane}"),
             kind: TKind::Lane,
         });
     }
     for line in queued {
         lines.push(TLine {
-            text: format!("> queued: {line}"),
+            text: format!("{prefix}queued: {line}"),
             kind: TKind::Queue,
         });
     }
@@ -2462,9 +2497,19 @@ fn is_approval_answer_key(key: &KeyEvent) -> bool {
 /// Whether a key edits a single-line buffer (task 110, DC-095). `Ctrl`/`Alt`
 /// chords are never lane text: they belong to Basher's own bindings
 /// (`Ctrl+C`'s stop, `Ctrl+Q`, the topbar hotkeys) or to readline.
+///
+/// The two exceptions are readline's own line-editing chords (BR-001,
+/// 0.19.0): `Ctrl+A` (home) and `Ctrl+E` (end) are handled by
+/// [`App::edit_lane`], so they must reach it — otherwise the arms exist but
+/// nothing can ever call them.
 #[must_use]
 fn is_lane_edit_key(key: &KeyEvent) -> bool {
     match key.code {
+        KeyCode::Char('a') | KeyCode::Char('e')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            true
+        }
         KeyCode::Char(_) => !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
@@ -2475,6 +2520,48 @@ fn is_lane_edit_key(key: &KeyEvent) -> bool {
         | KeyCode::Home
         | KeyCode::End => true,
         _ => false,
+    }
+}
+
+/// What a lane key does to the line editor (task 110, DC-095). Pure, so the
+/// BR-001 chords are testable without an App.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneEdit {
+    Home,
+    End,
+    Insert(char),
+    Backspace,
+    Delete,
+    Left,
+    Right,
+}
+
+/// Classify a key as a lane edit (task 110, DC-095). `None` means the key is
+/// not the lane's.
+///
+/// The readline chords `Ctrl+A` (home) and `Ctrl+E` (end) are the two
+/// `Ctrl`+character exceptions (BR-001): they are line editing, not a
+/// Basher binding, and without them the arms below are unreachable.
+#[must_use]
+fn lane_edit(key: &KeyEvent) -> Option<LaneEdit> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('a') if ctrl => Some(LaneEdit::Home),
+        KeyCode::Char('e') if ctrl => Some(LaneEdit::End),
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            Some(LaneEdit::Insert(c))
+        }
+        KeyCode::Backspace => Some(LaneEdit::Backspace),
+        KeyCode::Delete => Some(LaneEdit::Delete),
+        KeyCode::Left => Some(LaneEdit::Left),
+        KeyCode::Right => Some(LaneEdit::Right),
+        KeyCode::Home => Some(LaneEdit::Home),
+        KeyCode::End => Some(LaneEdit::End),
+        _ => None,
     }
 }
 
@@ -2566,6 +2653,14 @@ struct ActiveTurn {
     /// auto-run (tagged in the transcript), mutating ones still ask.
     /// Always `false` when the turn ends (a turn's end exits AFK).
     afk: bool,
+    /// AUTO (task 109, DC-096) at turn start: the assistant runs its commands
+    /// with no prompt at all. Session-scoped — unlike AFK, a turn's end does
+    /// *not* clear it (`:go off`, `:new`, `:resume` and the process do).
+    go: bool,
+    /// How many commands this turn ran on its own under AUTO (task 109,
+    /// DC-096): the turn-end announcement's number, and the evidence that the
+    /// mode actually did something.
+    auto_ran: usize,
     /// The AFK episodes of this conversation (task 025), carried through the
     /// turn and stored back into the sticky session when it ends.
     afk_windows: Vec<crate::ai::session::AfkWindow>,
@@ -2779,6 +2874,16 @@ struct App {
     /// overlay — read-only commands auto-run, mutating ones still ask.
     /// Always `false` while a turn runs (the flag is then on the turn).
     afk: bool,
+    /// The session's live approval policy (task 109, DC-096). A shared
+    /// handle: `:go`/`:go off` and the settings row store into it, and the
+    /// running turn's `Agent` reads it before every command, so the change
+    /// lands mid-turn. Seeded from `agent.approval_policy` when the app
+    /// starts, when a conversation is created (`:new`) and when one is
+    /// restored (`:resume`) — never persisted beyond the process.
+    policy: Arc<AtomicU8>,
+    /// An open `:go` confirmation (task 109, DC-096): the one-sentence
+    /// explanation is on screen and the mode flips on `y` or a repeat `:go`.
+    go_choice: Option<GoChoice>,
     /// AI mode (DC-021): Basher owns the prompt row and every submitted
     /// line goes to the AI. Toggled with Ctrl+Space.
     ai_mode: bool,
@@ -3122,6 +3227,13 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         gate_sender: None,
         read_only: false,
         afk: false,
+        // The live approval policy (task 109, DC-096): seeded from the config
+        // so `agent.approval_policy = auto` starts the session already in
+        // AUTO, exactly as the settings row warns.
+        policy: Arc::new(AtomicU8::new(
+            ApprovalPolicy::from(config.agent.approval_policy).as_u8(),
+        )),
+        go_choice: None,
         ai_mode: false,
         quit_requested: false,
         palette: None,
@@ -3581,6 +3693,11 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // the assistant's `basher` request and the user's
                         // typed `exit` share this gate.
                         app.handle_exit_choice_key(key);
+                    } else if app.go_choice.is_some() && app.handle_go_choice_key(key) {
+                        // The `:go` confirmation (task 109, DC-096) consumes
+                        // only its own keys — `y` enables AUTO, `n`/Esc
+                        // cancels. Every other key falls through to the
+                        // normal dispatch, so typing `:go` again confirms.
                     } else if app.quote_choice.is_some() {
                         app.handle_quote_choice_key(key);
                     } else if app.palette.is_some() {
@@ -4013,6 +4130,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                 }
                 Event::Paste(text) => {
                     if app.exit_choice.is_some()
+                        || app.go_choice.is_some()
                         || app.quote_choice.is_some()
                         || app.approval_deferred
                     {
@@ -4323,6 +4441,72 @@ pub fn exit_choice_decision(key: &KeyEvent) -> ChoiceDecision {
         return ChoiceDecision::Accept;
     }
     quote_choice_decision(key)
+}
+
+/// What a `:go` request does (task 109, DC-096). Pure, so the confirmation
+/// flow is testable without an App.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoRequest {
+    /// AUTO is already on — nothing to do but say so.
+    AlreadyOn,
+    /// A confirmation is already open: this repeat `:go` *is* the
+    /// confirmation (requirement 3's "or a repeat `:go`").
+    Confirm,
+    /// No confirmation open: raise the gate and explain what AUTO means.
+    Ask,
+}
+
+/// Classify a `:go` request against the current state.
+#[must_use]
+fn go_request(auto_on: bool, confirming: bool) -> GoRequest {
+    if auto_on {
+        GoRequest::AlreadyOn
+    } else if confirming {
+        GoRequest::Confirm
+    } else {
+        GoRequest::Ask
+    }
+}
+
+/// An open `:go` confirmation (task 109, DC-096).
+///
+/// Enabling AUTO is the loudest thing a session can do, so it never happens on
+/// one keystroke: `:go` prints what it means and waits for `y` (or a repeat
+/// `:go`). The gate shares [`quote_choice_decision`]'s key set, so a stray
+/// Enter declines — the safe default.
+#[derive(Debug, Clone)]
+pub struct GoChoice {
+    /// The full explanation line (shown reverse-video, like the other gates).
+    pub prompt: String,
+}
+
+/// The `:go` confirmation line (task 109, DC-096): one sentence of what AUTO
+/// means, and the two keys that accept it.
+#[must_use]
+pub fn go_choice_line() -> String {
+    "AUTO: the assistant runs its commands with no prompt until this session ends \
+     (read-only mode and the hard-deny list still refuse) — y, or :go again, to confirm [y/N]"
+        .to_owned()
+}
+
+/// What a key press does to the open `:go` confirmation (task 109, DC-096):
+/// `y`/`Y` accepts, `n`/`N`/`Esc` declines, and **every other key is not the
+/// gate's** — it falls through to the normal dispatch.
+///
+/// That last part is what makes requirement 3's "or a repeat `:go`" real: the
+/// gate does not own the keyboard, so typing `:go` again reaches the built-in
+/// dispatch and confirms. Enter is not a decline either (it is the shell's own
+/// key): the safe default for a stray Enter is to leave the gate waiting.
+#[must_use]
+pub fn go_choice_decision(key: &KeyEvent) -> Option<ChoiceDecision> {
+    if !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('y') | KeyCode::Char('Y') => Some(ChoiceDecision::Accept),
+        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(ChoiceDecision::Decline),
+        _ => None,
+    }
 }
 
 /// What a key press does to the open quote choice (DC-020): `y` accepts,
@@ -4669,6 +4853,15 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
                 .is_some_and(crate::agent::is_read_only_command),
             _ => false,
         };
+    // AUTO (task 109, DC-096): under the go mode *every* command the agent
+    // ran went through no gate at all, so each `ran: …` step keeps the `auto`
+    // mark the head already renders — and the turn counts them, so its end
+    // can say how much ran unattended.
+    let go_auto_tag = turn.go
+        && matches!(
+            &event,
+            AgentEvent::ToolStarted { display, .. } if display.starts_with("ran: ")
+        );
     apply_event_to_turn(
         &mut turn.answer,
         &mut turn.reasoning,
@@ -4699,6 +4892,14 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
                 last.afk_auto = true;
             }
         }
+    }
+    // AUTO (task 109, DC-096): the same `auto` slot, but for every step of a
+    // turn that ran with no gate at all.
+    if go_auto_tag {
+        if let Some(last) = turn.activity.last_mut() {
+            last.auto = true;
+        }
+        turn.auto_ran = turn.auto_ran.saturating_add(1);
     }
     redraw
 }
@@ -4950,6 +5151,10 @@ impl App {
             // — on the sticky session between turns, on the turn while one
             // runs.
             afk: self.turn.as_ref().map(|turn| turn.afk).unwrap_or(self.afk),
+            // AUTO (task 109, DC-096): the banner shows whenever the live
+            // policy is `auto` — `:go`, the settings row, or the config — so
+            // the mode can never be on without the strip saying so.
+            auto: self.go_mode(),
             // The live turn (task 086, DC-073): `Some(steps)` while a turn
             // runs, so the strip can say the assistant is still working and
             // that Esc stops it.
@@ -4994,6 +5199,7 @@ impl App {
     /// quit (Ctrl+Q in the settings panel opened from a click).
     fn handle_topbar_mouse(&mut self, mouse: &MouseEvent) -> bool {
         if self.exit_choice.is_some()
+            || self.go_choice.is_some()
             || self.quote_choice.is_some()
             || self.undo_view.is_some()
             || self.resume_view.is_some()
@@ -6250,6 +6456,7 @@ impl App {
             self.ai_mode,
             self.quote_choice.is_some()
                 || self.exit_choice.is_some()
+                || self.go_choice.is_some()
                 || self.undo_view.is_some()
                 || self.history_view.is_some()
                 || self.resume_view.is_some(),
@@ -6511,6 +6718,11 @@ impl App {
     /// filter mirrors the new AI availability, and the context ring picks
     /// up a new context size. Nothing requires a restart after a Save.
     fn apply_config(&mut self, config: Config) {
+        // The approval policy (task 109, DC-096): the settings row is the
+        // persistent form of `:go`, so changing it here changes the live mode
+        // too — but only when it actually changed, so saving an unrelated
+        // setting never silently drops a runtime `:go`.
+        let policy_changed = config.agent.approval_policy != self.config.agent.approval_policy;
         self.config = config;
         // A theme change takes effect on the next frame (task 048).
         crate::theme::set_by_name(&self.config.ui.theme);
@@ -6525,6 +6737,12 @@ impl App {
         // Journal master switch (DC-024): hot-applied; retention/caps take
         // effect at the next startup prune.
         crate::journal::set_enabled(self.config.tools.journal.enabled);
+        // The approval policy row (task 109, DC-096): the live handle follows
+        // the config when the row changed.
+        if policy_changed {
+            let policy = ApprovalPolicy::from(self.config.agent.approval_policy);
+            self.set_approval_policy(policy);
+        }
         // The conversation's context size was captured at creation; re-derive
         // it so compression and the ring total track the new config.
         if let Some(session) = self.ai.as_mut() {
@@ -6618,7 +6836,7 @@ impl App {
         if !AiAvailability::from_config(&self.config).is_enabled() || self.turn.is_some() {
             return;
         }
-        if self.quote_choice.is_some() || self.exit_choice.is_some() {
+        if self.quote_choice.is_some() || self.exit_choice.is_some() || self.go_choice.is_some() {
             // A quote choice is open: its intercepted Enter never reached the
             // shell, so this 127 cannot belong to it — leave it alone. The
             // quit confirmation (task 084) holds the keyboard the same way.
@@ -7237,10 +7455,14 @@ impl App {
         // AFK (task 025, DC-030): a restored conversation never starts in
         // AFK (the flag is live, not persisted); its recorded episodes are
         // kept for the audit.
+        // AUTO (task 109, DC-096): a restored conversation never starts in
+        // AUTO either — the live policy goes back to the configured default,
+        // so a previous session's `:go` cannot follow the user into this one.
+        self.reset_approval_policy();
         self.ai = Some(AiSession {
             state,
             read_only: record.read_only,
-            policy: ApprovalPolicy::default(),
+            policy: ApprovalPolicy::from(self.config.agent.approval_policy),
             started_at: record.started_at.clone(),
             trust: TrustRules::new(),
             afk: false,
@@ -7559,12 +7781,23 @@ impl App {
                         .as_ref()
                         .map(|t| t.trust.clone())
                         .or_else(|| self.ai.as_ref().map(|s| s.trust.clone()));
+                    let policy = self.policy_label();
+                    let auto = self.go_mode();
                     rules
-                        .map(|r| r.render_listing())
-                        .unwrap_or_else(|| "trust: no rules".to_owned())
+                        .map(|r| r.render_report(&policy, auto))
+                        .unwrap_or_else(|| TrustRules::new().render_report(&policy, auto))
                 };
                 self.notice = Some((line, Instant::now()));
                 self.dirty = true;
+            }
+            builtins::Builtin::Go { off } => {
+                // AUTO (task 109, DC-096): `:go` enables it behind a
+                // confirmation, `:go off` returns to the configured policy.
+                if off {
+                    self.disable_go();
+                } else {
+                    self.request_go();
+                }
             }
             builtins::Builtin::Afk => {
                 // AFK mode (task 025, DC-030): an
@@ -8052,6 +8285,7 @@ impl App {
             || self.turn.is_some()
             || self.quote_choice.is_some()
             || self.exit_choice.is_some()
+            || self.go_choice.is_some()
             || self.app_owns_screen
         {
             // The row is not painted: stop forcing settle frames (the last
@@ -8890,6 +9124,7 @@ impl<'a> LivePanelTurn<'a> {
                 running: &turn.running,
                 lane,
                 queued,
+                go: turn.go,
             },
             answer,
             answer_truncated: answer.len() != turn.answer.len(),
@@ -9278,10 +9513,14 @@ impl App {
             // state across turns); 0 = unset → no compression, no ring.
             let state = ConversationState::new(session_id, prompt)
                 .with_context_size(self.config.llm.effective_context_size());
+            // AUTO (task 109, DC-096): a fresh conversation starts from the
+            // configured policy — `:new` is a session boundary, so a runtime
+            // `:go` does not survive it.
+            self.reset_approval_policy();
             self.ai = Some(AiSession {
                 state,
                 read_only: self.read_only,
-                policy: ApprovalPolicy::default(),
+                policy: ApprovalPolicy::from(self.config.agent.approval_policy),
                 started_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 trust: TrustRules::new(),
                 // AFK (task 025, DC-030): a fresh conversation inherits the
@@ -9317,6 +9556,10 @@ impl App {
         let flavor = self.gpu.flavor;
         let read_only = session.read_only;
         let policy = session.policy;
+        // The live policy handle (task 109, DC-096): the agent reads it
+        // before every command, so `:go` and `:go off` land mid-turn. The
+        // session's `policy` field is only the value the turn *started* with.
+        let policy_handle = Arc::clone(&self.policy);
         let started_at = session.started_at;
         // The trust rules stay on the UI side (task 021): the auto-approval
         // decision happens here, not on the agent thread.
@@ -9671,6 +9914,9 @@ impl App {
             // read-only ones never reach the gate (they auto-run).
             let mut agent = Agent::new(config, policy, read_only)
                 .with_afk(afk)
+                // The live approval policy (task 109, DC-096): the shared
+                // handle, so `:go` / `:go off` apply to this running turn.
+                .with_policy_handle(policy_handle)
                 .with_cwd(pty_cwd.clone())
                 // The human lane's lease (task 110, DC-095): a `run_command`
                 // waits while the user's own command holds the working tree.
@@ -9721,6 +9967,11 @@ impl App {
             compaction: None,
             afk,
             afk_windows,
+            // AUTO (task 109, DC-096): captured at turn start so the head's
+            // marker and the end-of-turn announcement agree with what the
+            // turn actually ran under.
+            go: self.go_mode(),
+            auto_ran: 0,
             running_commands: std::collections::HashMap::new(),
             pending_app_action: None,
             running: Vec::new(),
@@ -9841,8 +10092,17 @@ impl App {
             ApprovalKey::Allow => self.resolve_approval(ApprovalDecision::Allow),
             ApprovalKey::Deny => self.resolve_approval(ApprovalDecision::Deny),
             ApprovalKey::Describe => self.request_description(&command),
-            ApprovalKey::Trust { trusted: true } => {
+            ApprovalKey::Trust {
+                trusted: true,
+                explicit: false,
+            } => {
                 let rule = self.turn.as_mut().and_then(|t| t.trust.add(&command));
+                // The step this allows carries the head's `auto` mark: a
+                // command the user trusted at the prompt ran without one
+                // (task 021's tag, kept honest).
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.auto_approved.push(command.clone());
+                }
                 self.notice = Some((
                     rule.map(|r| format!("trust: '{r}' is now auto-approved (this session only)"))
                         .unwrap_or_else(|| "trust: nothing to add".to_owned()),
@@ -9851,15 +10111,56 @@ impl App {
                 self.dirty = true;
                 self.resolve_approval(ApprovalDecision::Allow);
             }
-            ApprovalKey::Trust { trusted: false } => {
-                // Hard deny (DC-028): a dangerous command is never
-                // trusted; the prompt stays up.
+            // `A` (task 109, DC-096): the exact command, this session. The
+            // user read the precise text, so this overrides the danger rule
+            // — the notice names both the command and the scope.
+            ApprovalKey::Trust {
+                trusted: true,
+                explicit: true,
+            } => {
+                let added = self
+                    .turn
+                    .as_mut()
+                    .and_then(|t| t.trust.add_explicit(&command));
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.auto_approved.push(command.clone());
+                }
                 self.notice = Some((
-                    "dangerous commands can't be trusted — the prompt stays up".to_owned(),
+                    added.map_or_else(
+                        || "trust: nothing to add".to_owned(),
+                        |text| {
+                            format!(
+                                "explicit trust: '{text}' is allowed for this session only \
+                                 (overrides the danger rule)"
+                            )
+                        },
+                    ),
+                    Instant::now(),
+                ));
+                self.dirty = true;
+                self.resolve_approval(ApprovalDecision::Allow);
+            }
+            ApprovalKey::Trust {
+                trusted: false,
+                explicit: false,
+            } => {
+                // Hard deny (DC-028): `a` never silently trusts a dangerous
+                // command — and it names the two real escapes instead of
+                // dead-ending (task 109, DC-096, requirement 6).
+                self.notice = Some((
+                    "dangerous commands can't be trusted with `a` — press `A` to allow this \
+                     exact command, or `:go` to let the session run on its own"
+                        .to_owned(),
                     Instant::now(),
                 ));
                 self.dirty = true;
             }
+            // Unreachable today (`A` is always trusted, `a` is the only
+            // explicit:false producer); kept so the pair stays exhaustive.
+            ApprovalKey::Trust {
+                trusted: false,
+                explicit: true,
+            } => {}
             ApprovalKey::Ignore => {}
         }
     }
@@ -9877,52 +10178,19 @@ impl App {
     /// single-line buffer that writes nothing to the PTY until it is
     /// submitted.
     fn edit_lane(&mut self, key: KeyEvent) {
-        let changed = match key.code {
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.human.editor.home();
-                true
-            }
-            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.human.editor.end();
-                true
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.human.editor.insert(c);
-                true
-            }
-            KeyCode::Backspace => {
-                self.human.editor.backspace();
-                true
-            }
-            KeyCode::Delete => {
-                self.human.editor.delete();
-                true
-            }
-            KeyCode::Left => {
-                self.human.editor.left();
-                true
-            }
-            KeyCode::Right => {
-                self.human.editor.right();
-                true
-            }
-            KeyCode::Home => {
-                self.human.editor.home();
-                true
-            }
-            KeyCode::End => {
-                self.human.editor.end();
-                true
-            }
-            _ => false,
+        let Some(edit) = lane_edit(&key) else {
+            return;
         };
-        if changed {
-            self.dirty = true;
+        match edit {
+            LaneEdit::Home => self.human.editor.home(),
+            LaneEdit::End => self.human.editor.end(),
+            LaneEdit::Insert(ch) => self.human.editor.insert(ch),
+            LaneEdit::Backspace => self.human.editor.backspace(),
+            LaneEdit::Delete => self.human.editor.delete(),
+            LaneEdit::Left => self.human.editor.left(),
+            LaneEdit::Right => self.human.editor.right(),
         }
+        self.dirty = true;
     }
 
     /// `Enter` in the human lane (task 110, DC-095): route the line exactly
@@ -10615,6 +10883,22 @@ impl App {
             }
             self.afk = false;
         }
+        // AUTO (task 109, DC-096, requirement 4): a turn that ends says so —
+        // "ran N commands on its own — AUTO still on" — so a forgotten mode
+        // cannot survive unnoticed. Session-scoped: unlike AFK, the turn's
+        // end does *not* clear it (that is `:go off`, `:new`, `:resume`).
+        if self.go_mode() {
+            let n = turn.auto_ran;
+            let line = if n > 0 {
+                format!(
+                    "ran {n} command{} on its own — AUTO still on (`:go off` stops it)",
+                    if n == 1 { "" } else { "s" }
+                )
+            } else {
+                "AUTO is still on — nothing ran on its own this turn".to_owned()
+            };
+            self.notice = Some((line, Instant::now()));
+        }
         self.ai = state.map(|state| AiSession {
             state,
             read_only: turn.read_only,
@@ -10883,8 +11167,146 @@ impl App {
         }
     }
 
-    /// Toggle AFK mode (task 025, DC-030) via `:afk`.
+    /// The live approval policy (task 109, DC-096).
+    #[must_use]
+    fn approval_policy(&self) -> ApprovalPolicy {
+        ApprovalPolicy::from_u8(self.policy.load(Ordering::Relaxed))
+    }
+
+    /// Whether AUTO is on right now — the single predicate the strip, the
+    /// prompt marker and the turn-end announcement all read.
+    #[must_use]
+    fn go_mode(&self) -> bool {
+        self.approval_policy() == ApprovalPolicy::AutoApprove
+    }
+
+    /// Store a policy into the live handle (task 109, DC-096). An atomic
+    /// store: a running turn's `Agent` picks it up before its next command,
+    /// with no lock anywhere.
+    fn set_approval_policy(&mut self, policy: ApprovalPolicy) {
+        self.policy.store(policy.as_u8(), Ordering::Relaxed);
+        self.dirty = true;
+    }
+
+    /// Re-seed the live policy from the config (task 109, DC-096): what a
+    /// fresh conversation (`:new`) and a restored one (`:resume`) start from,
+    /// so neither inherits a previous session's AUTO.
+    fn reset_approval_policy(&mut self) {
+        let policy = ApprovalPolicy::from(self.config.agent.approval_policy);
+        self.policy.store(policy.as_u8(), Ordering::Relaxed);
+    }
+
+    /// `:go` (task 109, DC-096, requirement 3): enable AUTO for the session,
+    /// behind a confirmation.
     ///
+    /// - AI disabled → a notice (there is no agent to run anything).
+    /// - AUTO already on → a notice naming `:go off`; nothing changes.
+    /// - A confirmation already open → this repeat `:go` is the confirmation.
+    /// - Otherwise → open the gate and explain what it means.
+    fn request_go(&mut self) {
+        if !AiAvailability::from_config(&self.config).is_enabled() {
+            self.notice = Some((
+                "AI is not configured — :go needs it".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        if self.go_mode() {
+            self.notice = Some((
+                "AUTO is already on — `:go off` turns it back off".to_owned(),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        match go_request(self.go_mode(), self.go_choice.is_some()) {
+            GoRequest::Confirm => self.enable_go(),
+            GoRequest::Ask => {
+                self.go_choice = Some(GoChoice {
+                    prompt: go_choice_line(),
+                });
+                self.dirty = true;
+            }
+            // Handled above (the early return keeps the two in step).
+            GoRequest::AlreadyOn => {}
+        }
+    }
+
+    /// `:go off` (task 109, DC-096): back to the config's policy. Also closes
+    /// a pending confirmation — the user changed their mind.
+    fn disable_go(&mut self) {
+        self.go_choice = None;
+        if !self.go_mode() {
+            self.notice = Some(("AUTO is already off".to_owned(), Instant::now()));
+            self.dirty = true;
+            return;
+        }
+        let policy = ApprovalPolicy::from(self.config.agent.approval_policy);
+        self.set_approval_policy(policy);
+        self.notice = Some((
+            format!(
+                "AUTO off — back to {}: commands ask again",
+                self.policy_label()
+            ),
+            Instant::now(),
+        ));
+    }
+
+    /// Flip AUTO on (the confirmation's accept path) and announce it.
+    fn enable_go(&mut self) {
+        self.go_choice = None;
+        self.set_approval_policy(ApprovalPolicy::AutoApprove);
+        self.notice = Some((
+            "AUTO on: the assistant runs its commands without asking — `:go off` stops it, \
+             Esc still stops a turn"
+                .to_owned(),
+            Instant::now(),
+        ));
+    }
+
+    /// The human-readable name of the live policy, for the `:go off` notice
+    /// and the `:trust` report. Plain English like every other notice and
+    /// strip banner in the app (the catalogue covers the settings panel and
+    /// the palette).
+    #[must_use]
+    fn policy_label(&self) -> String {
+        match self.approval_policy() {
+            ApprovalPolicy::ConfirmRiskyOnly => "confirm risky".to_owned(),
+            ApprovalPolicy::ConfirmAll => "confirm all".to_owned(),
+            ApprovalPolicy::AutoApprove => "auto".to_owned(),
+        }
+    }
+
+    /// Resolve the open `:go` confirmation with a key press (task 109,
+    /// DC-096): `y` accepts, `n`/`N`/`Esc` cancels with a notice. Returns
+    /// whether the key was the gate's — a `false` means the caller must let
+    /// the key through, which is what lets a repeat `:go` confirm.
+    fn handle_go_choice_key(&mut self, key: KeyEvent) -> bool {
+        let Some(choice) = self.go_choice.clone() else {
+            return false;
+        };
+        match go_choice_decision(&key) {
+            Some(ChoiceDecision::Accept) => {
+                self.enable_go();
+                true
+            }
+            Some(ChoiceDecision::Decline) => {
+                self.go_choice = None;
+                self.notice = Some(("AUTO not enabled".to_owned(), Instant::now()));
+                self.dirty = true;
+                true
+            }
+            // Not the gate's key: the prompt line stays up and the key goes
+            // on to the normal dispatch (`:go` again, in particular).
+            _ => {
+                self.go_choice = Some(choice);
+                false
+            }
+        }
+    }
+
+    /// Toggle AFK mode (task 025, DC-030) via `:afk`.    ///
     /// AFK is an approval-policy overlay: while it is on, read-only commands
     /// auto-run and every other command is gated (the trust prefixes still
     /// auto-approve; the hard-deny set always asks). It never changes the
@@ -11213,6 +11635,7 @@ impl App {
         let topbar_state = self.topbar_state();
         let topbar_hover = if self.quote_choice.is_none()
             && self.exit_choice.is_none()
+            && self.go_choice.is_none()
             && self.undo_view.is_none()
             && self.history_view.is_none()
         {
@@ -11518,6 +11941,7 @@ impl App {
             || self.turn.is_some()
             || self.quote_choice.is_some()
             || self.exit_choice.is_some()
+            || self.go_choice.is_some()
             || self.undo_view.is_some()
             || self.history_view.is_some()
             || self.palette.is_some()
@@ -11607,6 +12031,7 @@ impl App {
         if self.turn.is_none()
             && self.quote_choice.is_none()
             && self.exit_choice.is_none()
+            && self.go_choice.is_none()
             && self.undo_view.is_none()
             && self.history_view.is_none()
             && self.resume_view.is_none()
@@ -11736,6 +12161,7 @@ impl App {
                 .exit_choice
                 .as_ref()
                 .map(|choice| &choice.prompt)
+                .or_else(|| self.go_choice.as_ref().map(|choice| &choice.prompt))
                 .or_else(|| self.quote_choice.as_ref().map(|choice| &choice.prompt))
             {
                 let lines = wrapped_reasoning_lines(prompt, term_area.width as usize)
@@ -11754,10 +12180,11 @@ impl App {
             let width = usize::from(self.config.ui.content_width(term_area.width)).max(1);
             let lane_text = lane_display(self.human.editor.buffer(), self.human.editor.cursor());
             let queued: Vec<String> = self.human.queue.iter().cloned().collect();
-            let mut lines: Vec<Line<'static>> = lane_head_lines(&lane_text, &queued)
-                .into_iter()
-                .flat_map(|line| wrap_head_line(head_line_to_line(&line), HEAD_INDENT, width))
-                .collect();
+            let mut lines: Vec<Line<'static>> =
+                lane_head_lines(&lane_text, &queued, self.go_mode())
+                    .into_iter()
+                    .flat_map(|line| wrap_head_line(head_line_to_line(&line), HEAD_INDENT, width))
+                    .collect();
             // The offer (task 110, DC-095): a stop, a denial or an error keeps
             // the queue in the user's hands, and this line says which keys.
             if !queued.is_empty() {
@@ -11812,6 +12239,9 @@ impl App {
             // under the prompt exactly as the design shows it.
             lane: &lane_text,
             queued: &queued,
+            // AUTO (task 109, DC-096): the live overlay's prompt marker says
+            // whether this turn is running without prompts.
+            go: self.go_mode(),
         };
         let (mut lines, mut reasoning_row) = compose_turn_head(width, &head);
         // The compaction that ran before this turn (task 022): the one
@@ -13887,6 +14317,202 @@ mod tests {
         );
     }
 
+    /// BR-001 (0.19.0): `Ctrl+A` and `Ctrl+E` reach the lane editor — the two
+    /// readline chords `is_lane_edit_key` used to reject, which left
+    /// `edit_lane`'s home/end arms unreachable. The chords are lane edits,
+    /// the arms move the caret, and every other `Ctrl` chord stays Basher's.
+    #[test]
+    fn ctrl_a_and_ctrl_e_edit_the_lane_and_move_the_caret_br_001() {
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        // The key classification (the actual defect).
+        assert!(is_lane_edit_key(&ctrl('a')));
+        assert!(is_lane_edit_key(&ctrl('e')));
+        assert_eq!(
+            lane_key_action(&ctrl('a'), false, false),
+            LaneKey::Edit,
+            "Ctrl+A reaches edit_lane while a turn runs"
+        );
+        assert_eq!(lane_key_action(&ctrl('e'), false, false), LaneKey::Edit);
+        // The edit each chord means, and that it moves the caret.
+        assert_eq!(lane_edit(&ctrl('a')), Some(LaneEdit::Home));
+        assert_eq!(lane_edit(&ctrl('e')), Some(LaneEdit::End));
+        let mut editor = AiEditor::new();
+        editor.insert_str("git status");
+        assert_eq!(editor.cursor(), 10);
+        match lane_edit(&ctrl('a')) {
+            Some(LaneEdit::Home) => editor.home(),
+            other => panic!("Ctrl+A should be Home, got {other:?}"),
+        }
+        assert_eq!(editor.cursor(), 0, "Ctrl+A is home");
+        match lane_edit(&ctrl('e')) {
+            Some(LaneEdit::End) => editor.end(),
+            other => panic!("Ctrl+E should be End, got {other:?}"),
+        }
+        assert_eq!(editor.cursor(), 10, "Ctrl+E is end");
+        // Every other control chord is still not lane text.
+        for c in ['c', 'u', 'w', 'k', 'y', 'q'] {
+            assert!(!is_lane_edit_key(&ctrl(c)), "Ctrl+{c} is not lane text");
+            assert_eq!(lane_edit(&ctrl(c)), None);
+            assert_eq!(lane_key_action(&ctrl(c), false, false), LaneKey::Pass);
+        }
+        // And the shift form of a letter is still plain lane text.
+        assert_eq!(
+            lane_edit(&KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)),
+            Some(LaneEdit::Insert('A'))
+        );
+    }
+
+    /// Task 109 (DC-096), requirement 3: the `:go` confirmation flow — a
+    /// first `:go` asks, a repeat `:go` (or a `y`) enables, and a request
+    /// while AUTO is already on changes nothing.
+    #[test]
+    fn the_go_confirmation_flow_is_ask_then_confirm() {
+        // First `:go`: no confirmation open, AUTO off → raise the gate.
+        assert_eq!(go_request(false, false), GoRequest::Ask);
+        // A repeat `:go` while the gate is open *is* the confirmation.
+        assert_eq!(go_request(false, true), GoRequest::Confirm);
+        // Already on: nothing to do but say so.
+        assert_eq!(go_request(true, false), GoRequest::AlreadyOn);
+        assert_eq!(go_request(true, true), GoRequest::AlreadyOn);
+
+        // The gate's own keys: only `y` accepts, `n`/Esc declines.
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(
+            go_choice_decision(&plain(KeyCode::Char('y'))),
+            Some(ChoiceDecision::Accept)
+        );
+        assert_eq!(
+            go_choice_decision(&plain(KeyCode::Char('Y'))),
+            Some(ChoiceDecision::Accept)
+        );
+        for code in [KeyCode::Esc, KeyCode::Char('n'), KeyCode::Char('N')] {
+            assert_eq!(
+                go_choice_decision(&plain(code)),
+                Some(ChoiceDecision::Decline),
+                "{code:?} declines"
+            );
+        }
+        // Every other key is *not* the gate's: it falls through to the normal
+        // dispatch, so a repeat `:go` reaches the built-in and confirms, and a
+        // stray Enter is the shell's own key (it never enables AUTO).
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('x'),
+            KeyCode::Char(':'),
+            KeyCode::Char('g'),
+        ] {
+            assert_eq!(
+                go_choice_decision(&plain(code)),
+                None,
+                "{code:?} passes through"
+            );
+        }
+        // The line says what AUTO means and names both escapes.
+        let line = go_choice_line();
+        assert!(line.contains("AUTO"), "{line}");
+        assert!(line.contains("no prompt"), "{line}");
+        assert!(line.contains("read-only"), "{line}");
+        assert!(line.contains("[y/N]"), "{line}");
+    }
+
+    /// Task 109 (DC-096), requirement 4: the prompt marker changes while AUTO
+    /// is on — the transcript's first line and the lane line both say so, and
+    /// with AUTO off both are byte-for-byte what they were.
+    #[test]
+    fn the_prompt_marker_changes_while_auto_is_on() {
+        let head = TurnHead {
+            prompt: "install it",
+            reasoning: false,
+            activity: &[],
+            notes: &[],
+            frame: None,
+            spinner_pending: false,
+            reasoning_stream: "",
+            running: &[],
+            lane: "git status▌",
+            queued: &[],
+            go: true,
+        };
+        let (lines, _) = compose_turn_head(60, &head);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts[0], "> ⚡ install it");
+        assert_eq!(texts[1], "> ⚡ you: git status▌");
+
+        let head = TurnHead { go: false, ..head };
+        let (lines, _) = compose_turn_head(60, &head);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(texts[0], "> install it");
+        assert_eq!(texts[1], "> you: git status▌");
+    }
+
+    /// Task 109 (DC-096), requirement 4: under AUTO every auto-run step keeps
+    /// the head's `auto` mark, and the turn counts them — the number the
+    /// end-of-turn line reports.
+    #[test]
+    fn auto_run_steps_are_tagged_and_counted() {
+        let (_describe_tx, describe_rx) = channel();
+        let (mut turn, ready) = scripted_turn(vec![
+            AgentEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                display: "ran: sudo apt install foo".into(),
+            },
+            AgentEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "run_command".into(),
+                ok: true,
+                output: "installed".into(),
+                duration_ms: 1,
+            },
+            AgentEvent::ToolStarted {
+                call_id: "c2".into(),
+                name: "run_command".into(),
+                display: "ran: sudo systemctl restart nginx".into(),
+            },
+        ]);
+        turn.go = true;
+        ready.recv().expect("thread ran");
+        let _ = drain_events(
+            &mut turn,
+            None,
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
+        assert_eq!(turn.auto_ran, 2, "two commands ran with no gate at all");
+        assert!(
+            turn.activity.iter().all(|step| step.auto),
+            "every AUTO step keeps the head's `auto` mark: {:?}",
+            turn.activity
+        );
+        // The head renders the mark the audit trail reads.
+        let lines = head_lines("", false, &turn.activity, &[], None, &[]);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("sudo apt install foo")
+                    && line.text.contains(AUTO_TAG)),
+            "{:?}",
+            lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+
+        // The same events with AUTO off: no tag, no count — the pre-109
+        // rendering, exactly.
+        let (mut turn, ready) = scripted_turn(vec![AgentEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "run_command".into(),
+            display: "ran: sudo apt install foo".into(),
+        }]);
+        ready.recv().expect("thread ran");
+        let _ = drain_events(
+            &mut turn,
+            None,
+            &describe_rx,
+            &journal::memory::Memory::disabled(),
+        );
+        assert_eq!(turn.auto_ran, 0);
+        assert!(turn.activity.iter().all(|step| !step.auto));
+    }
+
     /// Task 110 (DC-095): the lane's cursor mark is honest — at the end, in
     /// the middle, and never on an empty lane (which draws nothing at all).
     #[test]
@@ -13977,6 +14603,7 @@ mod tests {
             running: &[],
             lane: "git status▌",
             queued: &["now explain that".to_owned(), "and that too".to_owned()],
+            go: false,
         };
         let (lines, marker) = compose_turn_head(60, &head);
         let texts: Vec<String> = lines.iter().map(line_text).collect();
@@ -14001,6 +14628,7 @@ mod tests {
             running: &[],
             lane: &long,
             queued: &[],
+            go: false,
         };
         let (lines, _) = compose_turn_head(40, &head);
         assert!(lines.len() > 1, "the lane line wrapped");
@@ -15937,6 +16565,8 @@ mod tests {
                 compaction: None,
                 afk: false,
                 afk_windows: Vec::new(),
+                go: false,
+                auto_ran: 0,
                 running_commands: std::collections::HashMap::new(),
                 pending_app_action: None,
                 running: Vec::new(),

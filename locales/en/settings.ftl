@@ -37,6 +37,10 @@ settings-splash = Splash intro
 settings-startup-banner = Startup banner
 settings-text-width = Text width
 settings-read-only = Read-only
+settings-approval-policy = Approval policy
+settings-approval-policy-confirm-risky = Confirm risky
+settings-approval-policy-confirm-all = Confirm all
+settings-approval-policy-auto = Auto (AUTO)
 
 # ── Row hints ──
 settings-endpoint-hint = the server's /v1 address
@@ -53,6 +57,8 @@ settings-splash-hint = the wordmark reveal at startup
 settings-banner-hint = the wordmark above the first prompt
 settings-text-width-hint = 0 = full width
 settings-read-only-hint = the AI answers, but never runs a command
+settings-approval-policy-hint = ask before destructive commands
+settings-approval-policy-auto-hint = ⚠ AUTO: runs commands with no prompt — the hard-deny list and read-only mode still refuse
 
 # ── Animations (task 097, DC-084): the master switch and one row per effect ──
 settings-animations = Animations

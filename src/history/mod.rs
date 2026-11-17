@@ -95,7 +95,7 @@ pub fn load(journal_dir: &Path, sessions_dir: Option<&Path>) -> Vec<HistoryEntry
             cwd: r.cwd.clone(),
             line: r.line.clone(),
             author: r.author,
-            exit: (r.author == Author::Ai)
+            exit: (r.author.is_agent())
                 .then(|| marks.get(&r.line).copied().flatten())
                 .flatten(),
         })

@@ -89,6 +89,18 @@ pub const ENTRIES: &[Entry] = &[
         command: Some(":afk"),
     },
     Entry {
+        keys: ":go",
+        // Task 109 (DC-096): AUTO — the assistant runs its commands with no
+        // prompt, behind a confirmation, for this session only.
+        help_key: "palette-go",
+        command: Some(":go"),
+    },
+    Entry {
+        keys: ":go off",
+        help_key: "palette-go-off",
+        command: Some(":go off"),
+    },
+    Entry {
         keys: ":trust",
         help_key: "palette-trust",
         command: Some(":trust"),
@@ -404,6 +416,7 @@ mod tests {
                         | Some(crate::input::builtins::Builtin::Note { .. })
                         | Some(crate::input::builtins::Builtin::Trust { .. })
                         | Some(crate::input::builtins::Builtin::Afk)
+                        | Some(crate::input::builtins::Builtin::Go { .. })
                         | Some(crate::input::builtins::Builtin::New)
                         | Some(crate::input::builtins::Builtin::Compress { .. })
                         | Some(crate::input::builtins::Builtin::Exit)

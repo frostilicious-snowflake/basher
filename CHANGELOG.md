@@ -9,6 +9,55 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **"Just go": explicit trust and session-wide AUTO (task 109, DC-096).** The
+  owner's complaint — *"Although I press `a` I keep getting 'dangerous commands
+  can't be trusted'. Isn't there any way to just have the agent go?"* — had no
+  answer: `a` dead-ends on exactly the commands an agentic session needs
+  (every `sudo`), and `ApprovalPolicy::AutoApprove` was unreachable dead code.
+  Two new levers, both session-only and both impossible to miss:
+  - **`A` (shift) at an approval trusts that exact command for the session.**
+    `TrustRules` gains an `explicit` exact-match list whose match *overrides*
+    the `is_destructive` refusal — the user read the precise text and said yes.
+    It is exact-match only (never a prefix), it is announced with the command
+    and the scope (`explicit trust: 'sudo apt install foo' is allowed for this
+    session only (overrides the danger rule)`), `:trust` lists it as
+    `(explicit)`, and it dies with the process. `auto_approves`' order is
+    explicit → prefix → destructive refusal, so prefix rules keep DC-028.
+  - **`:go` enables AUTO for the session**, behind a confirmation: one sentence
+    of what it means, then a confirming `y` or a repeat `:go`. `:go off` turns
+    it back off; `:new`/`:resume` return to the config default; nothing is
+    persisted. While it is on: a warning-coloured `AUTO` segment in the strip
+    (never dropped by the width rules), the prompt marker changes (`> ⚡ you:
+    …`), every auto-run step keeps the head's `auto` mark, and a turn that ends
+    says what it did (`ran 2 commands on its own — AUTO still on`).
+  - **Real rails.** `:ro` still denies mutating commands first, a new
+    **hard-deny set** (`mkfs`, `dd of=/dev/…`, `rm -rf /`, redirects into block
+    devices) is refused outright under AUTO — with no prompt at all, because
+    nobody is watching to answer one — and named in the refusal the model
+    receives, and the journal records `go` as the origin of every AUTO-run
+    command (`:journal` counts them).
+  - **The dead end is closed.** A refused `a` names the two real escapes: `A`
+    for this command, `:go` for the session.
+  - **`approval_policy` is a config field** (`agent.approval_policy`:
+    `confirm_risky` default / `confirm_all` / `auto`) read at all three
+    agent-construction sites, with a settings row (General, next to Read-only),
+    the same warning, and a parity test (DC-050).
+  - The live policy is an `Arc<AtomicU8>` read once per command — no lock in
+    the hot path — so `:go`, `:go off` and the settings row reach a turn that
+    is already running.
+  - Verified by `scripts/smoke_go_mode.py` (24 checks on a PTY: `a` refused
+    with both escapes, `A` allowing the exact command once, `:go` + `y` running
+    two destructive steps with no prompt, the `AUTO` segment, the turn-end
+    announcement, `:trust`'s whole truth, `:go off` restoring the prompt, the
+    hard-deny set still refused and never reaching the shell, and the journal's
+    `go` origin), by 22 new unit tests (the hard-deny set, `needs_approval` for
+    it, AUTO's refusal without a prompt, `:ro` under AUTO, the live handle, the
+    explicit list's exact-match semantics and session scope, `A` vs `a`
+    classification, the `:trust` report, the `:go` flow, the config round-trip,
+    the settings parity, the strip's AUTO segment, the AUTO prompt marker, the
+    step tag and count, the journal's `go` origin, and the BR-001 chords) and
+    by the five regression smokes below.
+
 - **Work while the agent works: a human lane and a prompt queue (task 110,
   DC-095).** While a turn runs the keyboard is no longer thrown away: typing
   opens a Basher-owned lane under the prompt (`> you: git status▌`), and
@@ -404,6 +453,25 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.19.0.** A new capability: a second trust key (`A`), a session-wide
+  auto-run mode (`:go`/AUTO) with its own rails, and a new config field
+  (`agent.approval_policy`) with its settings row (feature → minor).
+- **`a` at a refused approval no longer dead-ends** — the notice names `A` and
+  `:go` (see **Added**). The key itself is unchanged: `a` still refuses to
+  trust the danger set, and DC-028 is a constraint, not a suggestion.
+- **A command trusted at the prompt is now tagged in the transcript.** Pressing
+  `a`/`A` and allowing a command marks its step `⚙ auto-approved`, the tag the
+  trust-rule path already used — the mark was previously missing for a command
+  the user trusted by hand.
+- **`agent.approval_policy = auto` starts the session in AUTO**, which is what
+  the settings row's warning says: the config field is the persistent form of
+  `:go`, and both carry the same warning.
+- **`:trust` prints the whole truth** (prefix rules, explicit commands marked
+  `(explicit)`, the policy in effect, whether AUTO is on) on one line, instead
+  of only the prefix rules.
+
+### Changed
+
 - **Basher 0.18.0.** A new capability: the turn model gains a second input
   lane and a step lease between the user's shell command and the agent's
   `run_command` (feature → minor).
@@ -647,6 +715,13 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **`Ctrl+A` and `Ctrl+E` now move the caret in the human lane (BR-001).**
+  `edit_lane` implemented home/end, but `is_lane_edit_key` rejected every
+  `Ctrl`+character, so `lane_key_action` returned `Pass` and those two arms
+  were unreachable — the two readline chords the lane actually implements are
+  now let through (every other `Ctrl` chord stays Basher's, or readline's), and
+  the lane's key classification has a test for both halves.
 
 - **An `Esc` during `run_command` no longer lets the command run to the end
   (task 111, DC-094).** The stop flag was only checked *between* tools, so an
@@ -2144,6 +2219,56 @@ and this project adheres to semantic versioning.
   - Defensive anchors: the overlay can never paint past the grid bottom
     (out-of-range anchor draws nothing), the AI row skips an out-of-range row,
     and the cursor is only positioned inside the area.
+
+### Session — 2026-11-17 (task 109: "just go" — explicit trust and AUTO)
+
+The owner asked for a way to say "I have read your plan, run it", and the honest
+answer was that there was none: `a` returns `Trust { trusted: false }` for every
+`sudo` (DC-028's danger set), `TrustRules::add` refuses to store the same set a
+second time, `:afk` only auto-runs read-only commands, and
+`ApprovalPolicy::AutoApprove` existed but was set nowhere. DC-096 records the
+decision and argues it against DC-028 explicitly: **`A`** (shift) trusts *this
+exact command* for the session through a new `TrustRules::explicit` list that
+overrides the danger rule (the user read the precise text) while staying
+exact-match-only, and **`:go`** flips a session-wide `AutoApprove` behind a
+confirmation (`y` or a repeat `:go`), with `:go off`, `:new` and `:resume` as
+the ways back and no persistence anywhere. The trade-off is bounded by four
+things: `:ro` is checked before any policy, a small syntactic **hard-deny set**
+(`mkfs`, `dd of=/dev/…`, `rm -rf /`, redirects into block devices) is refused
+outright under AUTO (no prompt — nobody is watching) and named in the refusal
+the model receives, the per-turn round ceiling is unchanged, and the journal
+records `go` as the origin of every auto-run command so the session is
+auditable afterwards. The mode is impossible to miss (`AUTO` in the strip,
+never dropped by the width rules; the prompt marker reads `> ⚡ you: …`; every
+auto-run step keeps the `auto` mark; a turn that ends says `ran N commands on
+its own — AUTO still on`) and impossible to forget (the same line on every turn
+end, the first turn included). `approval_policy` becomes `agent.approval_policy`
+(`confirm_risky` default / `confirm_all` / `auto`) with a settings row in
+General and a DC-050 parity test; the three hardcoded `ApprovalPolicy::default()`
+sites read it. The live policy is an `Arc<AtomicU8>` read once per command (no
+lock in the hot path), so the mode flips mid-turn. `a`'s refusal now names the
+two escapes instead of dead-ending. BR-001 is folded in: `is_lane_edit_key` let
+no `Ctrl`+character through, so `edit_lane`'s `Ctrl+A`/`Ctrl+E` arms were
+unreachable — both chords now reach it, `lane_edit` is a pure classifier with a
+test that the caret moves, and the BR-001 row is deleted from `BUG_REPORTS.md`.
+Verified: `cargo test` **1451 passed / 0 failed / 3 ignored** (+22),
+`cargo fmt --check` clean, `cargo build --release` clean, the new
+`scripts/smoke_go_mode.py` **24/24** on a PTY, and no regression in
+`smoke_human_lane.py` (14/14), `smoke_cancel_command.py` (5/5),
+`smoke_turn_control.py` (7/7), `smoke_gate_ownership.py` (22/22) or
+`smoke_foreground_passthrough.py` (4/4). 0.19.0. **Failures logged**: the first
+go-mode smoke draft typed its prose while an approval was pending, and the
+pending gate owns `y`/`n`/`d`/`a` (DC-095), so the prose lost exactly those
+characters and the turn never started — the harness now settles (no live turn,
+no gate, empty lane) before every line it types; and the `:go` confirmation
+first rendered nothing at all, because `compose_overlay`'s "is there anything to
+draw" guard did not know about the new choice. **Residuals**: a *refused*
+command (a denial, a read-only refusal, a hard-deny) still leaves no transcript
+step — the refusal is the model's tool result, which is pre-existing (card 021's
+design) and noted here rather than widened into this card; `Ctrl+A`/`Ctrl+E` at
+a *pending approval* are still classified as the gate's `a` (so they allow)
+rather than as lane edits — BR-001 is fixed for the lane's own case, and the
+approval-gate case is left exactly as DC-095 wrote it.
 
 ### Session — 2026-11-06 (task 015: guided SearXNG setup)
 

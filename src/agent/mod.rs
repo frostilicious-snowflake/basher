@@ -29,7 +29,7 @@ pub mod subagent;
 pub mod thread;
 pub mod transport;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -96,9 +96,10 @@ pub trait ApprovalGate {
 }
 
 /// When `run_command` calls require user approval (DC-017).
-// The non-default variants are exercised by tests and reserved for the
-// settings UI (not yet wired in the binary).
-#[allow(dead_code)]
+///
+/// Every variant is reachable: the default is the safe one, `ConfirmAll` and
+/// `AutoApprove` arrive from `agent.approval_policy` in the config, and `:go`
+/// flips the live handle to `AutoApprove` for the session (task 109, DC-096).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApprovalPolicy {
     /// Ask only for commands [`is_destructive`] flags.
@@ -106,8 +107,132 @@ pub enum ApprovalPolicy {
     ConfirmRiskyOnly,
     /// Ask for every command.
     ConfirmAll,
-    /// Never ask (the user accepts full autonomy).
+    /// Never ask (the user accepts full autonomy). The hard-deny set
+    /// ([`is_hard_denied`]) and read-only mode still refuse.
     AutoApprove,
+}
+
+impl ApprovalPolicy {
+    /// The wire form used by the shared live handle (an `AtomicU8`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::ConfirmRiskyOnly => 0,
+            Self::ConfirmAll => 1,
+            Self::AutoApprove => 2,
+        }
+    }
+
+    /// The inverse of [`Self::as_u8`]; an unknown byte degrades to the safe
+    /// default rather than panicking.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::ConfirmAll,
+            2 => Self::AutoApprove,
+            _ => Self::ConfirmRiskyOnly,
+        }
+    }
+}
+
+impl From<crate::config::ApprovalPolicyConfig> for ApprovalPolicy {
+    fn from(value: crate::config::ApprovalPolicyConfig) -> Self {
+        match value {
+            crate::config::ApprovalPolicyConfig::ConfirmRisky => Self::ConfirmRiskyOnly,
+            crate::config::ApprovalPolicyConfig::ConfirmAll => Self::ConfirmAll,
+            crate::config::ApprovalPolicyConfig::Auto => Self::AutoApprove,
+        }
+    }
+}
+
+/// The commands that end a machine (task 109, DC-096).
+///
+/// A deliberately small, syntactic set — no heuristics, no false positives to
+/// argue about: formatting a filesystem, writing a raw image over a block
+/// device, deleting the root, or redirecting into a block device. These are
+/// *hard deny*: no approval policy lifts them. Under the confirm policies they
+/// take the ordinary prompt; under `AutoApprove` there is nobody watching to
+/// ask, so the agent refuses them outright and names the way out (`:go off`).
+#[must_use]
+pub fn is_hard_denied(command: &str) -> bool {
+    // A filesystem format, in any spelling.
+    if has_word(command, "mkfs") {
+        return true;
+    }
+    // `dd of=/dev/…`: writing a raw image over a device.
+    if has_word(command, "dd")
+        && command
+            .split_whitespace()
+            .any(|t| t.starts_with("of=/dev/"))
+    {
+        return true;
+    }
+    // `rm -rf /` (and `rm -rf /*`): the root itself, recursively forced.
+    if has_word(command, "rm") && rm_targets_root(command) {
+        return true;
+    }
+    // A redirect into a block device.
+    redirects_into_block_device(command)
+}
+
+/// Whether an `rm` in `command` is a recursive, forced removal of `/` (or
+/// `/*`). `rm -rf /tmp/x` is *not* hard-denied — the heuristic destructive set
+/// still gates it.
+fn rm_targets_root(command: &str) -> bool {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let mut recursive = false;
+    let mut forced = false;
+    for token in &tokens {
+        match *token {
+            "--recursive" => recursive = true,
+            "--force" => forced = true,
+            t if t.starts_with('-') && !t.starts_with("--") => {
+                recursive = recursive || t.contains('r') || t.contains('R');
+                forced = forced || t.contains('f');
+            }
+            "/" | "/*" => {
+                if recursive && forced {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True when some `>` / `>>` in `command` targets a block device (the paths a
+/// stray redirect can brick). `/dev/null`, the standard streams and the tty
+/// are never flagged — they are the everyday destinations.
+fn redirects_into_block_device(command: &str) -> bool {
+    const BLOCK_PREFIXES: &[&str] = &[
+        "/dev/sd",
+        "/dev/hd",
+        "/dev/vd",
+        "/dev/nvme",
+        "/dev/mmcblk",
+        "/dev/disk",
+        "/dev/ram",
+        "/dev/loop",
+        "/dev/zero",
+    ];
+    let mut rest = command;
+    while let Some(idx) = rest.find('>') {
+        let after = &rest[idx + 1..];
+        let target = after
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([';', ')', '|', '&']);
+        if BLOCK_PREFIXES
+            .iter()
+            .any(|prefix| target.starts_with(prefix))
+        {
+            return true;
+        }
+        rest = &rest[idx + 1..];
+    }
+    false
 }
 
 /// Whether `command` needs an approval prompt under `policy`.
@@ -115,11 +240,19 @@ pub enum ApprovalPolicy {
 /// `gate_all` (AFK mode, DC-030) widens the default policy: not only the
 /// destructive set, but every command that is not [`is_read_only_command`]
 /// is gated. With `gate_all` off the behavior is exactly the policy's.
+///
+/// The hard-deny set ([`is_hard_denied`], task 109/DC-096) always prompts
+/// under the two confirm policies, even when [`is_destructive`] misses it
+/// (e.g. a bare `dd of=/dev/sda`). `AutoApprove` answers `false` here on
+/// purpose: under it there is nobody to ask, and [`Agent::authorize_command`]
+/// refuses a hard-denied command outright instead.
 #[must_use]
 pub fn needs_approval(policy: ApprovalPolicy, gate_all: bool, command: &str) -> bool {
     match policy {
         ApprovalPolicy::ConfirmRiskyOnly => {
-            is_destructive(command) || (gate_all && !is_read_only_command(command))
+            is_destructive(command)
+                || is_hard_denied(command)
+                || (gate_all && !is_read_only_command(command))
         }
         ApprovalPolicy::ConfirmAll => true,
         ApprovalPolicy::AutoApprove => false,
@@ -605,8 +738,11 @@ fn dispatch_with_sink<'s>(
 pub struct Agent {
     /// Snapshot of the config; handed to tools as [`ToolContext::config`].
     config: Config,
-    /// When `run_command` needs approval.
-    policy: ApprovalPolicy,
+    /// When `run_command` needs approval (DC-017). A *shared* handle (task
+    /// 109, DC-096): the UI keeps a clone, so `:go` / `:go off` flips the
+    /// policy of a turn that is already running. Read once per command — an
+    /// atomic load, never a lock in the hot path.
+    policy: Arc<AtomicU8>,
     /// Read-only mode (DC-017): mutating tools refuse inside the registry,
     /// and mutating-looking commands are auto-denied here without asking.
     read_only: bool,
@@ -633,13 +769,23 @@ impl Agent {
     pub fn new(config: Config, policy: ApprovalPolicy, read_only: bool) -> Self {
         Self {
             config,
-            policy,
+            policy: Arc::new(AtomicU8::new(policy.as_u8())),
             read_only,
             gate_all: false,
             cwd: None,
             approval_ids: 0,
             human_busy: None,
         }
+    }
+
+    /// Share the caller's live policy handle (task 109, DC-096): the agent
+    /// then reads the *current* policy before every command, so `:go` and
+    /// `:go off` apply to a turn that is already running. The UI owns the
+    /// handle and keeps a clone of it for the whole app's life.
+    #[must_use]
+    pub fn with_policy_handle(mut self, handle: Arc<AtomicU8>) -> Self {
+        self.policy = handle;
+        self
     }
 
     /// Hand the human lane's lease to the tools (task 110, DC-095): a
@@ -669,12 +815,11 @@ impl Agent {
         self
     }
 
-    /// The approval policy in effect.
-    // Accessors for tests and future UI; the binary reads the fields directly.
-    #[allow(dead_code)]
+    /// The approval policy in effect *right now* — read from the shared
+    /// handle, so a `:go` that landed mid-turn is visible here.
     #[must_use]
     pub fn policy(&self) -> ApprovalPolicy {
-        self.policy
+        ApprovalPolicy::from_u8(self.policy.load(Ordering::Relaxed))
     }
 
     /// Whether read-only mode is on.
@@ -960,7 +1105,20 @@ impl Agent {
             ));
         }
 
-        if needs_approval(self.policy, self.gate_all, command) {
+        // The hard-deny set (task 109, DC-096): no policy lifts it. Under
+        // AUTO nobody is watching to answer a prompt, so the command is
+        // refused outright — with the way out named. (Under the confirm
+        // policies it takes the ordinary prompt below.)
+        let policy = self.policy();
+        if policy == ApprovalPolicy::AutoApprove && is_hard_denied(command) {
+            return Some(ToolResult::fail(
+                "AUTO is on and this command is on the hard-deny list (it could end the \
+                 machine), so it was not run and nothing will ask. Turn AUTO off (`:go off`) \
+                 and run it yourself.",
+            ));
+        }
+
+        if needs_approval(policy, self.gate_all, command) {
             let id = self.next_approval_id();
             emit(AgentEvent::ApprovalRequested {
                 id,
@@ -990,6 +1148,9 @@ impl Agent {
         ctx.read_only = self.read_only;
         ctx.cwd = self.cwd.clone();
         ctx.human_busy = self.human_busy.clone();
+        // The journal's origin (task 109, DC-096): under AUTO every command
+        // that runs went through no gate at all, and the record says so.
+        ctx.auto_run = self.policy() == ApprovalPolicy::AutoApprove;
         ctx
     }
 }
@@ -1982,6 +2143,250 @@ mod tests {
         let mut rules = crate::ai::trust::TrustRules::new();
         rules.push_rule(crate::ai::trust::TrustRule::new(vec!["rm".to_owned()]));
         assert!(!rules.auto_approves("rm -rf /tmp/x"));
+    }
+
+    // --- AUTO: the hard-deny set and the live policy handle (task 109,
+    // DC-096) ---
+
+    /// The hard-deny set is deliberately small and syntactic.
+    #[test]
+    fn the_hard_deny_set_is_the_commands_that_end_a_machine() {
+        for command in [
+            "mkfs.ext4 /dev/sda1",
+            "sudo mkfs -t ext4 /dev/nvme0n1",
+            "dd of=/dev/sda if=image.img",
+            "dd of=/dev/sda",
+            "rm -rf /",
+            "rm -rf /*",
+            "rm -fr / --no-preserve-root",
+            "echo hi > /dev/sda",
+            "cat x >> /dev/nvme0n1",
+        ] {
+            assert!(is_hard_denied(command), "{command} should be hard-denied");
+        }
+        // Everything else is *not* hard-denied — the ordinary destructive
+        // heuristic still gates those, which is a different question.
+        for command in [
+            "rm -rf /tmp/build",
+            "rm -rf ./target",
+            "sudo apt install foo",
+            "dd if=image.img of=/tmp/out",
+            "echo hi > /dev/null",
+            "ls -la",
+        ] {
+            assert!(
+                !is_hard_denied(command),
+                "{command} should not be hard-denied"
+            );
+        }
+    }
+
+    /// The confirm policies prompt for the hard-deny set even when the
+    /// destructive heuristic misses it (a bare `dd of=/dev/sda`); `auto`
+    /// never prompts (the refusal happens instead).
+    #[test]
+    fn needs_approval_prompts_for_the_hard_deny_set() {
+        assert!(needs_approval(
+            ApprovalPolicy::ConfirmRiskyOnly,
+            false,
+            "dd of=/dev/sda"
+        ));
+        assert!(needs_approval(
+            ApprovalPolicy::ConfirmRiskyOnly,
+            false,
+            "mkfs.ext4 /dev/sda1"
+        ));
+        assert!(!needs_approval(
+            ApprovalPolicy::AutoApprove,
+            false,
+            "dd of=/dev/sda"
+        ));
+    }
+
+    /// Requirement 5: even in go mode the hard-deny set stays refused — and
+    /// refused outright, because under AUTO nobody is watching to answer a
+    /// prompt. The gate is never consulted.
+    #[test]
+    fn auto_refuses_the_hard_deny_set_without_asking() {
+        let agent = Agent::new(Config::default(), ApprovalPolicy::AutoApprove, false);
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "run_command", r#"{"command":"rm -rf /"}"#),
+                round_content("understood"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("run_command", true, "SHOULD NOT RUN"));
+                r
+            },
+            &[ApprovalDecision::Allow],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            agent,
+            &mut state,
+            "clean up",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        assert!(h.gate.seen.is_empty(), "AUTO never prompts");
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("finished:c1:run_command:ok=false") && s.contains("hard-deny")));
+        assert!(!summary.iter().any(|s| s.contains("SHOULD NOT RUN")));
+    }
+
+    /// Requirement 5: read-only mode survives go mode — the `:ro` refusal
+    /// comes first, with no prompt.
+    #[test]
+    fn auto_still_honours_read_only_mode() {
+        let agent = Agent::new(Config::default(), ApprovalPolicy::AutoApprove, true);
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "run_command", r#"{"command":"rm -rf /tmp/x"}"#),
+                round_content("understood"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(fake_tool("run_command", true, "SHOULD NOT RUN"));
+                r
+            },
+            &[ApprovalDecision::Allow],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            agent,
+            &mut state,
+            "clean up",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        assert!(h.gate.seen.is_empty(), "read-only refuses before the gate");
+        let summary = events_summary(&h.events);
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("finished:c1:run_command:ok=false") && s.contains("read-only")));
+        assert!(!summary.iter().any(|s| s.contains("SHOULD NOT RUN")));
+    }
+
+    /// Requirement 5's mirror image: under AUTO an ordinary (non-hard-denied)
+    /// command runs with no prompt at all, and the tool context says its
+    /// origin is the go mode, so the journal can record it as `go`.
+    #[test]
+    fn auto_runs_an_ordinary_command_with_no_prompt_and_marks_the_context() {
+        struct OriginProbe;
+        impl Tool for OriginProbe {
+            fn name(&self) -> &str {
+                "run_command"
+            }
+            fn description(&self) -> &str {
+                "probe"
+            }
+            fn parameters(&self) -> Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn execute(
+                &mut self,
+                _args: &Value,
+                ctx: &ToolContext,
+            ) -> Result<ToolResult, AppError> {
+                Ok(ToolResult::ok(if ctx.auto_run {
+                    "auto_run=true"
+                } else {
+                    "auto_run=false"
+                }))
+            }
+        }
+        let agent = Agent::new(Config::default(), ApprovalPolicy::AutoApprove, false);
+        let mut h = harness(
+            MockTransport::new(vec![
+                round_tool_call("c1", "run_command", r#"{"command":"sudo apt install foo"}"#),
+                round_content("done"),
+            ]),
+            {
+                let mut r = ToolRegistry::new();
+                r.register(Box::new(OriginProbe));
+                r
+            },
+            &[],
+        );
+        let mut state = state();
+        run_harness(
+            &mut h,
+            agent,
+            &mut state,
+            "install it",
+            AgentConfig::default(),
+        )
+        .expect("run");
+
+        assert!(h.gate.seen.is_empty(), "AUTO runs without asking");
+        let summary = events_summary(&h.events);
+        assert!(
+            summary
+                .iter()
+                .any(|s| s.contains("finished:c1:run_command:ok=true:auto_run=true")),
+            "{summary:?}"
+        );
+    }
+
+    /// Task 109 (DC-096): the policy is a shared handle, so `:go` reaches a
+    /// turn that is already running. This is what makes the live application
+    /// real rather than a promise.
+    #[test]
+    fn the_policy_handle_is_live() {
+        let handle = Arc::new(AtomicU8::new(ApprovalPolicy::ConfirmRiskyOnly.as_u8()));
+        let agent = Agent::new(Config::default(), ApprovalPolicy::ConfirmAll, false)
+            .with_policy_handle(Arc::clone(&handle));
+        // The handle wins over the construction-time value.
+        assert_eq!(agent.policy(), ApprovalPolicy::ConfirmRiskyOnly);
+        // `:go` on the UI thread…
+        handle.store(ApprovalPolicy::AutoApprove.as_u8(), Ordering::Relaxed);
+        // …is visible to the agent without any further plumbing.
+        assert_eq!(agent.policy(), ApprovalPolicy::AutoApprove);
+        // …and `:go off` comes back.
+        handle.store(ApprovalPolicy::ConfirmAll.as_u8(), Ordering::Relaxed);
+        assert_eq!(agent.policy(), ApprovalPolicy::ConfirmAll);
+    }
+
+    #[test]
+    fn approval_policy_round_trips_through_its_wire_form() {
+        for policy in [
+            ApprovalPolicy::ConfirmRiskyOnly,
+            ApprovalPolicy::ConfirmAll,
+            ApprovalPolicy::AutoApprove,
+        ] {
+            assert_eq!(ApprovalPolicy::from_u8(policy.as_u8()), policy);
+        }
+        // An unknown byte degrades to the safe default, never a panic.
+        assert_eq!(
+            ApprovalPolicy::from_u8(200),
+            ApprovalPolicy::ConfirmRiskyOnly
+        );
+    }
+
+    /// The config field maps onto the runtime policy (task 109, DC-096):
+    /// `auto` in the config *is* go mode.
+    #[test]
+    fn the_config_policy_maps_onto_the_runtime_policy() {
+        use crate::config::ApprovalPolicyConfig;
+        assert_eq!(
+            ApprovalPolicy::from(ApprovalPolicyConfig::ConfirmRisky),
+            ApprovalPolicy::ConfirmRiskyOnly
+        );
+        assert_eq!(
+            ApprovalPolicy::from(ApprovalPolicyConfig::ConfirmAll),
+            ApprovalPolicy::ConfirmAll
+        );
+        assert_eq!(
+            ApprovalPolicy::from(ApprovalPolicyConfig::Auto),
+            ApprovalPolicy::AutoApprove
+        );
     }
 
     #[test]

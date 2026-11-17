@@ -56,11 +56,27 @@ pub fn command_prefix(command: &str) -> Vec<String> {
         .collect()
 }
 
-/// The session's allow-list. Storage-level hard deny: `add` refuses any
-/// command that [`is_destructive`] flags, so a `rm` rule can never exist.
+/// The session's allow-list.
+///
+/// Two kinds of rule, and one storage-level hard deny:
+///
+/// - **Prefix rules** (`a`): one-to-two leading tokens. `add` refuses any
+///   command that [`is_destructive`] flags, so a `rm` rule can never exist
+///   (DC-028).
+/// - **Explicit commands** (`A`, task 109/DC-096): the *exact* command text
+///   the user saw at the prompt and said yes to. Because they saw it, an
+///   explicit entry **does** override the destructive refusal — that is the
+///   whole point of `A` — but it is exact-match only (never a prefix), and it
+///   never survives the session.
+///
+/// [`auto_approves`](Self::auto_approves) checks explicit entries first, then
+/// the prefix rules, then the destructive refusal (which still applies to
+/// prefix rules alone).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustRules {
     rules: Vec<TrustRule>,
+    /// The exact command lines trusted with `A` this session.
+    explicit: Vec<String>,
 }
 
 impl TrustRules {
@@ -84,14 +100,46 @@ impl TrustRules {
         Some(rule)
     }
 
-    /// Auto-approve only when a rule matches AND the command is not
-    /// dangerous — the hard-deny set always re-prompts, rules or not.
+    /// Trust the *exact* command text for this session (the `A` key, task
+    /// 109/DC-096).
+    ///
+    /// Unlike [`add`](Self::add) this bypasses the destructive refusal — the
+    /// user read this precise command and answered yes — but it still refuses
+    /// empty text, and it stores the command verbatim: no prefix, no
+    /// normalization, no wildcards. Returns the command when it was stored
+    /// (already-present entries are idempotent).
+    pub fn add_explicit(&mut self, command: &str) -> Option<String> {
+        let text = command.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let text = text.to_owned();
+        if !self.explicit.contains(&text) {
+            self.explicit.push(text.clone());
+        }
+        Some(text)
+    }
+
+    /// Auto-approve when the command is trusted. Explicit entries win — they
+    /// were read by the user and override the danger rule; a prefix rule
+    /// still re-prompts for the dangerous set (DC-028).
     pub fn auto_approves(&self, command: &str) -> bool {
+        if self.explicit.iter().any(|entry| entry == command) {
+            return true;
+        }
         !is_destructive(command) && self.rules.iter().any(|r| r.matches_command(command))
+    }
+
+    /// The explicit commands, in the order they were trusted.
+    #[cfg(test)]
+    #[must_use]
+    pub fn explicit_commands(&self) -> &[String] {
+        &self.explicit
     }
 
     pub fn clear(&mut self) {
         self.rules.clear();
+        self.explicit.clear();
     }
 
     /// Insert a rule directly (bypassing the hard-deny check of
@@ -101,13 +149,50 @@ impl TrustRules {
         self.rules.push(rule);
     }
 
-    /// `3 rules: docker compose, git status` / `trust: no rules`
-    pub fn render_listing(&self) -> String {
+    /// The prefix-rule half of the report: `no prefix rules` or
+    /// `2 prefix rules: docker compose, git status`.
+    fn prefix_summary(&self) -> String {
         if self.rules.is_empty() {
-            return "trust: no rules".to_owned();
+            return "no prefix rules".to_owned();
         }
         let joined: Vec<String> = self.rules.iter().map(|r| r.display()).collect();
-        format!("{} rules: {}", self.rules.len(), joined.join(", "))
+        format!(
+            "{} prefix rule{}: {}",
+            self.rules.len(),
+            if self.rules.len() == 1 { "" } else { "s" },
+            joined.join(", ")
+        )
+    }
+
+    /// The whole truth for `:trust` (task 109, DC-096, requirement 8): the
+    /// prefix rules, the explicit commands (marked `(explicit)`), the policy
+    /// in effect and whether AUTO is on. One line, no hidden state.
+    #[must_use]
+    pub fn render_report(&self, policy: &str, auto: bool) -> String {
+        let mut parts = vec![
+            format!("policy: {policy}"),
+            if auto {
+                "AUTO on".to_owned()
+            } else {
+                "AUTO off".to_owned()
+            },
+            self.prefix_summary(),
+        ];
+        if self.explicit.is_empty() {
+            parts.push("no explicit commands".to_owned());
+        } else {
+            let joined: Vec<String> = self
+                .explicit
+                .iter()
+                .map(|command| format!("{command} (explicit)"))
+                .collect();
+            parts.push(format!(
+                "{} explicit: {}",
+                self.explicit.len(),
+                joined.join(", ")
+            ));
+        }
+        format!("trust — {}", parts.join(" · "))
     }
 }
 
@@ -118,10 +203,14 @@ pub enum ApprovalKey {
     Deny,
     /// Describe the command with a small model call.
     Describe,
-    /// Trust the command's prefix (`a`). `trusted` is false when the command
-    /// is dangerous — the notice explains, and no rule is stored.
+    /// Trust the command (`a` or `A`). `trusted` is false when `a` is pressed
+    /// on a dangerous command — the notice explains, and no rule is stored.
+    /// `explicit` is true for `A` (task 109, DC-096): trust *this exact
+    /// command* for the session, which overrides the danger rule because the
+    /// user read the precise text.
     Trust {
         trusted: bool,
+        explicit: bool,
     },
     /// Not an approval key; the prompt stays up.
     Ignore,
@@ -135,8 +224,15 @@ pub fn classify_approval_key(key: KeyEvent, command: &str) -> ApprovalKey {
             ApprovalKey::Deny
         }
         KeyCode::Char('d') | KeyCode::Char('D') => ApprovalKey::Describe,
-        KeyCode::Char('a') | KeyCode::Char('A') => ApprovalKey::Trust {
+        // `A` (shift): the exact command, this session — always trusted.
+        KeyCode::Char('A') => ApprovalKey::Trust {
+            trusted: true,
+            explicit: true,
+        },
+        // `a`: the command's 1-2 token prefix, refused for the danger set.
+        KeyCode::Char('a') => ApprovalKey::Trust {
             trusted: !is_destructive(command),
+            explicit: false,
         },
         _ => ApprovalKey::Ignore,
     }
@@ -205,7 +301,12 @@ mod tests {
         assert_eq!(rules.add("git push --force"), None);
         assert_eq!(rules.add(""), None);
         assert_eq!(rules.add("   "), None);
-        assert_eq!(rules.render_listing(), "trust: no rules");
+        assert!(
+            rules
+                .render_report("confirm risky", false)
+                .contains("no prefix rules"),
+            "nothing was stored"
+        );
     }
 
     #[test]
@@ -216,12 +317,18 @@ mod tests {
         // A duplicate returns the existing rule (no second copy stored).
         assert_eq!(rules.add("docker compose down"), first);
         rules.add("git status");
-        assert_eq!(
-            rules.render_listing(),
-            "2 rules: docker compose, git status"
+        let report = rules.render_report("confirm risky", false);
+        assert!(
+            report.contains("2 prefix rules: docker compose, git status"),
+            "{report}"
         );
         rules.clear();
-        assert_eq!(rules.render_listing(), "trust: no rules");
+        assert!(
+            rules
+                .render_report("confirm risky", false)
+                .contains("no prefix rules"),
+            "the session's rules are gone"
+        );
     }
 
     #[test]
@@ -236,6 +343,72 @@ mod tests {
         evil.rules.push(TrustRule::new(vec!["git".into()]));
         assert!(!evil.auto_approves("git push --force"));
         assert!(evil.auto_approves("git status"));
+    }
+
+    /// Task 109 (DC-096), requirement 2: `A` trusts the *exact* command and
+    /// that overrides the destructive refusal — but only for that text.
+    #[test]
+    fn explicit_trust_overrides_the_danger_rule_for_the_exact_command_only() {
+        let mut rules = TrustRules::new();
+        assert_eq!(
+            rules.add_explicit("sudo apt install foo"),
+            Some("sudo apt install foo".to_owned())
+        );
+        // Exact match only: a longer, shorter, or differently-spaced command
+        // is still refused.
+        assert!(rules.auto_approves("sudo apt install foo"));
+        assert!(!rules.auto_approves("sudo apt install bar"));
+        assert!(!rules.auto_approves("sudo apt install foo --yes"));
+        assert!(!rules.auto_approves("sudo apt  install foo"));
+        assert!(!rules.auto_approves("sudo apt install"));
+        // The prefix rule machinery is untouched: `a`'s refusal still stands
+        // for the danger set.
+        assert_eq!(rules.add("sudo apt install foo"), None);
+        assert!(!rules.auto_approves("rm -rf /tmp/x"));
+        // Empty text is never stored.
+        assert_eq!(rules.add_explicit("   "), None);
+        assert_eq!(rules.add_explicit(""), None);
+        assert_eq!(
+            rules.explicit_commands(),
+            ["sudo apt install foo".to_owned()],
+            "only the one real command was trusted"
+        );
+    }
+
+    #[test]
+    fn explicit_trust_is_deduped_and_cleared_with_the_session() {
+        let mut rules = TrustRules::new();
+        rules.add_explicit("rm -rf /tmp/build");
+        rules.add_explicit("rm -rf /tmp/build");
+        assert_eq!(rules.explicit_commands().len(), 1);
+        assert!(rules.auto_approves("rm -rf /tmp/build"));
+        assert!(!rules.auto_approves("rm -rf /tmp"));
+        rules.clear();
+        assert!(rules.explicit_commands().is_empty());
+        assert!(!rules.auto_approves("rm -rf /tmp/build"));
+    }
+
+    /// A prefix rule and an explicit command coexist; the report names both
+    /// and marks only the explicit one (requirement 8).
+    #[test]
+    fn the_trust_report_names_rules_explicit_commands_policy_and_auto() {
+        let mut rules = TrustRules::new();
+        rules.add("git status");
+        rules.add_explicit("sudo systemctl restart nginx");
+        let report = rules.render_report("confirm risky", false);
+        assert!(report.contains("policy: confirm risky"), "{report}");
+        assert!(report.contains("AUTO off"), "{report}");
+        assert!(report.contains("1 prefix rule: git status"), "{report}");
+        assert!(
+            report.contains("sudo systemctl restart nginx (explicit)"),
+            "{report}"
+        );
+
+        let empty = TrustRules::new().render_report("auto", true);
+        assert!(empty.contains("no prefix rules"), "{empty}");
+        assert!(empty.contains("no explicit commands"), "{empty}");
+        assert!(empty.contains("policy: auto"), "{empty}");
+        assert!(empty.contains("AUTO on"), "{empty}");
     }
 
     #[test]
@@ -266,15 +439,46 @@ mod tests {
         );
         assert_eq!(
             classify_approval_key(key(KeyCode::Char('a')), "git status"),
-            ApprovalKey::Trust { trusted: true }
+            ApprovalKey::Trust {
+                trusted: true,
+                explicit: false
+            }
         );
         assert_eq!(
             classify_approval_key(key(KeyCode::Char('a')), "rm -rf /x"),
-            ApprovalKey::Trust { trusted: false }
+            ApprovalKey::Trust {
+                trusted: false,
+                explicit: false
+            }
         );
         assert_eq!(
             classify_approval_key(key(KeyCode::Char('q')), "x"),
             ApprovalKey::Ignore
+        );
+    }
+
+    /// Task 109 (DC-096), requirement 2: `A` (shift) is the explicit trust,
+    /// and it is trusted even for the danger set — `a` is not.
+    #[test]
+    fn shift_a_is_explicit_and_always_trusted() {
+        for command in ["git status", "rm -rf /x", "sudo apt install foo"] {
+            assert_eq!(
+                classify_approval_key(key(KeyCode::Char('A')), command),
+                ApprovalKey::Trust {
+                    trusted: true,
+                    explicit: true
+                },
+                "{command}"
+            );
+        }
+        // The plain `a` still refuses the danger set, and never claims
+        // explicit.
+        assert_eq!(
+            classify_approval_key(key(KeyCode::Char('a')), "sudo apt install foo"),
+            ApprovalKey::Trust {
+                trusted: false,
+                explicit: false
+            }
         );
     }
 

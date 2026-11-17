@@ -54,7 +54,7 @@ fn list(journal: &Journal) -> ToolResult {
     }
     let mut out = String::new();
     for (i, op) in ops.iter().enumerate() {
-        let ai = if op.author == Author::Ai { " [AI]" } else { "" };
+        let ai = if op.author.is_agent() { " [AI]" } else { "" };
         let partial = if op.partial { " (partial)" } else { "" };
         let files = if op.count > 1 {
             format!("{} saves", op.count)

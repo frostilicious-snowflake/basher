@@ -93,6 +93,13 @@ pub struct ToolContext<'a> {
     /// own commands (card 111's cancel is untouched). `None` outside the
     /// agent loop.
     pub human_busy: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// AUTO (task 109, DC-096): the turn is running under
+    /// [`crate::agent::ApprovalPolicy::AutoApprove`], so a command that
+    /// reaches a tool went through no gate at all. The journal records such
+    /// a line's origin as `go` so the session can be audited afterwards.
+    /// `false` everywhere else (the confirm policies, standalone dispatches,
+    /// tests).
+    pub auto_run: bool,
 }
 
 impl<'a> std::fmt::Debug for ToolContext<'a> {
@@ -107,6 +114,7 @@ impl<'a> std::fmt::Debug for ToolContext<'a> {
             .field("stop", &self.stop.is_some())
             .field("call_id", &self.call_id)
             .field("human_busy", &self.human_busy.is_some())
+            .field("auto_run", &self.auto_run)
             .finish()
     }
 }
@@ -123,6 +131,7 @@ impl<'a> Clone for ToolContext<'a> {
             stop: self.stop.clone(),
             call_id: self.call_id.clone(),
             human_busy: self.human_busy.clone(),
+            auto_run: self.auto_run,
         }
     }
 }
@@ -142,6 +151,7 @@ impl<'a> ToolContext<'a> {
             stop: None,
             call_id: None,
             human_busy: None,
+            auto_run: false,
         }
     }
 }

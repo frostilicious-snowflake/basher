@@ -68,21 +68,6 @@ Copy this block, fill it in, and append it under **Open reports**:
 
 ## Open reports
 
-### BR-001 — Ctrl+A and Ctrl+E do nothing in the human lane
-
-- **Captured**: 2026-11-17 · during the card 110 review
-- **Severity**: S3
-- **Component**: `src/app.rs` — `is_lane_edit_key`, `edit_lane`, `lane_key_action`
-- **What happens**: while a turn runs, `Ctrl+A` and `Ctrl+E` leave the caret
-  where it is. `edit_lane` implements both (home/end), but
-  `is_lane_edit_key` rejects every `Ctrl`+character, so `lane_key_action`
-  returns `Pass` and those two arms are unreachable.
-- **What should happen**: readline parity — `Ctrl+A` to the start of the lane,
-  `Ctrl+E` to its end.
-- **Reproduce**: start any turn, type `git status` in the lane, press `Ctrl+A`;
-  the caret stays at the end. Same for `Ctrl+E` after moving left.
-- **Status**: `captured`
-
 ### BR-002 — Pasting during a turn silently drops the text
 
 - **Captured**: 2026-11-17 · during the card 110 review

@@ -2,7 +2,7 @@
 
 - **Type**: feature (trust model + settings)
 - **Phase**: Phase 3 — routing/trust, with a settings surface.
-- **Status**: **Open**.
+- **Status**: **Done (0.19.0).**
 - **Origin**: owner, live — *"Although I press `a` I keep getting 'dangerous
   commands can't be trusted'. Isn't there any way to just have the agent go?"*
 
@@ -151,22 +151,23 @@ and there should be, with rails.
 
 ## Definition of done
 
-- [ ] `A` allows the exact destructive command for the session, announced and
+- [x] `A` allows the exact destructive command for the session, announced and
       listed in `:trust`
-- [ ] `:go` enables auto-run behind a confirmation, with a persistent `AUTO`
+- [x] `:go` enables auto-run behind a confirmation, with a persistent `AUTO`
       indicator, `:go off`, `Esc` stop and session-only scope
-- [ ] `a`'s refusal names the two escapes; no dead ends left
-- [ ] Hard-deny set survives go-mode; `:ro` survives go-mode; both tested
-- [ ] `approval_policy` in config + settings row + parity test (DC-050)
-- [ ] Journal records go-mode origin; `:journal`/`:trust` render it
-- [ ] PTY smoke covers refused `a` → `A` → `:go`
-- [ ] `cargo test`, `cargo fmt --check` clean; no `unwrap`
-- [ ] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bumped `0.15.0` → `0.16.0`
-- [ ] ADR: the go-mode trade-off against DC-028 (and its relationship to
+- [x] `a`'s refusal names the two escapes; no dead ends left
+- [x] Hard-deny set survives go-mode; `:ro` survives go-mode; both tested
+- [x] `approval_policy` in config + settings row + parity test (DC-050)
+- [x] Journal records go-mode origin; `:journal`/`:trust` render it
+- [x] PTY smoke covers refused `a` → `A` → `:go`
+- [x] `cargo test`, `cargo fmt --check` clean; no `unwrap`
+- [x] CONVENTIONS.md rules respected
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bumped `0.18.0` → `0.19.0` (the plan's `0.15.0 → 0.16.0`
+      predates cards 105-111)
+- [x] ADR: the go-mode trade-off against DC-028 (and its relationship to
       DC-030's AFK overlay)
-- [ ] Task card moved to `tasks/done/`
+- [x] Task card moved to `tasks/done/`
 
 ## References
 
@@ -181,3 +182,116 @@ and there should be, with rails.
   `ActivityEntry` 355, `head_lines` 1098), `src/hud/strip.rs`, `src/config`.
 - Cards 105-108 (same session), 062/077/095 (the cards still open before this
   batch).
+
+## Landed
+
+- **Status**: **Done (0.19.0).**
+- **What shipped.** Two levers, both session-only, plus the rails that bound
+  them:
+  - **`A` (shift) at an approval** trusts *that exact command* for the session.
+    `TrustRules` gained `explicit: Vec<String>` + `add_explicit` (refuses only
+    empty text), and `auto_approves` now reads **explicit → prefix →
+    destructive refusal**: an explicit entry overrides `is_destructive`
+    because the user read the precise text; a prefix rule still refuses the
+    danger set exactly as DC-028 wrote it. `classify_approval_key` splits the
+    two keys (`Char('A')` → `{ trusted: true, explicit: true }`, `Char('a')`
+    unchanged). The notice names the command and the scope, `:trust` lists it
+    as `(explicit)`, and the list dies with the process.
+  - **`:go` / `:go off`** (built-in + two palette rows): AUTO for the session,
+    behind a confirmation — one sentence of what it means, then `y` **or a
+    repeat `:go`** (the gate consumes only `y`/`n`/`Esc`, so the second `:go`
+    falls through to the built-in dispatch; a stray `Enter` never enables it).
+    `:new` and `:resume` re-seed the policy from the config; the process exit
+    is the last reset; nothing is persisted.
+- **Impossible to miss, impossible to forget.** A warning-coloured
+  `⚠ AUTO: runs without asking — :go off` segment in the strip that the width
+  rules **never drop** (it joins `basher` and the mode as a survivor — the AFK
+  banner drops after cost, this one does not); the prompt marker changes
+  (`> ⚡ you: …` / `> ⚡ {prompt}` — the glyph rides *after* the two-character
+  marker, because `wrap_head_line` splits the marker off by character count and
+  a wide glyph inside it would break the fit invariant); every auto-run step
+  keeps the head's `⚙ auto-approved` mark; and a turn that ends says
+  `ran N commands on its own — AUTO still on` (with `N = 0` on a turn that ran
+  nothing, so the first turn after enabling says it too).
+- **The rails.** `:ro` is checked before any policy, so read-only mode survives
+  AUTO untouched. The **hard-deny set** — `mkfs` (any form), `dd of=/dev/…`,
+  `rm -rf /` (and `/*`, recursive and forced), and a redirect into a block
+  device — is refused **outright** under AUTO (no prompt: nobody is watching to
+  answer one) and named in the refusal the model receives, while the two
+  confirm policies simply prompt for it as before (which also closes
+  `is_destructive`'s `dd of=/dev/sda`-without-`if=` gap). The per-turn round
+  ceiling is untouched. The journal records `go` as the origin
+  (`Author::Go`, `record_ai_go`, `ToolContext::auto_run`), and `:journal`
+  counts those records.
+- **The dead end is closed.** A refused `a` now says
+  *"dangerous commands can't be trusted with `a` — press `A` to allow this exact
+  command, or `:go` to let the session run on its own"*.
+- **DC-050 parity.** `agent.approval_policy` (`confirm_risky` default /
+  `confirm_all` / `auto`, a serde `snake_case` enum mapped to `ApprovalPolicy`
+  by `From`) is read at the three construction sites, has a row in the settings
+  panel's **General** section (next to Read-only — there is no "agent" section;
+  both are command-gating switches), cycles the field, and carries the same
+  warning the runtime banner does. A settings save applies the live policy
+  **only when the value actually changed**, so saving something else never
+  silently drops a runtime `:go`.
+- **The live handle.** `Agent::policy` is an `Arc<AtomicU8>` (initial value from
+  the constructor; `with_policy_handle` shares the UI's clone) read once per
+  command in `authorize_command` — an atomic load, no mutex anywhere in the hot
+  path. `:go`, `:go off` and the settings row all store into the same handle,
+  and a unit test proves the flip is visible to an agent that is already built.
+- **BR-001 folded in.** `is_lane_edit_key` let no `Ctrl`+character through, so
+  `edit_lane`'s `Ctrl+A`/`Ctrl+E` arms were unreachable. The two readline chords
+  now reach the lane, `edit_lane` was refactored onto a pure `lane_edit` →
+  `LaneEdit` classifier (so "the caret moves" is a real test rather than a
+  claim), every other `Ctrl` chord stays Basher's/readline's, and the BR-001 row
+  is **deleted from `BUG_REPORTS.md`** in the same change (the file's own rule).
+- **New strings, both locales.** `locales/{en,sv}/settings.ftl` gained
+  `settings-approval-policy` + the three value words + `-hint` + `-auto-hint`;
+  `locales/{en,sv}/commands.ftl` gained `palette-go` / `palette-go-off`.
+  `scripts/i18n_check.py --locales` reports **OK: 2 locales, 518 keys,
+  placeholders match**. The strip banner, the notices and the `:trust` report
+  are plain English, like every other notice and strip banner in the app (the
+  catalogue covers the panel, the wizard, the splash and the palette).
+- **Verification**: `cargo test` **1451 passed / 0 failed / 3 ignored** (22 new
+  tests: the hard-deny set and `needs_approval` for it, AUTO's prompt-free
+  refusal, `:ro` under AUTO, the tool context's `auto_run`, the live handle,
+  the wire-form round trip and the config mapping, the explicit list's
+  exact-match semantics/dedup/clear, the `:trust` report, `A` vs `a`, the `:go`
+  flow and its key set, the config round trip and the settings parity, the
+  strip's AUTO segment (including "never dropped"), the prompt marker, the
+  step tag and count, the journal's `go` origin, the BR-001 chords);
+  `cargo fmt --check` clean; `cargo build --release` clean;
+  `scripts/smoke_go_mode.py` **24/24** (new, PTY, stub LLM + isolated config,
+  pyte for every screen assertion: `a` refused with both escapes, `A` allowing
+  the exact command once, `:go` + `y` running two destructive steps with no
+  prompt, the `AUTO` segment, the turn-end announcement, `:trust`'s whole
+  truth, `:go off` restoring the prompt, the hard-deny command raising no
+  prompt and never reaching the shell, and the journal's `go` origin).
+  No regressions: `smoke_human_lane.py` 14/14, `smoke_cancel_command.py` 5/5,
+  `smoke_turn_control.py` 7/7, `smoke_gate_ownership.py` 22/22,
+  `smoke_foreground_passthrough.py` 4/4 (`smoke_app_mode.py` /
+  `smoke_split_panel.py` keep their known pre-existing failures — BR-006/BR-007
+  — and were left alone).
+- **Deviations & risks.** The smoke's destructive commands are deliberately
+  harmless when they actually run (`sudo -n true` fails fast without a password;
+  the `rm` targets are nonexistent temp paths), because the harness must prove
+  the *gate*, never a real install — the card's `sudo apt install foo` would
+  hang on a password prompt or, with passwordless sudo, really install
+  something. The prompt marker is `> ⚡ {prompt}` rather than a replaced marker,
+  for the wrapper's character-count reason above. The hard-deny set is
+  syntactic: an obfuscated form is not caught — the rails bound the common
+  catastrophe, they are not a sandbox. A **refused** command (a denial, a
+  read-only refusal, a hard-deny) still leaves no transcript step: the refusal
+  is the model's tool result, which is pre-existing (card 021's design) and
+  deliberately not widened here. `Ctrl+A`/`Ctrl+E` at a *pending approval* are
+  still the gate's `a` (so they allow) rather than lane edits — BR-001 is fixed
+  for the lane's own case, and DC-095's approval rule is untouched. `:go` is
+  typed at the prompt, so a mid-turn `:go` is not reachable through the lane;
+  the live handle still applies it whenever it is accepted, and the settings
+  row is the mid-turn surface.
+- **ADR**: DC-096 (the exact-command trust key; the session AUTO and why it is
+  never one keystroke; the hard-deny set as the bound on DC-028; the live
+  atomic policy; the loudness contract; the relationship to DC-030's AFK
+  overlay — AFK *widens* what is gated and auto-runs only read-only commands,
+  AUTO *removes* the gate for the session and keeps the hard-deny set, and the
+  two are independent flags).

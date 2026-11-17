@@ -62,6 +62,10 @@ pub enum Builtin {
     /// `:afk` (task 025) — toggle AFK mode (DC-030): read-only commands
     /// auto-run, mutating ones still ask. An approval-policy overlay only.
     Afk,
+    /// `:go` / `:go off` (task 109, DC-096) — AUTO: let the session's commands
+    /// run with no prompt. `:go` enables it behind a confirmation; `off: true`
+    /// returns to the configured policy.
+    Go { off: bool },
     /// `:new` (task 034) — start a fresh conversation (DC-033): the current
     /// one is saved (it stays resumable via `:resume`), the AI state is
     /// cleared, and the next turn starts from scratch.
@@ -459,6 +463,13 @@ impl LineWatcher {
                         } else if rest == "afk" {
                             // AFK mode toggle (task 025, DC-030).
                             Some(Builtin::Afk)
+                        } else if rest == "go" {
+                            // AUTO (task 109, DC-096): enable behind the
+                            // confirmation the app raises.
+                            Some(Builtin::Go { off: false })
+                        } else if rest == "go off" {
+                            // Back to the configured policy.
+                            Some(Builtin::Go { off: true })
                         } else if rest == "new" {
                             // A fresh conversation (task 034, DC-033).
                             Some(Builtin::New)
@@ -1399,6 +1410,30 @@ mod tests {
         let mut watcher = LineWatcher::new();
         type_str(&mut watcher, ":new");
         assert_eq!(watcher.observe(&press(KeyCode::Enter)), Some(Builtin::New));
+    }
+
+    /// Task 109 (DC-096): `:go` and `:go off` are the AUTO built-ins, and the
+    /// match is exact and case-sensitive like every other command.
+    #[test]
+    fn go_command_is_intercepted_with_its_off_form() {
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":go");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Go { off: false })
+        );
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":go off");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Go { off: true })
+        );
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":GO");
+        assert_eq!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Unknown("GO".to_owned()))
+        );
     }
 
     #[test]

@@ -41,7 +41,21 @@ use crate::config::{self, Config, JournalConfig};
 #[serde(rename_all = "snake_case")]
 pub enum Author {
     Human,
+    /// The AI agent, through the ordinary approval gate.
     Ai,
+    /// The AI agent under AUTO (`:go` / `agent.approval_policy = auto`): the
+    /// command ran with no gate at all (task 109, DC-096), so the record's
+    /// origin is the go mode itself and the session can be audited afterwards.
+    Go,
+}
+
+impl Author {
+    /// Whether the line was sent by the agent — gated ([`Self::Ai`]) or
+    /// unattended ([`Self::Go`]).
+    #[must_use]
+    pub fn is_agent(self) -> bool {
+        matches!(self, Self::Ai | Self::Go)
+    }
 }
 
 /// The pre-command state of a line's tracked files, captured by
@@ -580,6 +594,12 @@ pub fn record_ai(line: &str, cwd: Option<PathBuf>, snap: Option<TrackedSnapshot>
     record(Author::Ai, line, cwd, snap);
 }
 
+/// Record a line the *AI* agent ran under AUTO (task 109, DC-096) — no gate,
+/// no prompt: the record's origin is `go`.
+pub fn record_ai_go(line: &str, cwd: Option<PathBuf>, snap: Option<TrackedSnapshot>) {
+    record(Author::Go, line, cwd, snap);
+}
+
 fn record(author: Author, line: &str, cwd: Option<PathBuf>, snap: Option<TrackedSnapshot>) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
@@ -662,6 +682,10 @@ pub struct Stats {
     pub overage_bytes: u64,
     pub retention_days: u32,
     pub retention_bytes: u64,
+    /// Records whose origin is the AUTO go mode (task 109, DC-096): commands
+    /// that ran with no gate at all. `:journal` names the count, so an
+    /// unattended session is auditable after the fact.
+    pub go_entries: u64,
 }
 
 /// Current stats, or `None` when journaling is not initialized.
@@ -670,6 +694,7 @@ pub fn stats() -> Option<Stats> {
     let journal = JOURNAL.get()?.as_ref()?;
     let file = journal.journal_dir().join("commands.jsonl");
     let (entries, journal_bytes) = count_entries(&file);
+    let go_entries = count_go_entries(&file);
     let snapshot_bytes = snapshots::dir_size(journal.snapshots_dir());
     let cfg = journal.config();
     let referenced = retention::live_hashes(journal, SystemTime::now());
@@ -683,6 +708,7 @@ pub fn stats() -> Option<Stats> {
         overage_bytes: referenced_bytes.saturating_sub(cfg.retention_bytes),
         retention_days: cfg.retention_days,
         retention_bytes: cfg.retention_bytes,
+        go_entries,
     })
 }
 
@@ -714,6 +740,9 @@ fn format_stats(s: &Stats) -> String {
         s.retention_days,
         human_size(s.retention_bytes),
     ));
+    if s.go_entries > 0 {
+        line.push_str(&format!(" · {} ran under AUTO (go)", s.go_entries));
+    }
     line
 }
 
@@ -726,6 +755,18 @@ fn count_entries(path: &Path) -> (u64, u64) {
     };
     let entries = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
     (entries, bytes.len() as u64)
+}
+
+/// Count the records whose origin is the AUTO go mode (task 109, DC-096): a
+/// plain substring scan of the serialized `author` field, so it never has to
+/// parse every line. Unreadable file → `0`.
+fn count_go_entries(path: &Path) -> u64 {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    raw.lines()
+        .filter(|line| line.contains("\"author\":\"go\""))
+        .count() as u64
 }
 
 /// 123 B / 4.0 KiB / 1.2 MiB …
@@ -787,6 +828,56 @@ mod tests {
         assert_eq!(record.cwd, Some(cwd.display().to_string()));
         assert!(record.tracked.is_empty());
         assert!(!record.partial);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 109 (DC-096), requirement 5: an AUTO-run command's record says
+    /// its origin is the go mode, so the session can be audited afterwards —
+    /// and `:journal` counts them.
+    #[test]
+    fn an_auto_run_line_is_journaled_with_the_go_origin() {
+        let (journal, base, dir) = open_journal("go-origin");
+        journal.process("sudo apt install foo", None, Author::Ai);
+        journal.process("sudo systemctl restart nginx", None, Author::Go);
+        journal.process("sudo systemctl restart postgres", None, Author::Go);
+
+        let raw = std::fs::read_to_string(dir.join("commands.jsonl")).unwrap();
+        let authors: Vec<&str> = raw
+            .lines()
+            .map(|line| serde_json::from_str::<Record>(line).expect("record").author)
+            .map(|author| match author {
+                Author::Human => "human",
+                Author::Ai => "ai",
+                Author::Go => "go",
+            })
+            .collect();
+        assert_eq!(authors, vec!["ai", "go", "go"]);
+
+        // The serde spelling the audit tooling reads.
+        assert!(raw.contains(r#""author":"go""#));
+        // Both agent origins are still "the agent" for the history and undo
+        // marks (DC-024), so nothing that predates AUTO changes.
+        assert!(Author::Ai.is_agent());
+        assert!(Author::Go.is_agent());
+        assert!(!Author::Human.is_agent());
+
+        // `:journal`'s line names the count.
+        let stats = Stats {
+            enabled: true,
+            entries: 3,
+            journal_bytes: 10,
+            snapshot_bytes: 0,
+            referenced_bytes: 0,
+            overage_bytes: 0,
+            retention_days: 14,
+            retention_bytes: 1024,
+            go_entries: 2,
+        };
+        assert!(
+            format_stats(&stats).contains("2 ran under AUTO (go)"),
+            "{}",
+            format_stats(&stats)
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1094,6 +1185,7 @@ mod tests {
             overage_bytes: 0,
             retention_days: 14,
             retention_bytes: 1024,
+            go_entries: 0,
         };
         let line = format_stats(&fits);
         assert!(!line.contains("over budget"), "{line}");

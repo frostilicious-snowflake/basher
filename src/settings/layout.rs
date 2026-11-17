@@ -71,6 +71,10 @@ pub enum RowAction {
     ToggleAnimation(&'static str),
     /// Flip the Read-only chip.
     ToggleReadOnly,
+    /// Cycle the approval policy (`agent.approval_policy`: confirm risky →
+    /// confirm all → auto). Task 109, DC-096: the persistent form of `:go`,
+    /// saved with the rest of the draft and applied on Save.
+    CycleApprovalPolicy,
     /// Save the draft (hot-reload, no restart).
     Save,
     /// Cancel: discard the draft.

@@ -761,7 +761,13 @@ impl Tool for RunCommandTool {
         // sidecar keeps the session cwd in sync with it).
         let cwd = ctx.cwd.clone();
         let snap = crate::journal::take_snapshot(command, cwd.clone());
-        crate::journal::record_ai(command, cwd, snap);
+        // The record's origin (task 109, DC-096): under AUTO the command went
+        // through no gate, so the journal says `go` rather than `ai`.
+        if ctx.auto_run {
+            crate::journal::record_ai_go(command, cwd, snap);
+        } else {
+            crate::journal::record_ai(command, cwd, snap);
+        }
         let result = run_command(&mut *self.api, &ctx.session_id, command, wait, ctx);
         // Task 029: the command has finished (or been stopped), so its
         // post-state is observable now — hash the tracked files on the

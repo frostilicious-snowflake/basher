@@ -202,6 +202,7 @@ mod tests {
             stop: None,
             call_id: None,
             human_busy: None,
+            auto_run: false,
         }
     }
 

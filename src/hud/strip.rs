@@ -39,6 +39,10 @@ pub struct StripState {
     /// AFK mode is on (task 025, DC-030): the dim-amber banner segment is
     /// shown after the mode item.
     pub afk: bool,
+    /// AUTO is on (task 109, DC-096): the assistant runs its commands with no
+    /// prompt. The loud, never-dropped banner segment is shown right after the
+    /// mode.
+    pub auto: bool,
     /// A turn is running: its tool-step count so far (task 086, DC-073). The
     /// segment is the live affordance that the assistant is still working and
     /// how to stop it — visible even while a modal covers the transcript.
@@ -69,6 +73,11 @@ pub struct StripState {
 
 /// The AFK banner label (task 025): what auto-runs and what still asks.
 pub const AFK_BANNER: &str = "⚠ AFK: read-only auto-run, writes need y";
+
+/// The AUTO banner label (task 109, DC-096): the assistant is running its
+/// commands with no prompt at all, and this is the way out. Never dropped by
+/// the width rules — the mode must be impossible to miss.
+pub const AUTO_BANNER: &str = "⚠ AUTO: runs without asking — :go off";
 
 /// Over a full-screen app the alternate screen has no history, so the wheel
 /// scrolls nothing (task 108, DC-093): naming that beats silently ignoring the
@@ -240,6 +249,19 @@ fn items(state: &StripState) -> Vec<StripItem> {
         mode,
     ];
 
+    // The AUTO banner (task 109, DC-096): the loudest segment in the strip —
+    // dim-red, right after the mode, and never dropped by the width rules.
+    // While it is up, every command the assistant asks for runs with no
+    // prompt, so it must be impossible to miss and impossible to forget.
+    if state.auto {
+        out.push(StripItem {
+            label: AUTO_BANNER.to_owned(),
+            style: dim(theme::ansi(1)),
+            start: 0,
+            end: 0,
+        });
+    }
+
     // The live turn (task 086, DC-073): the assistant is still working, and
     // this is where the user finds out how to stop it. It rides right after
     // the mode — the transcript may be covered by a modal, the strip is not.
@@ -383,6 +405,10 @@ fn total_width(items: &[StripItem]) -> u16 {
 fn drop_rank(item: &StripItem) -> Option<u8> {
     if item.label == "basher" || item.label.starts_with("ai:") {
         None
+    } else if item.label == AUTO_BANNER {
+        // AUTO is never dropped (task 109, DC-096): it is the one segment
+        // whose absence could make an unattended session look supervised.
+        None
     } else if item.label == "$—" || item.label.ends_with(" tok") {
         Some(1) // cost drops first
     } else if item.label == AFK_BANNER {
@@ -477,6 +503,7 @@ mod tests {
             used_tokens: Some(12_400),
             cwd: Some("~/dev/basher".to_owned()),
             afk: false,
+            auto: false,
             turn_steps: None,
             turn_step_frame: None,
             note: None,
@@ -584,6 +611,48 @@ mod tests {
         let banner = label(&segs, "AFK").expect("banner present");
         assert_eq!(banner.style.fg, Some(theme::ansi(3)));
         assert!(banner.style.add_modifier.contains(Modifier::DIM));
+    }
+
+    /// Task 109 (DC-096), requirement 4: the AUTO segment appears only while
+    /// AUTO is on, sits right after the mode, and is warning-coloured.
+    #[test]
+    fn auto_banner_shows_only_when_auto_is_on() {
+        // AUTO off: no AUTO segment at all.
+        assert!(label(&segments(120, &state()), "AUTO").is_none());
+
+        let segs = segments(
+            120,
+            &StripState {
+                auto: true,
+                ..state()
+            },
+        );
+        let labels: Vec<&str> = segs.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels[0], "basher");
+        assert_eq!(labels[1], "ai:OFF");
+        assert_eq!(labels[2], AUTO_BANNER, "AUTO rides right after the mode");
+        let banner = label(&segs, "AUTO").expect("banner present");
+        assert_eq!(banner.style.fg, Some(theme::ansi(1)));
+        assert!(banner.style.add_modifier.contains(Modifier::DIM));
+    }
+
+    /// The AUTO banner is never dropped: at a width where every other
+    /// droppable item is gone, it is still on the row (requirement 4 —
+    /// impossible to miss).
+    #[test]
+    fn auto_banner_survives_every_width() {
+        let st = StripState {
+            auto: true,
+            ..state()
+        };
+        let has = |w: usize, needle: &str| label(&segments(w, &st), needle).is_some();
+        // The row with the AUTO banner is wider than the plain one.
+        let full = total_width(&items(&st)) as usize;
+        assert!(has(full, "AUTO"));
+        // Below the full width, everything droppable goes — the banner stays.
+        assert!(has(full - 12, "AUTO") && !has(full - 12, " tok"));
+        assert!(has(40, "AUTO"), "{:?}", segments(40, &st));
+        assert!(has(20, "AUTO"), "{:?}", segments(20, &st));
     }
 
     #[test]
