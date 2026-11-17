@@ -199,7 +199,7 @@ mod tests {
         ))
     }
 
-    fn ctx(read_only: bool) -> ToolContext {
+    fn ctx(read_only: bool) -> ToolContext<'static> {
         let mut ctx = ToolContext::new("conv-1", Config::default());
         ctx.read_only = read_only;
         ctx

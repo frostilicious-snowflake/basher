@@ -1106,6 +1106,9 @@ fn apply_event_to_turn(
         // The UI action (task 084) is the turn's, not the transcript's: it is
         // recorded in `apply_turn_event` and applied in `end_turn`.
         AgentEvent::AppActionRequested { .. } => {}
+        // A running command (task 111) is the turn's, not the transcript's:
+        // it is recorded on the turn in `apply_turn_event`.
+        AgentEvent::CommandStarted { .. } => {}
     }
 }
 
@@ -1128,6 +1131,11 @@ fn apply_event_to_turn(
 /// `None` renders every glyph static: the commit path and the committed
 /// panel turns pass it, so the scrollback never carries a stray spinner
 /// frame (a step stopped mid-flight commits as `> …`, deterministic).
+///
+/// `running` (task 111, DC-094): the commands the turn started that are
+/// still running. A step with a matching running command shows its process
+/// id and elapsed time — `> ran: sleep 45 (pid 2026…-e2cdfd, 12s)` — so the
+/// user sees what a stop will cancel.
 #[must_use]
 fn head_lines(
     prompt: &str,
@@ -1135,6 +1143,7 @@ fn head_lines(
     activity: &[ActivityEntry],
     notes: &[String],
     frame: Option<usize>,
+    running: &[RunningCommand],
 ) -> Vec<TLine> {
     let mut lines = Vec::new();
     if !prompt.is_empty() {
@@ -1187,8 +1196,21 @@ fn head_lines(
             Some((spin_idx, f)) if spin_idx == idx => SPINNER_FRAMES[f],
             _ => ">",
         };
+        // A step with a running command shows its id and elapsed time
+        // (task 111): the cancel target, in the line the user reads.
+        let running_tag = running
+            .iter()
+            .find(|command| command.call_id == step.call_id)
+            .map(|command| {
+                format!(
+                    " (pid {}, {}s)",
+                    command.process_id,
+                    command.started_at.elapsed().as_secs()
+                )
+            })
+            .unwrap_or_default();
         lines.push(TLine {
-            text: format!("{glyph} {} {mark}{auto_tag}", step.display),
+            text: format!("{glyph} {} {mark}{auto_tag}{running_tag}", step.display),
             kind,
         });
     }
@@ -1782,6 +1804,10 @@ struct TurnHead<'a> {
     /// The streamed reasoning to show, already cut to the caller's tail bound
     /// (`""` when the marker is collapsed).
     reasoning_stream: &'a str,
+    /// The commands the turn started that are still running (task 111,
+    /// DC-094): their steps show `(pid …, …s)`. Empty on the commit path —
+    /// by then every command has finished, been killed, or been reported.
+    running: &'a [RunningCommand],
 }
 
 impl<'a> TurnHead<'a> {
@@ -1801,6 +1827,7 @@ impl<'a> TurnHead<'a> {
             frame: None,
             spinner_pending: false,
             reasoning_stream: "",
+            running: &[],
         }
     }
 }
@@ -1818,6 +1845,7 @@ fn compose_turn_head(width: usize, head: &TurnHead<'_>) -> (Vec<Line<'static>>, 
         head.activity,
         head.notes,
         head.frame,
+        head.running,
     );
     let marker_pos = tl.iter().position(|l| l.kind == TKind::Reasoning);
     if let Some(marker) = tl.iter_mut().find(|l| l.kind == TKind::Reasoning) {
@@ -2126,6 +2154,100 @@ fn panel_reasoning_screen_row(reasoning_row: Option<usize>, area_y: u16) -> Opti
     reasoning_row.map(|row| area_y.saturating_add(1).saturating_add(row as u16))
 }
 
+/// A command the turn started that is still running (task 111, DC-094).
+///
+/// Published by the tool's `CommandStarted` event the moment the process id
+/// exists; dropped when the tool finishes (whichever comes first). While a
+/// command is here, `Esc`/`Ctrl+C` cancels it — the UI thread sends the
+/// `kill_process` (the agent thread is blocked in a status poll and cannot).
+#[derive(Debug, Clone)]
+struct RunningCommand {
+    /// The `run_command` call that started it (pairs with the activity step).
+    call_id: String,
+    /// The service's process id (`2026…-e2cdfd`) — the `kill_process` target.
+    process_id: String,
+    /// The command text (the `> ran: …` line's, for notices).
+    command: String,
+    /// When the `CommandStarted` event landed (the head's elapsed time).
+    started_at: Instant,
+}
+
+/// The turn's cancel bookkeeping (task 111, DC-094): which signal each pid
+/// has already received, so a cancel is pid-matched and idempotent — a late
+/// cancel is a no-op, and a double cancel never kills twice.
+#[derive(Debug)]
+struct CancelState {
+    /// When the cancel was first requested (the 2 s escalation clock).
+    requested_at: Instant,
+    /// The pids that received SIGTERM (a second press escalates these).
+    terminated: HashSet<String>,
+    /// The pids that received SIGKILL (never sent twice).
+    killed: HashSet<String>,
+    /// The automatic escalation has already fired (it fires once, even if
+    /// the kills failed): a *user* second press can still retry, but the
+    /// loop's timer must not hammer the service every 16 ms.
+    force_attempted: bool,
+}
+
+impl CancelState {
+    fn new() -> Self {
+        Self {
+            requested_at: Instant::now(),
+            terminated: HashSet::new(),
+            killed: HashSet::new(),
+            force_attempted: false,
+        }
+    }
+}
+
+/// Task 111 / DC-094: the stop key's verb. The Esc table (DC-073, extended
+/// by DC-094): an approval pending is a deny and an open choice a decline
+/// (both handled before this runs); with a command running the key stops
+/// the turn *and* cancels the work; with nothing running it is the plain
+/// stop. A cancel in flight escalates to `SIGKILL` on the second press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopVerb {
+    /// The plain stop: the flag, the loop notices it between steps.
+    Stop,
+    /// Stop plus `kill_process` for every running command.
+    Cancel { force: bool },
+}
+
+/// The stop key's verb for one press (task 111, DC-094). A cancel in flight
+/// (`cancel_pending`) escalates to `SIGKILL`; with nothing running the key
+/// is the plain stop.
+fn stop_key_verb(running: bool, cancel_pending: bool) -> StopVerb {
+    if running {
+        StopVerb::Cancel {
+            force: cancel_pending,
+        }
+    } else {
+        StopVerb::Stop
+    }
+}
+
+/// The pid-matched, idempotent kill plan for one cancel pass: every
+/// running command that has not yet received this pass's signal. A late
+/// cancel (the command already finished) is a no-op — it is not in
+/// `running` — and a double cancel never signals the same pid twice.
+fn cancel_kill_plan(
+    running: &[RunningCommand],
+    state: &CancelState,
+    force: bool,
+) -> Vec<(String, bool)> {
+    running
+        .iter()
+        .filter(|command| {
+            if force {
+                !state.killed.contains(&command.process_id)
+            } else {
+                !state.terminated.contains(&command.process_id)
+            }
+        })
+        .map(|command| (command.process_id.clone(), force))
+        .collect()
+}
+
 /// A running agent turn: the thread, its stop flag, and everything the
 /// panel renders from the events received so far.
 struct ActiveTurn {
@@ -2200,6 +2322,22 @@ struct ActiveTurn {
     /// once the turn has finished: `end_turn` reads it and quits, opens the
     /// settings, or opens the command list. Never applied mid-turn.
     pending_app_action: Option<AppAction>,
+    /// The commands this turn started that are still running (task 111,
+    /// DC-094): the head shows them (`(pid …, …s)`), and a stop cancels them.
+    /// Empty at turn end — every command has finished, been killed, or been
+    /// reported (`end_turn` enforces: no orphans).
+    running: Vec<RunningCommand>,
+    /// The cancel bookkeeping, once a stop has cancelled a running command
+    /// (task 111); `None` while no cancel is in flight.
+    cancel: Option<CancelState>,
+    /// The sidecar info, handed over from the agent thread the moment the
+    /// service is up (task 111, DC-094): a mid-turn cancel builds the service
+    /// client from it. Drained into `App::sidecar_info` on every loop tick.
+    sidecar_info_rx: Option<Receiver<SidecarInfo>>,
+    /// The session id, captured at turn start (task 111, DC-094): the agent
+    /// thread owns `App::ai` for the whole turn, so a mid-turn cancel reads
+    /// the id from here, not from `App::ai`.
+    session_id: String,
 }
 
 /// Which pane owns the keyboard while the side panel is open (task 058,
@@ -2934,6 +3072,19 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
             app.drain_turn_events();
         }
 
+        // The sidecar info, handed over from the agent thread the moment the
+        // service is up (task 111, DC-094): a mid-turn cancel builds the
+        // service client from it, and `self.sidecar_info` alone only lands at
+        // turn end.
+        let sidecar_info = app
+            .turn
+            .as_ref()
+            .and_then(|turn| turn.sidecar_info_rx.as_ref())
+            .and_then(|receiver| receiver.try_recv().ok());
+        if let Some(info) = sidecar_info {
+            app.sidecar_info = Some(info);
+        }
+
         // Ghost text (task 018): apply the suggestion thread's results and,
         // after the debounce, serve a cache hit or spawn a new translation.
         app.pump_ghost();
@@ -2975,6 +3126,22 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                 turn.spinner_frame = (turn.spinner_frame + 1) % SPINNER_FRAMES.len();
                 app.dirty = true;
             }
+        }
+
+        // Task 111 / DC-094: the escalation clock. Two seconds after a
+        // cancel was requested, whatever is still running is SIGKILL'd (a
+        // second press does the same immediately). The kill plan is
+        // pid-matched and idempotent, so once every pid has been signalled
+        // this is a cheap no-op.
+        let escalate = match &app.turn {
+            Some(turn) if !turn.running.is_empty() => turn.cancel.as_ref().is_some_and(|state| {
+                !state.force_attempted
+                    && state.requested_at.elapsed() >= crate::tools::open_terminal::CANCEL_ESCALATE
+            }),
+            _ => false,
+        };
+        if escalate {
+            app.cancel_running_commands(true);
         }
 
         // Tracing (task 047): the process tree's memory, so a runaway
@@ -4224,6 +4391,27 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
             // pane or the command list — or raise the quit confirmation over a
             // fresh prompt.
             turn.pending_app_action = Some(*action);
+        }
+        AgentEvent::CommandStarted {
+            call_id,
+            process_id,
+            command,
+        } => {
+            // Task 111 (DC-094): the command is running — the head shows it
+            // (`(pid …, …s)`) and a stop cancels it. The same process is
+            // never listed twice (a restart under the same id replaces it).
+            turn.running.retain(|c| c.process_id != *process_id);
+            turn.running.push(RunningCommand {
+                call_id: call_id.clone(),
+                process_id: process_id.clone(),
+                command: command.clone(),
+                started_at: Instant::now(),
+            });
+        }
+        AgentEvent::ToolFinished { call_id, .. } => {
+            // The tool returned: its command has finished (or came back as a
+            // stopped result), so it is no longer a cancel target.
+            turn.running.retain(|c| c.call_id != *call_id);
         }
         _ => {}
     }
@@ -7226,6 +7414,254 @@ impl App {
         }
     }
 
+    /// Task 111 / DC-094: stop cancels the work, not only the thinking.
+    /// Sends `kill_process` (SIGTERM, or SIGKILL when `force`) for every
+    /// command the turn started that is still running — **from the UI
+    /// thread**, because the tool is blocked in a 15 s status poll and
+    /// cannot signal itself. The flag is set too, so the tool's next poll
+    /// check returns a truthful stopped result and the loop ends.
+    fn cancel_running_commands(&mut self, force: bool) {
+        // Snapshot everything from the turn up front (owned data only) so
+        // the borrow ends before the `&mut self` work below. The session id
+        // comes from the turn: `App::ai` is `None` for the whole turn (the
+        // agent thread owns the session).
+        let (running_count, plan, first_command, all_pids, session_id) = {
+            let Some(turn) = self.turn.as_ref() else {
+                return;
+            };
+            if turn.running.is_empty() {
+                return;
+            }
+            let plan = match &turn.cancel {
+                Some(state) => cancel_kill_plan(&turn.running, state, force),
+                None => turn
+                    .running
+                    .iter()
+                    .map(|command| (command.process_id.clone(), force))
+                    .collect(),
+            };
+            (
+                turn.running.len(),
+                plan,
+                turn.running[0].command.clone(),
+                turn.running
+                    .iter()
+                    .map(|command| command.process_id.clone())
+                    .collect::<Vec<String>>(),
+                turn.session_id.clone(),
+            )
+        };
+        let verb = if force { "SIGKILL" } else { "SIGTERM" };
+        crate::trace::log(format!(
+            "cancel: requested ({verb}, {running_count} command(s) running, {} to signal)",
+            plan.len()
+        ));
+        // The stop flag always: the tool's poll loop checks it between polls
+        // and the agent loop checks it between rounds.
+        if let Some(turn) = self.turn.as_mut() {
+            turn.stop.store(true, Ordering::Relaxed);
+            turn.cancel.get_or_insert_with(CancelState::new);
+        }
+        self.dirty = true;
+        // Service unreachable: the flag alone ends the turn promptly; the
+        // notice names what was not signalled.
+        let Some(info) = self.sidecar_info.as_ref() else {
+            let pids = all_pids.join(", ");
+            crate::trace::log(format!(
+                "cancel: service unreachable — {pids} not signalled"
+            ));
+            self.notice = Some((
+                format!(
+                    "stopped: cancelling '{first_command}'… (the terminal service is unreachable — {pids} left to the OS)"
+                ),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        };
+        if plan.is_empty() {
+            // Every pid already signalled (a double press in flight): the
+            // first notice stands.
+            return;
+        }
+        let client = OpenTerminalClient::new(
+            format!("http://127.0.0.1:{}", info.port),
+            info.api_key.clone(),
+        );
+        let mut failed: Vec<String> = Vec::new();
+        for (pid, _) in &plan {
+            match client.kill_process(&session_id, pid, force) {
+                Ok(_) => {
+                    let ms = self
+                        .turn
+                        .as_ref()
+                        .and_then(|turn| turn.cancel.as_ref())
+                        .map(|state| state.requested_at.elapsed().as_millis())
+                        .unwrap_or_default();
+                    crate::trace::log(format!(
+                        "cancel: {verb} sent to {pid} ({ms} ms since the press)"
+                    ));
+                }
+                Err(err) => {
+                    crate::trace::log(format!("cancel: kill failed for {pid}: {err}"));
+                    failed.push(format!("{pid}: {err}"));
+                }
+            }
+        }
+        if let Some(turn) = self.turn.as_mut() {
+            if let Some(state) = turn.cancel.as_mut() {
+                for (pid, forced) in &plan {
+                    if *forced {
+                        state.killed.insert(pid.clone());
+                    } else {
+                        state.terminated.insert(pid.clone());
+                    }
+                }
+                if force {
+                    // The automatic escalation is a one-shot (above); a user
+                    // second press re-enters this path and may retry.
+                    state.force_attempted = true;
+                }
+            }
+        }
+        if failed.is_empty() {
+            self.notice = Some((
+                format!("stopped: cancelling '{first_command}'…"),
+                Instant::now(),
+            ));
+        } else {
+            self.notice = Some((
+                format!(
+                    "stopped: cancelling '{first_command}'… — kill failed: {}",
+                    failed.join("; ")
+                ),
+                Instant::now(),
+            ));
+        }
+        self.dirty = true;
+    }
+
+    /// Task 111 / DC-094: no orphans. When a turn ends, every command it
+    /// started is finished, killed, or reported — and *which* of the three
+    /// depends on why the turn ended:
+    ///
+    /// - **Stopped** (`stopped`): the user asked for the work to end, so
+    ///   whatever is still in `turn.running` and was not already signalled
+    ///   by the cancel gets a SIGTERM from the UI thread, and the outcome —
+    ///   naming the pids — goes to the notice.
+    /// - **Any other end**: the command outlived the turn, and DC-015 is
+    ///   explicit that a budget is not a kill order — the user may still
+    ///   want to read its log or feed it input — so it is *reported* (pids
+    ///   in the notice, log path in the tool result) and left running.
+    ///   `:kill` remains the manual escape.
+    ///
+    /// The tool's (stopped) result, with the output so far and the log path,
+    /// is already in the transcript either way.
+    fn finish_running_commands(&mut self, turn: &ActiveTurn, stopped: bool) {
+        if turn.running.is_empty() {
+            return;
+        }
+        if !stopped {
+            let pids = turn
+                .running
+                .iter()
+                .map(|command| command.process_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            crate::trace::log(format!(
+                "turn end: {} command(s) still running — {pids} left running (DC-015)",
+                turn.running.len()
+            ));
+            self.notice = Some((
+                format!(
+                    "turn ended — {} command(s) still running ({pids}) — :kill lists them",
+                    turn.running.len()
+                ),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        }
+        let already: HashSet<String> = turn
+            .cancel
+            .as_ref()
+            .map(|state| {
+                state
+                    .terminated
+                    .iter()
+                    .chain(state.killed.iter())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pending: Vec<(String, String)> = turn
+            .running
+            .iter()
+            .filter(|command| !already.contains(&command.process_id))
+            .map(|command| (command.process_id.clone(), command.command.clone()))
+            .collect();
+        if pending.is_empty() {
+            // A cancel already signalled everything: its notice (and the
+            // tools' stopped results) reported it.
+            return;
+        }
+        // The session id comes from the turn: `App::ai` is `None` at turn
+        // end too, until the outcome lands.
+        let session_id = turn.session_id.clone();
+        let Some(info) = self.sidecar_info.as_ref() else {
+            let pids = pending
+                .iter()
+                .map(|(pid, _)| pid.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            crate::trace::log(format!(
+                "turn end: service unreachable — {pids} left running"
+            ));
+            self.notice = Some((
+                format!(
+                    "turn ended — {pids} left running (the terminal service is unreachable — :kill once it is back)"
+                ),
+                Instant::now(),
+            ));
+            self.dirty = true;
+            return;
+        };
+        let client = OpenTerminalClient::new(
+            format!("http://127.0.0.1:{}", info.port),
+            info.api_key.clone(),
+        );
+        let mut stopped = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for (pid, _) in &pending {
+            match client.kill_process(&session_id, pid, false) {
+                Ok(_) => {
+                    stopped += 1;
+                    crate::trace::log(format!("turn end: SIGTERM sent to {pid}"));
+                }
+                Err(err) => {
+                    crate::trace::log(format!("turn end: kill failed for {pid}: {err}"));
+                    failed.push(format!("{pid}: {err}"));
+                }
+            }
+        }
+        let first = &pending[0].1;
+        if failed.is_empty() {
+            self.notice = Some((
+                format!("turn ended — stopped {stopped} command(s) started by it ('{first}')"),
+                Instant::now(),
+            ));
+        } else {
+            self.notice = Some((
+                format!(
+                    "turn ended — killing '{first}'… failed: {}",
+                    failed.join("; ")
+                ),
+                Instant::now(),
+            ));
+        }
+        self.dirty = true;
+    }
+
     fn submit_ai_line(&mut self, line: String) {
         // Task 046: a built-in `:`-command runs in AI mode too. Without this
         // the line went to the model as chat — which is how `:compress`
@@ -8171,6 +8607,7 @@ impl<'a> LivePanelTurn<'a> {
                 frame: Some(turn.spinner_frame),
                 spinner_pending: turn_spinner_pending(turn),
                 reasoning_stream,
+                running: &turn.running,
             },
             answer,
             answer_truncated: answer.len() != turn.answer.len(),
@@ -8578,6 +9015,10 @@ impl App {
         let Some(session) = self.ai.take() else {
             return;
         };
+        // Task 111 / DC-094: the session id travels with the turn — the
+        // agent thread owns `App::ai` for the whole turn, so a mid-turn
+        // cancel reads the id from the turn, not from `App::ai`.
+        let session_id = session.state.session_id.clone();
         if self.sidecar.is_none() {
             self.sidecar = Sidecar::new();
         }
@@ -8619,6 +9060,11 @@ impl App {
         // The conversation state (and the sidecar info) come back on this
         // channel when the turn ends.
         let (outcome_sender, outcome_receiver) = channel();
+        // The sidecar info is computed on the agent thread (the first-run
+        // download must not freeze the UI); hand it to the UI the moment it
+        // exists, not at turn end — a mid-turn cancel builds the service
+        // client from it (task 111, DC-094).
+        let (sidecar_info_sender, sidecar_info_receiver) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
 
@@ -8745,6 +9191,13 @@ impl App {
             } else {
                 None
             };
+
+            // The UI needs the service's address mid-turn (a cancel sends the
+            // `kill_process` from the UI thread, task 111): hand it over as
+            // soon as it exists, not at turn end.
+            if let Some(info) = &info {
+                let _ = sidecar_info_sender.send(info.clone());
+            }
 
             // The managed web-search instance (DC-037): ensure it is up and
             // point `web_search` at its live port.
@@ -8982,6 +9435,10 @@ impl App {
             afk_windows,
             running_commands: std::collections::HashMap::new(),
             pending_app_action: None,
+            running: Vec::new(),
+            cancel: None,
+            sidecar_info_rx: Some(sidecar_info_receiver),
+            session_id,
         });
         // The prompt accent (task 103, DC-090): the strip's turn segment gets
         // a beat, marking the hand-off to the assistant. The approval/ask
@@ -9033,7 +9490,11 @@ impl App {
         else {
             // No prompt: Tab toggles the compaction note's full summary
             // (task 022) while one is present, otherwise the reasoning
-            // stream; Esc stops the run; every other key is ignored.
+            // stream; Esc and Ctrl+C stop the run — and with a command
+            // running they cancel it too (task 111, DC-094): the key sets
+            // the flag and the UI thread sends the `kill_process`, because
+            // the tool is blocked in a status poll. Every other key is
+            // ignored. (Ctrl+C is never forwarded to the shell mid-turn.)
             if let Some(turn) = &mut self.turn {
                 if key.code == KeyCode::Tab {
                     if let Some(note) = &mut turn.compaction {
@@ -9042,9 +9503,20 @@ impl App {
                         turn.reasoning_expanded = !turn.reasoning_expanded;
                     }
                     self.dirty = true;
-                } else if key.code == KeyCode::Esc {
-                    turn.stop.store(true, Ordering::Relaxed);
-                    self.dirty = true;
+                } else if key.code == KeyCode::Esc
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL))
+                {
+                    let (running, force) = (!turn.running.is_empty(), turn.cancel.is_some());
+                    match stop_key_verb(running, force) {
+                        StopVerb::Stop => {
+                            if let Some(turn) = self.turn.as_mut() {
+                                turn.stop.store(true, Ordering::Relaxed);
+                            }
+                            self.dirty = true;
+                        }
+                        StopVerb::Cancel { force } => self.cancel_running_commands(force),
+                    }
                 }
             }
             return;
@@ -9465,21 +9937,11 @@ impl App {
             self.commit_transcript(&turn, reason.as_ref());
         }
 
-        // Task 087: a turn the user stopped may have left commands behind —
-        // they stopped the *thinking*, not the work — so point at `:kill`
-        // instead of quietly leaving a process running. Only when the turn
-        // actually ran something (no I/O on the UI thread, no guess).
-        if matches!(reason, Some(FinishReason::Stopped))
-            && turn
-                .activity
-                .iter()
-                .any(|entry| entry.display.starts_with("ran: "))
-        {
-            self.notice = Some((
-                "turn stopped — :kill lists anything still running".to_owned(),
-                Instant::now(),
-            ));
-        }
+        // Task 111 / DC-094: no orphans. A stopped turn signals whatever it
+        // still has running from the UI thread; any other end reports what
+        // outlived it and leaves it (a budget is not a kill order, DC-015).
+        // Task 087 only pointed at `:kill`.
+        self.finish_running_commands(&turn, matches!(reason, Some(FinishReason::Stopped)));
 
         let (state, sidecar_info) = match turn.state_rx.recv_timeout(TURN_OUTCOME_TIMEOUT) {
             Ok(outcome) => (Some(outcome.state), outcome.sidecar_info),
@@ -10626,6 +11088,7 @@ impl App {
             frame: Some(turn.spinner_frame),
             spinner_pending: turn_spinner_pending(turn),
             reasoning_stream,
+            running: &turn.running,
         };
         let (mut lines, mut reasoning_row) = compose_turn_head(width, &head);
         // The compaction that ran before this turn (task 022): the one
@@ -10833,6 +11296,136 @@ mod tests {
             | TermMode::MOUSE_DRAG
             | TermMode::MOUSE_MOTION
             | TermMode::SGR_MOUSE
+    }
+
+    /// Task 111 (DC-094): a running command for the cancel-table tests.
+    fn running_command(process_id: &str, command: &str) -> RunningCommand {
+        RunningCommand {
+            call_id: format!("call-{process_id}"),
+            process_id: process_id.to_owned(),
+            command: command.to_owned(),
+            started_at: Instant::now(),
+        }
+    }
+
+    /// The Esc table (DC-094), as a decision function: a running command
+    /// makes the stop key a cancel; a cancel in flight escalates to
+    /// `SIGKILL`; with nothing running the key is the plain stop (a late
+    /// cancel is a no-op).
+    #[test]
+    fn the_stop_key_verb_is_the_esc_table() {
+        assert_eq!(stop_key_verb(false, false), StopVerb::Stop);
+        assert_eq!(stop_key_verb(false, true), StopVerb::Stop);
+        assert_eq!(
+            stop_key_verb(true, false),
+            StopVerb::Cancel { force: false }
+        );
+        assert_eq!(stop_key_verb(true, true), StopVerb::Cancel { force: true });
+    }
+
+    /// The kill plan is pid-matched and idempotent: a command that already
+    /// finished is not in `running`, so it is never killed; a second press
+    /// escalates the SIGTERM'd pids to `SIGKILL`; and a pid never receives
+    /// the same signal twice.
+    #[test]
+    fn the_kill_plan_never_kills_twice_and_skips_finished_pids() {
+        let running = vec![
+            running_command("p-1", "sleep 45"),
+            running_command("p-2", "make"),
+        ];
+        let mut state = CancelState::new();
+        // First press: SIGTERM for every running pid.
+        assert_eq!(
+            cancel_kill_plan(&running, &state, false),
+            vec![("p-1".to_owned(), false), ("p-2".to_owned(), false)]
+        );
+        state.terminated.insert("p-1".to_owned());
+        state.terminated.insert("p-2".to_owned());
+        // Second press (same pass): the plan is empty — no double SIGTERM.
+        assert_eq!(
+            cancel_kill_plan(&running, &state, false),
+            Vec::<(String, bool)>::new()
+        );
+        // Escalation pass: every pid gets `SIGKILL`…
+        assert_eq!(
+            cancel_kill_plan(&running, &state, true),
+            vec![("p-1".to_owned(), true), ("p-2".to_owned(), true)]
+        );
+        // …and a pid that was killed is never killed again.
+        state.killed.insert("p-1".to_owned());
+        assert_eq!(
+            cancel_kill_plan(&running, &state, true),
+            vec![("p-2".to_owned(), true)]
+        );
+        // A late cancel: `p-2` finished, so it left `running` — no kill.
+        let late = vec![running_command("p-1", "sleep 45")];
+        assert_eq!(
+            cancel_kill_plan(&late, &state, false),
+            Vec::<(String, bool)>::new()
+        );
+    }
+
+    /// The head shows a running command's pid and elapsed time
+    /// (`> ran: sleep 45 (pid p-1, 12s)`), paired by the `run_command`
+    /// call id.
+    #[test]
+    fn the_head_shows_the_running_command_pid_and_elapsed() {
+        let mut command = running_command("p-1", "sleep 45");
+        command.started_at = Instant::now() - std::time::Duration::from_secs(12);
+        let activity = vec![ActivityEntry {
+            call_id: "call-p-1".to_owned(),
+            display: "ran: sleep 45".to_owned(),
+            ok: None,
+            auto: false,
+            afk_auto: false,
+        }];
+        let lines = head_lines(
+            "do it",
+            false,
+            &activity,
+            &[],
+            None,
+            std::slice::from_ref(&command),
+        );
+        let step = lines
+            .iter()
+            .find(|line| line.text.contains("ran: sleep 45"));
+        assert!(step.is_some(), "{lines:?}");
+        assert!(
+            step.is_some_and(|line| line.text.contains("(pid p-1, 12s)")),
+            "{lines:?}"
+        );
+    }
+
+    /// A finished step whose command has left `running` (the `ToolFinished`
+    /// pairing removes it) carries no pid tag.
+    #[test]
+    fn the_head_shows_no_pid_tag_for_a_finished_step() {
+        let activity = vec![ActivityEntry {
+            call_id: "call-p-1".to_owned(),
+            display: "ran: sleep 45".to_owned(),
+            ok: Some(true),
+            auto: false,
+            afk_auto: false,
+        }];
+        // A *different* command is running: the finished step's id no
+        // longer pairs with anything.
+        let other = running_command("p-2", "make");
+        let lines = head_lines(
+            "do it",
+            false,
+            &activity,
+            &[],
+            None,
+            std::slice::from_ref(&other),
+        );
+        let step = lines
+            .iter()
+            .find(|line| line.text.contains("ran: sleep 45"));
+        assert!(
+            step.is_some_and(|line| !line.text.contains("(pid ")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -12354,7 +12947,7 @@ mod tests {
     ) -> Vec<String> {
         let error = error_of(reason);
         // The commit path: no spinner frame (deterministic head).
-        let mut body: Vec<String> = head_lines(prompt, reasoning, activity, notes, None)
+        let mut body: Vec<String> = head_lines(prompt, reasoning, activity, notes, None, &[])
             .into_iter()
             .map(|line| line.text)
             .collect();
@@ -12498,6 +13091,7 @@ mod tests {
             &activity(&[("ran: ls", Some(true))]),
             &[],
             None,
+            &[],
         );
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].text, "> why is the build slow?");
@@ -12509,7 +13103,7 @@ mod tests {
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.style, panel_prompt_style());
         // An empty prompt adds no line (the old layout).
-        let lines = head_lines("", true, &[], &[], None);
+        let lines = head_lines("", true, &[], &[], None, &[]);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "> Reasoning…");
     }
@@ -12680,7 +13274,7 @@ mod tests {
     #[test]
     fn head_lines_animates_the_running_step_with_the_spinner_frame() {
         let entry = activity(&[("ran: cargo build", None)]);
-        let lines = head_lines("", false, &entry, &[], Some(3));
+        let lines = head_lines("", false, &entry, &[], Some(3), &[]);
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0].text,
@@ -12689,7 +13283,7 @@ mod tests {
         );
         assert_eq!(lines[0].kind, TKind::ToolRun);
         // An out-of-range index wraps modulo the frame count.
-        let lines = head_lines("", false, &entry, &[], Some(3 + SPINNER_FRAMES.len()));
+        let lines = head_lines("", false, &entry, &[], Some(3 + SPINNER_FRAMES.len()), &[]);
         assert_eq!(
             lines[0].text,
             format!("{} ran: cargo build …", SPINNER_FRAMES[3])
@@ -12701,7 +13295,7 @@ mod tests {
     #[test]
     fn head_lines_keeps_finished_steps_static_with_a_frame() {
         let entry = activity(&[("ran: ls", Some(true)), ("ran: apt", Some(false))]);
-        let lines = head_lines("", false, &entry, &[], Some(5));
+        let lines = head_lines("", false, &entry, &[], Some(5), &[]);
         assert_eq!(lines[0].text, "> ran: ls ✓");
         assert_eq!(lines[1].text, "> ran: apt ✗");
     }
@@ -12712,7 +13306,7 @@ mod tests {
     #[test]
     fn head_lines_only_the_last_running_step_spins() {
         let entry = activity(&[("ran: git fetch", None), ("ran: git push", None)]);
-        let lines = head_lines("", false, &entry, &[], Some(2));
+        let lines = head_lines("", false, &entry, &[], Some(2), &[]);
         assert_eq!(lines[0].text, "> ran: git fetch …");
         assert_eq!(
             lines[1].text,
@@ -12726,7 +13320,7 @@ mod tests {
     #[test]
     fn head_lines_without_a_frame_never_spins() {
         let entry = activity(&[("ran: cargo build", None)]);
-        let lines = head_lines("", false, &entry, &[], None);
+        let lines = head_lines("", false, &entry, &[], None, &[]);
         assert_eq!(lines[0].text, "> ran: cargo build …");
         assert_eq!(lines[0].kind, TKind::ToolRun);
     }
@@ -13625,7 +14219,7 @@ mod tests {
             &mut compaction,
             AgentEvent::ContentDelta("a sequence from 1 to 5".into()),
         );
-        let head = head_lines("", reasoning, &activity, &notes, None);
+        let head = head_lines("", reasoning, &activity, &notes, None, &[]);
         assert_eq!(head.first().map(|l| l.text.as_str()), Some("> Reasoning…"));
         assert_eq!(answer, "a sequence from 1 to 5");
 
@@ -14385,6 +14979,10 @@ mod tests {
                 afk_windows: Vec::new(),
                 running_commands: std::collections::HashMap::new(),
                 pending_app_action: None,
+                running: Vec::new(),
+                cancel: None,
+                sidecar_info_rx: None,
+                session_id: "conv-test".to_owned(),
             },
             ready_rx,
         )
@@ -14616,7 +15214,7 @@ mod tests {
         assert!(turn.approval_pending.is_none());
         assert_eq!(turn.activity.len(), 1);
         assert!(turn.activity[0].afk_auto, "the step is tagged");
-        let line = head_lines("", false, &turn.activity, &[], None);
+        let line = head_lines("", false, &turn.activity, &[], None, &[]);
         assert!(line[0].text.ends_with(AFK_TAG), "{}", line[0].text);
     }
 
@@ -14766,7 +15364,7 @@ mod tests {
             auto: false,
             afk_auto: true,
         };
-        let lines = head_lines("", false, std::slice::from_ref(&entry), &[], None);
+        let lines = head_lines("", false, std::slice::from_ref(&entry), &[], None, &[]);
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.spans.len(), 2, "{line:?}");
         assert!(line.spans[1].style.add_modifier.contains(Modifier::DIM));
@@ -14777,7 +15375,7 @@ mod tests {
             afk_auto: true,
             ..entry
         };
-        let lines = head_lines("", false, std::slice::from_ref(&entry), &[], None);
+        let lines = head_lines("", false, std::slice::from_ref(&entry), &[], None, &[]);
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.spans[1].content.as_ref(), AUTO_TAG);
     }
@@ -14949,7 +15547,7 @@ mod tests {
             auto: true,
             afk_auto: false,
         }];
-        let lines = head_lines("", false, &entries, &[], None);
+        let lines = head_lines("", false, &entries, &[], None, &[]);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].text.starts_with("> ran: git status ✓"));
         assert!(lines[0].text.ends_with(AUTO_TAG));
@@ -14969,7 +15567,7 @@ mod tests {
             auto: false,
             afk_auto: false,
         }];
-        let lines = head_lines("", false, &entries, &[], None);
+        let lines = head_lines("", false, &entries, &[], None, &[]);
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.spans.len(), 1);
     }

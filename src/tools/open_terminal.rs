@@ -36,6 +36,15 @@ const DEFAULT_TAIL: u32 = 200;
 /// `wait` value for each status poll (seconds; kept under the client's
 /// per-request timeout).
 const STATUS_POLL_WAIT: u32 = 15;
+/// `wait` for the status read a cancelled `run_command` does before it
+/// returns (task 111, DC-094): long enough for the SIGTERM the UI sent to
+/// take effect, short enough not to stall the stop.
+const CANCEL_SETTLE_WAIT: u32 = 2;
+/// How long a graceful (`SIGTERM`) cancel gets before it escalates to
+/// `SIGKILL` (task 111, DC-094) — or on the user's second press, whichever
+/// comes first. A constant, not a setting: a cancel is a user decision, and
+/// its grace is not the model's budget.
+pub const CANCEL_ESCALATE: std::time::Duration = std::time::Duration::from_secs(2);
 /// `wait` for the status read after `send_input` (task 087): long enough for
 /// a prompt answer to take effect, short enough not to stall the turn.
 const INPUT_SETTLE_WAIT: u32 = 2;
@@ -68,18 +77,63 @@ impl ExecuteOutcome {
 
 /// The Open Terminal service API the tools depend on.
 pub trait OpenTerminalApi {
+    /// Start `command`, waiting inline up to `inline_wait` seconds (the
+    /// service's `POST /execute`). Returns the (possibly still-running)
+    /// outcome as soon as the command has an id — that is the moment
+    /// [`crate::agent::events::AgentEvent::CommandStarted`] is published
+    /// (task 111, DC-094).
+    fn start_command(
+        &mut self,
+        session_id: &str,
+        command: &str,
+        inline_wait: f64,
+    ) -> Result<ExecuteOutcome, AppError>;
+
+    /// One status poll (`GET /execute/{id}/status`), waiting at most `wait`
+    /// seconds server-side and tailing new output from the outcome's
+    /// `next_offset`. The returned outcome replaces the previous one
+    /// (status, exit code, accumulated output, next offset).
+    fn poll_command(
+        &self,
+        session_id: &str,
+        outcome: &ExecuteOutcome,
+        wait: u32,
+    ) -> Result<ExecuteOutcome, AppError>;
+
     /// Run `command`, waiting up to `wait_seconds` (default
     /// [`DEFAULT_WAIT_SECONDS`]) — the *total* budget, inline plus status
     /// polls. A command still running at the budget's end comes back with
     /// `status == "running"` and its process id: the caller decides what
     /// happens next (read its log, kill it, feed it input). No timeout ever
     /// kills a command (DC-015).
+    ///
+    /// The default composes [`start_command`] and [`poll_command`] with no
+    /// cancel awareness — callers that must honour the turn's stop flag
+    /// (the `run_command` tool) drive the primitives themselves, checking
+    /// the flag between polls (task 111, DC-094).
     fn execute(
         &mut self,
         session_id: &str,
         command: &str,
         wait_seconds: Option<f64>,
-    ) -> Result<ExecuteOutcome, AppError>;
+    ) -> Result<ExecuteOutcome, AppError> {
+        let budget = wait_seconds
+            .unwrap_or(DEFAULT_WAIT_SECONDS)
+            .clamp(0.0, MAX_WAIT_SECONDS);
+        let mut outcome = self.start_command(session_id, command, budget.min(MAX_INLINE_WAIT))?;
+        if outcome.is_finished() {
+            return Ok(outcome);
+        }
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs_f64(budget.max(0.0));
+        while !outcome.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            outcome = self.poll_command(session_id, &outcome, STATUS_POLL_WAIT)?;
+        }
+        Ok(outcome)
+    }
 
     /// Read a text file, returning its content.
     fn read_file(&self, session_id: &str, path: &str) -> Result<String, AppError>;
@@ -153,29 +207,52 @@ impl OpenTerminalClient {
 }
 
 impl OpenTerminalApi for OpenTerminalClient {
-    fn execute(
+    fn start_command(
         &mut self,
         session_id: &str,
         command: &str,
-        wait_seconds: Option<f64>,
+        inline_wait: f64,
     ) -> Result<ExecuteOutcome, AppError> {
-        let budget = wait_seconds
-            .unwrap_or(DEFAULT_WAIT_SECONDS)
-            .clamp(0.0, MAX_WAIT_SECONDS);
         let body = serde_json::json!({
             "command": command,
             "cwd": null,
             "env": null,
         });
-        let inline = budget.min(MAX_INLINE_WAIT);
-        let path = format!("/execute?wait={inline}&tail={DEFAULT_TAIL}");
+        let path = format!("/execute?wait={inline_wait}&tail={DEFAULT_TAIL}");
         let value = self.http.post_json(&path, &body, Some(session_id))?;
-        let mut outcome = parse_execute_response(&value.to_string())?;
-        if !outcome.is_finished() {
-            let budget = std::time::Duration::from_secs_f64(budget.max(0.0));
-            outcome = poll_to_completion(&self.http, &outcome, session_id, budget)?;
+        parse_execute_response(&value.to_string())
+    }
+
+    fn poll_command(
+        &self,
+        session_id: &str,
+        outcome: &ExecuteOutcome,
+        wait: u32,
+    ) -> Result<ExecuteOutcome, AppError> {
+        let mut current = outcome.clone();
+        let path = format!(
+            "/execute/{}/status?offset={}&wait={wait}",
+            percent_encode(&current.process_id),
+            current.next_offset
+        );
+        let value = self.http.get_json(&path, Some(session_id))?;
+        if let Some(status) = value.get("status").and_then(Value::as_str) {
+            current.status = status.to_owned();
         }
-        Ok(outcome)
+        if let Some(code) = value.get("exit_code").and_then(Value::as_i64) {
+            current.exit_code = Some(code);
+        }
+        if let Some(offset) = value.get("next_offset").and_then(Value::as_u64) {
+            current.next_offset = offset;
+        }
+        let new_output = join_output(value.get("output"));
+        if !new_output.is_empty() {
+            if !current.output.is_empty() && !current.output.ends_with('\n') {
+                current.output.push('\n');
+            }
+            current.output.push_str(&new_output);
+        }
+        Ok(current)
     }
 
     fn read_file(&self, session_id: &str, path: &str) -> Result<String, AppError> {
@@ -373,50 +450,6 @@ fn parse_process_list(value: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// Poll `GET /execute/{id}/status` until the command finishes or `budget`
-/// elapses, tailing new output by offset. Returning a `running` outcome at the
-/// budget's end is *not* an error: the command keeps running (DC-015) and the
-/// caller decides what happens next (task 087).
-fn poll_to_completion(
-    http: &SidecarHttpClient,
-    outcome: &ExecuteOutcome,
-    session_id: &str,
-    budget: std::time::Duration,
-) -> Result<ExecuteOutcome, AppError> {
-    use std::time::Instant;
-
-    let deadline = Instant::now() + budget;
-    let mut current = outcome.clone();
-    while !current.is_finished() {
-        if Instant::now() >= deadline {
-            return Ok(current);
-        }
-        let path = format!(
-            "/execute/{}/status?offset={}&wait={STATUS_POLL_WAIT}",
-            percent_encode(&current.process_id),
-            current.next_offset
-        );
-        let value = http.get_json(&path, Some(session_id))?;
-        if let Some(status) = value.get("status").and_then(Value::as_str) {
-            current.status = status.to_owned();
-        }
-        if let Some(code) = value.get("exit_code").and_then(Value::as_i64) {
-            current.exit_code = Some(code);
-        }
-        if let Some(offset) = value.get("next_offset").and_then(Value::as_u64) {
-            current.next_offset = offset;
-        }
-        let new_output = join_output(value.get("output"));
-        if !new_output.is_empty() {
-            if !current.output.is_empty() && !current.output.ends_with('\n') {
-                current.output.push('\n');
-            }
-            current.output.push_str(&new_output);
-        }
-    }
-    Ok(current)
-}
-
 /// Parse a `POST /execute` (or status) response body into an
 /// [`ExecuteOutcome`]. `output` may be an array of lines or a plain string.
 pub fn parse_execute_response(body: &str) -> Result<ExecuteOutcome, AppError> {
@@ -577,6 +610,9 @@ pub fn format_outcome(outcome: &ExecuteOutcome) -> String {
         format!("{} — still running", outcome.status)
     };
     let mut out = format!("process: {}\nstatus: {status}\n", outcome.process_id);
+    if let Some(path) = &outcome.log_path {
+        out.push_str(&format!("log: {path}\n"));
+    }
     if !outcome.output.trim().is_empty() {
         out.push('\n');
         out.push_str(&outcome.output);
@@ -656,15 +692,97 @@ impl Tool for RunCommandTool {
         let cwd = ctx.cwd.clone();
         let snap = crate::journal::take_snapshot(command, cwd.clone());
         crate::journal::record_ai(command, cwd, snap);
-        let outcome = self.api.execute(&ctx.session_id, command, wait);
-        // Task 029: the command has finished, so its post-state is
-        // observable now — hash the tracked files on the journal thread
-        // (bounded, best-effort) so a later :undo can detect edits made
-        // outside basher. Runs on the error path too: a failed command may
-        // still have touched files.
+        let result = run_command(&mut *self.api, &ctx.session_id, command, wait, ctx);
+        // Task 029: the command has finished (or been stopped), so its
+        // post-state is observable now — hash the tracked files on the
+        // journal thread (bounded, best-effort) so a later :undo can
+        // detect edits made outside basher. A failed command may still
+        // have touched files.
         crate::journal::spawn_fingerprint_previous();
-        let outcome = outcome?;
-        Ok(ToolResult::ok(format_outcome(&outcome)))
+        result
+    }
+}
+
+/// The `run_command` body (task 111, DC-094): start the command, publish
+/// [`AgentEvent::CommandStarted`] the moment the process id exists — before
+/// any polling — then poll until it finishes, the budget elapses, or the
+/// turn's stop flag is set. A stop is *not* a timeout (DC-015): the UI has
+/// already sent the command a SIGTERM, so this returns a truthful stopped
+/// result (output so far, exit code, log path) and marks it failed so the
+/// model does not retry a command the user just killed.
+fn run_command(
+    api: &mut dyn OpenTerminalApi,
+    session_id: &str,
+    command: &str,
+    wait: Option<f64>,
+    ctx: &ToolContext,
+) -> Result<ToolResult, AppError> {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let budget = wait
+        .unwrap_or(DEFAULT_WAIT_SECONDS)
+        .clamp(0.0, MAX_WAIT_SECONDS);
+    let started_at = Instant::now();
+    let mut outcome = api.start_command(session_id, command, budget.min(MAX_INLINE_WAIT))?;
+
+    // The id exists: publish it now (the UI shows `> ran: … (pid …, …s)`
+    // and can cancel from the UI thread — this call is blocked in a poll,
+    // it cannot kill anything itself).
+    if let (Some(emit), Some(call_id)) = (&ctx.on_event, &ctx.call_id) {
+        emit.emit(crate::agent::events::AgentEvent::CommandStarted {
+            call_id: call_id.clone(),
+            process_id: outcome.process_id.clone(),
+            command: command.to_owned(),
+        });
+    }
+
+    if outcome.is_finished() {
+        return Ok(ToolResult::ok(format_outcome(&outcome)));
+    }
+    {
+        let deadline = started_at + Duration::from_secs_f64(budget);
+        loop {
+            // The turn's stop flag, checked between polls (the 15 s
+            // long-poll must not delay the reaction, DC-094).
+            if let Some(stop) = &ctx.stop {
+                if stop.load(Ordering::Relaxed) {
+                    // One short settle read: the UI's SIGTERM needs a
+                    // moment to land, and the result should report what
+                    // actually happened (a late cancel — the command
+                    // already finished — comes back as a normal result).
+                    let settled = api
+                        .poll_command(session_id, &outcome, CANCEL_SETTLE_WAIT)
+                        .unwrap_or(outcome.clone());
+                    if settled.is_finished() {
+                        break Ok(ToolResult::ok(format_outcome(&settled)));
+                    }
+                    let elapsed = started_at.elapsed().as_secs_f64();
+                    let exit = settled
+                        .exit_code
+                        .map(|code| format!(" (exit {code})"))
+                        .unwrap_or_default();
+                    let mut text = format!(
+                        "stopped by the user: SIGTERM after {elapsed:.1}s{exit} — the user cancelled this command; do not retry it."
+                    );
+                    if !settled.output.trim().is_empty() {
+                        text.push_str("\noutput so far:\n");
+                        text.push_str(&settled.output);
+                        if !settled.output.ends_with('\n') {
+                            text.push('\n');
+                        }
+                    }
+                    break Ok(ToolResult::fail(text));
+                }
+            }
+            if Instant::now() >= deadline {
+                break Ok(ToolResult::ok(format_outcome(&outcome)));
+            }
+            outcome = api.poll_command(session_id, &outcome, STATUS_POLL_WAIT)?;
+            if outcome.is_finished() {
+                break Ok(ToolResult::ok(format_outcome(&outcome)));
+            }
+        }
     }
 }
 
@@ -997,6 +1115,9 @@ mod tests {
     #[derive(Default)]
     struct MockApi {
         outcome: Option<ExecuteOutcome>,
+        /// The outcome `poll_command` returns (the default is to repeat the
+        /// start outcome).
+        poll_outcome: Option<ExecuteOutcome>,
         file_content: String,
         listing: Value,
         search_body: Value,
@@ -1011,15 +1132,25 @@ mod tests {
     }
 
     impl OpenTerminalApi for MockApi {
-        fn execute(
+        fn start_command(
             &mut self,
             _session_id: &str,
             _command: &str,
-            _wait_seconds: Option<f64>,
+            _inline_wait: f64,
         ) -> Result<ExecuteOutcome, AppError> {
             self.outcome
                 .clone()
                 .ok_or_else(|| AppError::Tool("mock: no execute outcome scripted".to_owned()))
+        }
+        /// The mock polls never change the outcome (tests script the final
+        /// state up front; the cancel tests script a finished `poll_outcome`).
+        fn poll_command(
+            &self,
+            _session_id: &str,
+            outcome: &ExecuteOutcome,
+            _wait: u32,
+        ) -> Result<ExecuteOutcome, AppError> {
+            Ok(self.poll_outcome.clone().unwrap_or_else(|| outcome.clone()))
         }
         fn read_file(&self, _session_id: &str, _path: &str) -> Result<String, AppError> {
             Ok(self.file_content.clone())
@@ -1069,8 +1200,26 @@ mod tests {
         }
     }
 
-    fn ctx() -> ToolContext {
+    fn ctx() -> ToolContext<'static> {
         ToolContext::new("conv-42", Config::default())
+    }
+
+    /// A context whose sink lifetime is the caller's (task 111): the cancel
+    /// tests attach a local sink and stop flag to it.
+    fn ctx_with<'a>() -> ToolContext<'a> {
+        ToolContext::new("conv-42", Config::default())
+    }
+
+    /// A test sink that captures the events a tool publishes (task 111).
+    #[derive(Default)]
+    struct CapturingSink {
+        events: std::sync::Mutex<Vec<crate::agent::events::AgentEvent>>,
+    }
+
+    impl<'a> crate::agent::events::EventSink<'a> for CapturingSink {
+        fn emit(&self, event: crate::agent::events::AgentEvent) {
+            self.events.lock().unwrap().push(event);
+        }
     }
 
     /// An HTTP stub that answers `POST /files/cwd` with `200` and *anything
@@ -1479,6 +1628,135 @@ mod tests {
             .execute(&serde_json::json!({ "command": "   " }), &ctx())
             .expect("run");
         assert!(!result.ok);
+    }
+
+    /// Task 111 (DC-094): the moment the process id exists — before any
+    /// polling — the tool publishes `CommandStarted`, so the UI can show
+    /// the pid and cancel from its own thread.
+    #[test]
+    fn run_command_publishes_command_started_before_polling() {
+        let sink = CapturingSink::default();
+        let mut tool = RunCommandTool::new(Box::new(MockApi {
+            outcome: Some(ExecuteOutcome {
+                process_id: "p-9".to_owned(),
+                status: "running".to_owned(),
+                exit_code: None,
+                output: String::new(),
+                next_offset: 0,
+                log_path: None,
+            }),
+            poll_outcome: Some(ExecuteOutcome {
+                process_id: "p-9".to_owned(),
+                status: "completed".to_owned(),
+                exit_code: Some(0),
+                output: "done".to_owned(),
+                next_offset: 1,
+                log_path: None,
+            }),
+            ..Default::default()
+        }));
+        let mut c = ctx_with();
+        c.on_event = Some(&sink);
+        c.call_id = Some("call-1".to_owned());
+        let result = tool
+            .execute(&serde_json::json!({ "command": "echo hi" }), &c)
+            .expect("run");
+        assert!(result.ok);
+        let events = sink.events.lock().unwrap();
+        assert!(
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    crate::agent::events::AgentEvent::CommandStarted {
+                        call_id,
+                        process_id,
+                        command,
+                    } if call_id == "call-1"
+                        && process_id == "p-9"
+                        && command == "echo hi"
+                )
+            }),
+            "no CommandStarted in {events:?}"
+        );
+    }
+
+    /// Task 111 (DC-094): a stop flag set during the poll makes the tool
+    /// return a truthful stopped result — the output so far, the exit code,
+    /// and a `do not retry` mark — so the next round does not retry blindly.
+    #[test]
+    fn run_command_returns_a_truthful_stopped_result_when_cancelled() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut tool = RunCommandTool::new(Box::new(MockApi {
+            outcome: Some(ExecuteOutcome {
+                process_id: "p-7".to_owned(),
+                status: "running".to_owned(),
+                exit_code: None,
+                output: "working".to_owned(),
+                next_offset: 1,
+                log_path: None,
+            }),
+            poll_outcome: Some(ExecuteOutcome {
+                process_id: "p-7".to_owned(),
+                status: "running".to_owned(),
+                exit_code: None,
+                output: "working\nmore".to_owned(),
+                next_offset: 2,
+                log_path: None,
+            }),
+            ..Default::default()
+        }));
+        let mut c = ctx_with();
+        c.stop = Some(stop);
+        let result = tool
+            .execute(&serde_json::json!({ "command": "sleep 45" }), &c)
+            .expect("run");
+        assert!(!result.ok);
+        assert!(
+            result.output.contains("stopped by the user: SIGTERM after"),
+            "{result:?}"
+        );
+        assert!(result.output.contains("do not retry it"), "{result:?}");
+        assert!(result.output.contains("output so far"), "{result:?}");
+        assert!(result.output.contains("working\nmore"), "{result:?}");
+    }
+
+    /// Task 111 (DC-094): a late cancel — the settle read finds the command
+    /// already finished (the SIGTERM landed) — comes back as a normal
+    /// result, not a failure.
+    #[test]
+    fn run_command_late_cancel_comes_back_as_a_normal_result() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut tool = RunCommandTool::new(Box::new(MockApi {
+            outcome: Some(ExecuteOutcome {
+                process_id: "p-8".to_owned(),
+                status: "running".to_owned(),
+                exit_code: None,
+                output: String::new(),
+                next_offset: 0,
+                log_path: None,
+            }),
+            poll_outcome: Some(ExecuteOutcome {
+                process_id: "p-8".to_owned(),
+                status: "completed".to_owned(),
+                exit_code: Some(143),
+                output: "done".to_owned(),
+                next_offset: 1,
+                log_path: Some("/logs/p-8.log".to_owned()),
+            }),
+            ..Default::default()
+        }));
+        let mut c = ctx_with();
+        c.stop = Some(stop);
+        let result = tool
+            .execute(&serde_json::json!({ "command": "sleep 45" }), &c)
+            .expect("run");
+        assert!(result.ok, "{result:?}");
+        assert!(result.output.contains("process: p-8"), "{result:?}");
+        assert!(
+            result.output.contains("status: completed (exit 143)"),
+            "{result:?}"
+        );
+        assert!(result.output.contains("done"), "{result:?}");
     }
 
     #[test]

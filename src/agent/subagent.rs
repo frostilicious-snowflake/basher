@@ -209,7 +209,7 @@ mod tests {
         (runner, log)
     }
 
-    fn ctx() -> ToolContext {
+    fn ctx() -> ToolContext<'static> {
         ToolContext::new("conv-9", Config::default())
     }
 

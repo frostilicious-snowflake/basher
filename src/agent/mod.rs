@@ -30,6 +30,7 @@ pub mod thread;
 pub mod transport;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -50,7 +51,7 @@ pub use transport::{EventSource, LlmTransport};
 #[cfg(test)]
 pub use transport::MockTransport;
 
-pub use events::{display_for_tool, AgentEvent, AppAction, FinishReason};
+pub use events::{display_for_tool, AgentEvent, AppAction, EventSink, FinishReason};
 
 /// The default round ceiling for an agent run. Deliberately high: real
 /// conversations usually need a handful of rounds; the ceiling exists to
@@ -557,6 +558,49 @@ pub struct AgentDeps<'a> {
 /// else (model access, tools, approval, conversation) arrives per call via
 /// [`AgentDeps`] and [`ConversationState`], which is what lets the same
 /// engine run a parent run and a nested subagent run.
+/// A shareable sink over the loop's mutable emitter (task 111, DC-094). The
+/// registry hands tools `&ToolContext` — a shared reference — so the hook
+/// must be callable through `&self`; the `Mutex` provides the interior
+/// mutability a `FnMut` needs. Only the agent thread ever calls it, so there
+/// is no contention in practice. The field is a *reborrow* of the loop
+/// emitter, not a move, so the loop keeps emitting after the dispatch.
+struct LoopSink<'a> {
+    emit: Mutex<&'a mut (dyn FnMut(AgentEvent) + Send + 'a)>,
+}
+
+impl<'a> EventSink<'a> for LoopSink<'a> {
+    fn emit(&self, event: AgentEvent) {
+        let mut guard = self
+            .emit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (**guard)(event);
+    }
+}
+
+/// Install the loop's sink, stop flag and call id on the context and
+/// dispatch the tool (task 111, DC-094). The caller owns the [`LoopSink`]
+/// and scopes it to the dispatch, so the sink's reborrow of the loop emitter
+/// ends when the dispatch returns and the loop can emit the `ToolFinished`
+/// right after.
+fn dispatch_with_sink<'s>(
+    registry: &mut ToolRegistry,
+    sink: &'s dyn EventSink<'s>,
+    stop: &Arc<AtomicBool>,
+    ctx: &mut ToolContext<'s>,
+    name: &str,
+    args: &Value,
+    call_id: &str,
+) -> ToolResult {
+    ctx.on_event = Some(sink);
+    ctx.stop = Some(Arc::clone(stop));
+    ctx.call_id = Some(call_id.to_owned());
+    match registry.dispatch(name, args, ctx) {
+        Ok(result) => result,
+        Err(err) => ToolResult::fail(format!("tool '{name}' failed: {err}")),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Agent {
     /// Snapshot of the config; handed to tools as [`ToolContext::config`].
@@ -627,21 +671,24 @@ impl Agent {
     /// Run the loop for one user turn, until it emits `Finished`.
     ///
     /// `user_input` is appended to `state` first. `stop` is checked between
-    /// rounds and before every tool execution; when set, the run ends with
-    /// `Finished { Stopped }`. `emit` receives every event in order,
-    /// `Finished` last.
+    /// rounds, before every tool execution, and *inside* tools that poll for
+    /// long work (task 111, DC-094: the flag is handed to the tool through
+    /// the context); when set, the run ends with `Finished { Stopped }`.
+    /// `emit` receives every event in order, `Finished` last — and, through
+    /// the context's event hook, events a tool emits while it runs (a
+    /// `CommandStarted` the moment the process id exists).
     ///
     /// Returns `Ok(())` for every controlled outcome (final answer, round
     /// ceiling, stop, model error) — the outcome is in the events. `Err` is
     /// reserved for unexpected internal failures.
     pub fn run(
         &mut self,
-        deps: AgentDeps<'_>,
+        mut deps: AgentDeps<'_>,
         cfg: AgentConfig,
         state: &mut ConversationState,
         user_input: &str,
-        stop: &AtomicBool,
-        emit: &mut dyn FnMut(AgentEvent),
+        stop: &Arc<AtomicBool>,
+        emit: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<(), AppError> {
         state.push_user(user_input);
 
@@ -810,19 +857,40 @@ impl Agent {
                 let result = match blocked {
                     Some(result) => result,
                     None => {
-                        let ctx = self.tool_ctx(state);
                         emit(AgentEvent::ToolStarted {
                             call_id: call_id.clone(),
                             name: name.clone(),
                             display,
                         });
                         let started = Instant::now();
-                        let result = deps.registry.dispatch(&name, &args_value, &ctx);
-                        let duration_ms = started.elapsed().as_millis() as u64;
-                        let result = match result {
-                            Ok(result) => result,
-                            Err(err) => ToolResult::fail(format!("tool '{name}' failed: {err}")),
+                        // Task 111 (DC-094): the tool gets the event sink,
+                        // the turn's stop flag and the call id, so long
+                        // work can announce itself (`CommandStarted`, the
+                        // moment the process id exists) and stop between
+                        // polls when the user cancels. The dispatch goes
+                        // through a helper so the sink's borrow of `emit`
+                        // ends when the tool returns — the loop keeps
+                        // emitting (`ToolFinished`) right after.
+                        let result = {
+                            // The tool may publish `CommandStarted` mid-dispatch
+                            // (task 111, DC-094). The sink is a *reborrow* of the
+                            // loop emitter, scoped to the dispatch, so the loop
+                            // can emit the `ToolFinished` right after.
+                            let sink = LoopSink {
+                                emit: Mutex::new(&mut *emit),
+                            };
+                            let mut ctx = self.tool_ctx(state);
+                            dispatch_with_sink(
+                                &mut deps.registry,
+                                &sink,
+                                stop,
+                                &mut ctx,
+                                &name,
+                                &args_value,
+                                &call_id,
+                            )
                         };
+                        let duration_ms = started.elapsed().as_millis() as u64;
                         emit(AgentEvent::ToolFinished {
                             call_id: call_id.clone(),
                             name,
@@ -898,8 +966,10 @@ impl Agent {
         self.approval_ids
     }
 
-    /// A [`ToolContext`] for a tool call in this conversation.
-    fn tool_ctx(&self, state: &ConversationState) -> ToolContext {
+    /// A [`ToolContext`] for a tool call in this conversation. The sink
+    /// lifetime is the caller's: the dispatch scopes it to the call, and the
+    /// context's other fields are owned, so any `'a` works.
+    fn tool_ctx<'a>(&self, state: &ConversationState) -> ToolContext<'a> {
         let mut ctx = ToolContext::new(&state.session_id, self.config.clone());
         ctx.read_only = self.read_only;
         ctx.cwd = self.cwd.clone();
@@ -1067,6 +1137,11 @@ mod tests {
                     output,
                     ..
                 } => format!("finished:{call_id}:{name}:ok={ok}:{output}"),
+                AgentEvent::CommandStarted {
+                    call_id,
+                    process_id,
+                    command,
+                } => format!("command:{call_id}:{process_id}:{command}"),
                 AgentEvent::ApprovalRequested { id, command } => {
                     format!("approval:{id}:{command}")
                 }

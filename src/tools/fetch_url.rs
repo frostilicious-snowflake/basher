@@ -191,13 +191,16 @@ mod tests {
         FetchUrlTool::new(backend)
     }
 
-    fn context() -> ToolContext {
+    fn context() -> ToolContext<'static> {
         ToolContext {
             session_id: "test".to_owned(),
             config: crate::config::Config::default(),
             read_only: false,
             cwd: None,
             extra: std::collections::HashMap::new(),
+            on_event: None,
+            stop: None,
+            call_id: None,
         }
     }
 

@@ -2,7 +2,7 @@
 
 - **Type**: bug + feature (turn cancellation)
 - **Phase**: Phase 3 — turn lifecycle and the terminal service.
-- **Status**: **Open**.
+- **Status**: **Done (0.17.0).**
 - **Origin**: owner — *"I can't cancel a turn if the agent is running a command.
   Will this card also fix that issue for me? Like, I can say 'stop the
   command' or something like that? Or at least kill it with an esc or ctrl-c
@@ -199,3 +199,56 @@ phantom kill of a later process.
   108/110.
 - Cards 105 (running glyph), 108 (gate precedence), 110 (human lane and queue)
   — the `CancelHandle` here is the same handle 110's lease must respect.
+
+## Landed
+
+- **Status**: **Done (0.17.0).**
+- **One new fact, one new verb — as designed.** `AgentEvent::CommandStarted
+  { call_id, process_id, command }` is emitted the moment the inline response
+  carries an id, *before any polling*, through a sink on the `ToolContext`
+  (`on_event` — a `Mutex`-interior-mutability `EventSink` over the loop's
+  emitter, reborrowed for the dispatch scope; the registry hands tools
+  `&ToolContext`, so the sink must be shareable). The turn keeps
+  `running: Vec<RunningCommand>` and the head shows
+  `> ran: sleep 45 (pid 2026…-e2cdfd, 12s)` — wrapped by DC-091's composer,
+  animated by card 105's glyph. The verb: `Esc`/`Ctrl+C` with a running command
+  sets the stop flag and the **UI thread** issues `kill_process(pid,
+  force=false)` — the tool is blocked in the 15 s long-poll and cannot kill
+  anything itself — with `stopped: cancelling '<cmd>'…` on the next 16 ms tick.
+- **Escalation is pid-matched and idempotent.** `CancelState` records which pid
+  received which signal: a late cancel (the command finished) is a no-op, a
+  double cancel never kills twice; a second press — or the 2 s `CANCEL_ESCALATE`
+  tick in the main loop — sends SIGKILL for the still-listed pids. A user cancel
+  is not a timeout (DC-015). The poll loop checks the flag between polls and
+  returns the truth: a settle read that finds the SIGTERM landed is a normal
+  finished result (exit 143); otherwise a *failed* result,
+  `stopped by the user: SIGTERM after 3.2s — the user cancelled this command;
+  do not retry it.`, with the output so far and the log path.
+- **The Esc table, exactly** (DC-094 extends DC-073): approval pending → deny,
+  choice open → decline, running command → stop + cancel, streaming → stop
+  keeping the partial answer, between steps → stop. `Ctrl+C` is the same verb
+  and never reaches the shell mid-turn; a deferred gate's `Esc` still goes to
+  the program (DC-093: `input::key_ownership` claims neither Esc nor Ctrl+C).
+- **No orphans, and no stolen work.** A *stopped* turn sends SIGTERM to every
+  command it started that is not already dead (`finish_running_commands`), and
+  names the pids in a notice when it cannot (service unreachable). A turn that
+  ends any other way *reports* what outlived it — pids in the notice, log path
+  in the tool result — and leaves it running: a budget is not a kill order
+  (DC-015), and the user may still want to read that log or feed the command.
+  `:kill` is unchanged.
+- **Verification.** `cargo test` **1419 passed / 0 failed / 3 ignored** (7 new:
+  the stop-verb table, the kill plan's idempotence, the head's pid/elapsed tag,
+  the finished-step no-tag, `CommandStarted` publication, the truthful stopped
+  result, the late-cancel normal result); `cargo fmt --check` clean;
+  `cargo build --release` clean. `scripts/smoke_cancel_command.py` (new, 5
+  checks): stub turn runs `sleep 45` with a 300 s budget, the head shows the
+  pid, `Esc` lands the cancel notice within ~1 s, the tool result on the wire
+  carries the SIGTERM's exit 143, the turn commits `> stopped`, and `:kill`
+  reports no running commands. No regression in `smoke_turn_control.py`,
+  `smoke_foreground_passthrough.py` or `smoke_gate_ownership.py`. 0.16.0 →
+  0.17.0. DC-094.
+- **Residuals.** The in-flight status poll (≤ 15 s) is not interrupted — the
+  kill is sent immediately and the turn ends at the poll's end; an unreachable
+  service leaves the process to the OS (named in the notice). Card 110's human
+  lane must respect this cancel path (the `CancelState` it will read); card
+  109's trust changes are untouched.

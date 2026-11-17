@@ -48,15 +48,15 @@ pub trait Tool {
     fn parameters(&self) -> Value;
 
     /// Execute the tool with the model-provided `args`.
-    fn execute(&mut self, args: &Value, ctx: &ToolContext) -> Result<ToolResult, AppError>;
+    fn execute(&mut self, args: &Value, ctx: &ToolContext<'_>) -> Result<ToolResult, AppError>;
 }
 
 /// Everything a tool needs to know about the conversation it is acting in.
 ///
 /// Designed for extension: later phases (approval, budgets, sub-agent
-/// context) add fields here.
-#[derive(Debug, Clone)]
-pub struct ToolContext {
+/// context) add fields here. The lifetime is the event sink's (task 111,
+/// DC-094): the agent loop's `emit` borrow, alive for one dispatch.
+pub struct ToolContext<'a> {
     /// The conversation/session id; sent as `X-Session-Id` to Open Terminal
     /// so it can keep a per-session working directory.
     pub session_id: String,
@@ -70,9 +70,55 @@ pub struct ToolContext {
     pub cwd: Option<std::path::PathBuf>,
     /// Extension bag for later phases (opaque to tools that do not need it).
     pub extra: HashMap<String, Value>,
+    /// The agent loop's event sink (task 111, DC-094): a tool that starts
+    /// long-running work can publish [`crate::agent::events::AgentEvent`]s
+    /// (a `CommandStarted`) as soon as the work exists, before it returns.
+    /// A plain reference — the sink is the loop's own `emit`, borrowed for
+    /// the one dispatch that owns this context. `None` outside the agent
+    /// loop (standalone dispatches, tests).
+    pub on_event: Option<&'a dyn crate::agent::events::EventSink<'a>>,
+    /// The turn's stop flag (task 111, DC-094): set by `Esc`/`Ctrl+C` while
+    /// the turn runs. Tools that poll for long work check it between polls
+    /// and return a truthful stopped result instead of running to the end.
+    /// `None` outside the agent loop.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The id of the tool call this context serves (task 111), so events
+    /// the tool emits can be paired with the `ToolStarted`/`ToolFinished`
+    /// the loop emits around it. `None` outside the agent loop.
+    pub call_id: Option<String>,
 }
 
-impl ToolContext {
+impl<'a> std::fmt::Debug for ToolContext<'a> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolContext")
+            .field("session_id", &self.session_id)
+            .field("config", &self.config)
+            .field("read_only", &self.read_only)
+            .field("cwd", &self.cwd)
+            .field("extra", &self.extra)
+            .field("on_event", &self.on_event.is_some())
+            .field("stop", &self.stop.is_some())
+            .field("call_id", &self.call_id)
+            .finish()
+    }
+}
+
+impl<'a> Clone for ToolContext<'a> {
+    fn clone(&self) -> Self {
+        Self {
+            session_id: self.session_id.clone(),
+            config: self.config.clone(),
+            read_only: self.read_only,
+            cwd: self.cwd.clone(),
+            extra: self.extra.clone(),
+            on_event: self.on_event,
+            stop: self.stop.clone(),
+            call_id: self.call_id.clone(),
+        }
+    }
+}
+
+impl<'a> ToolContext<'a> {
     /// A context for `session_id` with the given config snapshot and
     /// read-only mode off.
     #[must_use]
@@ -83,6 +129,9 @@ impl ToolContext {
             read_only: false,
             cwd: None,
             extra: HashMap::new(),
+            on_event: None,
+            stop: None,
+            call_id: None,
         }
     }
 }
@@ -175,7 +224,7 @@ impl ToolRegistry {
         &mut self,
         name: &str,
         args: &Value,
-        ctx: &ToolContext,
+        ctx: &ToolContext<'_>,
     ) -> Result<ToolResult, AppError> {
         match self.tools.iter_mut().find(|tool| tool.name() == name) {
             Some(tool) => tool.execute(args, ctx),

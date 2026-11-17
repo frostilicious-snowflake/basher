@@ -158,7 +158,7 @@ mod tests {
             let mut gate = FixedGate;
             let mut agent = Agent::new(Config::default(), ApprovalPolicy::default(), false);
             let mut state = ConversationState::new("conv-t", "sys");
-            let stop = AtomicBool::new(false);
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
 
             agent.run(
                 AgentDeps {

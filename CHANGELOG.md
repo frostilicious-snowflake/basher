@@ -9,6 +9,39 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Stop cancels the work, not only the thinking (task 111, DC-094).**
+  An `Esc` (or `Ctrl+C`) during a turn whose `run_command` is still running
+  now cancels the *command*, not just the model: the key sets the stop flag
+  and the **UI thread** issues the service's `kill_process` — the tool call is
+  blocked in the sidecar's 15 s long-polls and cannot kill anything itself.
+  The cancel is pid-matched and idempotent (a late cancel is a no-op, a
+  double cancel never kills twice), and it escalates: a second press — or a
+  2 s grace timer — sends `SIGKILL`. A user cancel is not a timeout (DC-015).
+  - **The head shows the running command.** The moment the process id
+    exists — before any polling — the tool publishes a new
+    `AgentEvent::CommandStarted`, and the transcript head reads
+    `> ran: sleep 45 (pid 2026…-e2cdfd, 12s)`: the target of the cancel, in
+    the line the user reads, wrapped by the shared composer and animated by
+    the running-step spinner.
+  - **The cancel is acknowledged within a frame.** `stopped: cancelling
+    'sleep 45'…` appears on the next 16 ms tick (well under the 250 ms
+    budget), and the tool's next flag check returns a *truthful* result —
+    `stopped by the user: SIGTERM after 3.2s (exit 143)`, the output so far,
+    marked failed — so the next round does not retry a command the user just
+    killed. A late cancel (the SIGTERM already landed) comes back as a
+    normal finished result.
+  - **The Esc table is unchanged except for the new row** (DC-073, extended
+    by DC-094): approval pending → deny; choice open → decline; **running
+    command → stop + cancel**; streaming → stop, keeping the partial answer;
+    between steps → stop. `Ctrl+C` is the same verb mid-turn and never
+    reaches the shell. If the terminal service is unreachable the flag and a
+    notice naming the pid still land, and the turn ends promptly.
+  - **No orphans, and no stolen work.** A *stopped* turn signals whatever it
+    still has running and names the pids in a notice; a turn that ends any
+    other way *reports* the commands that outlived it (pid in the notice, log
+    path in the tool result) and leaves them running — a budget is not a kill
+    order (DC-015). `:kill` is unchanged.
+
 - **A gate, a scrollback and an escape of Basher's own (task 108, DC-093).**
   Basher's modals now outrank a program's keyboard. While an approval (or a
   quote/exit choice) is pending and a foreground program or a full-screen app
@@ -334,6 +367,13 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.17.0.** The crate version moves to `0.17.0` — a *feature* bump
+  under the rule in `AGENTS.md` § Versioning (a new capability bumps `y` and
+  resets `z`). Task 111 (DC-094) extends the stop key: `Esc`/`Ctrl+C` now
+  cancel a *running command*, not only the thinking — a new agent event
+  (`CommandStarted`), a cancel path that issues the `kill_process` from the UI
+  thread, and a `> ran: … (pid …, …s)` line in the transcript head.
+
 - **Basher 0.16.0.** The crate version moves to `0.16.0` — a *feature* bump
   under the rule in `AGENTS.md` § Versioning (a new capability bumps `y` and
   resets `z`). Task 108 (DC-093) adds a new built-in (`:reset`), a new chord
@@ -559,6 +599,15 @@ and this project adheres to semantic versioning.
   already active simply continues instead of re-selecting it.
 
 ### Fixed
+
+- **An `Esc` during `run_command` no longer lets the command run to the end
+  (task 111, DC-094).** The stop flag was only checked *between* tools, so an
+  `Esc` pressed while a command ran let it run the whole budget — the
+  blocking `POST /execute?wait=15` plus 15 s status polls, up to 300 s — and
+  the "still running" notice arrived minutes late. The flag is now checked
+  between polls, the command is killed from the UI thread (the blocked tool
+  call cannot send the kill), and the turn commits promptly with a truthful
+  result (see **Added**).
 
 - **A `y` meant for the gate can no longer land in a program (task 108,
   DC-093).** The owner answered an approval with `y` and the screen filled with
@@ -4415,3 +4464,69 @@ Basher's in app mode too, so an app that binds them for its own paging (vim,
 less) loses them — `Ctrl+Alt+↑/↓` and the wheel remain the app's paths, and
 DC-093 records the trade; and the flood count is per-drain, so a chunk with no
 newline (a progress bar) is not counted.
+
+### Session — 2026-11-17 (task 111: stop cancels the running command, not only the thinking; 0.17.0)
+
+**What.** An `Esc` (or `Ctrl+C`) during a turn now cancels the work, not just
+the thinking (DC-094, extending DC-073): the tool publishes
+`AgentEvent::CommandStarted { call_id, process_id, command }` the moment the
+service gives the command an id — before any polling — and the turn tracks it
+(`ActiveTurn.running`), shown in the head as
+`> ran: sleep 45 (pid 2026…-357125, 12s)` (card 105's glyph, card 106's
+composer). The stop key's verb follows the card's table exactly — approval
+pending → deny, choice open → decline, running command → stop **and** cancel,
+streaming → stop keeping the partial answer, between steps → stop — and the
+cancel sends `kill_process` (SIGTERM) **from the UI thread**, because the
+tool is blocked in a 15 s status poll and cannot signal itself; the stop flag
+is set in the same pass, so the tool's next poll check returns a truthful
+result — `stopped by the user: SIGTERM after 3.2s (exit -15) … do not retry
+it`, with the output so far — and the turn commits `> stopped` promptly. A
+second press (or the 2 s grace timer, `CANCEL_ESCALATE`, a constant next to
+`STATUS_POLL_WAIT` — no config) escalates to SIGKILL; every kill is
+pid-matched and idempotent (a late cancel is a no-op, a double cancel never
+kills twice, and the automatic escalation fires once). At turn end, a stopped
+turn signals whatever it still had running and names the pids (no orphans); a
+turn that ends any other way reports the commands that outlived it — pid in the
+notice, log path in the tool result — and leaves them alone, because a budget
+is not a kill order (DC-015). A dead service leaves the process to the OS and
+says so, naming
+the pid. `Ctrl+C` is the same verb mid-turn and never reaches the shell (the
+turn branch precedes passthrough, and `input::key_ownership` claims neither
+key, so DC-093's deferred-gate forwarding is untouched). The tool's event
+sink is a `ToolContext::on_event` reference to a lifetime-generic
+`EventSink` (the loop's emitter, borrowed for the dispatch — the only shape
+that survives the `&mut FnMut` borrow); the agent loop hands it over in
+`dispatch_with_sink`. The sidecar info and the session id now travel with the
+turn (`ActiveTurn.sidecar_info_rx`, `ActiveTurn.session_id`), because
+`App::ai` is owned by the agent thread for the whole turn. Under
+`BASHER_TRACE=1`: the stop, each kill with its timing, the unreachable
+fallback, and the turn-end sweep.
+
+**Why.** Today the stop flag is only checked between tools, so an `Esc`
+during `run_command` let the command run to the end — the blocking
+`POST /execute?wait=15` plus 15 s polls, a budget of up to 300 s — and the
+"still running" notice arrived minutes late. A user who pressed the stop key
+expects the work to stop.
+
+**Verification.** `cargo test` **1419 passed / 0 failed / 3 ignored** (7 new:
+the stop-key verb table, the kill plan's idempotence and escalation, the
+head's pid/elapsed line, and the tool's `CommandStarted` emission, truthful
+stopped result, and late-cancel no-op); `cargo fmt --check` clean; `cargo
+build --release` clean. `scripts/smoke_cancel_command.py` **5/5** (new: the
+head shows the pid, the cancel notice within ~1 s of the `Esc`, the `>
+stopped` commit, the step's mark, and `:kill` reporting no running
+commands). Regressions: `smoke_turn_control.py` 7/7,
+`smoke_foreground_passthrough.py` 4/4, `smoke_gate_ownership.py` 22/22.
+Version 0.16.0 → 0.17.0. Card →
+`tasks/done/111-cancel-a-running-command.md`.
+
+**Deviations & residual.** An in-flight 15 s status poll is not interrupted
+mid-request (the flag is checked *between* polls, and the settle read after a
+cancel is short); the reaction is a kill from the UI thread plus the tool's
+exit at its next poll boundary, which is why the card's 250 ms bound applies
+to the notice, not to the process. A cancel against an unreachable service
+cannot signal the process — the flag ends the turn promptly and the notice
+names the pid left to the OS. The automatic SIGKILL escalation is a one-shot
+(`CancelState.force_attempted`): a *user* second press can still retry, but
+the loop's timer never hammers a dead service. `:kill` is unchanged and
+remains the tool for user-started commands.

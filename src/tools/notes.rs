@@ -260,7 +260,7 @@ impl Tool for ForgetTool {
 }
 
 /// The conversation's cwd as a string (the scope and provenance key).
-fn cwd(ctx: &ToolContext) -> Option<&str> {
+fn cwd<'c>(ctx: &'c ToolContext<'_>) -> Option<&'c str> {
     ctx.cwd.as_deref().and_then(Path::to_str)
 }
 
@@ -323,7 +323,7 @@ mod tests {
         dir
     }
 
-    fn ctx(cwd: Option<&str>) -> ToolContext {
+    fn ctx(cwd: Option<&str>) -> ToolContext<'static> {
         let mut ctx = ToolContext::new("conv-notes", Config::default());
         ctx.cwd = cwd.map(PathBuf::from);
         ctx

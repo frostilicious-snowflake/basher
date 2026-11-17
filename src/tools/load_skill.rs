@@ -101,7 +101,7 @@ mod tests {
         }
     }
 
-    fn ctx() -> ToolContext {
+    fn ctx() -> ToolContext<'static> {
         ToolContext::new("conv-test", crate::config::Config::default())
     }
 

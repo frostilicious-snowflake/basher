@@ -122,7 +122,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
-    fn ctx() -> ToolContext {
+    fn ctx() -> ToolContext<'static> {
         ToolContext::new("conv-1", Config::default())
     }
 

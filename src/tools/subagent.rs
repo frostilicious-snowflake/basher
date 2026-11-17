@@ -20,7 +20,7 @@ pub const DESCRIPTION: &str = "Offload a self-contained sub-task to a fresh-cont
 /// Runs a sub-task in a fresh context and returns its summary.
 pub trait SubagentRunner {
     /// Run `task` and return a text summary of the outcome.
-    fn run(&self, task: &str, ctx: &ToolContext) -> Result<String, AppError>;
+    fn run(&self, task: &str, ctx: &ToolContext<'_>) -> Result<String, AppError>;
 }
 
 /// Placeholder runner until the agent loop provides the real one.
@@ -28,7 +28,7 @@ pub trait SubagentRunner {
 pub struct NoopRunner;
 
 impl SubagentRunner for NoopRunner {
-    fn run(&self, _task: &str, _ctx: &ToolContext) -> Result<String, AppError> {
+    fn run(&self, _task: &str, _ctx: &ToolContext<'_>) -> Result<String, AppError> {
         Ok("subagent execution is not wired up yet".to_owned())
     }
 }
@@ -65,7 +65,7 @@ impl Tool for SpawnSubagentTool {
             "required": ["task"]
         })
     }
-    fn execute(&mut self, args: &Value, ctx: &ToolContext) -> Result<ToolResult, AppError> {
+    fn execute(&mut self, args: &Value, ctx: &ToolContext<'_>) -> Result<ToolResult, AppError> {
         let Some(task) = args.get("task").and_then(Value::as_str) else {
             return Ok(ToolResult::fail("missing required argument 'task'"));
         };
@@ -87,7 +87,7 @@ mod tests {
     struct EchoRunner;
 
     impl SubagentRunner for EchoRunner {
-        fn run(&self, task: &str, _ctx: &ToolContext) -> Result<String, AppError> {
+        fn run(&self, task: &str, _ctx: &ToolContext<'_>) -> Result<String, AppError> {
             Ok(format!("did: {task}"))
         }
     }
@@ -95,12 +95,12 @@ mod tests {
     struct FailingRunner;
 
     impl SubagentRunner for FailingRunner {
-        fn run(&self, _task: &str, _ctx: &ToolContext) -> Result<String, AppError> {
+        fn run(&self, _task: &str, _ctx: &ToolContext<'_>) -> Result<String, AppError> {
             Err(AppError::Tool("runner exploded".to_owned()))
         }
     }
 
-    fn ctx() -> ToolContext {
+    fn ctx() -> ToolContext<'static> {
         ToolContext::new("conv-1", Config::default())
     }
 

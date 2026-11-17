@@ -52,6 +52,15 @@ pub enum AgentEvent {
         name: String,
         display: String,
     },
+    /// A command the tool started is running in the sidecar (task 111,
+    /// DC-094). Emitted as soon as the process id exists — *before* any
+    /// polling — so the UI can show it (`> ran: … (pid …, …s)`) and cancel
+    /// it (`kill_process`) without waiting for the tool to return.
+    CommandStarted {
+        call_id: String,
+        process_id: String,
+        command: String,
+    },
     /// A tool call finished. `output` is the text the model received
     /// (the same text fed back as a tool-result message).
     ToolFinished {
@@ -82,6 +91,21 @@ pub enum AgentEvent {
     ContentDelta(String),
     /// The run is over. The last event of every run.
     Finished { reason: FinishReason },
+}
+
+/// A sink for agent events that can be shared with a tool while it runs
+/// (task 111, DC-094).
+///
+/// The agent loop owns one `FnMut` (the channel sender the UI sees); a tool
+/// executing inside `dispatch` needs to emit an event too — a
+/// [`AgentEvent::CommandStarted`] the moment the process id exists. The
+/// loop hands tools an `Arc<dyn EventSink<'a>>` wrapping that same `FnMut`
+/// (behind a mutex), so events from inside a tool and events from the loop
+/// arrive in order through one sender. The lifetime is the sink's — the
+/// loop's `emit` borrow, for the duration of one dispatch.
+pub trait EventSink<'a>: Send + Sync {
+    /// Deliver one event to the sink.
+    fn emit(&self, event: AgentEvent);
 }
 
 impl AgentEvent {
