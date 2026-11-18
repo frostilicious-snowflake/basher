@@ -45,6 +45,11 @@ SearXNG and page fetching all start, report healthy, and stop cleanly.
   Windows via `pywinpty` but executes commands with
   `COMSPEC`/`cmd.exe` — there is no PowerShell option. So AI-issued commands on
   Windows are cmd-flavoured, while the user's shell (062) is PowerShell.
+  Verified for ARM64 too: `pywinpty` 3.1.2 publishes `win_arm64` wheels for
+  cp310–cp315, so the dependency installs without a compiler. (Upstream's
+  `GET /system` reports `SHELL` with a `/bin/sh` fallback, which is wrong on
+  Windows; Basher never calls it — confirmed by grep — so this is a note, not a
+  work item.)
 
 ## Architecture
 
