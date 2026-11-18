@@ -93,8 +93,7 @@ numbers the Linux (`/proc`) and macOS (`task_info`) implementations produce.
 
 ## Session summary
 
-Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
-owner builds macOS off this branch).
+Implemented 2026-11-18 on `task-062-windows-support` (merged to `main` on 2026-11-18 in `629d6c0`).
 
 - **One file**: `src/hud/ram.rs`, 195 insertions and 2 deletions. The only two
   *removed* lines in the whole diff are the two `#[cfg(not(any(target_os =

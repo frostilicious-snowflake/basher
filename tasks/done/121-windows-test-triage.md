@@ -80,8 +80,7 @@
 
 ## Session summary
 
-Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
-owner builds macOS off this branch).
+Implemented 2026-11-18 on `task-062-windows-support` (merged to `main` on 2026-11-18 in `629d6c0`).
 
 - **One card, three test files, two small product changes.** All ten failures
   were fixed by making the *assertions* platform-agnostic rather than by gating

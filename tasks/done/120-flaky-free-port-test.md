@@ -73,8 +73,7 @@ bug.
 
 ## Session summary
 
-Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
-owner builds macOS off this branch).
+Implemented 2026-11-18 on `task-062-windows-support` (merged to `main` on 2026-11-18 in `629d6c0`).
 
 - **One test, four lines.** `free_port_allocates_distinct_ports` asserted that
   two successive `free_port()` calls return different ports, but `free_port()`

@@ -210,9 +210,10 @@ Scanner details that must be right: chunk-boundary-safe state machine, BEL and
 
 ## Definition of done
 
-Status: **implemented on `task-062-windows-support`, not merged** (the sprint
-ends with a push; the owner builds macOS off the branch). Evidence below was
-measured on the Windows 11 ARM64 reference machine.
+Status: **implemented on `task-062-windows-support` and merged to `main` on
+2026-11-18 in `629d6c0`** (version 0.20.0 on the branch; the sprint's final
+version is 0.20.9). Evidence below was measured on the Windows 11 ARM64
+reference machine.
 
 - [x] `cargo build --release` green on `aarch64-pc-windows-msvc` and
       `x86_64-pc-windows-msvc`; `cargo fmt --check` clean (tree-wide)

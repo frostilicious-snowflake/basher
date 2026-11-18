@@ -108,8 +108,7 @@ profile-defined name goes to the shell instead of the assistant.
 
 ## Session summary
 
-Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
-owner builds macOS off this branch).
+Implemented 2026-11-18 on `task-062-windows-support` (merged to `main` on 2026-11-18 in `629d6c0`).
 
 - **One file**: `src/input/shell_defs.rs`, +510/−37. `names(shell, home)`'s
   signature is unchanged, so `src/app.rs`'s call site stayed untouched.

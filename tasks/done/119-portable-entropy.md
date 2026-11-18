@@ -106,17 +106,39 @@ buffer exactly or fails. No `unsafe`, no path, no `cfg`.
 
 ## Definition of done
 
-- [ ] `grep -rn urandom src/` returns nothing
-- [ ] No `cfg` and no `unsafe` in the key path; one code path for every platform
-- [ ] Key is still 32 bytes / 64 lowercase hex chars; failure to get entropy is a
+- [x] `grep -rn urandom src/` returns nothing
+- [x] No `cfg` and no `unsafe` in the key path; one code path for every platform
+- [x] Key is still 32 bytes / 64 lowercase hex chars; failure to get entropy is a
       loud `AppError`
-- [ ] A short read can no longer produce a short key (it can no longer happen)
-- [ ] `cargo test` green: Windows aarch64, Windows x64, Linux aarch64 (WSL)
-- [ ] `Cargo.lock` diff shows no new crate version
-- [ ] CHANGELOG + patch bump; card keeps a status line
-      ("implemented on `task-062-windows-support`") and moves to `tasks/done/`
-      only when that branch merges to `main`
+- [x] A short read can no longer produce a short key (it can no longer happen)
+- [x] `cargo test` green: Windows aarch64 (both `api_key` tests pass; the suite's
+      other failures at that moment belonged to the sibling cards), Windows x64
+      (`check --all-targets` clean), Linux aarch64 (WSL: 1455 passed / 0 failed /
+      3 ignored, in an isolated worktree at this commit)
+- [x] `Cargo.lock` diff shows no new crate version (`getrandom 0.3.4` was already
+      resolved transitively via `ring`)
+- [x] CHANGELOG + patch bump 0.19.6; card moved to `tasks/done/` when the branch
+      merged
 
 ## Session summary
 
-_(filled in when the card lands)_
+Implemented 2026-11-18 on `task-062-windows-support`, merged to `main` on
+2026-11-18 in `629d6c0`.
+
+- **The sprint's only sanctioned change to unix code**, which is why it landed
+  first and alone: `getrandom::fill` into `[u8; API_KEY_BYTES]` — one code path,
+  no `cfg`, no `unsafe`, no path literal. The key shape (32 bytes → 64 lowercase
+  hex) and every downstream consumer are unchanged.
+- **The second debt, which the card was really about**: the old `Read` loop broke
+  on a short read and the encoder truncated to whatever had been filled, so a
+  short read produced a *shorter key* and still reported success. That can no
+  longer happen — `getrandom::fill` fills the buffer exactly or fails, and a
+  failure is a loud `AppError` naming the OS facility.
+- **Verified by the reviewer, not only the implementer**: `grep -rn urandom src/`
+  empty, nothing gated and no `unsafe` in the key path, both `api_key` tests green
+  on Windows arm64, and the Linux suite identical to the pre-change baseline
+  (1455 passed / 0 failed / 3 ignored, in a worktree at this commit so no sibling
+  card could contaminate it).
+- **A flake found while gating this**: `sidecar::tests::free_port_allocates_distinct_ports`
+  went red on the first full Linux run and passed in isolation — carded as 120
+  and fixed later in the sprint, which is why card 120 exists at all.

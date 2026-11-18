@@ -111,8 +111,7 @@ with a sha256, from a clean checkout, without the developer having to know about
 
 ## Session summary
 
-Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
-owner builds macOS off this branch).
+Implemented 2026-11-18 on `task-062-windows-support` (merged to `main` on 2026-11-18 in `629d6c0`).
 
 - **Four files**: `scripts/dist.ps1` (new, 142 lines), `scripts/dist.sh` (the
   arch suffix plus the Windows pointer), `README.md` (Building + Distributing),

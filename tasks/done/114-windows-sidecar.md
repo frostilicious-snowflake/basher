@@ -167,8 +167,7 @@ healthy, and stop cleanly.
 
 ## Session summary
 
-Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
-owner builds macOS off this branch).
+Implemented 2026-11-18 on `task-062-windows-support` (merged to `main` on 2026-11-18 in `629d6c0`).
 
 - **The bulk of the Windows port.** `src/sidecar/{uv,mod,searxng,fetch,release}.rs`,
   `src/ai/capture.rs`, plus two strings that DC-098's merge had made wrong
