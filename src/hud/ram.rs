@@ -2,6 +2,14 @@
 //!
 //! On Linux this is read from `/proc/self/status`. The parsing is split into a
 //! pure function so it can be unit-tested without touching the filesystem.
+//!
+//! macOS reads the same figure through libproc's `task_info`, and Windows
+//! through `GetProcessMemoryInfo`, which reports the process's *working set*:
+//! the pages currently resident in physical memory. The working set is the
+//! documented analogue of RSS, not the same number — it counts shared pages,
+//! so a DLL mapped into many processes is resident in each of them and the
+//! figure reads higher than Linux's RSS would for the same workload. The badge
+//! keeps its label and units; only the underlying measurement differs.
 
 /// Parse the `VmRSS` value (in kB) from the contents of a `/proc/*/status` file.
 ///
@@ -42,8 +50,49 @@ pub fn current_rss_kb() -> Option<usize> {
     macos_task_rss_bytes(std::process::id() as libc::pid_t).map(|bytes| (bytes / 1024) as usize)
 }
 
+/// Read a process's working-set size in kB from an already-open process handle.
+///
+/// The working set is the set of pages currently resident in physical memory:
+/// the documented analogue of Linux's RSS, but not the same number, because
+/// pages shared with other processes are counted once per process.
+#[cfg(windows)]
+fn handle_working_set_kb(process: windows_sys::Win32::Foundation::HANDLE) -> Option<usize> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+
+    // `cb` must name the struct's size before the call, or the query fails.
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size,
+        ..PROCESS_MEMORY_COUNTERS::default()
+    };
+    // SAFETY: `process` is a live handle with query rights (the current-process
+    // pseudo-handle or a handle from `OpenProcess`), and `counters` is a
+    // writable, correctly-sized `PROCESS_MEMORY_COUNTERS` whose `cb` names that
+    // size.
+    let ok = unsafe { GetProcessMemoryInfo(process, &mut counters, size) };
+    // A failed query is `None`, never a fabricated `0`.
+    (ok != 0).then(|| counters.WorkingSetSize / 1024)
+}
+
+/// Read the current process's working-set size in kB on Windows.
+///
+/// `GetProcessMemoryInfo` on the `GetCurrentProcess` pseudo-handle is the
+/// Windows counterpart of reading `VmRSS` from `/proc/self/status`.
+#[cfg(windows)]
+#[must_use]
+pub fn current_rss_kb() -> Option<usize> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid
+    // for this process and must never be closed.
+    let me = unsafe { GetCurrentProcess() };
+    handle_working_set_kb(me)
+}
+
 /// Platforms without a kernel RSS query.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 #[must_use]
 pub fn current_rss_kb() -> Option<usize> {
     None
@@ -203,8 +252,87 @@ pub fn tree_rss_kb() -> Option<usize> {
     found.then_some((total / 1024) as usize)
 }
 
+/// One process's working-set size in kB on Windows, or `None` when the process
+/// cannot be queried (it exited mid-walk, or it is a protected system process).
+#[cfg(windows)]
+fn process_working_set_kb(pid: u32) -> Option<usize> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: opening a handle to `pid` with the least privilege that can read
+    // its memory counters; the handle is closed below on every path.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let kb = handle_working_set_kb(handle);
+    // SAFETY: `handle` was opened above and is not used afterwards.
+    unsafe {
+        CloseHandle(handle);
+    }
+    kb
+}
+
+/// Read every process's `(pid, ppid, working set)` from a Toolhelp snapshot
+/// (best-effort: a process that cannot be opened, or that exits mid-walk, is
+/// skipped — the same contract as `read_proc_table` on Linux).
+#[cfg(windows)]
+fn read_process_table() -> Vec<ProcEntry> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: taking a process snapshot needs no pointer arguments; the handle
+    // it returns is closed on every path below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    // SAFETY: `PROCESSENTRY32W` is a plain C struct, so zeroed is a valid
+    // starting state; `dwSize` must name the struct's size before the first
+    // call or the walk fails outright.
+    let mut raw: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    raw.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut entries = Vec::new();
+    // SAFETY: `snapshot` is a live snapshot handle and `raw` is a writable,
+    // correctly-sized `PROCESSENTRY32W` whose `dwSize` names that size.
+    let mut more = unsafe { Process32FirstW(snapshot, &mut raw) } != 0;
+    while more {
+        if let Some(rss_kb) = process_working_set_kb(raw.th32ProcessID) {
+            entries.push(ProcEntry {
+                pid: raw.th32ProcessID,
+                ppid: raw.th32ParentProcessID,
+                rss_kb,
+            });
+        }
+        // SAFETY: same contract as `Process32FirstW` above.
+        more = unsafe { Process32NextW(snapshot, &mut raw) } != 0;
+    }
+    // SAFETY: `snapshot` was opened above and is not used afterwards.
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    entries
+}
+
+/// The process tree's working set in kB on Windows (this process and everything
+/// it owns), summed by the same platform-neutral [`sum_tree`] the other
+/// platforms use.
+#[cfg(windows)]
+#[must_use]
+pub fn tree_rss_kb() -> Option<usize> {
+    let root = std::process::id();
+    let table = read_process_table();
+    table
+        .iter()
+        .any(|entry| entry.pid == root)
+        .then(|| sum_tree(&table, root))
+}
+
 /// Platforms without a process-tree query.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 #[must_use]
 pub fn tree_rss_kb() -> Option<usize> {
     None
@@ -324,5 +452,70 @@ mod tests {
     fn macos_tree_rss_is_readable() {
         let kb = tree_rss_kb().expect("libproc reports this process's RSS");
         assert!(kb > 0, "RSS must be positive, got {kb}");
+    }
+
+    /// The Windows seam: `GetProcessMemoryInfo` reports this process's working
+    /// set, so the badge has a value rather than the `—` placeholder.
+    #[cfg(windows)]
+    #[test]
+    fn windows_current_rss_is_readable() {
+        let kb = current_rss_kb().expect("GetProcessMemoryInfo reports this process's working set");
+        assert!(kb > 0, "working set must be positive, got {kb}");
+    }
+
+    /// The Toolhelp walk must find this process, and the tree figure can never
+    /// fall below the process's own figure (the root is part of its tree).
+    #[cfg(windows)]
+    #[test]
+    fn windows_tree_rss_is_readable() {
+        let own = current_rss_kb().expect("own working set");
+        let tree = tree_rss_kb().expect("the Toolhelp walk reports this process's working set");
+        assert!(
+            tree >= own,
+            "the tree ({tree} kB) must include this process ({own} kB)"
+        );
+    }
+
+    /// Spawned by [`windows_tree_rss_includes_children`] as a long-lived child.
+    /// A no-op in an ordinary run: the guard variable is set only by that test.
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_sleeps() {
+        if std::env::var_os("BASHER_RAM_TEST_CHILD").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    }
+
+    /// The walk must pick up a child's working set, not just this process's —
+    /// that is the difference between "the Rust process" and "what Basher
+    /// uses". Re-running this very binary as a sleeping child keeps the test
+    /// free of external commands and lets the child be killed cleanly.
+    #[cfg(windows)]
+    #[test]
+    fn windows_tree_rss_includes_children() {
+        let own = current_rss_kb().expect("own working set");
+        let exe = std::env::current_exe().expect("path to the test binary");
+        let mut child = std::process::Command::new(exe)
+            .args(["--exact", "hud::ram::tests::windows_child_sleeps"])
+            .env("BASHER_RAM_TEST_CHILD", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the test binary as a child");
+        // The child's working set appears as soon as it is mapped; poll briefly
+        // rather than assuming a fixed startup delay.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut tree = tree_rss_kb().expect("tree working set");
+        while tree <= own && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            tree = tree_rss_kb().expect("tree working set");
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            tree > own,
+            "the tree ({tree} kB) must include the child's working set, above this process's own ({own} kB)"
+        );
     }
 }

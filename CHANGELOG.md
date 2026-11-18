@@ -9,6 +9,17 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Basher 0.20.1 — Windows support: the RAM badge.** The HUD's memory figure
+  now reads the Windows *working set* (`GetProcessMemoryInfo`) instead of
+  falling back to the placeholder: the current process through the
+  `GetCurrentProcess` pseudo-handle, and the process tree through a Toolhelp
+  snapshot summed by the same platform-neutral `sum_tree` the other platforms
+  already use. Windows counts shared pages once per process, so the working set
+  is the analogue of RSS rather than the same number and reads higher than Linux
+  for the same workload; the badge's units, cache and refresh cadence are
+  unchanged. A failed query is reported as unknown rather than a fabricated
+  zero, and every handle is closed on every path.
+
 - **Basher 0.20.0 — Windows support: the terminal core.** Basher builds and runs
   on Windows 11 (ARM64 and x64) and the embedded shell is PowerShell through
   ConPTY: `pwsh.exe` (PowerShell 7) when it is on `PATH`, otherwise Windows

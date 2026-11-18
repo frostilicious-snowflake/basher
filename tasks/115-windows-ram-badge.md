@@ -59,7 +59,8 @@ numbers the Linux (`/proc`) and macOS (`task_info`) implementations produce.
 4. Verify the badge's refresh cadence did not change (the snapshot walk is
    heavier than a `/proc` read; the module already caches for
    `REFRESH`, reuse that).
-5. CHANGELOG + version; move the card.
+5. CHANGELOG + version; card status line (the move to `tasks/done/` happens when
+   the branch merges).
 
 ## Open questions
 
@@ -67,14 +68,51 @@ numbers the Linux (`/proc`) and macOS (`task_info`) implementations produce.
 
 ## Definition of done
 
-- [ ] Badge shows RAM on Windows with the same units and refresh as unix
+- [x] Badge shows RAM on Windows with the same units and refresh as unix —
+      measured: `badge()` returned `"10.4 MB"` for a ~10.4 MB working set, and
+      `format_kib`, `CACHE_TTL` and the refresh path are untouched
 - [ ] Tree sum matches Task Manager's working set for the same pids (± the
-      documented shared-page difference)
-- [ ] No handle leaks (snapshot and process handles closed on every path)
-- [ ] Tests green on all three platforms
-- [ ] CHANGELOG + version; card moved to `tasks/done/`
+      documented shared-page difference) — **not verified**: reading Task Manager
+      is not automatable here. Substitute evidence: with a spawned sleeping child
+      alive the tree figure rose from ~10.5 MB to ~27.0 MB while this process's
+      own figure stayed ~11.0 MB, so the walk really does include descendants
+- [x] No handle leaks (snapshot and process handles closed on every path) —
+      reviewed line by line: both `OpenProcess` and `CreateToolhelp32Snapshot`
+      handles are closed on every path, and the `GetCurrentProcess`
+      pseudo-handle is deliberately never closed
+- [x] Tests green: Windows arm64 (61 `hud::` tests, 0 failed) and Linux (1468
+      passed / 0 failed / 3 ignored, in an isolated worktree at HEAD plus this
+      one file); **macOS not run** — the owner builds it on their laptop
+- [x] CHANGELOG + version 0.20.1; card keeps a status line and moves to
+      `tasks/done/` only when the branch merges
 
 ## References
 
 - DC-025 (metrics seam). 062 (core), 114 (sidecar — same Toolhelp walk for
   tree-kill).
+
+## Session summary
+
+Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
+owner builds macOS off this branch).
+
+- **One file**: `src/hud/ram.rs`, 195 insertions and 2 deletions. The only two
+  *removed* lines in the whole diff are the two `#[cfg(not(any(target_os =
+  "linux", target_os = "macos")))]` attributes on the stubs, which now also
+  exclude `windows` — so the Linux and macOS arms are byte-identical, and
+  `sum_tree`, `ProcEntry`, the `/proc` parsers, `format_kib`, `badge()` and its
+  cache are untouched.
+- New Windows code: `handle_working_set_kb`, `current_rss_kb`,
+  `process_working_set_kb`, `read_process_table`, `tree_rss_kb`, plus three
+  `#[cfg(windows)]` tests. `unsafe` is confined to five named FFI calls, each
+  with a `// SAFETY:` comment. No `Cargo.toml` change was needed: the plumbing
+  commit already declared `windows-sys` with the four features required.
+- **Deviations from the card**: the child-process test spawns the test binary
+  itself rather than the card's `cmd /C timeout 30`, because `timeout.exe`
+  aborts when stdin is redirected (as it is under `cargo test`).
+- **Cost measured**: the tree walk is ~10.2 ms per call in a debug build with
+  ~300 processes, which the unchanged 1 s `CACHE_TTL` absorbs.
+- **Accepted limits**: working set ≠ RSS (shared pages counted per process), and
+  the Task Manager cross-check was not automatable — both recorded above rather
+  than papered over.
+
