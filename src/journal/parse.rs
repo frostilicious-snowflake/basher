@@ -24,7 +24,8 @@
 //! - `$VARS` are expanded from the process environment only when *every*
 //!   reference resolves; anything exotic (`$?`, `$$`, `$(`, unset vars)
 //!   makes the token untracked.
-//! - `~` expands to `$HOME`; `~user` is untracked.
+//! - `~` expands to the platform home directory (`$HOME` on unix,
+//!   `USERPROFILE` on Windows); `~user` is untracked.
 //! - [`Plan::untracked`] means the line could not be cut into statements at
 //!   all — an unterminated quote, or a heredoc whose delimiter never
 //!   appears — not "the line used a pipe". Such a line is still journaled,
@@ -551,6 +552,17 @@ fn tokenize(line: &str) -> (Vec<String>, bool) {
     (tokens, unsafe_line)
 }
 
+/// The home directory a shell would expand `~` to: `$HOME` when set and
+/// non-empty (unix), else the platform default (`USERPROFILE` on Windows,
+/// via `dirs`).
+fn home_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+}
+
 /// Expand `~` and `$VARS` in a token. `None` means "untrackable": globs,
 /// unresolvable variables, `~user`, or shell specials.
 fn expand(token: &str) -> Option<String> {
@@ -595,10 +607,10 @@ fn expand(token: &str) -> Option<String> {
 
     // Home-directory expansion (only plain `~` and `~/…`).
     if out == "~" {
-        return std::env::var("HOME").ok();
+        return home_dir().map(|p| p.display().to_string());
     }
     if let Some(stripped) = out.strip_prefix("~/") {
-        return Some(format!("{}/{}", std::env::var("HOME").ok()?, stripped));
+        return Some(home_dir()?.join(stripped).display().to_string());
     }
     if out.starts_with("~") {
         // `~user/…`: not our home, untrackable.
@@ -1020,10 +1032,10 @@ mod tests {
     #[test]
     fn tilde_expansion() {
         let p = plan("rm ~/scratch.txt", Some(cwd().as_path()));
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = home_dir().expect("the test machine has a home directory");
         assert_eq!(
             paths(&p),
-            vec![Path::new(&home).join("scratch.txt").display().to_string()]
+            vec![home.join("scratch.txt").display().to_string()]
         );
         // `~user` is not our home.
         assert!(plan("rm ~alice/x", Some(cwd().as_path()))
@@ -1052,47 +1064,60 @@ mod tests {
 
     // --- embedded absolute paths (task 028) --------------------------------
 
+    /// The forward-slash form of a path: absolute on every platform, and
+    /// the tokenizer takes backslashes as escape characters, so command
+    /// lines always carry this form.
+    fn shell_form(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
     #[test]
     fn embedded_absolute_paths_extracts_absolute_tokens_only() {
-        let p = embedded_absolute_paths("ls /tmp/a /var/log/b.txt");
-        assert_eq!(
-            p,
-            vec![PathBuf::from("/tmp/a"), PathBuf::from("/var/log/b.txt")]
-        );
+        // Paths built from `temp_dir()` are absolute on every platform.
+        let tmp = std::env::temp_dir();
+        let a = tmp.join("a");
+        let log_b = tmp.join("log").join("b.txt");
+        let p = embedded_absolute_paths(&format!("ls {} {}", shell_form(&a), shell_form(&log_b)));
+        assert_eq!(p, vec![a.clone(), log_b]);
         // Relative paths are not returned: they would resolve against a
         // possibly-different cwd (the record's cwd probe covers that).
         assert!(embedded_absolute_paths("rm file.txt").is_empty());
         // The command itself, options, and redirect markers are skipped.
+        let b = tmp.join("b");
         assert_eq!(
-            embedded_absolute_paths("cp -rf /tmp/a /tmp/b"),
-            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+            embedded_absolute_paths(&format!("cp -rf {} {}", shell_form(&a), shell_form(&b))),
+            vec![a, b]
         );
+        let out = tmp.join("out.txt");
         assert_eq!(
-            embedded_absolute_paths("echo hi > /tmp/out.txt"),
-            vec![PathBuf::from("/tmp/out.txt")]
+            embedded_absolute_paths(&format!("echo hi > {}", shell_form(&out))),
+            vec![out]
         );
         assert!(embedded_absolute_paths("pwd").is_empty());
     }
 
     #[test]
     fn embedded_absolute_paths_keeps_quoted_paths_and_skips_globs() {
+        let tmp = std::env::temp_dir();
+        let quoted = tmp.join("my file.txt");
         assert_eq!(
-            embedded_absolute_paths(r"cat '/tmp/my file.txt'"),
-            vec![PathBuf::from("/tmp/my file.txt")]
+            embedded_absolute_paths(&format!("cat '{}'", shell_form(&quoted))),
+            vec![quoted.clone()]
         );
         // A glob makes the token unexpandable: not returned.
-        assert!(embedded_absolute_paths("ls /tmp/*").is_empty());
+        assert!(embedded_absolute_paths(&format!("ls {}", shell_form(&tmp.join("*")))).is_empty());
         // `$VARS` expand (the process environment); a `~` path expands to
-        // $HOME and is absolute.
-        let home = std::env::var("HOME").unwrap_or_default();
+        // the platform home directory and is absolute.
+        let home = home_dir().expect("the test machine has a home directory");
         assert_eq!(
             embedded_absolute_paths("cat ~/x.txt"),
-            vec![PathBuf::from(format!("{home}/x.txt"))]
+            vec![home.join("x.txt")]
         );
         // Dedupe, first-seen order.
+        let dup = tmp.join("dup.txt");
         assert_eq!(
-            embedded_absolute_paths("mv /tmp/a /tmp/a"),
-            vec![PathBuf::from("/tmp/a")]
+            embedded_absolute_paths(&format!("mv {} {}", shell_form(&dup), shell_form(&dup))),
+            vec![dup]
         );
     }
 

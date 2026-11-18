@@ -246,18 +246,35 @@ pub fn insert_bytes(line: &str, run: bool) -> Vec<u8> {
 /// Shorten a cwd for display: under the home directory it shows as
 /// `~/…` (home itself as `~`), and a result longer than `max` characters
 /// keeps its **tail** (the interesting part of a path) behind an ellipsis.
+///
+/// The home prefix is matched through path components
+/// ([`Path::strip_prefix`]), so the platform's own separator is accepted:
+/// `C:\Users\me\dev` shortens to `~/dev` on Windows exactly as
+/// `/home/me/dev` does on unix. The remainder is joined with `/`, so the
+/// rendered form is identical on every platform, and a path that is not
+/// under home is returned unchanged.
 #[must_use]
 pub fn shorten_cwd(cwd: &str, home: &str, max: usize) -> String {
-    let text = if !home.is_empty() && cwd.starts_with(home) {
-        if cwd == home {
-            "~".to_owned()
-        } else if cwd.as_bytes().get(home.len()) == Some(&b'/') {
-            format!("~/{}", &cwd[home.len() + 1..])
-        } else {
-            cwd.to_owned()
-        }
-    } else {
+    let text = if home.is_empty() {
         cwd.to_owned()
+    } else {
+        match Path::new(cwd).strip_prefix(Path::new(home)) {
+            Ok(rest) => {
+                let mut tail = String::new();
+                for component in rest.components() {
+                    if !tail.is_empty() {
+                        tail.push('/');
+                    }
+                    tail.push_str(&component.as_os_str().to_string_lossy());
+                }
+                if tail.is_empty() {
+                    "~".to_owned()
+                } else {
+                    format!("~/{tail}")
+                }
+            }
+            Err(_) => cwd.to_owned(),
+        }
     };
     if text.chars().count() <= max {
         return text;
@@ -625,6 +642,27 @@ mod tests {
         assert_eq!(shorten_cwd("/home/u", "/home/u", 30), "~");
         // A sibling of the home dir must NOT get the prefix.
         assert_eq!(shorten_cwd("/home/user2", "/home/u", 30), "/home/user2");
+    }
+
+    /// Task 122: the same shortening, but built from the *real* home so the
+    /// assertion holds on every platform (a literal path would encode one
+    /// OS's separator). Under home → `~/…`, home itself → `~`, a sibling of
+    /// home → unchanged.
+    #[test]
+    fn shorten_cwd_uses_the_home_prefix_from_the_real_home() {
+        let Some(home_path) = dirs::home_dir() else {
+            // No home on this machine: nothing to assert.
+            return;
+        };
+        let home = home_path.display().to_string();
+        // `join` uses the platform's own separator, so this covers `\` too.
+        let under = home_path.join("dev").join("api").display().to_string();
+        assert_eq!(shorten_cwd(&under, &home, 60), "~/dev/api");
+        assert_eq!(shorten_cwd(&home, &home, 60), "~");
+        // A sibling of home (same parent, a different name) is not under
+        // home and must render exactly as given.
+        let outside = format!("{home}-outside");
+        assert_eq!(shorten_cwd(&outside, &home, 60), outside);
     }
 
     #[test]

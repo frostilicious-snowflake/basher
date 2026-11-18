@@ -257,10 +257,15 @@ pub enum ScrollGesture {
 /// Basher's scrollback chords (task 108, DC-093): `Ctrl+Alt+↑/↓` (macOS
 /// `Ctrl+Shift+↑/↓`, DC-078) and `PageUp`/`PageDown`.
 ///
-/// These are Basher's in **every** mode — app mode, over a foreground program,
-/// during a turn and with the panel closed — and are never forwarded. This
-/// deliberately amends DC-047, which had forwarded them to the app: "can't
-/// scroll" was structural without it.
+/// The `Ctrl+Alt` chords are Basher's in **every** mode — app mode, over a
+/// foreground program, during a turn and with the panel closed — and are never
+/// forwarded. That deliberately amends DC-047, which had forwarded them to the
+/// app: "can't scroll" was structural without it.
+///
+/// [`key_ownership`] gives the page keys back to an alt-screen app (DC-097):
+/// the alternate screen has no scrollback, so a page key scrolled nothing
+/// there and broke every ncurses pager. This function still reports the
+/// gesture; the owner-aware exception lives in the ordering policy.
 #[must_use]
 pub fn scroll_key_action(key: &KeyEvent) -> Option<ScrollGesture> {
     if key.kind != KeyEventKind::Press {
@@ -406,6 +411,12 @@ pub enum KeyOwnership {
 /// escape** → **a pending gate** → the ordinary routing. One pure function, so
 /// the order is unit-tested rather than spread across the event loop's
 /// branches.
+///
+/// Over a full-screen app the page keys and `End` are the app's: the alternate
+/// screen has no scrollback, so claiming `PageUp`/`PageDown` there scrolled
+/// nothing and made every ncurses pager ("less", "man", "htop") unusable. The
+/// scroll chords (`Ctrl+Alt+↑/↓`) and the ownership escape stay Basher's
+/// everywhere.
 #[must_use]
 pub fn key_ownership(
     key: &KeyEvent,
@@ -414,9 +425,14 @@ pub fn key_ownership(
     scrolled_back: bool,
 ) -> KeyOwnership {
     if let Some(gesture) = scroll_key_action(key) {
-        return KeyOwnership::Scroll(gesture);
+        // An alt-screen app has no scrollback: give its paging keys back.
+        let app_page = owner == TtyOwner::App
+            && matches!(gesture, ScrollGesture::PageUp | ScrollGesture::PageDown);
+        if !app_page {
+            return KeyOwnership::Scroll(gesture);
+        }
     }
-    if scrolled_back && is_bottom_key(key) {
+    if owner != TtyOwner::App && scrolled_back && is_bottom_key(key) {
         return KeyOwnership::Bottom;
     }
     if is_reset_key(key) {
@@ -463,15 +479,22 @@ pub enum AppKeyAction {
 ///   bytes — including `Ctrl+Q` (0x11, never `InputAction::Quit`) and
 ///   `Ctrl+X` (0x18, never "explain");
 /// - releases → [`AppKeyAction::None`], exactly like a real terminal.
+///
+/// `app_cursor` is the terminal's DECCKM bit
+/// (`TerminalState::app_cursor_keys`): when the app asked for application
+/// cursor keys, the cursor keys are encoded as `ESC O A`/`ESC O B` instead of
+/// `ESC [ A`/`ESC [ B`. That is what a real terminal does, and ncurses apps
+/// (`less`, `htop`, `tmux`) bind only the application form — ignoring the mode
+/// is why their arrow keys did nothing.
 #[must_use]
-pub fn app_mode_key_action(key: &KeyEvent) -> AppKeyAction {
+pub fn app_mode_key_action(key: &KeyEvent, app_cursor: bool) -> AppKeyAction {
     if key.kind != KeyEventKind::Press {
         return AppKeyAction::None;
     }
     if is_panel_key(key) {
         return AppKeyAction::PanelToggle;
     }
-    match app_key_to_bytes(key.code, key.modifiers) {
+    match app_key_to_bytes(key.code, key.modifiers, app_cursor) {
         Some(bytes) if !bytes.is_empty() => AppKeyAction::Forward(bytes),
         _ => AppKeyAction::None,
     }
@@ -557,21 +580,50 @@ pub fn panel_key_action(key: &KeyEvent, approval_pending: bool) -> PanelKeyActio
 /// shared mapper would silently change what Alt+letter types at the normal
 /// shell prompt (today the bare letter). The shell path keeps its behavior;
 /// the app path gets the verbatim one.
-fn app_key_to_bytes(code: KeyCode, mods: KeyModifiers) -> Option<Vec<u8>> {
+///
+/// `app_cursor` (DECCKM) switches the cursor keys to their application form,
+/// which is the encoding a real terminal sends once the app has set the mode.
+fn app_key_to_bytes(code: KeyCode, mods: KeyModifiers, app_cursor: bool) -> Option<Vec<u8>> {
     if !mods.contains(KeyModifiers::ALT) {
-        return key_to_bytes(code, mods);
+        return app_key_base(code, mods, app_cursor);
     }
     let without_alt = mods - KeyModifiers::ALT;
-    let bytes = key_to_bytes(code, without_alt)
+    let bytes = app_key_base(code, without_alt, app_cursor)
         // A control chord with no byte of its own (e.g. Ctrl+Alt+Up, which
         // is Basher's scrollback chord in shell mode) is still the app's
         // key: fall back to the unmodified sequence, so the app receives
-        // `ESC ESC [ A` (Meta+Up) instead of nothing.
-        .or_else(|| key_to_bytes(code, without_alt - KeyModifiers::CONTROL))?;
+        // `ESC ESC [ A` (or `ESC ESC O A` under DECCKM) instead of nothing.
+        .or_else(|| app_key_base(code, without_alt - KeyModifiers::CONTROL, app_cursor))?;
     let mut out = Vec::with_capacity(bytes.len() + 1);
     out.push(0x1b);
     out.extend_from_slice(&bytes);
     Some(out)
+}
+
+/// The base encoding for one app key: the DECCKM form for the cursor keys when
+/// the app asked for it, and the ordinary mapping for everything else.
+fn app_key_base(code: KeyCode, mods: KeyModifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    if app_cursor && !mods.contains(KeyModifiers::CONTROL) {
+        if let Some(bytes) = application_cursor_bytes(code) {
+            return Some(bytes);
+        }
+    }
+    key_to_bytes(code, mods)
+}
+
+/// The cursor keys in **application cursor keys mode** (DECCKM,
+/// `ESC[?1h`): `ESC O` instead of `ESC [`. PageUp/PageDown/Insert/Delete are
+/// deliberately absent — DECCKM does not change them.
+fn application_cursor_bytes(code: KeyCode) -> Option<Vec<u8>> {
+    match code {
+        KeyCode::Up => Some(vec![0x1b, b'O', b'A']),
+        KeyCode::Down => Some(vec![0x1b, b'O', b'B']),
+        KeyCode::Right => Some(vec![0x1b, b'O', b'C']),
+        KeyCode::Left => Some(vec![0x1b, b'O', b'D']),
+        KeyCode::Home => Some(vec![0x1b, b'O', b'H']),
+        KeyCode::End => Some(vec![0x1b, b'O', b'F']),
+        _ => None,
+    }
 }
 
 /// Whether the key toggles AI mode (DC-021): Ctrl+Space.
@@ -1458,7 +1510,14 @@ mod tests {
     }
 
     fn app_forward(key: KeyEvent) -> Vec<u8> {
-        match app_mode_key_action(&key) {
+        match app_mode_key_action(&key, false) {
+            AppKeyAction::Forward(bytes) => bytes,
+            other => panic!("expected a forward, got {other:?}"),
+        }
+    }
+
+    fn app_forward_with_cursor(key: KeyEvent) -> Vec<u8> {
+        match app_mode_key_action(&key, true) {
             AppKeyAction::Forward(bytes) => bytes,
             other => panic!("expected a forward, got {other:?}"),
         }
@@ -1567,11 +1626,11 @@ mod tests {
                 KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
             ),
         ] {
-            assert_eq!(app_mode_key_action(&key), AppKeyAction::PanelToggle);
+            assert_eq!(app_mode_key_action(&key, false), AppKeyAction::PanelToggle);
         }
         // Plain Alt+B is the app's Meta-b, not the menu.
         assert_eq!(
-            app_mode_key_action(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
+            app_mode_key_action(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT), false),
             AppKeyAction::Forward(b"\x1bb".to_vec())
         );
         // The old Basher chords are app input now.
@@ -1583,27 +1642,75 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    app_mode_key_action(&KeyEvent::new(code, KeyModifiers::CONTROL)),
+                    app_mode_key_action(&KeyEvent::new(code, KeyModifiers::CONTROL), false),
                     AppKeyAction::Forward(_)
                 ),
                 "{code:?} must reach the app"
             );
         }
         assert!(matches!(
-            app_mode_key_action(&KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)),
+            app_mode_key_action(&KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), false),
             AppKeyAction::Forward(_)
         ));
         // The topbar hotkeys (Alt+S/A/R) are Meta-letters for the app.
         for c in ['s', 'a', 'r'] {
             assert_eq!(
-                app_mode_key_action(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)),
+                app_mode_key_action(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT), false),
                 AppKeyAction::Forward(vec![0x1b, c as u8])
             );
         }
         // Typed text and Enter reach the app exactly as typed.
         assert_eq!(
-            app_mode_key_action(&KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)),
+            app_mode_key_action(
+                &KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+                false
+            ),
             AppKeyAction::Forward(b"l".to_vec())
+        );
+    }
+
+    /// BR-012: an ncurses app that sets DECCKM binds `ESC O A`/`ESC O B`, not
+    /// `ESC [ A`/`ESC [ B`; sending the normal form made its arrow keys do
+    /// nothing (reproduced in `less`).
+    #[test]
+    fn app_mode_honours_application_cursor_keys() {
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app_forward(down.clone()), b"\x1b[B".to_vec());
+        assert_eq!(app_forward_with_cursor(down), b"\x1bOB".to_vec());
+        for (code, normal, application) in [
+            (KeyCode::Up, b"\x1b[A".as_slice(), b"\x1bOA".as_slice()),
+            (KeyCode::Down, b"\x1b[B", b"\x1bOB"),
+            (KeyCode::Right, b"\x1b[C", b"\x1bOC"),
+            (KeyCode::Left, b"\x1b[D", b"\x1bOD"),
+            (KeyCode::Home, b"\x1b[H", b"\x1bOH"),
+            (KeyCode::End, b"\x1b[F", b"\x1bOF"),
+        ] {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert_eq!(app_forward(key.clone()), normal, "{code:?} normal");
+            assert_eq!(
+                app_forward_with_cursor(key),
+                application,
+                "{code:?} application"
+            );
+        }
+        // Meta+Down keeps its ESC prefix in front of the application form.
+        assert_eq!(
+            app_forward_with_cursor(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)),
+            b"\x1b\x1bOB".to_vec()
+        );
+        // DECCKM does not change PageUp/PageDown: the app still gets `ESC [ 6~`.
+        assert_eq!(
+            app_forward_with_cursor(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+            b"\x1b[6~".to_vec()
+        );
+        // A control chord has no DECCKM form; it still reaches the app with
+        // the ordinary fallback rather than vanishing.
+        assert_eq!(
+            app_forward_with_cursor(KeyEvent::new(
+                KeyCode::Down,
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            b"\x1b\x1bOB".to_vec()
         );
     }
 
@@ -1614,10 +1721,10 @@ mod tests {
             KeyModifiers::CONTROL | KeyModifiers::ALT,
         );
         key.kind = KeyEventKind::Release;
-        assert_eq!(app_mode_key_action(&key), AppKeyAction::None);
+        assert_eq!(app_mode_key_action(&key, false), AppKeyAction::None);
         let mut plain = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
         plain.kind = KeyEventKind::Release;
-        assert_eq!(app_mode_key_action(&plain), AppKeyAction::None);
+        assert_eq!(app_mode_key_action(&plain, false), AppKeyAction::None);
     }
 
     #[test]
@@ -1770,6 +1877,22 @@ mod tests {
             key_ownership(&page_down, true, TtyOwner::Program, false),
             KeyOwnership::Scroll(ScrollGesture::PageDown)
         );
+        // ... but an alt-screen app has no scrollback: its page keys are the
+        // app's, so an ncurses pager stays usable (BR-012).
+        assert_eq!(
+            key_ownership(&page_down, false, TtyOwner::App, false),
+            KeyOwnership::Normal
+        );
+        assert_eq!(
+            key_ownership(&page_down, true, TtyOwner::App, false),
+            KeyOwnership::Normal,
+            "a page key is not a gate answer: it stays the app's"
+        );
+        // The Ctrl+Alt scroll chords stay Basher's even over an app.
+        assert_eq!(
+            key_ownership(&ctrl_alt_up, true, TtyOwner::App, false),
+            KeyOwnership::Scroll(ScrollGesture::Up(WHEEL_STEP))
+        );
         // The ownership escape outranks a deferred gate and the app.
         assert_eq!(
             key_ownership(&ctrl_alt_x, true, TtyOwner::App, false),
@@ -1779,11 +1902,16 @@ mod tests {
             key_ownership(&ctrl_alt_x, false, TtyOwner::Program, false),
             KeyOwnership::Reset
         );
-        // `End` is Basher's only while the viewport is scrolled back.
+        // `End` is Basher's only while the viewport is scrolled back, and
+        // never over an alt-screen app (no scrollback there; the app needs it).
         let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
         assert_eq!(
-            key_ownership(&end, false, TtyOwner::App, true),
+            key_ownership(&end, false, TtyOwner::Program, true),
             KeyOwnership::Bottom
+        );
+        assert_eq!(
+            key_ownership(&end, false, TtyOwner::App, true),
+            KeyOwnership::Normal
         );
         assert_eq!(
             key_ownership(&end, false, TtyOwner::App, false),

@@ -22,7 +22,7 @@ The one exception is a full-screen app. While `nano`, `vim`, `less`, or `htop` o
 
 Basher routes each submitted line **before** the shell sees it (DC-044). The first word decides:
 
-- a command (a PATH executable, a shell built-in, a path-shaped token, or a name your shell defines — an alias or function from `.bashrc`/`.zshrc`) → the real shell;
+- a command (a PATH executable, a shell built-in, a path-shaped token, or a name your shell defines — an alias or function from `.bashrc`/`.zshrc`, or from your PowerShell profile on Windows) → the real shell;
 - anything else → the assistant, immediately, with no `command not found` round trip;
 - a question or a punctuated sentence whose first word happens to be a command (`who wrote this?`, `find out what's wrong!`) → the assistant too: `?`, `!`, `,`, `.`, parentheses and apostrophes are prose signals, not command signals (DC-068);
 - a plain command-shaped run with no sentence punctuation (`vi höll på att gå igenom kodbasen här`, `sudo systemctl restart nginx`) or an unterminated quote → **ask first**: `y` sends it to the assistant, `n`/Enter keeps it in the shell;
@@ -42,9 +42,9 @@ The shell remains the default executor and the old `command not found` seam rema
 
 ### Core components
 
-- **Terminal emulation** — Basher is a real terminal: it spawns your `$SHELL -i -l` in a PTY (`portable-pty`), feeds the bytes into an `alacritty_terminal` state machine, and renders the live cell grid with `ratatui`. Full-screen apps work, including mouse forwarding to apps that request it. When an app requests the alternate screen it also owns the keyboard (DC-047), with one reserved `Ctrl+Alt+B` escape that opens the AI side panel (DC-048) — a panel that now works at the shell prompt too (DC-076) and whose transcript, like the grid, is selectable and copied through OSC 52 (DC-075/DC-077).
+- **Terminal emulation** — Basher is a real terminal: it spawns your login shell in a PTY (`portable-pty`) — `$SHELL` when it names a usable binary, otherwise the account's own shell, otherwise the platform default (bash on Linux, zsh on macOS, PowerShell through ConPTY on Windows; DC-098) — feeds the bytes into an `alacritty_terminal` state machine, and renders the live cell grid with `ratatui`. Full-screen apps work, including mouse forwarding to apps that request it. When an app requests the alternate screen it also owns the keyboard (DC-047), with one reserved `Ctrl+Alt+B` escape that opens the AI side panel (DC-048) — a panel that now works at the shell prompt too (DC-076) and whose transcript, like the grid, is selectable and copied through OSC 52 (DC-075/DC-077).
 - **AI agent loop** — native tool-calling with streamed reasoning, tool steps, and Markdown answers; approval gates; sticky conversations; automatic and on-demand context compaction.
-- **Open Terminal sidecar** — a Basher-managed service (pinned version, private `uv` tool environment, random API key on a local port, torn down on exit) providing the shell/filesystem tools.
+- **Open Terminal sidecar** — a Basher-managed service (pinned version, private `uv` tool environment, random API key on a local port, torn down on exit) providing the shell/filesystem tools. It runs on Windows too (ConPTY through `pywinpty`); on that platform its command runner is `cmd.exe` and there is no PowerShell option, so Basher states the dialect in the request context instead of letting the model guess (card 114).
 - **Managed services** — web search and page fetching either connect to something you already run or install and manage their own private environment, with no docker and no root (DC-037/DC-043).
 - **Session store** — every conversation is saved under `~/.config/basher/sessions/`; notes, the command journal, snapshots, skills, and settings live beside it.
 
@@ -65,11 +65,11 @@ The shell remains the default executor and the old `command not found` seam rema
 
 ### Shell experience
 
-- **🎨 Bash-like TUI** — your real shell (`$SHELL -i -l`) in a real terminal: native rendering, 10k-line scrollback, mouse wheel + `Ctrl+Alt+↑/↓` (`Ctrl+Shift+↑/↓` on macOS), full-screen apps.
+- **🎨 Bash-like TUI** — your login shell (resolved per platform, DC-098: bash on Linux, zsh on macOS, PowerShell through ConPTY on Windows) in a real terminal: native rendering, 10k-line scrollback, mouse wheel + `Ctrl+Alt+↑/↓` (`Ctrl+Shift+↑/↓` on macOS), full-screen apps.
 - **🖱️ Selection and copy that always work (tasks 088/090, DC-075/DC-077)** — drag over the output and the cells invert like in any terminal; releasing copies them to your clipboard (OSC 52, so it works over SSH and in every terminal — no `pbcopy`, and no *hosting*-terminal bypass modifier to remember: `⌥` on Terminal.app/iTerm2, `Shift` on kitty/WezTerm/Ghostty). Over an app that tracks the mouse, `Shift`+drag is Basher's (a plain drag stays the app's); the panel's transcript is selectable the same way, so a panel turn's answer can always be copied; `:copy` and `Ctrl+Shift+C` re-copy the selection; a stray click never overwrites the clipboard; and a closed window or `kill -HUP` restores the terminal (cursor, colors, mouse capture, alternate screen) instead of leaving it unable to select anything.
 - **⌨️ Chords your terminal can actually send (task 091, DC-078)** — Basher's own chords are `Ctrl+Alt+*` (the panel, the scrollback) and `Alt+S`/`Alt+A`/`Alt+R` (the topbar), which a *default* macOS terminal cannot deliver: `⌥` composes text (`⌥B` is `∫`) and `⌘` never reaches an application. On macOS the same surfaces therefore also answer **`F12`** (the panel — no configuration needed at all), `Ctrl+Shift+B` (the panel, where the terminal reports the shifted form: iTerm2's *Report modifiers using CSI u*, kitty, WezTerm, Ghostty), `Ctrl+Shift+↑/↓` (the scrollback) and `Ctrl+Shift+S/A/R` (the topbar toggles) — and the topbar says so: on a Mac the segment reads `Panel(F12)` and `AI(Ctrl+Space)` instead of naming a key your terminal cannot send. `Ctrl+Alt+B` keeps working for anyone who enabled *Use Option as Meta key* (Terminal.app) or *Left Option key: Esc+* (iTerm2), and the `Panel(…)` segment is clickable everywhere, which is the mouse path when a full-screen app owns the keyboard.
 - **🎬 Splash + startup banner** — a large, legible `BASHER` wordmark (ANSI Shadow) revealed by a diagonal-gradient wipe with a shimmer and a fading tagline; its last beat glides the wordmark up to sit as a banner above the first prompt on every launch, then scrolls away with output (a MOTD, not fixed chrome). Skippable after 300 ms, and it degrades cleanly: `NO_COLOR` / reduced motion render it static, `tmux`/`screen` skip the shimmer, narrow or non-UTF-8 terminals fall back to ASCII art, and a non-tty / `TERM=dumb` / `CI` run prints one plain line and skips the alternate screen (cards 040/066, DC-055; the glide is skipped when the onboarding wizard takes the screen next, DC-057).
-- **🧭 Scrolling is always yours (task 108, DC-093)** — `Ctrl+Alt+↑/↓` (`Ctrl+Shift+↑/↓` on macOS), `PageUp`/`PageDown` and the wheel scroll Basher's scrollback in every mode, even while a full-screen app or a foreground job owns the keyboard; `Shift`+wheel does the same over an app that tracks the mouse. `End` (while you are scrolled back) jumps to live output, and `↓ N new lines` says how far behind you are — a command printing thousands of lines can no longer drag the view out from under you. `:reset` (`Ctrl+Alt+X`) recovers a program that died inside the alternate screen: it sends `Ctrl+C`, then `reset` + `stty sane`, and clears the stale app state — `Ctrl+C` first, so it never types into a password prompt.
+- **🧭 Scrolling is always yours (task 108, DC-093)** — `Ctrl+Alt+↑/↓` (`Ctrl+Shift+↑/↓` on macOS), `PageUp`/`PageDown` and the wheel scroll Basher's scrollback in every mode where there is one, even while a foreground job owns the keyboard; over a full-screen app the page keys stay the app's (its alternate screen has no scrollback) and `Shift`+wheel does Basher's scroll where the app tracks the mouse. `End` (while you are scrolled back) jumps to live output, and `↓ N new lines` says how far behind you are — a command printing thousands of lines can no longer drag the view out from under you. `:reset` (`Ctrl+Alt+X`) recovers a program that died inside the alternate screen: it sends `Ctrl+C`, then `reset` + `stty sane`, and clears the stale app state — `Ctrl+C` first, so it never types into a password prompt.
 - **🧵 Your own lane while the agent works (task 110, DC-095)** — typing during a turn is no longer thrown away. Enter on a shell command runs it immediately (journaled as yours); Enter on a question queues it (up to five, counted in the strip and shown in the transcript) and the queue drains after the turn, surviving a stop or an error. The assistant's next command waits on a lease while yours runs, so the two lanes never race over the same working tree, and an empty lane commits byte-for-byte as before.
 - **🧠 A line the router could not mirror is read back (task 107, DC-092)** — pressing `Tab`, `↑`/`↓`, `Ctrl+U`/`Ctrl+W` or any key the line mirror cannot model used to disarm it, and the next Enter went straight to bash — which is how a prose sentence with `(` in it became a `syntax error` instead of a question for the assistant. Now those keys keep a confidence (`exact` / `stale`), and a stale line is recovered from the terminal grid at Enter and routed normally; if it cannot be read back, Basher asks rather than running it blind. Keys typed during the splash are replayed through the mirror too.
 - **⌨️ App-mode keyboard** — when a full-screen app owns the alternate screen every key is the app's: `Ctrl+X` exits nano, `Ctrl+Q` is the app's own, `F1` is its help, and Alt/Meta arrives as an `ESC` prefix. Basher does not start a turn, run a `:`-command, suggest ghost text, or journal the app's keystrokes. The assistant never paints over the app either: a turn still running when the app takes the screen finishes into the side panel (DC-072).
@@ -176,7 +176,7 @@ Exit the app and every Basher key returns immediately. `Ctrl+Q` resumes meaning 
 | `F1` | Command palette: every command and key binding, filterable (same as clicking `Commands(F1)` in the topbar) |
 | `Tab` (in a turn) | Expand/collapse reasoning |
 | `Esc` | Stop a running turn — it lands mid-stream (what already arrived stays, and a dim `> stopped` marks it); **it also cancels the command the turn is running** (`SIGTERM`, then `SIGKILL` on a second press or after 2 s), without leaving it orphaned. With a modal open it closes the top surface; dismisses pickers. In the side panel it hands the keyboard back to the pane on the left |
-| `Ctrl+Alt+↑/↓` (`Ctrl+Shift+↑/↓` on macOS), `PageUp`/`PageDown` | Scroll Basher's scrollback — in every mode, including over a full-screen app or a running command (DC-093). `Shift`+wheel does the same over an app that tracks the mouse; `End` returns to live output |
+| `Ctrl+Alt+↑/↓` (`Ctrl+Shift+↑/↓` on macOS), `PageUp`/`PageDown` | Scroll Basher's scrollback — in every mode where it has history, including over a running command (DC-093); over a full-screen app the page keys belong to the app (DC-097). `Shift`+wheel does Basher's scroll over an app that tracks the mouse; `End` returns to live output |
 | `Ctrl+Alt+X` (`Ctrl+Shift+X` on macOS) | `:reset` — recover from a program that died inside the alternate screen: `Ctrl+C`, then `reset` + `stty sane`, and clear the stale full-screen state |
 | `Ctrl+Shift+C` | Copy the current text selection — in the grid or in the panel's transcript (the drag copies on release, so this is for re-copying what a click or a scroll would drop) |
 | `Alt+S` / `Alt+A` / `Alt+R` (`Ctrl+Shift+S/A/R` on macOS) | Settings / AI toggle / read-only (DC-078) |
@@ -306,6 +306,63 @@ interactive login shell, so on macOS it runs zsh in a PTY, and the cwd,
 journal, HUD and sidecar seams resolve through `libc`/`libproc` rather than
 procfs (DC-056).
 
+#### Windows
+
+Windows 11 (x64 and ARM64) is a supported target. The build needs the **MSVC
+toolchain** *and* **LLVM's `clang` on `PATH`** — `ring`'s build script shells
+out to `clang`, so a plain `cargo` without the Visual Studio environment fails
+early with `failed to find tool "clang"`. The supported one-command path is
+`scripts/dist.ps1`: it finds the Visual Studio installation through
+`vswhere`, sets up the MSVC environment in a child `cmd` per target (so the
+shell is untouched) and puts LLVM's `clang` on the build's `PATH`, so it runs
+from a **plain** PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dist.ps1
+```
+
+It builds both artifacts (`dist\basher-windows-arm64.exe` and
+`dist\basher-windows-x64.exe`) and prints their SHA-256 hashes (see
+[Distributing to another machine](#distributing-to-another-machine)). With
+both in the environment a plain build works for either target — from a Visual
+Studio Developer PowerShell:
+
+```powershell
+cargo build --release                            # aarch64-pc-windows-msvc
+cargo build --release --target x86_64-pc-windows-msvc
+```
+
+Run `basher.exe` in **Windows Terminal** — it is required, not a
+recommendation: Basher drives the console through ConPTY and Windows Terminal
+is the tested host; `cmd.exe`'s own window (the legacy console) is a
+different, untested console that may not render the alternate screen
+correctly. The embedded shell is **PowerShell**: `pwsh.exe` (PowerShell 7) when
+it is on `PATH`, otherwise Windows PowerShell 5.1, spawned through ConPTY. The
+status strip's directory follows `Set-Location`, because the shell reports its
+cwd over OSC 7 (task 062). If no PowerShell is found, Basher falls back to
+`cmd.exe`, which reports no cwd — the strip's directory stays blank there
+rather than showing a wrong path.
+
+`scripts/smoke_windows.py` is the Windows counterpart of the POSIX smoke
+harnesses: it drives the built binary inside a real ConPTY and checks that the
+app starts in the alternate screen, that the PowerShell prompt renders, that a
+typed command runs and its output arrives, that a resize does not break the
+session, that a full-screen app (Git for Windows' `vim`) receives keys and
+writes its file, and that quitting restores the console:
+
+```powershell
+uv run --with pywinpty python scripts/smoke_windows.py
+```
+
+Mouse reporting is not covered by it yet.
+
+On Windows the user's shell is **PowerShell** (through ConPTY) while the
+assistant's own commands run in the sidecar's `cmd.exe` — upstream offers no
+PowerShell option — so the dialect travels in the request context, and the
+Windows "not found" messages route back to the assistant exactly as bash's does
+(cards 062/114). Binaries ship unsigned, so SmartScreen warns on first run — see
+[Distributing to another machine](#distributing-to-another-machine).
+
 ### Running
 
 One command — `basher.sh` handles the toolchain PATH, builds if the binary is stale, and passes all arguments through:
@@ -336,26 +393,38 @@ You can reopen the wizard any time with `./basher.sh --wizard`, or — after set
 Basher ships as a **single self-contained binary** — no Rust toolchain, no system packages, no build step on the target (DC-034):
 
 ```bash
-./scripts/dist.sh            # host build → dist/basher-mac or dist/basher-linux
+./scripts/dist.sh            # host build → dist/basher-mac-arm64, dist/basher-mac-x64
+                             #            or dist/basher-linux-x64
 ./scripts/dist.sh --static   # Linux only: static musl build (any x86_64 Linux)
 ./scripts/dist.sh --macos    # explicit macOS host build
 ```
 
-The artifact is named for the platform it was built for — `basher-mac` on macOS, `basher-linux` on Linux, `basher-windows` on Windows (recognized, not built yet: DC-025 tier 3 / task 062) — so a binary always says which system it belongs to (DC-059).
+On Windows the counterpart is `scripts/dist.ps1` — it sets up the MSVC
+environment and LLVM `clang` itself, builds **both** Windows artifacts, and
+prints a SHA-256 for each:
 
-Copy it (e.g. `dist/basher-mac`) to the other machine (check the printed sha256), `chmod +x` it, and run it. To replace an installed copy in place — a `dist/` artifact or a release build over a Homebrew-style prefix — one command is enough, since the binary is self-contained:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dist.ps1
+# → dist\basher-windows-arm64.exe, dist\basher-windows-x64.exe
+```
+
+The artifact is named for the platform *and architecture* it was built for — `basher-mac-arm64`/`basher-mac-x64` on macOS, `basher-linux-x64` on Linux, `basher-windows-arm64.exe`/`basher-windows-x64.exe` on Windows — so a binary always says which system it belongs to (DC-059, amended: once a platform ships two architectures, the OS alone no longer disambiguates).
+
+Copy it (e.g. `dist/basher-mac-arm64`) to the other machine (check the printed sha256), `chmod +x` it, and run it. To replace an installed copy in place — a `dist/` artifact or a release build over a Homebrew-style prefix — one command is enough, since the binary is self-contained:
 
 ```bash
-sudo install -m 755 ./dist/basher-mac /usr/local/bin/basher
+sudo install -m 755 ./dist/basher-mac-arm64 /usr/local/bin/basher
 ``` On first launch the onboarding wizard runs locally (API key, tools). The Open Terminal sidecar installs its pinned `uv` under the data directory on first use — that one step needs network + curl; without it Basher runs fully, the Open Terminal tool is simply unavailable. All state (config, sessions, journal, notes, skills) lives per-machine under `~/.config/basher/` on Linux and `~/Library/Application Support/basher/` on macOS.
 
 On macOS an unsigned binary that arrived through a browser or a chat app is quarantined by Gatekeeper; clear that one attribute after copying it:
 
 ```bash
-xattr -d com.apple.quarantine ./basher-mac
+xattr -d com.apple.quarantine ./basher-mac-arm64
 ```
 
 Building locally and copying the file yourself does not set the quarantine flag. Signing and notarization need an Apple Developer identity and are a separate packaging step (DC-056).
+
+On Windows the same trust step is **SmartScreen**: the binary ships unsigned (no certificate, no signing identity — the trade-off is a one-time warning, not a per-machine step), so a copy that arrived as a download is warned about on first run. Click **More info → Run anyway**, and clear the file's zone marker with `Unblock-File .\basher-windows-x64.exe` (or right-click → Properties → **Unblock**). A file you build locally and copy over a shared folder or drive carries no zone marker and runs without the warning.
 
 ## When the interface feels slow
 
@@ -395,11 +464,13 @@ Reproduce the slowness for a minute or two, quit, and send that file (plus `unam
 - [x] The side panel everywhere, with a running turn parked into it when a modal opens (DC-076)
 - [x] AI notes (`remember` / `recall` / `forget`, `:notes` / `:note`)
 - [x] The assistant can ask Basher to open its own surfaces, and `exit`/`:quit` confirm before quitting (DC-071)
-- [x] Single self-contained binary distribution (`scripts/dist.sh`)
+- [x] Single self-contained binary distribution (`scripts/dist.sh`, and `scripts/dist.ps1` for Windows)
 - [x] Native local model mode (`llm.mode: native` detects the GPU and runs the official llama.cpp build for it; DC-062, DC-063)
 - [x] Settings/wizard navigation: section-bar overview, `/` search, `?` help, free step walking (DC-054)
 - [x] Gradient splash wordmark that settles into a startup banner above the prompt (DC-055)
 - [ ] MCP tool server protocol support
+- [ ] Document RAG: an embedder (own / main / Basher-managed endpoint) + a local `sqlite-vec` store for `rag index` / `rag search` (task 112)
+- [ ] Capabilities: the agent writes and runs its own tools from a config-folder home, with a manifest and a record (task 113)
 - [ ] Shell integration for human exit codes (journal + explain)
 - [x] macOS support: build, run, zsh, the cwd/RAM seams, and packaging (`scripts/dist.sh`, DC-056)
 - [x] A running command shows it is alive, and `Esc` cancels the process rather than only the thinking (DC-094)
@@ -408,7 +479,7 @@ Reproduce the slowness for a minute or two, quit, and send that file (plus `unam
 - [x] A gate owns its keys, scrolling is always yours, and `:reset` recovers a stranded full-screen state (DC-093)
 - [x] Work while the agent works: a human lane, a prompt queue, and a lease that keeps the two from racing (DC-095)
 - [x] "Just go": `A` for the exact command and `:go` for the session, with rails that survive both (DC-096)
-- [ ] Windows support (portable core in place; see DC-025)
+- [x] Windows support: PowerShell through ConPTY with the cwd reported over OSC 7, the console restored on every exit path, the RAM badge, `scripts/dist.ps1`, PowerShell profile aliases in the router, the assistant's tools and process-tree teardown (tasks 062/114/115/116/118, DC-025)
 - [ ] Multi-provider LLM support
 
 ## License

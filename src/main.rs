@@ -62,11 +62,12 @@ use wizard::WizardOutcome;
 
 /// While Basher owns the screen, stderr writes from the main thread (diagnostic
 /// `eprintln!`s) land on the real terminal and interleave byte-for-byte with
-/// ratatui's frames, garbling the display. This guard redirects fd 2 to a log
-/// file (`~/.local/state/basher/basher.log`) for the app's lifetime and
-/// restores it on drop.
+/// ratatui's frames, garbling the display. This guard redirects fd 2 (unix) or
+/// `STD_ERROR_HANDLE` (Windows) to a log file
+/// (`~/.local/state/basher/basher.log`) for the app's lifetime and restores it
+/// on drop.
 ///
-/// Unix-only, best-effort: any failure leaves stderr untouched.
+/// Best-effort on both platforms: any failure leaves stderr untouched.
 #[cfg(unix)]
 struct StderrLog {
     old_fd: libc::c_int,
@@ -105,6 +106,72 @@ impl Drop for StderrLog {
         unsafe {
             libc::dup2(self.old_fd, 2);
             libc::close(self.old_fd);
+        }
+    }
+}
+
+/// The Windows `StderrLog`: redirect the process's `STD_ERROR_HANDLE` to the
+/// log file with `SetStdHandle`, saving the previous handle for restoration.
+///
+/// Rust's Windows stderr resolves `GetStdHandle(STD_ERROR_HANDLE)` on each
+/// write rather than caching it at startup (measured on this machine: writes
+/// after `SetStdHandle` land in the redirected file even when stderr was used
+/// before), so this is effective for the rest of the process, exactly like the
+/// unix fd-2 redirect (task 062).
+#[cfg(windows)]
+struct StderrLog {
+    /// The handle `STD_ERROR_HANDLE` pointed at before the redirect.
+    previous: windows_sys::Win32::Foundation::HANDLE,
+    /// The log file. Kept alive for the guard's lifetime; `STD_ERROR_HANDLE`
+    /// refers to this handle, and [`Drop`] restores `previous` before it drops.
+    _file: std::fs::File,
+}
+
+#[cfg(windows)]
+impl StderrLog {
+    /// Redirect `STD_ERROR_HANDLE` to the log file, saving the previous handle.
+    /// Same best-effort contract as the unix fd-2 redirect: any failure leaves
+    /// stderr untouched.
+    fn start() -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE};
+
+        let dir = crate::config::state_dir()?;
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("basher.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
+
+        // SAFETY: `GetStdHandle`/`SetStdHandle` only touch the process's
+        // std-handle table; `file` owns its handle for the guard's lifetime.
+        unsafe {
+            let previous = GetStdHandle(STD_ERROR_HANDLE);
+            if SetStdHandle(
+                STD_ERROR_HANDLE,
+                file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+            ) == 0
+            {
+                return None;
+            }
+            Some(Self {
+                previous,
+                _file: file,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StderrLog {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
+
+        // SAFETY: restoring the handle that `start` captured.
+        unsafe {
+            SetStdHandle(STD_ERROR_HANDLE, self.previous);
         }
     }
 }
@@ -228,7 +295,7 @@ fn main() -> Result<(), AppError> {
     }
 
     // Keep main-thread stderr off the TUI screen for the app's lifetime.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let _stderr_log = StderrLog::start();
 
     trace::took("startup (to the app loop)", started.elapsed());

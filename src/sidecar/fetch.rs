@@ -63,10 +63,12 @@ impl FetchPaths {
         self.install_root.join("venv")
     }
 
-    /// The fetcher's console script inside the environment.
+    /// The fetcher's console script inside the environment
+    /// (`venv/bin/trafilatura` on unix, `venv\Scripts\trafilatura.exe` on
+    /// Windows).
     #[must_use]
     pub fn fetcher(&self) -> PathBuf {
-        self.venv().join("bin").join("trafilatura")
+        uv::venv_tool(&self.venv(), "trafilatura")
     }
 }
 
@@ -105,7 +107,7 @@ pub fn ensure_installed(paths: &FetchPaths, stage: &mut dyn FnMut(&str)) -> Resu
     }
 
     stage(&t("sidecar-fetch-stage-deps"));
-    let python = paths.venv().join("bin").join("python");
+    let python = uv::venv_tool(&paths.venv(), "python");
     let output = Command::new(&uv_bin)
         .arg("pip")
         .arg("install")
@@ -149,6 +151,10 @@ pub fn fetch(paths: &FetchPaths, url: &str) -> Result<String, AppError> {
 fn run_fetch(paths: &FetchPaths, args: &[&str]) -> Result<String, AppError> {
     let mut command = Command::new(paths.fetcher());
     command.args(args);
+    // The child's stdout *is* the extracted page text and we read it as UTF-8,
+    // so the child must encode it as UTF-8 (a Windows cp1252 stdout would
+    // mangle or crash on the first non-ASCII character).
+    command.envs(crate::sidecar::python_env());
     let output = crate::sidecar::run_with_timeout(&mut command, FETCH_TIMEOUT)
         .map_err(|err| AppError::Sidecar(format!("the fetcher could not run: {err}")))?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -213,6 +219,15 @@ mod tests {
     fn paths_point_at_the_environment() {
         let p = paths(Path::new("/tmp/x"));
         assert_eq!(p.venv(), PathBuf::from("/tmp/x/fetch/venv"));
+        // The console script follows the venv layout of the platform
+        // (`bin` on unix, `Scripts` + `.exe` on Windows).
+        assert_eq!(p.fetcher(), uv::venv_tool(&p.venv(), "trafilatura"));
+        #[cfg(windows)]
+        assert_eq!(
+            p.fetcher(),
+            PathBuf::from("/tmp/x/fetch/venv/Scripts/trafilatura.exe")
+        );
+        #[cfg(not(windows))]
         assert_eq!(
             p.fetcher(),
             PathBuf::from("/tmp/x/fetch/venv/bin/trafilatura")

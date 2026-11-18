@@ -178,3 +178,4 @@ Copy this block, fill it in, and append it under **Open reports**:
   with the reason.
 - **Reproduce**: `cargo build 2>&1 | grep Apple`.
 - **Status**: `captured`
+

@@ -561,12 +561,15 @@ mod tests {
             let file = fs::File::create(&archive_path).expect("create");
             let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
             let mut builder = tar::Builder::new(encoder);
+            // The binary's entry is named the way the code looks for it: the
+            // real unix archives ship `llama-server` and the Windows zip ships
+            // `llama-server.exe`, so the fixture must follow the platform
+            // rather than pin one layout (card 114).
+            let binary_entry = format!("llama-b12345-bin-macos-arm64/{}", server_exe_name());
+            let library_entry = "llama-b12345-bin-macos-arm64/libggml-metal.dylib".to_owned();
             for (name, body) in [
-                ("llama-b12345-bin-macos-arm64/llama-server", &b"server"[..]),
-                (
-                    "llama-b12345-bin-macos-arm64/libggml-metal.dylib",
-                    &b"lib"[..],
-                ),
+                (binary_entry.as_str(), &b"server"[..]),
+                (library_entry.as_str(), &b"lib"[..]),
             ] {
                 let mut header = tar::Header::new_gnu();
                 header.set_size(body.len() as u64);

@@ -7,7 +7,253 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Basher 0.20.8 — Windows support: the assistant's tools.** The Open Terminal
+  sidecar bootstraps and runs on Windows, so the assistant gets its hands there:
+  `uv` installs through the platform's own script (`install.ps1`) into Basher's
+  private directory, `uv.exe`/`uvx.exe` are resolved with the platform suffix
+  everywhere — the install check *and* every spawn, since a bare name does not
+  resolve through `CreateProcess` — and the virtualenv tools of the managed
+  SearXNG and the page fetcher live under `venv\Scripts` rather than `venv/bin`.
+  Liveness and teardown are real (`OpenProcess` + `GetExitCodeProcess`,
+  `TerminateProcess`, and a Toolhelp tree walk, because a Windows parent does
+  not die with its children — without the walk, `uvx`'s Python child and the
+  `cmd.exe` a command runs in would outlive Basher). The assistant is told which
+  shell its commands land in: `os: windows, shell: cmd.exe` in the request
+  context, and the prompt strings now read "`/bin/sh` on macOS and Linux,
+  `cmd.exe` on Windows" — upstream's runner hardcodes `COMSPEC` and offers no
+  PowerShell option, so the dialect is stated rather than assumed.
+  Three defects only *running* it could find: `INSTALLER_NO_MODIFY_PATH` is not
+  the variable the Windows installer reads (`UV_NO_MODIFY_PATH` is, and with
+  neither set it appended its install directory to the user's `Path`); the
+  pinned Open Terminal cannot start on Windows without `PYTHONUTF8=1` (Python
+  3.13 takes the locale encoding for a redirected stdout and dies on its own
+  box-drawing banner); and the installer rewrites the **user's** shared uv
+  receipt — so Basher now sets `UV_DISABLE_UPDATE=1` and never repoints a
+  receipt that belongs to someone else's uv install (task 114).
+
+- **Basher 0.20.4 — Windows support: PowerShell aliases reach the router.** A
+  line that starts with a name your PowerShell profile defines now goes to the
+  shell instead of the assistant, exactly as a bash or zsh alias does (DC-067).
+  The profile set is resolved the way PowerShell itself resolves `$PROFILE` —
+  through `dirs::document_dir()`, so a OneDrive-redirected or localised
+  Documents folder still works, plus the AllUsers profiles best-effort — and one
+  lexical parser learns both dialects in the same pass: `Set-Alias`/`New-Alias`
+  (and `sal`/`nal`) in any parameter order, and `function`/`filter` with an
+  optional scope. PowerShell keywords are matched case-insensitively, the POSIX
+  arms are untouched, and aliases stay over-approximated on purpose: a name that
+  no longer exists falls through to the `command not found` seam, which is
+  recoverable, while a name that wrongly reaches the assistant is not. Aliases
+  created by `Import-Module` or inside a script cannot be seen — the seam is the
+  safety net in that direction (task 118).
+
+- **Basher 0.20.2 — Windows support: packaging.** `scripts/dist.ps1` is the one
+  documented command, and it runs from a *plain* PowerShell: it finds the Visual
+  Studio installation through `vswhere`, sets up the MSVC environment in a child
+  `cmd` per target (so the calling shell is untouched), puts LLVM's `clang` on
+  that child's `PATH` — `ring`'s build script shells out to it — builds both
+  `aarch64-pc-windows-msvc` and `x86_64-pc-windows-msvc`, and copies
+  `dist\basher-windows-arm64.exe` and `dist\basher-windows-x64.exe` out with
+  their sizes and SHA-256 hashes. A missing prerequisite (rustup, the VS C++
+  workload, clang, an uninstalled target) is named loudly with the command that
+  fixes it, instead of failing deep inside a build script. Artifacts are named
+  `basher-<os>-<arch>` now (DC-059 amended): a platform can ship two
+  architectures, so the OS alone no longer disambiguates — which also renames
+  the macOS and Linux artifacts (`dist/basher-mac-arm64`, `basher-linux-x64`).
+  Binaries ship unsigned, so SmartScreen warns once on first run ("More info →
+  Run anyway", or `Unblock-File`); the README documents that, and now states
+  that Windows Terminal is *required* rather than recommended, since Basher
+  drives the console through ConPTY and the legacy console is untested.
+
+- **Basher 0.20.1 — Windows support: the RAM badge.** The HUD's memory figure
+  now reads the Windows *working set* (`GetProcessMemoryInfo`) instead of
+  falling back to the placeholder: the current process through the
+  `GetCurrentProcess` pseudo-handle, and the process tree through a Toolhelp
+  snapshot summed by the same platform-neutral `sum_tree` the other platforms
+  already use. Windows counts shared pages once per process, so the working set
+  is the analogue of RSS rather than the same number and reads higher than Linux
+  for the same workload; the badge's units, cache and refresh cadence are
+  unchanged. A failed query is reported as unknown rather than a fabricated
+  zero, and every handle is closed on every path.
+
+- **Basher 0.20.0 — Windows support: the terminal core.** Basher builds and runs
+  on Windows 11 (ARM64 and x64) and the embedded shell is PowerShell through
+  ConPTY: `pwsh.exe` (PowerShell 7) when it is on `PATH`, otherwise Windows
+  PowerShell 5.1, otherwise `cmd.exe` — which speaks no OSC 7, so the status
+  strip's directory stays blank there rather than showing a wrong path. Windows
+  has no kernel query for a child's working directory, so the shell *reports* it
+  over OSC 7 through a prompt wrapper injected at spawn, and a resumable scanner
+  reads it out of the PTY byte stream without consuming a byte; `Pty::cwd()`
+  answers from that report on Windows and from `/proc`/`libproc` on unix,
+  unchanged. The console is restored on every exit path — clean quit, panic,
+  Ctrl-C, Ctrl-Break, console close — and both Windows "command not found"
+  messages (`cmd`'s and PowerShell's) route to the AI exactly as bash's does.
+  The build needs MSVC **and** LLVM's `clang` on `PATH` (see the README's
+  Windows section). Windows is promoted from tier 3 to a supported target
+  (DC-025). Packaging, the sidecar, the RAM badge and PowerShell alias routing
+  follow on this branch.
+
+### Fixed
+
+- **Basher 0.20.9.** A follow-up to 0.20.8 that the Linux gate caught: the new
+  no-orphans test asserted process-**tree** teardown on every platform, but on
+  unix `terminate_tree` is a SIGTERM to the single pid it is given (and a killed
+  process stays a zombie until it is reaped, which `pid_alive` still reports as
+  alive). It failed on Linux the moment it ran there, and would have failed
+  identically on macOS. The test now reaps the child before probing and keeps
+  the tree assertion where the tree walk actually exists (task 114).
+
+- **Basher 0.20.7 — the free-port test stops asserting what the OS does not
+  promise.** `free_port_allocates_distinct_ports` called `free_port()` twice and
+  required the two ports to differ, but `free_port()` drops its listener before
+  the next `:0` bind, so the kernel may legitimately hand the same port back. It
+  failed once in a full parallel run and passed ten times in isolation — a flake
+  sitting inside the gate used to prove there are no Linux regressions. It now
+  holds the first listener open while allocating the second, which asserts the
+  property callers actually rely on: two simultaneously bound services never
+  collide (task 120).
+
+- **Basher 0.20.6 — Windows support: `~` in the resume picker.**
+  `shorten_cwd` stripped the home prefix only when the byte following it was
+  `/`, so on Windows the check never fired and every resume row and path label
+  showed the full `C:\Users\<name>\dev\api` where Linux shows `~/dev/api`. It
+  now strips through path components (`Path::strip_prefix`, which accepts the
+  platform's own separator) and renders the remainder with `/`, so the result is
+  `~/…` everywhere and a path outside home is returned unchanged. The module
+  also stops using the deprecated `std::env::home_dir()` in favour of
+  `dirs::home_dir()` — the lookup the HUD already used — so one home source
+  serves `src/` instead of two spellings of it (task 122).
+
+- **Basher 0.20.5 — Windows support: the journal tests stop assuming POSIX.**
+  Ten tests in the command journal failed on Windows because their *fixtures*
+  were unix-shaped, not because the journal was wrong: absolute fixtures like
+  `/tmp/a` (`Path::is_absolute()` needs both a prefix and a root on Windows), a
+  hand-built JSON record whose raw Windows cwd produced invalid `\U` escapes, a
+  missing-path fixture that never produced an embedded path (so the freshness
+  probe never ran), and `filetime_set`, which was a `#[cfg(not(unix))]` no-op
+  (so a blob could never age out of `PRUNE_GRACE`). Each fix makes the assertion
+  platform-agnostic rather than gating it: fixtures come from
+  `std::env::temp_dir()` and `Path::join`, the record is built with
+  `serde_json::to_string`, and `filetime_set` uses the `filetime`
+  dev-dependency on every platform — which also removes that file's last
+  `unsafe`. Separately, `~` now expands to the platform home (`$HOME` when set,
+  else `dirs::home_dir()`) and joins with `Path::join`, so a `~`-path command is
+  *tracked* on Windows instead of silently untracked. No test was deleted and no
+  `cfg` gate was added (task 121).
+
+- **Basher 0.19.6.** The sidecar's API key comes from the operating system's
+  entropy API (`getrandom`) instead of `/dev/urandom`. The path literal was
+  unix-only, so on Windows the key could not be generated and the sidecar could
+  not start at all; and the `Read` loop wrapped around it turned a short read
+  into a *shorter key* that still reported success. One code path for every
+  platform, no `cfg`, no `unsafe`, no path literal; the key is still 32 bytes
+  rendered as 64 lowercase hex characters, and a failure to reach an entropy
+  source is now a loud error that aborts startup instead of a shorter key.
+  (Task 119.)
+
+- **Basher 0.19.4.** The token counter reports zero on Windows.
+  `scripts/tokens.py` filtered sessions with `WHERE directory = ?`, but opencode
+  stores that directory with forward slashes on every platform
+  (`C:/Users/me/repo`) while `str(Path)` renders backslashes on Windows — so the
+  match found nothing and the report was a silent zero. The comparison is now
+  separator- and case-insensitive, the database is opened through a
+  percent-encoded URI (`Path.as_uri()`, so paths with spaces survive), the
+  storage root falls back to the platform data directories, and a run that
+  matches nothing names the directories opencode does know instead of printing
+  zero. Verified on this machine: 41 745 770 tokens in 279 calls across two
+  models.
+
 ### Changed
+
+- **Basher 0.20.3 (merged from `main`).** A bugfix for the AI-mode prompt: a
+  sentence that wraps no longer loses its first lines when the prompt sits on
+  the grid's last row
+  (BR-014, DC-099). The owner: *"when I type a long sentence at the prompt and
+  it requires a new line, the terminal display doesn't scroll, so I can't see
+  both lines."* The shell's own echo wraps correctly; the overlay editor did
+  not. It is painted from the shell cursor's row down, and with the prompt on
+  the bottom row there was exactly one row to paint in, so the composer's
+  window kept only the caret's line — the prose appeared to lose its head while
+  the screen sat still. The editor now reports the rows its full wrap needs, and
+  the grid scrolls the terminal content (the prompt included) up by the
+  deficit, exactly the rule the streaming transcript already follows (task 043):
+  the wrapped rows land on real rows, the newest line stays on the bottom, and
+  the top of the sentence goes into the scrollback rather than vanishing.
+  Backspacing does not scroll back — a real terminal does not either — and the
+  shell keeps working after Esc because a caller that follows relative cursor
+  moves (readline/zsh) is unaffected by the extra scroll. (On `main` this was
+  numbered 0.19.5; both numbers were already used on this branch, and the merge
+  takes 0.20.3.)
+
+- **Basher 0.20.3 (merged from `main`).** A bugfix that settles the macOS shell
+  question: the
+  terminal keeps the user's real shell, and the agent is told which shell its
+  own commands get (BR-013, DC-098). The owner: *"On mac, the agent keeps
+  telling me that basher runs /bin/sh instead of the standard zsh and that some
+  things there won't work properly (for example .zsh aliases)."* Two findings:
+  - **The terminal was never `/bin/sh`.** It runs `$SHELL -i -l`; on the
+    owner's Mac that is `/bin/zsh -i -l`, with `.zshrc` aliases live. The agent
+    was describing its own `run_command` tools, which the open-terminal sidecar
+    executes with `/bin/sh -c`, and blaming the terminal. It no longer has to
+    guess: `run_command`'s description and the system prompt now state that its
+    commands run in a non-interactive POSIX shell, that aliases, functions and
+    startup files are absent, and that POSIX syntax and full paths are
+    required. The executor itself is unchanged — `/bin/sh -c` is the reliable
+    target for tool calls, and zsh `-c` would not load `.zshrc` either.
+  - **The fallback default was stale.** With `$SHELL` unset, Basher spawned the
+    hard-coded `/bin/bash` (3.2 on macOS) and the router read bash's rc files.
+    One resolver now feeds both the PTY and the router: `$SHELL` when usable,
+    then the account's login shell (`getpwuid_r`), then the platform default —
+    Linux `/bin/bash` (unchanged), macOS `/bin/zsh`, other Unixes `/bin/sh`.
+    Windows resolves through its PowerShell-first shell profile instead, which
+    the same resolver answers from (task 062), so the spawn and the router still
+    read one answer there. A stale `$SHELL` path falls through instead of
+    failing the spawn.
+
+  Verified by 4 new unit tests (the resolution order, a stale path, the passwd
+  lookup, a non-empty result), `cargo test` 1460 passed / 0 failed / 3 ignored,
+  `cargo fmt --check` clean, `cargo build --release` clean, and
+  `scripts/smoke_zsh.py` 8/8 on a PTY. (On `main` this was numbered 0.19.4.)
+
+- **Basher 0.19.5.** Build plumbing for the Windows port, landed before any
+  Windows code so each card touches only its own source: a target-scoped
+  `windows-sys` dependency (console, process, memory and Toolhelp APIs) and
+  `getrandom` for the sidecar's API key. Neither is a new crate in the tree, and
+  a unix build neither compiles nor links either of them.
+
+- **Basher 0.19.3.** A regression fix that makes full-screen apps usable again
+  (BR-012, DC-097). The owner: *"In full screen apps, arrow keys and tab etc
+  don't work anymore. This stuff used to be bypassed by basher in full screen
+  apps and sent to the app itself, but no longer, which makes these apps
+  useless inside of basher!"* Two independent defects, both reproduced on a
+  PTY:
+  - **The app's cursor-key mode (DECCKM) was ignored.** `less`, `htop`, `tmux`
+    and every ncurses program that sends `ESC[?1h` binds the application form
+    (`ESC O A`, `ESC O B`, …), which is what a real terminal sends once the
+    mode is on. Basher always sent `ESC [ A`/`ESC [ B`: the bytes arrived, but
+    the program did not recognise them (Down in `less` printed `ESC[B` on its
+    error line and did not scroll; `ESC O B` under a real xterm scrolled).
+    Nano and vim tolerated both forms, which is why the app-mode smoke stayed
+    green while `less`/`htop` were unusable. The app/foreground encoder now
+    reads alacritty's live `APP_CURSOR` bit (`TerminalState::app_cursor_keys`)
+    and maps Up/Down/Left/Right/Home/End to `ESC O A/B/C/D/H/F` when it is set;
+    PageUp/PageDown are unchanged by DECCKM, and the shell prompt's bytes are
+    untouched (readline accepts both forms).
+  - **The page keys were Basher's in every mode (DC-093).** Over an alt-screen
+    app that bought nothing — the alternate screen has no scrollback, so
+    `PageUp`/`PageDown` scrolled an empty history — while it took paging away
+    from the pagers that own the screen. `key_ownership` now leaves the page
+    keys (and `End`) to an alt-screen app (`TtyOwner::App`); `Ctrl+Alt+↑/↓`
+    stay Basher's everywhere, and the page keys stay Basher's over the shell
+    and a foreground program, where there is history to scroll.
+  Verified by 3 new unit tests (the DECCKM encoding across all six keys plus
+  the Alt/Meta prefix, the owner-aware page/`End` precedence, and the state
+  machine's `?1h`/`?1l` tracking) and a real-PTY probe: `less` now scrolls on
+  Down (1 → 2 → 3) and pages on PageDown (→ 22), both previously dead;
+  `cargo test` 1455 passed / 0 failed / 3 ignored, `cargo fmt --check` clean,
+  `cargo build --release` clean. DC-093 is amended in place, DC-097 records the
+  decision.
 
 - **Basher 0.19.2.** A bugfix and a retune: the animations were below the
   threshold of noticing (BR-011). The owner: *"Most animations are too quick to

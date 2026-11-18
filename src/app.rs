@@ -202,12 +202,23 @@ fn drain_pending_events() {
 }
 
 /// Discard unread terminal input: drain crossterm events, then flush the
-/// kernel tty queue (input that arrived but was not translated into events).
+/// kernel tty queue / console input queue (input that arrived but was not
+/// translated into events).
 fn flush_stdin() {
     drain_pending_events();
     #[cfg(unix)]
     unsafe {
         libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+    }
+    // Windows has no `tcflush`; the console's own input buffer is the analogue.
+    // Without this a queued keystroke survives the redraw and is executed by
+    // the parent shell as type-ahead (task 062).
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{
+            FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE,
+        };
+        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
     }
 }
 
@@ -228,6 +239,18 @@ fn capture_terminal_state() {
     }
 }
 
+/// Windows has no termios to snapshot: the console's mode is not captured at
+/// startup, and the non-unix arm of [`restore_terminal`] releases raw mode and
+/// the alternate screen through crossterm instead (task 062).
+#[cfg(not(unix))]
+fn capture_terminal_state() {}
+
+/// The sequences that put the terminal back the way the user left it: show the
+/// cursor, reset the colors twice (SGR default), release the mouse capture and
+/// leave the alternate screen. Written straight to the terminal by
+/// [`restore_terminal`], byte-for-byte as before task 062.
+const RESTORE_SEQUENCES: &[u8] = b"\x1b[?25h\x1b[0m\x1b[0m\x1b[?1000l\x1b[?1049l";
+
 /// Restore the user's terminal after an abnormal exit (a main-thread panic
 /// or an external SIGINT/SIGTERM — task 010): show the cursor, reset colors,
 /// release the mouse capture, leave the alternate screen, and restore the
@@ -244,16 +267,15 @@ fn capture_terminal_state() {
 fn restore_terminal() {
     #[cfg(unix)]
     {
-        const SEQUENCES: &[u8] = b"\x1b[?25h\x1b[0m\x1b[0m\x1b[?1000l\x1b[?1049l";
         let mut offset = 0;
-        while offset < SEQUENCES.len() {
+        while offset < RESTORE_SEQUENCES.len() {
             // SAFETY: fd 1 is open for the process's lifetime; `write` is
             // async-signal-safe.
             let written = unsafe {
                 libc::write(
                     1,
-                    SEQUENCES[offset..].as_ptr() as *const libc::c_void,
-                    SEQUENCES.len() - offset,
+                    RESTORE_SEQUENCES[offset..].as_ptr() as *const libc::c_void,
+                    RESTORE_SEQUENCES.len() - offset,
                 )
             };
             if written <= 0 {
@@ -268,6 +290,42 @@ fn restore_terminal() {
             }
         }
     }
+    // Windows has no termios to restore (`tcgetattr`/`tcsetattr` are unix-only;
+    // there is nothing captured to put back). The same escape bytes go to the
+    // console through a fresh handle — no Rust stdout lock, so this is safe
+    // from the console control handler's thread — and raw mode is released
+    // through crossterm (task 062).
+    #[cfg(windows)]
+    {
+        write_stdout_bytes(RESTORE_SEQUENCES);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// Write raw bytes straight to the process's stdout handle (Windows).
+///
+/// A fresh [`std::fs::File`] over the inherited handle writes without taking
+/// the shared Rust stdout lock — the unix arm's `libc::write` analogue — so
+/// the abnormal-exit path cannot deadlock against a frame being painted on the
+/// main thread. Best-effort: every failure is ignored.
+#[cfg(windows)]
+fn write_stdout_bytes(bytes: &[u8]) {
+    use std::io::Write;
+    use std::mem::ManuallyDrop;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+
+    // SAFETY: `GetStdHandle` only reads the process's std-handle table.
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    // SAFETY: `handle` is the process's live stdout handle; `ManuallyDrop`
+    // keeps the temporary `File` from closing it on drop.
+    let mut file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
+    let _ = file.write_all(bytes);
+    let _ = file.flush();
 }
 
 /// Install the abnormal-exit guard (task 010): a main-thread panic or an
@@ -309,6 +367,70 @@ fn install_abnormal_exit_guard() {
         install_signal_handler(libc::SIGHUP, sighup_handler);
         install_signal_handler(libc::SIGQUIT, sigquit_handler);
     }
+    // Windows has no POSIX signals; the console's control events are the
+    // analogue, and without a handler the process dies without restoring the
+    // console (task 062).
+    #[cfg(windows)]
+    install_console_ctrl_handler();
+}
+
+/// Install the console control handler (Windows): restore the terminal on
+/// Ctrl-C, Ctrl-Break and console close, mirroring the unix signal handlers.
+///
+/// Raw mode turns off `ENABLE_PROCESSED_INPUT`, so an in-terminal Ctrl+C is a
+/// key event, not a control event — `CTRL_C_EVENT` only arrives from outside
+/// (a peer's `GenerateConsoleCtrlEvent`). `CTRL_BREAK_EVENT` is always
+/// delivered by the console, so Ctrl+Break reaches this handler while the TUI
+/// owns the screen.
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+    // SAFETY: `console_ctrl_handler` is a valid `PHANDLER_ROUTINE`; `add = 1`
+    // registers it (the documented call).
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    }
+}
+
+/// The console control handler (Windows): restore the terminal, then end the
+/// process (task 062). The unix handlers' job, without POSIX signals.
+#[cfg(windows)]
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+
+    match ctrl_type {
+        // Externally-generated interrupts: restore, then die like SIGINT (130).
+        // `_exit` is unavailable here, so `TerminateProcess` on self is the
+        // exact analogue (no at-exit handlers, no lock the main thread holds).
+        CTRL_C_EVENT | CTRL_BREAK_EVENT => {
+            restore_terminal();
+            terminate_process(130);
+        }
+        // The console is going away: restore it, then let the system terminate
+        // us (it does so regardless of the return value).
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => {
+            restore_terminal();
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// End the process immediately with `code` (Windows' `_exit` analogue).
+#[cfg(windows)]
+fn terminate_process(code: u32) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+    // SAFETY: terminating our own process through its pseudo-handle.
+    unsafe {
+        TerminateProcess(GetCurrentProcess(), code);
+    }
+    // `TerminateProcess` on the current process does not return; if it ever
+    // did, fall back to the standard exit.
+    std::process::exit(code as i32);
 }
 
 /// Install a C signal handler (`std::signal` is not available in this
@@ -811,7 +933,7 @@ fn palette_view_lines(
 /// "no history yet" notice when the scoped history is empty. Rows are
 /// truncated (no wrap) and head-capped to `capacity` (the newest rows win).
 fn history_view_lines(view: &HistoryView, width: usize, capacity: usize) -> Vec<Line<'static>> {
-    let home = std::env::home_dir()
+    let home = dirs::home_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let mut lines: Vec<Line<'static>> = vec![Line::styled(
@@ -927,7 +1049,7 @@ fn filter_resume_entries(
 /// turns` plus the read-only mark (`RO`) — truncated (no wrap) and
 /// head-capped to `capacity` (the newest rows win).
 fn resume_view_lines(view: &ResumeView, width: usize, capacity: usize) -> Vec<Line<'static>> {
-    let home = std::env::home_dir()
+    let home = dirs::home_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let mut lines: Vec<Line<'static>> = vec![Line::styled(
@@ -3221,8 +3343,10 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         ghost::path_executable_names(&std::env::var("PATH").unwrap_or_default());
     // The user's aliases and functions live in the rc files, not on the PATH;
     // without them the router sends `ll` to the assistant instead of the shell
-    // (DC-067).
-    let shell = std::env::var("SHELL").unwrap_or_default();
+    // (DC-067). Resolve the shell exactly as the PTY spawn does (DC-098), so an
+    // unset `$SHELL` cannot make the router read bash's rc files while a zsh
+    // shell is running.
+    let shell = crate::terminal::pty::shell();
     known_commands.extend(input::shell_defs::names(
         &shell,
         dirs::home_dir().as_deref(),
@@ -3758,14 +3882,16 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             return Ok(());
                         }
                     } else if let input::KeyOwnership::Scroll(gesture) = ownership {
-                        // Scrolling is always Basher's (task 108, DC-093):
-                        // `Ctrl+Alt+↑/↓` (macOS `Ctrl+Shift+↑/↓`) and
-                        // `PageUp`/`PageDown` scroll the viewport in every
-                        // mode — app mode, over a foreground program, during a
-                        // turn, panel closed — and are never forwarded. This
-                        // deliberately amends DC-047 (which had forwarded them
-                        // to the app) and sits after the panel branch, which
-                        // keeps `PageUp`/`PageDown` for its own transcript.
+                        // Scrolling is Basher's (task 108, DC-093):
+                        // `Ctrl+Alt+↑/↓` (macOS `Ctrl+Shift+↑/↓`) scroll the
+                        // viewport in every mode — app mode, over a foreground
+                        // program, during a turn, panel closed — and are never
+                        // forwarded; the page keys are also Basher's wherever
+                        // there is scrollback. Over an alt-screen app they stay
+                        // the app's (DC-097): that screen has no history, so the
+                        // page keys did nothing there and broke every ncurses
+                        // pager. This sits after the panel branch, which keeps
+                        // `PageUp`/`PageDown` for its own transcript.
                         match gesture {
                             input::ScrollGesture::Up(n) => app.scroll_up(n),
                             input::ScrollGesture::Down(n) => app.scroll_down(n),
@@ -3775,9 +3901,10 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     } else if matches!(ownership, input::KeyOwnership::Bottom) {
                         // `End` while the viewport is scrolled back (task 108,
                         // DC-093): return to the live output. At the live
-                        // prompt `End` stays readline's end-of-line, and over a
-                        // full-screen app the alt screen has no scrollback, so
-                        // this branch is unreachable there.
+                        // prompt `End` stays readline's end-of-line; over a
+                        // full-screen app `key_ownership` never yields this
+                        // branch (DC-097), because the alt screen has no
+                        // scrollback and the app may bind `End` itself.
                         app.scroll_to_bottom();
                     } else if matches!(ownership, input::KeyOwnership::Reset) {
                         // The ownership escape (task 108, DC-093):
@@ -3813,7 +3940,11 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // purpose (task 058): a panel turn can run in the
                         // background while `Esc` has given the app focus
                         // back, and the app must still own every key then.
-                        match input::app_mode_key_action(&key) {
+                        //
+                        // The app's DECCKM bit decides the cursor-key
+                        // encoding (BR-012): ncurses apps (`less`, `htop`)
+                        // bind only the application form.
+                        match input::app_mode_key_action(&key, app.state.app_cursor_keys()) {
                             // The one crossing key (task 058): it toggles the
                             // side panel — opening and focusing it, or
                             // closing it and restoring the full-width app.
@@ -3843,7 +3974,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // app.
                         app.watcher.disarm();
                         app.ghost.abort();
-                        match input::app_mode_key_action(&key) {
+                        match input::app_mode_key_action(&key, app.state.app_cursor_keys()) {
                             input::AppKeyAction::PanelToggle => app.toggle_panel()?,
                             input::AppKeyAction::Forward(bytes) => {
                                 crate::trace::log(format!(
@@ -8385,12 +8516,41 @@ impl App {
         self.ai_prompt = self.prompt_capture.settled.clone();
         // The editor starts on the shell cursor's row; the wrap is bounded
         // by the terminal bottom (the rows below the start row).
+        let width = term_area.width as usize;
+        let needed = ai_editor_rows(
+            &self.ai_prompt,
+            self.editor.buffer(),
+            self.editor.cursor(),
+            width,
+        );
+        // Task 043's rule, now for the editor (DC-099): a long sentence grows
+        // downward like real output. With the prompt on the grid's last row
+        // there is only one row below it, so the composer would window the
+        // earlier lines away — the defect: a wrapped sentence showed only its
+        // tail while the screen sat still. Scroll the terminal content (the
+        // prompt included) up by the deficit, so the wrapped rows get real
+        // rows exactly as a shell echo would. Never while the user is
+        // scrolled back through history.
+        let scrolled_back = self.state.term().grid().display_offset() > 0;
+        let delta = if scrolled_back {
+            0
+        } else {
+            editor_scroll_deficit(needed, row, term_area.height)
+        };
+        let row = if delta == 0 {
+            row
+        } else {
+            self.scroll_grid_up(delta);
+            // The cursor follows the scrolled content; read it back rather
+            // than assuming the grid agreed.
+            self.cursor_viewport_row()
+        };
         let max_rows = term_area.height.saturating_sub(row as u16).max(1) as usize;
         let (lines, cursor) = compose_ai_rows(
             &self.ai_prompt,
             self.editor.buffer(),
             self.editor.cursor(),
-            term_area.width as usize,
+            width,
             max_rows,
         );
         Some(AiRow { row, lines, cursor })
@@ -8698,6 +8858,93 @@ fn ai_cursor_style() -> Style {
     Style::default().add_modifier(Modifier::REVERSED)
 }
 
+/// The dim `(AI active)` marker that opens the editor's first row.
+const AI_PREFIX: &str = "(AI active) ";
+
+/// The editor's wrap geometry for a prompt at `width` (DC-021): the prompt as
+/// the first row paints it (ANSI stripped, trailing spaces trimmed, one space
+/// after it) and the buffer's capacity on the first row and on every
+/// continuation row.
+struct AiEditorLayout {
+    prompt_show: String,
+    first_width: usize,
+    cont_width: usize,
+}
+
+/// The geometry [`compose_ai_rows`] wraps into, or `None` when the width
+/// cannot fit the prefix itself (the composer degrades to a single cursor
+/// cell: the user must always see where they are typing).
+///
+/// One function for the composer and [`ai_editor_rows`], so the row count the
+/// grid makes room for is computed with the very widths the editor paints.
+#[must_use]
+fn ai_editor_layout(prompt: &str, width: usize) -> Option<AiEditorLayout> {
+    let prefix_len = AI_PREFIX.chars().count();
+    // Normalize the mirrored prompt: uniform style, no escape bytes, no
+    // trailing spaces.
+    let cleaned = strip_ansi_text(prompt);
+    let prompt = cleaned.trim_end();
+    let prompt_len = prompt.chars().count();
+    let prompt_show = if prompt_len == 0 {
+        // No prompt captured yet: the prefix's own trailing space is the
+        // only one.
+        String::new()
+    } else if prefix_len + prompt_len + 1 > width {
+        // A prompt wider than the row degrades to `…` (the buffer wraps
+        // below, so only the prompt itself is squeezed).
+        "…".to_owned()
+    } else {
+        format!("{prompt} ")
+    };
+    if width <= prefix_len + 1 {
+        return None;
+    }
+    // The buffer's per-row capacity: the first row loses the prefix and the
+    // prompt, the continuation rows only the prefix (alignment column).
+    let first_width = width
+        .saturating_sub(prefix_len)
+        .saturating_sub(prompt_show.chars().count())
+        .max(1);
+    let cont_width = width.saturating_sub(prefix_len).max(1);
+    Some(AiEditorLayout {
+        prompt_show,
+        first_width,
+        cont_width,
+    })
+}
+
+/// The rows the AI editor's buffer occupies in the **full** wrap (DC-099):
+/// how many rows the grid must provide below the shell prompt row before the
+/// composer's window would start hiding the first lines.
+#[must_use]
+fn ai_editor_rows(prompt: &str, buffer: &str, cursor: usize, width: usize) -> usize {
+    let Some(layout) = ai_editor_layout(prompt, width) else {
+        return 1;
+    };
+    // `usize::MAX` = no window: only the row count is wanted here.
+    crate::input::editor::wrap_buffer(
+        buffer,
+        cursor,
+        layout.first_width,
+        layout.cont_width,
+        usize::MAX,
+    )
+    .total_rows
+    .max(1)
+}
+
+/// How many rows to scroll the grid up so an editor needing `needed` rows fits
+/// below the shell cursor at `row` in a grid `height` rows tall (DC-099).
+///
+/// Zero when the rows already fit. The scroll is capped at `row - 1` so the
+/// prompt keeps one row of context above it — the same bound as the streaming
+/// transcript (task 043).
+#[must_use]
+fn editor_scroll_deficit(needed: usize, row: usize, height: u16) -> usize {
+    let available = usize::from(height).saturating_sub(row).max(1);
+    needed.saturating_sub(available).min(row.saturating_sub(1))
+}
+
 /// Compose the AI-mode editor (DC-021, task 011): the dim-red `(AI active)`
 /// prefix and the captured shell prompt on the first row, and the editor
 /// buffer word-wrapped across as many rows as fit (`max_rows`, bounded by
@@ -8725,44 +8972,23 @@ fn compose_ai_rows(
     width: usize,
     max_rows: usize,
 ) -> (Vec<Vec<Span<'static>>>, (usize, usize)) {
-    const PREFIX: &str = "(AI active) ";
-    let prefix_len = PREFIX.chars().count();
     let buf: Vec<char> = buffer.chars().collect();
     let cursor = cursor.min(buf.len());
     // The trailing cursor cell (a reverse space) exists only when the
     // cursor is at the end of the buffer.
     let trailing = cursor == buf.len();
 
-    // Normalize the mirrored prompt (see the function docs): uniform style,
-    // no escape bytes, no trailing spaces.
-    let cleaned = strip_ansi_text(prompt);
-    let prompt = cleaned.trim_end();
-    let prompt_len = prompt.chars().count();
-    let prompt_show = if prompt_len == 0 {
-        // No prompt captured yet: the prefix's own trailing space is the
-        // only one.
-        String::new()
-    } else if prefix_len + prompt_len + 1 > width {
-        // A prompt wider than the row degrades to `…` (the buffer wraps
-        // below, so only the prompt itself is squeezed).
-        "…".to_owned()
-    } else {
-        format!("{prompt} ")
-    };
-    let prompt_show_len = prompt_show.chars().count();
-
     // Degenerate widths: never lose the cursor cell.
-    if width <= prefix_len + 1 {
+    let Some(layout) = ai_editor_layout(prompt, width) else {
         return (vec![vec![Span::styled(" ", ai_cursor_style())]], (0, 0));
-    }
-
-    // The buffer's per-row capacity: the first row loses the prefix and the
-    // prompt, the continuation rows only the prefix (alignment column).
-    let first_width = width
-        .saturating_sub(prefix_len)
-        .saturating_sub(prompt_show_len)
-        .max(1);
-    let cont_width = width.saturating_sub(prefix_len).max(1);
+    };
+    let AiEditorLayout {
+        prompt_show,
+        first_width,
+        cont_width,
+    } = layout;
+    let prompt_show_len = prompt_show.chars().count();
+    let prefix_len = AI_PREFIX.chars().count();
 
     let wrapped =
         crate::input::editor::wrap_buffer(buffer, cursor, first_width, cont_width, max_rows.max(1));
@@ -8771,7 +8997,7 @@ fn compose_ai_rows(
     for (i, &(start, end)) in wrapped.rows.iter().enumerate() {
         let mut spans: Vec<Span<'static>> = if i == 0 && wrapped.window_start == 0 {
             let mut s = Vec::new();
-            s.push(Span::styled(PREFIX.to_owned(), ai_prefix_style()));
+            s.push(Span::styled(AI_PREFIX.to_owned(), ai_prefix_style()));
             if !prompt_show.is_empty() {
                 s.push(Span::raw(prompt_show.clone()));
             }
@@ -8796,7 +9022,7 @@ fn compose_ai_rows(
     }
     // An empty buffer is one (prefix + prompt) row with the trailing caret.
     if lines.is_empty() {
-        let mut spans = vec![Span::styled(PREFIX.to_owned(), ai_prefix_style())];
+        let mut spans = vec![Span::styled(AI_PREFIX.to_owned(), ai_prefix_style())];
         if !prompt_show.is_empty() {
             spans.push(Span::raw(prompt_show));
         }
@@ -15786,6 +16012,44 @@ mod tests {
         assert_eq!(cursor, (1, 12 + 6));
     }
 
+    /// DC-099: the editor's full row count is known *before* the windowing,
+    /// so the screen can make room instead of hiding the first lines.
+    /// Regression: a long sentence at the bottom row showed only its tail.
+    #[test]
+    fn the_editor_reports_the_rows_it_needs_before_windowing() {
+        // 80 cols: first row 64 cells, continuation rows 68 — 70 a's need two
+        // rows, and the composer with one row available used to hide the
+        // first one.
+        let buffer = "a".repeat(70);
+        assert_eq!(ai_editor_rows("p $", &buffer, 70, 80), 2);
+        let (lines, _) = compose_ai_rows("p $", &buffer, 70, 80, 1);
+        assert_eq!(lines.len(), 1, "the composer windows to the rows offered");
+        // Fitting in one row needs one row; an empty buffer is the prompt row.
+        assert_eq!(ai_editor_rows("p $", "short", 5, 80), 1);
+        assert_eq!(ai_editor_rows("p $", "", 0, 80), 1);
+        // The degenerate width fits the composer's single cursor cell.
+        assert_eq!(ai_editor_rows("p $", &buffer, 70, 5), 1);
+    }
+
+    /// DC-099: the scroll deficit is what the prompt's row cannot supply,
+    /// capped so the prompt keeps one row of context above it (task 043's
+    /// bound), and zero when the rows already fit.
+    #[test]
+    fn the_editor_scroll_deficit_fills_the_rows_below_the_prompt() {
+        // A 26-row grid, the prompt on the last row: one row is free, a
+        // two-row editor needs one more.
+        assert_eq!(editor_scroll_deficit(2, 25, 26), 1);
+        // Three rows need two more, and the prompt moves up two rows.
+        assert_eq!(editor_scroll_deficit(3, 25, 26), 2);
+        // A fitting editor never scrolls the screen.
+        assert_eq!(editor_scroll_deficit(1, 25, 26), 0);
+        assert_eq!(editor_scroll_deficit(2, 20, 26), 0);
+        // The cap: the prompt keeps one row above it, so a prompt on row 1
+        // cannot scroll at all, and one on row 3 gives up two rows.
+        assert_eq!(editor_scroll_deficit(30, 1, 26), 0);
+        assert_eq!(editor_scroll_deficit(9, 3, 5), 2);
+    }
+
     /// Task 011: the prompt stays on the first row only; wrapped rows are
     /// plain text aligned under the prefix.
     #[test]
@@ -15905,8 +16169,16 @@ mod tests {
             Some(std::path::Path::new("/home/k")),
             None,
         );
-        assert!(input
-            .starts_with("Explain the last command output:\ncurrent directory: /home/k\n\n---\n"));
+        // The request context: the ask, the cwd, the sidecar's shell dialect
+        // when it differs from the user's (card 114), then the fenced block.
+        let mut expected =
+            String::from("Explain the last command output:\ncurrent directory: /home/k");
+        if let Some(dialect) = crate::sidecar::ai_shell_dialect() {
+            expected.push('\n');
+            expected.push_str(dialect);
+        }
+        expected.push_str("\n\n---\n");
+        assert!(input.starts_with(&expected), "input: {input}");
         assert!(input.ends_with("5\n---"));
 
         // The turn's transcript state builds like any other turn's…
@@ -16481,7 +16753,7 @@ mod tests {
 
     #[test]
     fn resume_view_lines_render_time_cwd_title_turns_and_ro() {
-        let home = std::env::home_dir().unwrap_or_default();
+        let home = dirs::home_dir().unwrap_or_default();
         let cwd = home.join("dev/api").display().to_string();
         let mut newest = resume_item("a", "fix the flaky auth test", Some(&cwd), true, 3);
         let naive = chrono::NaiveDateTime::new(

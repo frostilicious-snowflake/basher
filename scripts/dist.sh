@@ -3,13 +3,17 @@
 # named for the platform it was built for (DC-059).
 #
 # Usage:
-#   ./scripts/dist.sh            # host build: dist/basher-mac or dist/basher-linux
+#   ./scripts/dist.sh            # host build: dist/basher-mac-arm64,
+#                                #            dist/basher-mac-x64 or
+#                                #            dist/basher-linux-x64
 #   ./scripts/dist.sh --static   # Linux only: static musl (any x86_64 Linux)
 #   ./scripts/dist.sh --macos    # explicit macOS host build (arm64 or x86_64)
 #
-# The artifact is named `basher-<os>` — `basher-mac` on macOS, `basher-linux`
-# on Linux, `basher-windows` on Windows (recognized but not built yet: DC-025
-# tier 3 / task 062) — so a binary always says which system it was built for.
+# The artifact is named `basher-<os>-<arch>` (DC-059, amended by task 116) —
+# `basher-mac-arm64`/`basher-mac-x64` on macOS, `basher-linux-x64` on
+# Linux — so a binary always says which system *and architecture* it was
+# built for. Windows is built by scripts/dist.ps1 (`basher-windows-arm64.exe`
+# and `basher-windows-x64.exe`); this script points there.
 #
 # The artifact needs nothing on the target machine but the file itself:
 # first launch runs the onboarding wizard, and the Open Terminal sidecar
@@ -32,7 +36,7 @@ HOST_ARCH=$(uname -m)
 
 # The platform suffix in the artifact's name (DC-059). `uname` reports the
 # MSYS/MinGW/Cygwin flavours of Windows, so a Git Bash user gets the honest
-# name in the "not supported yet" message instead of "unsupported host".
+# pointer to scripts/dist.ps1 instead of "unsupported host".
 case "$HOST_OS" in
     Darwin) DIST_OS=mac ;;
     Linux) DIST_OS=linux ;;
@@ -42,7 +46,18 @@ case "$HOST_OS" in
         exit 1
         ;;
 esac
-ARTIFACT="dist/basher-$DIST_OS"
+
+# The architecture suffix in the artifact's name (DC-059, amended by task
+# 116): one platform can ship two architectures, so the name carries both.
+case "$HOST_ARCH" in
+    arm64 | aarch64) DIST_ARCH=arm64 ;;
+    x86_64 | amd64) DIST_ARCH=x64 ;;
+    *)
+        echo "dist.sh: unsupported host architecture: $HOST_ARCH" >&2
+        exit 1
+        ;;
+esac
+ARTIFACT="dist/basher-$DIST_OS-$DIST_ARCH"
 
 STATIC=0
 case "${1:-}" in
@@ -86,8 +101,12 @@ case "$DIST_OS" in
         fi
         ;;
     windows)
-        echo "dist.sh: Windows is not supported yet (DC-025 tier 3, task 062)" >&2
-        echo "        the MSI-ready build would be named $ARTIFACT" >&2
+        echo "dist.sh: Windows is built by scripts/dist.ps1, not this script (task 116)." >&2
+        echo "        run it from a plain PowerShell:" >&2
+        echo "            powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dist.ps1" >&2
+        echo "        it sets up the MSVC environment and LLVM clang itself, and" >&2
+        echo "        produces dist/basher-windows-arm64.exe and dist/basher-windows-x64.exe" >&2
+        echo "        with their sha256s." >&2
         exit 1
         ;;
 esac

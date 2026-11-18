@@ -530,32 +530,15 @@ mod tests {
         p
     }
 
-    /// Set a file's atime/mtime (test only; unix, libc is already a dep).
-    #[cfg(unix)]
+    /// Set a file's mtime (test only; the `filetime` dev-dependency works
+    /// on every platform — the prune keys off mtime alone, so atime is
+    /// irrelevant here).
     fn filetime_set(path: &Path, t: std::time::SystemTime) {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-            return;
-        };
         let Ok(dur) = t.duration_since(std::time::UNIX_EPOCH) else {
             return;
         };
-        let tv = [
-            libc::timeval {
-                tv_sec: dur.as_secs() as libc::time_t,
-                tv_usec: dur.subsec_micros() as libc::suseconds_t,
-            },
-            libc::timeval {
-                tv_sec: dur.as_secs() as libc::time_t,
-                tv_usec: dur.subsec_micros() as libc::suseconds_t,
-            },
-        ];
-        // SAFETY: c_path is a valid NUL-terminated path; tv has two
-        // correctly-initialized timevals.
-        let rc = unsafe { libc::utimes(c_path.as_ptr(), tv.as_ptr()) };
-        assert_eq!(rc, 0);
+        let time =
+            filetime::FileTime::from_unix_time(dur.as_secs() as i64, dur.subsec_nanos() as u32);
+        filetime::set_file_mtime(path, time).unwrap();
     }
-
-    #[cfg(not(unix))]
-    fn filetime_set(_path: &Path, _t: std::time::SystemTime) {}
 }
