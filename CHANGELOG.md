@@ -96,6 +96,25 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Basher 0.20.10.** A Windows routing fix, and the last gap found by the
+  Windows sprint's own review (card 123): a **PowerShell cmdlet typed at the
+  prompt was handed to the assistant**. `Set-Alias ll ls` is neither an
+  executable on `PATH` nor a shell built-in, and the line carries no shell
+  operator, so the router read it as natural language — the model then ran it in
+  `cmd.exe`, where it does not exist, and the line was silently lost. `Get-Alias`
+  also *read* those definitions after 0.20.4, which made the mismatch sharper:
+  the definition the router could parse was the one it would not run. The router
+  now knows the Windows shell's vocabulary — 105 PowerShell cmdlets, statements
+  and PowerShell-only aliases, `#[cfg(windows)]` so no unix decision moves — and
+  matches it case-insensitively, as PowerShell does. Plain-word aliases are left
+  to the prose rules (`ls`, `cat`, `kill`, `sleep`), and `ni` (`New-Item`) is
+  deliberately absent because it is also the Swedish word for "you". The same
+  predicate stops a typed cmdlet from triggering the ghost-text translation, and
+  that prompt no longer promises "a POSIX shell": an accepted suggestion is
+  written into the PTY and runs in the user's own shell, so it now names the
+  resolved one (PowerShell in practice) — the third and last stale "POSIX shell"
+  string, and the only one that is not about the sidecar.
+
 - **Basher 0.20.9.** A follow-up to 0.20.8 that the Linux gate caught: the new
   no-orphans test asserted process-**tree** teardown on every platform, but on
   unix `terminate_tree` is a SIGTERM to the single pid it is given (and a killed

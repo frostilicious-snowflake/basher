@@ -9,8 +9,10 @@
 //!
 //! The rule now is: look at the line *before* the shell sees it.
 //!
-//! - the first word is a command (a PATH executable, a shell built-in, or a
-//!   path) → **shell**;
+//! - the first word is a command (a PATH executable, a shell built-in, the
+//!   platform shell's own vocabulary — PowerShell cmdlets and the PowerShell-only
+//!   aliases on Windows, held in `POWERSHELL_CMDLETS` below — or a path) →
+//!   **shell**;
 //! - the first word is not a command and the assistant is on → **assistant**
 //!   (no bash round trip, no error line);
 //! - the first word *is* a command but the line reads like prose **with
@@ -114,6 +116,174 @@ const SHELL_BUILTINS: [&str; 51] = [
 #[must_use]
 pub fn is_shell_builtin(word: &str) -> bool {
     SHELL_BUILTINS.contains(&word)
+}
+
+/// The Windows shell's own vocabulary: PowerShell cmdlets, the statements that
+/// define aliases, variables and functions, and the PowerShell-only aliases a
+/// user types interactively (task 123).
+///
+/// **Why a list at all.** The router's question is "would the shell run this?"
+/// and on Windows the shell is PowerShell, whose verbs (`Set-Alias`,
+/// `Get-ChildItem`, `Select-String`) are neither executables on `PATH` nor bash
+/// built-ins. They therefore fell through to the assistant, which ran them in
+/// `cmd.exe` — where they do not exist — so the line was silently lost. The
+/// headline case is `Set-Alias ll ls`, exactly the definition the alias parser
+/// (task 118, DC-067) had just learned to *read*.
+///
+/// **The rule, and where the list stops.** Include a word when a user would
+/// plausibly type it at a prompt expecting the shell *and* treating it as shell
+/// costs no legitimate question. So:
+///
+/// - **plain-word aliases are left out** unless they are PowerShell-only
+///   (`gci`, `gal`, `sl`, …). `ls`, `cd`, `cat`, `rm`, `cp`, `clear` and `type`
+///   are already bash built-ins or real executables, and `kill`, `sleep`,
+///   `where`, `ps` and `man` are ordinary English (or Swedish) words whose
+///   ambiguity the prose rules already resolve (DC-068, DC-080);
+/// - **`ni` is deliberately absent**: it is `New-Item`'s alias and also the
+///   Swedish word *ni* ("you"), which starts a sentence in a language this
+///   project's owner types. One line that ends in `Ask` instead of a plain
+///   answer is not worth it — spell out `New-Item`;
+/// - **shape is not a rule.** Matching `Verb-Noun` would swallow prose that
+///   happens to contain a hyphenated pair, so the list is explicit;
+/// - it is a **routing hint, never a command check**: a line sent to the shell
+///   is still the shell's to accept or reject.
+///
+/// Gated to Windows on purpose (task 123 requirement 3): off Windows these words
+/// are not shell vocabulary, and every decision must be exactly what it was
+/// before this list existed. [`is_powershell_cmdlet`] answers `false` there.
+#[cfg(windows)]
+const POWERSHELL_CMDLETS: [&str; 105] = [
+    // Defining and inspecting aliases, variables, items, properties and content.
+    "Set-Alias",
+    "New-Alias",
+    "Remove-Alias",
+    "Get-Alias",
+    "Set-Variable",
+    "New-Variable",
+    "Remove-Variable",
+    "Get-Variable",
+    "Set-Item",
+    "New-Item",
+    "Remove-Item",
+    "Get-Item",
+    "Rename-Item",
+    "Copy-Item",
+    "Move-Item",
+    "Clear-Item",
+    "Set-ItemProperty",
+    "New-ItemProperty",
+    "Get-ItemProperty",
+    "Set-Content",
+    "Add-Content",
+    "Get-Content",
+    "Clear-Content",
+    "Set-ExecutionPolicy",
+    "Get-ExecutionPolicy",
+    "function",
+    // Navigating.
+    "Set-Location",
+    "Push-Location",
+    "Pop-Location",
+    "Get-Location",
+    "New-PSDrive",
+    "Get-PSDrive",
+    "Remove-PSDrive",
+    // Inspecting and handling processes, services, paths and text.
+    "Get-ChildItem",
+    "Get-Command",
+    "Get-Help",
+    "Get-Member",
+    "Get-History",
+    "Get-Process",
+    "Stop-Process",
+    "Start-Process",
+    "Wait-Process",
+    "Get-Service",
+    "Stop-Service",
+    "Start-Service",
+    "Restart-Service",
+    "Get-EventLog",
+    "Get-WinEvent",
+    "Get-CimInstance",
+    "Get-ComputerInfo",
+    "Get-Volume",
+    "Get-FileHash",
+    "Test-Path",
+    "Test-Connection",
+    "Resolve-Path",
+    "Select-String",
+    "Select-Object",
+    "Where-Object",
+    "ForEach-Object",
+    "Sort-Object",
+    "Group-Object",
+    "Measure-Object",
+    // Output, input, jobs and modules.
+    "Compare-Object",
+    "Out-File",
+    "Out-String",
+    "Write-Host",
+    "Write-Output",
+    "Write-Error",
+    "Clear-Host",
+    "Read-Host",
+    "Start-Job",
+    "Get-Job",
+    "Receive-Job",
+    "Stop-Job",
+    "Import-Module",
+    "Get-Module",
+    "Invoke-Command",
+    "Invoke-Expression",
+    "Invoke-WebRequest",
+    "Invoke-RestMethod",
+    // PowerShell-only aliases used interactively (see the rule above).
+    "gci",
+    "gc",
+    "gi",
+    "si",
+    "ri",
+    "gal",
+    "sal",
+    "nal",
+    "ral",
+    "gv",
+    "sv",
+    "rv",
+    "gm",
+    "gps",
+    "spps",
+    "saps",
+    "gcm",
+    "cls",
+    "iex",
+    "iwr",
+    "irm",
+    "gl",
+    "sl",
+    "pushd",
+    "popd",
+];
+
+/// Whether `word` is a PowerShell cmdlet, statement or PowerShell-only alias the
+/// router should treat as a shell command (task 123).
+///
+/// Case-insensitive on Windows, because PowerShell itself is: `set-alias` and
+/// `Get-Childitem` both work. Always `false` off Windows — the list does not
+/// exist there, so a unix decision cannot change.
+#[must_use]
+pub fn is_powershell_cmdlet(word: &str) -> bool {
+    #[cfg(windows)]
+    {
+        POWERSHELL_CMDLETS
+            .iter()
+            .any(|cmdlet| cmdlet.eq_ignore_ascii_case(word))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = word;
+        false
+    }
 }
 
 /// Whether the line carries a shell operator — a pipeline, a sequence, a
@@ -294,7 +464,10 @@ pub fn route(line: &str, is_command: &dyn Fn(&str) -> bool, ctx: Context) -> Rou
         // Only assignments: the shell should have it.
         return Route::Shell;
     };
-    let command = is_command(word) || is_shell_builtin(word) || looks_like_a_path(word);
+    let command = is_command(word)
+        || is_shell_builtin(word)
+        || is_powershell_cmdlet(word)
+        || looks_like_a_path(word);
     let quoted = crate::input::has_unbalanced_quote(trimmed);
     if command {
         if ctx.ai_enabled {
@@ -538,6 +711,128 @@ mod tests {
             Route::Shell
         );
         assert_eq!(route("pwd", &known, ctx(true, false)), Route::Shell);
+    }
+
+    /// Task 123: on Windows a typed PowerShell cmdlet is the shell's line, not a
+    /// sentence for the assistant. The `known` index deliberately knows none of
+    /// these words, so the cmdlet list alone has to make the decision.
+    #[cfg(windows)]
+    #[test]
+    fn windows_routes_every_powershell_cmdlet_to_the_shell() {
+        for cmdlet in POWERSHELL_CMDLETS {
+            let lines = [
+                (*cmdlet).to_owned(),
+                format!("{cmdlet} ll ls"),
+                format!("{cmdlet} -Recurse ."),
+            ];
+            for line in &lines {
+                assert_eq!(
+                    route(line, &known, ctx(true, false)),
+                    Route::Shell,
+                    "`{line}` is PowerShell's line"
+                );
+            }
+        }
+    }
+
+    /// The invariant behind task 123, for every entry and both conversation
+    /// states: a cmdlet-shaped line is **never** handed to the assistant.
+    ///
+    /// Mid-conversation the spacey heuristic may still *ask* (task 093, DC-080)
+    /// — `Set-Alias ll ls` right after an assistant turn trips the two-space
+    /// rule — and that is fine: `Ask` defaults to the shell (Enter runs it), so
+    /// the user keeps the line either way. What must never happen is the line
+    /// going to the model, which would run it in `cmd.exe`.
+    #[cfg(windows)]
+    #[test]
+    fn a_cmdlet_line_is_never_handed_to_the_assistant() {
+        for cmdlet in POWERSHELL_CMDLETS {
+            let line = format!("{cmdlet} ll ls");
+            for after_ai in [false, true] {
+                let decision = route(&line, &known, ctx(true, after_ai));
+                assert_ne!(
+                    decision,
+                    Route::Ai,
+                    "`{line}` (after_ai={after_ai}) must not go to the assistant"
+                );
+            }
+        }
+    }
+
+    /// Task 123 requirement 1: prose that merely *starts* with a cmdlet word is
+    /// still answerable — DC-068's sentence rule is unchanged by the new list.
+    #[cfg(windows)]
+    #[test]
+    fn prose_that_begins_with_a_cmdlet_word_still_reaches_the_assistant() {
+        assert_eq!(
+            route(
+                "Get-ChildItem find the log file I need?",
+                &known,
+                ctx(true, false)
+            ),
+            Route::Ai
+        );
+        assert_eq!(
+            route("Set-Location is the wrong name", &known, ctx(true, false)),
+            Route::Ask(AskReason::Sentence)
+        );
+    }
+
+    /// The card's three classes, named. A transcription slip in the list above
+    /// must fail a test, not a user: the two exhaustive tests iterate whatever
+    /// *is* there, so an accidentally dropped entry is invisible to them.
+    #[cfg(windows)]
+    #[test]
+    fn the_named_candidates_are_in_the_cmdlet_list() {
+        for named in [
+            // Aliases and variables - the headline case.
+            "Set-Alias",
+            "New-Alias",
+            "Remove-Alias",
+            "Set-Variable",
+            "New-Variable",
+            "function",
+            // Navigation.
+            "Set-Location",
+            "Push-Location",
+            "Pop-Location",
+            // Inspection and handling.
+            "Get-ChildItem",
+            "Get-Command",
+            "Get-Help",
+            "Get-Member",
+            "Get-History",
+            "Select-String",
+            "Test-Path",
+            // PowerShell-only aliases.
+            "gci",
+            "gal",
+            "sl",
+        ] {
+            assert!(
+                is_powershell_cmdlet(named),
+                "`{named}` must be shell vocabulary"
+            );
+        }
+        // Case-insensitive, because PowerShell is: both spellings are the shell's.
+        assert!(is_powershell_cmdlet("set-alias"));
+        assert!(is_powershell_cmdlet("GET-CHILDITEM"));
+        // Deliberately absent: `ni` is also the Swedish word for "you".
+        assert!(!is_powershell_cmdlet("ni"));
+    }
+
+    /// Task 123 requirement 3: off Windows the list does not exist, so the very
+    /// lines the Windows router sends to its shell keep the decision they had
+    /// before — an unknown first word with the assistant on is the model's.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_powershell_cmdlet_is_not_shell_vocabulary_off_windows() {
+        assert!(!is_powershell_cmdlet("Set-Alias"));
+        assert!(!is_powershell_cmdlet("Get-ChildItem"));
+        assert_eq!(
+            route("Set-Alias ll ls", &known, ctx(true, false)),
+            Route::Ai
+        );
     }
 
     #[test]

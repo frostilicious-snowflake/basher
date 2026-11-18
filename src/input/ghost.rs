@@ -11,8 +11,11 @@
 //! types so a local memory layer (task 023) can later inject suggestions
 //! without rewiring the app.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+#[cfg(windows)]
+use std::path::Path;
 
 /// The suggestion thread's result (task 018; widened by task 028): a
 /// model translation, a validated memory hit (`stale` = the drift guard
@@ -47,9 +50,62 @@ pub const SHELL_BUILTINS: [&str; 20] = [
     "jobs", "fg", "bg", "true", "false", "type", "which", "read", "eval",
 ];
 
-/// The system prompt for the ghost translation call.
+/// The system prompt for the ghost translation call, for a POSIX shell.
+///
+/// This is the prompt off Windows — [`system_prompt`] borrows it verbatim. On
+/// Windows it does not exist: the shell that will run the suggestion is
+/// PowerShell, so the prompt names that instead (task 123). The suggestion is not
+/// merely displayed, it is written into the PTY and executed by the user's shell,
+/// so describing it as "a POSIX shell" would be wrong in the one place the model
+/// is told what to write.
+#[cfg(not(windows))]
 pub const GHOST_SYSTEM_PROMPT: &str = "Translate the user's request into a single shell command \
 for a POSIX shell. Reply with ONLY the command, no prose, no explanation, no quotes.";
+
+/// The ghost call's system prompt: the same request, for the shell the suggested
+/// command will actually run in.
+///
+/// The acceptance path decides the dialect: an accepted suggestion is written to
+/// the PTY as readline's kill-line plus the command (`history::insert_bytes`,
+/// task 018), so it runs in the **user's** shell — [`crate::terminal::pty::shell`],
+/// which is PowerShell on Windows. Nothing about it goes through the sidecar or
+/// `cmd.exe`, so "POSIX shell" was wrong there and `cmd.exe` would be too.
+///
+/// Borrowed off Windows, so the POSIX wording is byte-identical to what this
+/// feature shipped with.
+#[must_use]
+pub fn system_prompt() -> Cow<'static, str> {
+    #[cfg(windows)]
+    {
+        Cow::Owned(format!(
+            "Translate the user's request into a single command for {}, the shell it will run in. \
+             Reply with ONLY the command, no prose, no explanation, no quotes.",
+            dialect_name(&crate::terminal::pty::shell())
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Cow::Borrowed(GHOST_SYSTEM_PROMPT)
+    }
+}
+
+/// The name the ghost prompt uses for a resolved Windows shell (task 123).
+///
+/// Match on the file stem, the way the spawn profile resolves the shell, so the
+/// prompt stays honest whichever shell this machine has: PowerShell 7 (`pwsh`),
+/// Windows PowerShell (`powershell`) or the `cmd.exe` fallback.
+#[cfg(windows)]
+fn dialect_name(program: &str) -> &'static str {
+    let stem = Path::new(program)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match stem.as_str() {
+        "pwsh" | "powershell" => "PowerShell",
+        "cmd" => "cmd.exe, the Windows command prompt",
+        _ => "the Windows shell",
+    }
+}
 
 /// The first whitespace-separated token of `line`, ignoring leading
 /// whitespace (empty for a blank line).
@@ -60,14 +116,18 @@ pub fn first_token(line: &str) -> &str {
 
 /// Whether `line` looks like natural language rather than a shell command:
 /// at least [`GHOST_MIN_LEN`] characters, and its first token is neither a
-/// known executable (from the PATH name set) nor a shell builtin.
+/// known executable (from the PATH name set), a shell builtin, nor — on
+/// Windows — a PowerShell cmdlet (task 123: a typed cmdlet is a command the user
+/// means to run, not a request to translate).
 #[must_use]
 pub fn should_request(line: &str, commands: &HashSet<String>) -> bool {
     if line.chars().count() < GHOST_MIN_LEN || first_token(line).is_empty() {
         return false;
     }
     let token = first_token(line);
-    !commands.contains(token) && !SHELL_BUILTINS.contains(&token)
+    !commands.contains(token)
+        && !SHELL_BUILTINS.contains(&token)
+        && !crate::input::intent::is_powershell_cmdlet(token)
 }
 
 /// The file names of every entry in the directories of the given `PATH`
@@ -339,6 +399,65 @@ mod tests {
         assert!(!should_request("cd /tmp", &commands));
         assert!(!should_request("exit now", &commands));
         assert!(!should_request("export A=1", &commands));
+    }
+
+    /// Task 123: on Windows a typed PowerShell cmdlet is a command the user
+    /// means to run, so no translation is ever requested for it. Off Windows the
+    /// same line is still natural language to this heuristic — the list does not
+    /// exist there, which is what keeps unix behaviour identical.
+    #[test]
+    fn a_powershell_cmdlet_first_token_is_not_natural_language() {
+        let commands = set(&[]);
+        #[cfg(windows)]
+        {
+            assert!(!should_request("Set-Alias ll ls", &commands));
+            assert!(!should_request("Get-ChildItem -Recurse", &commands));
+            assert!(!should_request("gci .", &commands));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(should_request("Set-Alias ll ls", &commands));
+            assert!(should_request("gci .", &commands));
+        }
+    }
+
+    /// Task 123 requirement 2: the prompt names the shell the suggestion will run
+    /// in. An accepted suggestion is written into the PTY, so that shell is the
+    /// user's (PowerShell on Windows) — never the sidecar's `cmd.exe`.
+    #[test]
+    fn the_ghost_prompt_names_the_shell_that_will_run_the_suggestion() {
+        let prompt = system_prompt();
+        #[cfg(windows)]
+        {
+            let dialect = dialect_name(&crate::terminal::pty::shell());
+            assert!(prompt.contains(dialect), "{prompt} should name {dialect}");
+            assert!(!prompt.contains("POSIX"), "{prompt} is not a POSIX shell");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(prompt, GHOST_SYSTEM_PROMPT);
+            assert!(prompt.contains("POSIX shell"));
+        }
+    }
+
+    /// The dialect name only has to be right for the shells this seam can
+    /// resolve: PowerShell 7, Windows PowerShell, and the `cmd.exe` fallback.
+    #[cfg(windows)]
+    #[test]
+    fn the_dialect_name_maps_the_windows_shells() {
+        assert_eq!(
+            dialect_name(r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "PowerShell"
+        );
+        assert_eq!(dialect_name("pwsh.exe"), "PowerShell");
+        assert_eq!(
+            dialect_name("C:\\WINDOWS\\system32\\cmd.exe"),
+            "cmd.exe, the Windows command prompt"
+        );
+        assert_eq!(
+            dialect_name("C:\\somewhere\\other.exe"),
+            "the Windows shell"
+        );
     }
 
     #[test]

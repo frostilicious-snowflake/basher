@@ -6781,7 +6781,7 @@ impl App {
         std::thread::spawn(move || {
             let result = LlmClient::new(base_url, key).with_model(model).chat(
                 &[
-                    ChatMessage::system(ghost::GHOST_SYSTEM_PROMPT),
+                    ChatMessage::system(ghost::system_prompt()),
                     ChatMessage::user(&line),
                 ],
                 100,
