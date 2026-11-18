@@ -253,7 +253,8 @@ orchestrator, not self-certified by the implementing agent:
 - Linux (WSL Debian aarch64): the full suite green, unchanged from the
   pre-card baseline — the unix arms are byte-identical (see the review note
   below).
-- `scripts/smoke_windows.py`: every step passes (see the DoD).
+- `scripts/smoke_windows.py`: every step passes (see the DoD) — against the
+  debug build *and* against the release binary, which reports `basher 0.20.0`.
 
 Two deviations from the card, both Windows-only and both measured rather than
 assumed: ConPTY forwards the child's startup `ESC[6n` to the client and holds
