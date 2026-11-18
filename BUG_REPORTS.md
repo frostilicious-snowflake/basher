@@ -178,13 +178,3 @@ Copy this block, fill it in, and append it under **Open reports**:
   with the reason.
 - **Reproduce**: `cargo build 2>&1 | grep Apple`.
 - **Status**: `captured`
-
-### BR-012 — Arrow keys and Tab do nothing inside full-screen apps
-
-- **Captured**: 2026-11-18 · owner, live
-- **Severity**: S2
-- **Component**: `src/input/mod.rs` — the app-mode encoder; `src/terminal/state.rs` — the app's terminal modes
-- **What happens**: "In full screen apps, arrow keys and tab etc don't work anymore. This stuff used to be bypassed by basher in full screen apps and sent to the app itself, but no longer, which makes these apps useless inside of basher!"
-- **What should happen**: the app receives the keys in the form its terminfo binds (application cursor keys when it asks for them), and keys it owns are not stolen.
-- **Reproduce**: `less /tmp/file` inside Basher, press `Down` or `PageDown`.
-- **Status**: `captured`

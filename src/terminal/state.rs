@@ -99,6 +99,20 @@ impl TerminalState {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// Whether the app asked for **application cursor keys** (DECCKM,
+    /// `ESC[?1h`), the mode ncurses programs (`less`, `htop`, `tmux`, …) set
+    /// so the cursor keys arrive as `ESC O A`/`ESC O B` instead of
+    /// `ESC [ A`/`ESC [ B`.
+    ///
+    /// alacritty tracks the mode as [`TermMode::APP_CURSOR`], toggled by the
+    /// same state machine that parses the app's output. A terminal that
+    /// ignores it sends the app a key its terminfo does not bind — the exact
+    /// "the arrow keys do nothing in less" failure.
+    #[must_use]
+    pub fn app_cursor_keys(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
     /// Resize the grid to a new `rows` x `cols`.
     pub fn resize(&mut self, rows: usize, cols: usize) {
         let dimensions = TermSize { rows, cols };
@@ -255,6 +269,26 @@ mod tests {
         assert!(
             !state.app_owns_screen(),
             "leaving restores Basher's keyboard"
+        );
+    }
+
+    #[test]
+    fn app_cursor_keys_follows_decckm() {
+        let mut state = TerminalState::new(24, 80);
+        assert!(
+            !state.app_cursor_keys(),
+            "the normal cursor-key mode starts on"
+        );
+        // DECCKM, the mode less/htop/tmux request before reading keys.
+        state.feed(b"\x1b[?1h");
+        assert!(
+            state.app_cursor_keys(),
+            "an app that sets application cursor keys must get ESC O A/B/C/D"
+        );
+        state.feed(b"\x1b[?1l");
+        assert!(
+            !state.app_cursor_keys(),
+            "leaving the app restores the normal mode"
         );
     }
 
