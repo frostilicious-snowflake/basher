@@ -61,12 +61,11 @@ Two findings reshaped this card:
 2. **The two managed embedders.** The "standard everybody uses" pick is
    **`nomic-embed-text-v1.5`** (768-dim, 8192 ctx, Apache-2.0, ≈84 MB
    Q4_K_M, mean pooling, needs `search_query:`/`search_document:` prefixes).
-   The owner's multilingual assumption **`BAAI/bge-m3`** is confirmed (1024-dim,
-   8192 ctx, MIT, ≈583 MB Q8, **CLS** pooling) — but the research found a
-   stronger managed default in **`Qwen3-Embedding-0.6B`** (1024-dim, **32k**
-   ctx, Apache-2.0, an **official** GGUF, higher MMTEB, `last` pooling). See
-   open question 4; the card defaults the multilingual slot to **bge-m3**
-   (the owner's pick) and names Qwen3 as the recommended alternate.
+   The multilingual pick is **`Qwen3-Embedding-0.6B`** (1024-dim, 32k ctx,
+   Apache-2.0, an **official** GGUF, `last` pooling) — the best quality per
+   resource the research found: a small (0.6B) model with an official GGUF,
+   higher MMTEB than `bge-m3` at a comparable size. The owner's original
+   assumption (`bge-m3`) was considered and set aside.
 
 ### Why this is a good fit (and why it is not small)
 
@@ -224,11 +223,11 @@ everybody uses", one multilingual). Research-verified (2026-11-18):
 - **standard:** `nomic-embed-text-v1.5` — 768-dim, 8192 ctx, Apache-2.0,
   ≈84 MB Q4_K_M, **mean** pooling, task prefixes (`search_query:` /
   `search_document:`). Repo: `nomic-ai/nomic-embed-text-v1.5-GGUF`.
-- **multilingual:** `BAAI/bge-m3` — 1024-dim, 8192 ctx, MIT, ≈583 MB Q8,
-  **CLS** pooling, 100+ languages. GGUF: `gpustack/bge-m3-GGUF` (community).
-  *Recommended alternate:* `Qwen3-Embedding-0.6B` — 1024-dim, 32k ctx,
-  Apache-2.0, **official** GGUF (`Qwen/Qwen3-Embedding-0.6B-GGUF`), higher
-  MMTEB, `last` pooling (open question 4).
+- **multilingual:** `Qwen3-Embedding-0.6B` — 1024-dim, 32k ctx, Apache-2.0,
+  **official** GGUF (`Qwen/Qwen3-Embedding-0.6B-GGUF`), **`last`** pooling,
+  100+ languages. The best quality per resource: a 0.6B model with an official
+  GGUF, higher MMTEB than `bge-m3` at a comparable size. `bge-m3` was
+  considered and set aside.
 
 Managed embeddings run on a **dedicated llama.cpp instance** (a second
 `llama-server`, its own dynamic port and state file), because llama.cpp serves
@@ -379,10 +378,11 @@ scope above is one design.
   curated embedding model). Every shape calls `POST /v1/embeddings` through
   `src/llm` — the single path. The model name is always explicit: a chat model
   is not an embedding model.
-- **Two curated managed embedders, with sane defaults** (owner requirement):
-  standard `nomic-embed-text-v1.5`; multilingual `BAAI/bge-m3` (owner's pick),
-  with `Qwen3-Embedding-0.6B` named as the research-recommended alternate
-  (open question 4).
+- **Two curated managed embedders, one each, no alternates** (owner
+  requirement): standard `nomic-embed-text-v1.5`; multilingual
+  `Qwen3-Embedding-0.6B` — the best quality per resource (0.6B, an official
+  GGUF, higher MMTEB than bge-m3 at a comparable size). `bge-m3` was
+  considered and set aside.
 - **The store is an embedded `sqlite-vec` file, not ChromaDB** (research,
   2026-11-18): Chroma cannot run in-process from Rust, so keeping it would
   mean a ~350 MB Python sidecar whose features we would disable. `sqlite-vec`
@@ -417,15 +417,10 @@ scope above is one design.
    seamless — but it costs tokens on every turn and needs a "when/which
    collection/budget" decision. v1 is tool-only; should the card reserve the
    shape for a follow-up?
-4. **The multilingual managed default — bge-m3 or Qwen3-Embedding-0.6B?** The
-   owner assumed bge-m3 (MIT, well-known, 1024-dim, CLS pooling); the research
-   found Qwen3-Embedding-0.6B strictly better on paper (32k ctx, official
-   GGUF, higher MMTEB, Apache-2.0, `last` pooling) but newer. The card
-   defaults to bge-m3; swap to Qwen3 if the owner prefers the stronger pick.
-5. **Collection lifecycle UX.** Is `:rag rm <collection>` (drop the tables +
+4. **Collection lifecycle UX.** Is `:rag rm <collection>` (drop the tables +
    manifest) enough, or is a two-Enter confirmation wanted, like the
    model-cache deletion (DC-081)?
-6. **Scope of "documents".** v1 indexes explicit directories the user names.
+5. **Scope of "documents".** v1 indexes explicit directories the user names.
    Should the card also let the agent index the *current repo* on request
    ("index this project") as a one-liner, or is that just `:rag index .`?
 

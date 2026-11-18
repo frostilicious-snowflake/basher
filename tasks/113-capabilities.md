@@ -3,9 +3,9 @@
 - **Type**: feature
 - **Phase**: Phase 3 — the extension surface (DC-005's tool registry, DC-023's
   skills/plugins, DC-079's "teach the mechanism").
-- **Status**: **Scoped — no implementation.** One gate before code: the owner
-  picks the folder name / its relationship to the reserved `plugins/`
-  (open question 1) and confirms the v1 runtime set (open question 2).
+- **Status**: **Scoped — no implementation.** The home is decided
+  (`capabilities/`); one gate before code remains: confirm the v1 runtime set
+  (open question 1).
 - **Origin**: owner request — *"Make sure basher has a place under its own
   config folder to create software and code that it can run. This allows
   basher to extend its capabilities. So for example, even without the RAG
@@ -282,6 +282,10 @@ ledger makes an agent-created tool auditable after the fact.
 
 ## Decisions (locked)
 
+- **The home is `~/.config/basher/capabilities/`** (owner decision): a
+  capability is a *process* Basher runs, not code linked into Basher. The
+  reserved `plugins/` (DC-023) stays as it is — available for a possible
+  in-process runtime — and is not this feature's home.
 - **A capability is a manifest + a process, never linked code.** No ABI, no
   in-process loading; DC-023's deferral stands for the ABI form.
 - **v1 executes through the existing `run_command` path.** The gate, journal,
@@ -300,22 +304,17 @@ ledger makes an agent-created tool auditable after the fact.
 
 ## Open questions
 
-1. **Folder name and the reserved `plugins/`.** This card proposes
-   `capabilities/` (a capability is a *process*, not code linked into Basher)
-   and leaves `plugins/` reserved for a possible in-process runtime. The
-   alternative is to make `plugins/` the home and retire its "reserved"
-   README. Owner's call.
-2. **v1 runtime set.** `bash` + `uv`-python (proposed). Is a `node`/`deno`
+1. **v1 runtime set.** `bash` + `uv`-python (proposed). Is a `node`/`deno`
    runtime wanted in v1, or is it a later table entry?
-3. **`run` templating vs JSON-on-stdin.** v1 substitutes `{param}` into a
+2. **`run` templating vs JSON-on-stdin.** v1 substitutes `{param}` into a
    command template (reuses `run_command` verbatim, needs careful quoting).
    The alternative — JSON args on stdin — is cleaner for complex args but
    needs stdin plumbing the sidecar's `run_command` does not do today. Keep
    the template for v1?
-4. **Should the seed skill exist at all?** DC-079's rule says teach the
+3. **Should the seed skill exist at all?** DC-079's rule says teach the
    mechanism always and let the procedure be the agent's own research; the
    seed is a conditional fallback. Confirm at step 4.
-5. **Ledger retention.** The journal prunes by age/size (DC-024). Does the
+4. **Ledger retention.** The journal prunes by age/size (DC-024). Does the
    capability ledger need retention, or is it small enough to keep forever
    (it is one line per change)?
 
