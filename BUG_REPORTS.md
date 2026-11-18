@@ -179,3 +179,40 @@ Copy this block, fill it in, and append it under **Open reports**:
 - **Reproduce**: `cargo build 2>&1 | grep Apple`.
 - **Status**: `captured`
 
+### BR-011 — `:compress` always fails with "timed out" on a real conversation
+
+- **Captured**: 2026-11-18 · the owner typed `:compress` in a live session and
+  the error flashed past unread
+- **Severity**: S2
+- **Component**: `src/agent/compaction.rs` — `summarize` → `LlmClient::chat`
+  (`src/llm/mod.rs`, `TOTAL_TIMEOUT` = 5 s)
+- **What happens**: the summary call uses the non-streaming client whose total
+  budget is 5 s — sized for one-shot calls like the ghost text and `/models`.
+  A summary is a real generation (up to 1024 tokens) over a multi-thousand-token
+  transcript; measured against the owner's endpoint it took **7.6 s**, so the
+  request is aborted client-side and the notice reads `compaction failed: llm
+  client error: could not reach the endpoint (timed out)` for 1.5 s. The same
+  `summarize` is what auto-compaction and Ctrl+K call, so all three compaction
+  paths share the defect; `:compress` is just the one a human triggers by hand.
+- **What should happen**: the summary call gets a generation-sized budget (the
+  streaming client's, or its own), not the one-shot 5 s.
+- **Reproduce**: in a session with more than ~1 user message and ~256 replaced
+  tokens, against a cloud endpoint, run `:compress`; watch the one-line notice.
+  Direct proof: POST the same body (`max_tokens` 1024, `stream: false`) and time
+  it — 7.6 s > 5 s.
+- **Status**: `captured`
+
+### BR-012 — No resource check before downloading a model or starting the local LLM
+
+- **Captured**: 2026-11-18 · owner request
+- **Severity**: `unknown`
+- **Component**: LLM model download + local `llama.cpp`/model startup (`src/sidecar/`)
+- **What happens**: before downloading an LLM model there is no check that there is
+  ample free disk space, and before spinning up `llama.cpp` + the local model there
+  is no check that there is enough RAM/VRAM (depending on the setup).
+- **What should happen**: check that there is ample disk size before downloading an
+  LLM model, and that there is enough RAM/VRAM (depending on setup) before spinning
+  up the bundle `llama.cpp` + the local model — warn or refuse when it is not there.
+- **Reproduce**: not known yet
+- **Status**: `captured`
+
