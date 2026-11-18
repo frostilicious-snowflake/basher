@@ -400,6 +400,8 @@ Reproduce the slowness for a minute or two, quit, and send that file (plus `unam
 - [x] Settings/wizard navigation: section-bar overview, `/` search, `?` help, free step walking (DC-054)
 - [x] Gradient splash wordmark that settles into a startup banner above the prompt (DC-055)
 - [ ] MCP tool server protocol support
+- [ ] Document RAG: an embedder (own / main / Basher-managed endpoint) + a local `sqlite-vec` store for `rag index` / `rag search` (task 112)
+- [ ] Capabilities: the agent writes and runs its own tools from a config-folder home, with a manifest and a record (task 113)
 - [ ] Shell integration for human exit codes (journal + explain)
 - [x] macOS support: build, run, zsh, the cwd/RAM seams, and packaging (`scripts/dist.sh`, DC-056)
 - [x] A running command shows it is alive, and `Esc` cancels the process rather than only the thinking (DC-094)
