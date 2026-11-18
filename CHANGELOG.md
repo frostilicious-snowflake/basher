@@ -9,6 +9,16 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Basher 0.19.6.** The sidecar's API key comes from the operating system's
+  entropy API (`getrandom`) instead of `/dev/urandom`. The path literal was
+  unix-only, so on Windows the key could not be generated and the sidecar could
+  not start at all; and the `Read` loop wrapped around it turned a short read
+  into a *shorter key* that still reported success. One code path for every
+  platform, no `cfg`, no `unsafe`, no path literal; the key is still 32 bytes
+  rendered as 64 lowercase hex characters, and a failure to reach an entropy
+  source is now a loud error that aborts startup instead of a shorter key.
+  (Task 119.)
+
 - **Basher 0.19.4.** The token counter reports zero on Windows.
   `scripts/tokens.py` filtered sessions with `WHERE directory = ?`, but opencode
   stores that directory with forward slashes on every platform

@@ -18,7 +18,6 @@ pub mod release;
 pub mod searxng;
 pub mod uv;
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -459,30 +458,22 @@ fn run_capture_command(mut command: std::process::Command, args: &[&str]) -> Opt
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Generate a hex-encoded API key from 32 random bytes read from `reader`.
-/// Pure with respect to the source: a fixed byte source gives a fixed key.
+/// Encode bytes as lowercase, zero-padded hex (two characters per byte).
 #[must_use]
-pub fn generate_api_key(mut reader: impl Read) -> String {
-    let mut buffer = [0u8; API_KEY_BYTES];
-    let mut filled = 0;
-    while filled < API_KEY_BYTES {
-        match reader.read(&mut buffer[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(_) => break,
-        }
-    }
-    buffer
-        .iter()
-        .take(filled)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Generate a random API key from `/dev/urandom` (unix).
+/// Generate a random API key: 32 bytes of OS entropy, hex-encoded to 64
+/// lowercase characters. The `getrandom` crate calls the platform's entropy
+/// facility (`getrandom(2)` / `SecRandomCopyBytes` / `BCryptGenRandom`),
+/// which fills the buffer exactly or fails; a short key is impossible.
+/// Entropy failure aborts sidecar startup loudly.
 pub fn generate_api_key_random() -> Result<String, AppError> {
-    let source = std::fs::File::open("/dev/urandom")?;
-    Ok(generate_api_key(source))
+    let mut bytes = [0u8; API_KEY_BYTES];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| AppError::Sidecar(format!("no system entropy source: {err}")))?;
+    Ok(hex_encode(&bytes))
 }
 
 /// Pure reuse decision: reuse the saved instance only when it is healthy
@@ -565,7 +556,7 @@ pub fn save_state(path: &Path, state: &SidecarState) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::sync::Arc;
 
     use super::*;
@@ -629,7 +620,7 @@ mod tests {
     #[test]
     fn api_key_from_fixed_source_is_deterministic() {
         let bytes: [u8; 32] = core::array::from_fn(|i| i as u8);
-        let key = generate_api_key(&bytes[..]);
+        let key = hex_encode(&bytes);
         assert_eq!(
             key,
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
@@ -642,6 +633,10 @@ mod tests {
         let key = generate_api_key_random().expect("random key");
         assert_eq!(key.len(), 64);
         assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+        // Two successive draws must differ: that is what actually proves the
+        // source is random, not a fixed stub.
+        let other = generate_api_key_random().expect("second random key");
+        assert_ne!(key, other);
     }
 
     #[test]
