@@ -228,6 +228,12 @@ fn capture_terminal_state() {
     }
 }
 
+/// Windows has no termios to snapshot: the console's mode is not captured at
+/// startup, and the non-unix arm of [`restore_terminal`] releases raw mode and
+/// the alternate screen through crossterm instead (task 062).
+#[cfg(not(unix))]
+fn capture_terminal_state() {}
+
 /// Restore the user's terminal after an abnormal exit (a main-thread panic
 /// or an external SIGINT/SIGTERM — task 010): show the cursor, reset colors,
 /// release the mouse capture, leave the alternate screen, and restore the

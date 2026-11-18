@@ -162,11 +162,12 @@ Scanner details that must be right: chunk-boundary-safe state machine, BEL and
    `cwd_resolves_and_tracks_the_shell_directory`), add the Windows equivalents
    (spawn PowerShell, `exit` produces the exit line without eating output,
    `cd` updates `cwd()`), and make `cargo test` green on Windows.
-9. ADR: amend DC-025 (Windows is now tier 2/supported, with the PowerShell +
-   OSC 7 profile and the cmd fallback's documented `None` cwd), and record the
-   `shell_owns_foreground == true` limitation (no foreground pgrp in ConPTY, so
-   the router cannot tell a running foreground job — password safety stays
-   Linux/macOS-only for now).
+9. ADR: amend DC-025 (Windows is promoted from tier 3 to a **supported
+   target**, alongside macOS, with the PowerShell + OSC 7 profile and the cmd
+   fallback's documented `None` cwd), update `AGENTS.md`'s tier sentence, and
+   record the `shell_owns_foreground == true` limitation (no foreground pgrp in
+   ConPTY, so the router cannot tell a running foreground job — password safety
+   stays Linux/macOS-only for now).
 10. Accepted for v1, not fixed here: no wake pipe, so input latency is bounded
     by the 16 ms poll (`wake.rs`); a `WaitForMultipleObjects` loop is a
     follow-up. `TERM=xterm-256color` stays set for tools that read it.
@@ -191,7 +192,8 @@ Scanner details that must be right: chunk-boundary-safe state machine, BEL and
 6. `ai::seam` needles + tests for cmd and PowerShell text.
 7. Test triage; add the two PowerShell PTY tests; `cargo test` green.
 8. Run through: resize, mouse, `less`, `vim`, `:settings`, quit.
-9. ADR (DC-025 amendment + DC-078 note), README, CHANGELOG, version, move card.
+9. ADR (DC-025 amendment + `AGENTS.md` tier line + DC-078 note), README,
+   CHANGELOG, version, card status line.
 
 ## Open questions
 
@@ -208,8 +210,10 @@ Scanner details that must be right: chunk-boundary-safe state machine, BEL and
 - [ ] `cwd()` tracks `Set-Location`; strip/AI context/journal follow
 - [ ] Both Windows not-found messages route to the AI seam
 - [ ] Console restored on quit, panic, Ctrl-C, Ctrl-Break, shell exit
-- [ ] DC-025 amended; README + CHANGELOG updated; version 0.20.0
-- [ ] Card moved to `tasks/done/`
+- [ ] DC-025 amended (Windows a supported target); `AGENTS.md`'s tier line
+      updated; README + CHANGELOG updated; version 0.20.0
+- [ ] Card keeps a status line ("implemented on `task-062-windows-support`") and
+      moves to `tasks/done/` only when that branch merges to `main`
 
 ## References
 

@@ -88,8 +88,9 @@ buffer exactly or fails. No `unsafe`, no path, no `cfg`.
 
 ## Implementation plan
 
-1. Add the dependency; `cargo check` (offline is fine — the crate is in the
-   lock) to confirm no new resolution.
+1. Confirm the dependency is present (it landed with the plumbing in 0.19.5);
+   `cargo check` (offline is fine — the crate is in the lock) to confirm no new
+   resolution.
 2. Rewrite `generate_api_key_random()`; extract `hex_encode`.
 3. Rewrite the two tests per Requirement 5.
 4. `cargo fmt`, `cargo test sidecar` on the host (Windows aarch64) → both
@@ -100,7 +101,8 @@ buffer exactly or fails. No `unsafe`, no path, no `cfg`.
    result in the card's session summary.
 6. Verify the lock diff: `git diff --stat Cargo.lock` shows only the `basher`
    package's dependency list gaining `getrandom`.
-7. CHANGELOG `[Unreleased]`, patch bump (0.19.4 → **0.19.5**), commit.
+7. CHANGELOG `[Unreleased]`, patch bump (**0.19.5 → 0.19.6** — 0.19.5 was the
+   sprint's build plumbing), commit.
 
 ## Definition of done
 
@@ -111,7 +113,9 @@ buffer exactly or fails. No `unsafe`, no path, no `cfg`.
 - [ ] A short read can no longer produce a short key (it can no longer happen)
 - [ ] `cargo test` green: Windows aarch64, Windows x64, Linux aarch64 (WSL)
 - [ ] `Cargo.lock` diff shows no new crate version
-- [ ] CHANGELOG + patch bump; card moved to `tasks/done/`
+- [ ] CHANGELOG + patch bump; card keeps a status line
+      ("implemented on `task-062-windows-support`") and moves to `tasks/done/`
+      only when that branch merges to `main`
 
 ## Session summary
 
