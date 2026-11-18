@@ -141,41 +141,113 @@ impl CommandNotFoundDetector {
     }
 }
 
-/// Find the signature phrase in `text` and, if present, return the offending
-/// command name.
+/// Find the shell's own message in `text` and, if present, return the
+/// offending command name.
 ///
-/// Three shapes are recognized: bash/zsh's `… command not found` (the name is
-/// the segment before the final `:`), cmd's `'x' is not recognized as an
-/// internal or external command,` and PowerShell's `The term 'x' is not
-/// recognized as the name of a cmdlet, …` (both quote the name in single
-/// quotes). The bash/zsh matching is unchanged.
+/// The scan is **line-anchored** and shape-aware, because the bare phrase is
+/// not evidence of anything: `cat README.md`, `grep -r "command not found"`
+/// or any log line containing the words used to start an AI turn on prose
+/// (and the 127 filter silently dropped that line from the display).
+///
+/// Four shapes are recognized, each on its own line:
+///
+/// - bash's `bash: NAME: command not found` — see [`shell_not_found_line`];
+/// - zsh's `zsh: command not found: NAME` — the name *follows* the phrase;
+/// - cmd's `'x' is not recognized as an internal or external command,`;
+/// - PowerShell's `The term 'x' is not recognized as the name of a cmdlet, …`
+///   (both quote the name in single quotes).
+///
+/// The *last* matching line wins (the newest output is what the seam reacts
+/// to).
 #[must_use]
 pub fn detect_command_not_found(text: &str) -> Option<String> {
-    if let Some(idx) = text.rfind(NEEDLE) {
-        // Everything before the phrase looks like "bash: cmd:" or "cmd:". The
-        // command name is the segment immediately before the final ':' (which
-        // precedes the phrase). This handles both the plain form and the
-        // shell-prefixed form.
-        let before = text[..idx].trim_end();
-        // The trailing ':' before the phrase yields an empty segment; skip
-        // empties to get the command name (handles "cmd:" and "shell: cmd:").
-        let name = before
-            .rsplit(':')
-            .find(|seg| !seg.trim().is_empty())
-            .map(str::trim);
-        return match name {
-            Some(n) if !n.is_empty() => Some(n.to_owned()),
-            _ => None,
+    text.rsplit(['\n', '\r'])
+        .find_map(|line| shell_not_found_line(line).or_else(|| windows_not_found_line(line)))
+}
+
+/// Whether one complete output line is the shell's own `command not found`
+/// message. The 127 filter's drop predicate: it and the seam must agree, so
+/// the line the detector fires on is exactly the line the filter hides.
+#[must_use]
+pub fn line_is_shell_not_found(line: &str) -> bool {
+    shell_not_found_line(line).is_some() || windows_not_found_line(line).is_some()
+}
+
+/// The offending command name when `line` is bash's or zsh's own message,
+/// else `None`. `line` must be ANSI-stripped and may carry its line break.
+///
+/// The shape, not the phrase, is the evidence: bash puts the name before the
+/// phrase (`bash: NAME: command not found`, with a `line N:` segment added by
+/// a non-interactive subshell), zsh after it (`zsh: command not found: NAME`).
+/// A line of prose that merely contains the words matches neither: the phrase
+/// must end the line with a `:`-terminated name before it, or be followed by
+/// `: NAME`.
+#[must_use]
+pub fn shell_not_found_line(line: &str) -> Option<String> {
+    let line = line.trim_end_matches(['\r', '\n']).trim_end();
+    if line.is_empty() {
+        return None;
+    }
+    // bash-shaped: `[shell: ][line N: ]NAME: command not found`
+    if let Some(head) = line.strip_suffix(NEEDLE) {
+        let head = head.trim_end().strip_suffix(':')?.trim_end();
+        let (prefix, name) = match head.rsplit_once(char::is_whitespace) {
+            Some((prefix, name)) => (prefix.trim_end(), name),
+            None => ("", head),
         };
+        if shell_prefix(prefix) && plausible_command_name(name) {
+            return Some(name.to_owned());
+        }
     }
-    // The Windows shells quote the offending name in single quotes.
-    if let Some(idx) = text.rfind(PS_NEEDLE) {
-        return quoted_name(text[..idx].trim_end());
-    }
-    if let Some(idx) = text.rfind(CMD_NEEDLE) {
-        return quoted_name(text[..idx].trim_end());
+    // zsh-shaped: `shell: command not found: NAME`
+    if let Some(idx) = line.find(NEEDLE) {
+        let prefix = line[..idx].trim_end();
+        let rest = line[idx + NEEDLE.len()..].trim_start();
+        let name = rest.strip_prefix(':')?.trim();
+        if shell_prefix(prefix) && plausible_command_name(name) {
+            return Some(name.to_owned());
+        }
     }
     None
+}
+
+/// The Windows shells' message on one line, if it is one.
+fn windows_not_found_line(line: &str) -> Option<String> {
+    let line = line.trim_end_matches(['\r', '\n']).trim_end();
+    for needle in [PS_NEEDLE, CMD_NEEDLE] {
+        if let Some(idx) = line.rfind(needle) {
+            return quoted_name(line[..idx].trim_end());
+        }
+    }
+    None
+}
+
+/// Whether `prefix` is the shell's own lead-in to an error line: empty, or
+/// tokens that each end with `:` (`bash:`, `zsh:`, `bash: line 1:`). Prose
+/// (`the shell says`) fails this, which is what keeps the phrase in a
+/// sentence from firing.
+fn shell_prefix(prefix: &str) -> bool {
+    let mut tokens = prefix.split_whitespace().peekable();
+    while let Some(token) = tokens.next() {
+        // `line 1:` is two tokens for one prefix segment.
+        if token == "line" && tokens.peek().is_some_and(|next| next.ends_with(':')) {
+            let _ = tokens.next();
+            continue;
+        }
+        if !token.ends_with(':') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `name` can be a command name: non-empty, no whitespace, no
+/// quoting or backtick characters (prose quotes the phrase; a shell never
+/// quotes the name in these messages).
+fn plausible_command_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(['`', '\'', '"', ':'])
+        && !name.chars().any(char::is_whitespace)
 }
 
 /// The last single-quoted token in `text` (`The term 'x' ` → `x`).
@@ -301,5 +373,67 @@ mod tests {
             detect_command_not_found("The term '' is not recognized as the name of a cmdlet"),
             None
         );
+    }
+
+    /// BR-011: prose that merely *mentions* the phrase is not the shell's
+    /// message. These are the real README lines that started an AI turn (and
+    /// were dropped from the display) on `cat README.md`.
+    #[test]
+    fn prose_containing_the_phrase_does_not_fire() {
+        for line in [
+            "- anything else → the assistant, immediately, with no `command not found` round trip;",
+            "The shell remains the default executor and the old `command not found` seam remains as a safety net.",
+            "- the app's *own* output is never mistaken for the shell's: a `command not found` line printed by the app stays on its screen",
+            "the shell says: command not found",
+            "grep -rn \"command not found\" src/",
+            "README.md:26:- anything else, with no `command not found` round trip;",
+        ] {
+            assert_eq!(
+                detect_command_not_found(line),
+                None,
+                "prose fired the seam: {line:?}"
+            );
+        }
+    }
+
+    /// zsh's message puts the name *after* the phrase; the name must come back
+    /// whole, not the shell's own name (the old segment-before-the-colon rule
+    /// returned `zsh`).
+    #[test]
+    fn detects_zsh_command_not_found() {
+        assert_eq!(
+            detect_command_not_found("zsh: command not found: frobnicate"),
+            Some("frobnicate".to_owned())
+        );
+        assert_eq!(
+            detect_command_not_found("zsh: command not found: ll"),
+            Some("ll".to_owned())
+        );
+    }
+
+    /// A non-interactive subshell prefixes the message with its line number.
+    #[test]
+    fn detects_bash_subshell_command_not_found() {
+        assert_eq!(
+            detect_command_not_found("bash: line 1: frobnicate: command not found"),
+            Some("frobnicate".to_owned())
+        );
+    }
+
+    /// Only the *last* message in the buffer is reported: the newest output is
+    /// what the seam reacts to.
+    #[test]
+    fn the_last_message_wins() {
+        let text = "bash: first: command not found\nbash: second: command not found\n";
+        assert_eq!(detect_command_not_found(text), Some("second".to_owned()));
+    }
+
+    /// The filter's predicate and the seam's agree on the same line.
+    #[test]
+    fn the_line_predicate_matches_the_seam() {
+        assert!(line_is_shell_not_found("bash: x: command not found\n"));
+        assert!(line_is_shell_not_found("zsh: command not found: x"));
+        assert!(!line_is_shell_not_found("no `command not found` here;"));
+        assert!(!line_is_shell_not_found("plain output\n"));
     }
 }

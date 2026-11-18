@@ -7,6 +7,19 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- **Basher 0.20.11 — the 127 seam reads the shell's message, not the phrase.**
+  `command not found` in *prose* used to start an AI turn and disappear from the
+  display: `cat README.md` — whose line 26 contains the words — handed the
+  assistant the fragment ``a ` `` and silently dropped that line from the grid.
+  Detection is now line-anchored and shape-aware (`bash: NAME: command not
+  found`, zsh's `zsh: command not found: NAME`, a subshell's `bash: line N:`
+  segment, cmd's and PowerShell's quoted forms), the filter drops exactly the
+  line the seam fires on, and zsh's name is read from *after* the phrase — the
+  old segment-before-the-colon rule returned `zsh` as the command name
+  (BR-015).
+
 ### Added
 
 - **Basher 0.20.8 — Windows support: the assistant's tools.** The Open Terminal

@@ -13,23 +13,23 @@
 //! hold back).
 //!
 //! Lines are delimited by `\n` and `\r` (so `\r\n` and `\r`-only streams are
-//! both tolerated). A complete line whose ANSI-stripped text contains the
-//! signature phrase is dropped (its line break included); every other byte is
-//! forwarded byte-exact. A trailing partial line is held back until it is
-//! complete (it may still turn out to contain the phrase); [`LineFilter::flush`]
-//! releases it. A partial line that grows past [`MAX_PENDING`] bytes without a
-//! line break is flushed as display bytes (safety valve).
+//! both tolerated). A complete line that *is* the shell's own message — the
+//! same line-anchored shape test the seam fires on ([`line_is_shell_not_found`],
+//! never a bare phrase match: a `cat README.md` line must stay visible) — is
+//! dropped (its line break included); every other byte is forwarded byte-exact.
+//! A trailing partial line is held back until it is complete (it may still turn
+//! out to be the message); [`LineFilter::flush`] releases it. A partial line
+//! that grows past [`MAX_PENDING`] bytes without a line break is flushed as
+//! display bytes (safety valve).
 
-use crate::ai::seam::strip_ansi;
+use crate::ai::seam::{line_is_shell_not_found, strip_ansi};
 
-/// The shell's `command not found` signature. A line whose stripped text
-/// contains it is dropped.
-const NEEDLE: &str = "command not found";
 /// Safety valve: a pending line longer than this without a line break is
 /// flushed as display bytes (so a runaway stream can't buffer forever).
 const MAX_PENDING: usize = 8192;
 
-/// A line-aware byte filter that drops `command not found` lines.
+/// A line-aware byte filter that drops the shell's own `command not found`
+/// lines.
 #[derive(Debug)]
 pub struct LineFilter {
     pending: Vec<u8>,
@@ -104,9 +104,10 @@ fn scan_lines(buf: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (out, buf[start..].to_vec())
 }
 
-/// Whether the (ANSI-stripped) `line` contains the `command not found` phrase.
+/// Whether the (ANSI-stripped) `line` *is* the shell's own message. The shape
+/// test is shared with the seam so the detector and the filter agree.
 fn line_is_command_not_found(line: &[u8]) -> bool {
-    strip_ansi(line).contains(NEEDLE)
+    line_is_shell_not_found(&strip_ansi(line))
 }
 
 #[cfg(test)]
@@ -185,5 +186,27 @@ mod tests {
         let out = f.feed(b"bash: x: command not found\rkept\r");
         // The `\r`-terminated 127 line is dropped; the rest is kept.
         assert_eq!(out, b"kept\r".to_vec());
+    }
+
+    /// BR-011: prose that mentions the phrase is not the shell's message. It
+    /// used to be dropped from the display (and start a turn) on
+    /// `cat README.md`.
+    #[test]
+    fn prose_containing_the_phrase_is_kept() {
+        for line in [
+            b"- anything else \xe2\x86\x92 the assistant, with no `command not found` round trip;\n".as_slice(),
+            b"README.md:26: a `command not found` line printed by the app\n".as_slice(),
+            b"the shell says: command not found\n".as_slice(),
+        ] {
+            let mut f = LineFilter::new(true);
+            assert_eq!(f.feed(line), line.to_vec(), "prose was dropped: {line:?}");
+        }
+    }
+
+    /// zsh's message is the shell's own line too, so the filter drops it.
+    #[test]
+    fn zsh_message_is_dropped() {
+        let mut f = LineFilter::new(true);
+        assert_eq!(f.feed(b"zsh: command not found: x\n"), Vec::<u8>::new());
     }
 }

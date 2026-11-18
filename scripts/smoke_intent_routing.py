@@ -266,6 +266,36 @@ def main():
                     echo_session.text()[-400:],
                 )
             )
+
+            # ---- 12. BR-015: prose that merely *mentions* the phrase is not
+            # the shell's message. `cat README.md` used to start an AI turn on
+            # its line 26 (`command not found` in a sentence), hand the
+            # assistant the fragment `` a ` ``, and — because the 127 filter
+            # matched the bare phrase — drop that line from the display. None
+            # of the three may happen now.
+            prose_file = os.path.join(root, "phrase.md")
+            with open(prose_file, "w") as f:
+                f.write(
+                    "- the old `command not found` seam remains as a safety net\n"
+                    "- with no `command not found` round trip;\n"
+                    "- the shell says: command not found\n"
+                )
+            echo_session.send("cat %s\r" % prose_file)
+            shown = echo_session.wait_for(lambda s: "round trip" in s.text(), timeout=10)
+            echo_session.pump(1.5)
+            after_cat = echo_session.text().split("cat ")[-1]
+            flat_after = "".join(after_cat.split())
+            checks.append(
+                (
+                    "prose mentioning the phrase is displayed and starts no turn (BR-015)",
+                    shown
+                    and "ECHO:" not in after_cat
+                    and "safetynet" in flat_after
+                    and "roundtrip" in flat_after
+                    and "theshellsays:commandnotfound" in flat_after,
+                    echo_session.text()[-400:],
+                )
+            )
         finally:
             echo_session.quit()
             echo_stub.stop()
