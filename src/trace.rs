@@ -97,6 +97,18 @@ pub fn slow(label: &str, took: Duration, threshold: Duration) {
     }
 }
 
+/// Log a measurement in microseconds (unconditionally, while tracing is on).
+///
+/// [`took`] rounds to whole milliseconds, which is the right resolution for a
+/// turn or a startup phase but not for the live overlay's per-frame answer
+/// work (task 125): that is sub-millisecond, so every sample would read `0 ms`
+/// and the frame-time trace the smoke harness asserts on would be useless.
+pub fn micros(label: &str, took: Duration) {
+    if enabled() {
+        log(format!("{label}: {} us", took.as_micros()));
+    }
+}
+
 /// Log a measurement unconditionally (turn sizes, phase timings).
 pub fn took(label: &str, took: Duration) {
     if enabled() {

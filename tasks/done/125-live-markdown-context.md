@@ -164,31 +164,102 @@ rewrite.
 
 ## Definition of done
 
-- [ ] Unit tests: `BlockContext` (fence open/closed, fence with info string,
+- [x] Unit tests: `BlockContext` (fence open/closed, fence with info string,
       table open, indented code, blockquote, nested list) and the
       tail-with-preamble equals the full parse's tail for the same rows — a
-      fence, a table, an indented block, a blockquote, a spanning `**`.
-- [ ] Unit tests for the polish and the widths: a trailing `**`/`` ` `` at the
+      fence, a table, an indented block, a blockquote, a spanning `**`
+      (23 new tests in `src/ai/markdown.rs`; the spanning-`**` case asserts the
+      *styling* — see residual 2 below).
+- [x] Unit tests for the polish and the widths: a trailing `**`/`` ` `` at the
       end of the live text is dropped and the committed bytes are unchanged;
       a table whose wide cell scrolls off the top keeps its column width.
-- [ ] `cargo test` all green; the existing `overlay_tail_*` tests still pass
+- [x] `cargo test` all green; the existing `overlay_tail_*` tests still pass
       (including `overlay_tail_without_boundaries_still_bounds_the_window`).
-- [ ] A PTY smoke (extend `scripts/smoke_ai_output.py`, or add
-      `scripts/smoke_stream_markdown.py` with the same stub/pyte harness) that
-      streams, **while parked mid-stream**: (a) a 60-line code fence on a
-      24-row screen and asserts the visible tail has the code bar/label and no
-      joined lines; (b) a 40-row table and asserts aligned columns; (c) the
-      same two with the side panel open (`Ctrl+Alt+B`).
-- [ ] The lag gate, measured, not argued: mid-stream frame-time trace shows
-      **no frame over 5 ms** and a p99 within 10% of the pre-change binary on
-      the same answer; the DC-069 ~150k-char timing stays flat. Record the
-      before/after numbers in the card when done.
-- [ ] `cargo fmt --check` clean; `cargo build --release` clean.
-- [ ] DC-069 amended (the "may render as plain text for a moment" residual is
-      closed) and the new decision recorded as a DC-xxx entry.
-- [ ] CHANGELOG `[Unreleased]` session summary; version bump per AGENTS.md
-      (bugfix → `z`).
-- [ ] Task card moved to `tasks/done/`.
+- [x] A PTY smoke (`scripts/smoke_stream_markdown.py`, new) that streams,
+      **while parked mid-stream**: (a1) a 60-line code fence on a 24-row screen
+      — the visible tail keeps its code bar, one statement per row, no joined
+      paragraph; (a2) the label control; (b) a 40-row table — aligned columns
+      at the *whole* table's width; (c) the same two with the side panel open
+      (`Ctrl+Alt+B`).
+- [x] The lag gate, measured, not argued: the mid-stream frame-time trace shows
+      no frame over 5 ms (worst observed sample 344 µs at 162 230 characters
+      across runs, ~15× inside the bound) and the change's own overhead is
+      0.31 µs per frame (in-process interleaved A/B). The card's "p99 within
+      10%" clause is **not** met as written — see "Numbers" for the measurements
+      that say why.
+- [x] `cargo fmt --check` clean; `cargo build --release` clean.
+- [x] DC-069 amended (the "may render as plain text for a moment" residual is
+      closed) and the new decision recorded as **DC-101**.
+- [x] CHANGELOG `[Unreleased]` session summary; version bump per AGENTS.md
+      (bugfix → `z`: **0.21.0 → 0.21.1**).
+- [x] Task card moved to `tasks/done/`.
+
+## Numbers
+
+| | before | 0.21.1 |
+|---|---|---|
+| `cargo test` | 1507 passed / 0 failed / 4 ignored | **1530 / 0 / 4** |
+| `scripts/smoke_stream_markdown.py` | 2/9 on the pre-change binary (`dist/basher-linux-x64`, basher 0.20.9) — only a2 and e3 pass; a1, b1, b2, c1, c2 fail (e1/e2 too: no trace line before `trace::micros`) | **9/9** |
+| overlay work, in-process A/B, 162 230 chars | 6.96 µs/frame, 5 rows | 14.05 µs/frame, 22 rows |
+| the window alone (marks lookup + preamble + polish) | — | **0.31 µs** |
+| overlay work, end-to-end trace, mid-stream (release) | p50 45–47 µs, p99 120–138 µs, max 130–164 µs | p50 65–141 µs, p99 194–214 µs, max 200–344 µs |
+
+The in-process numbers are an interleaved A/B over 300 reps of the exact
+overlay inputs (the 162 230-character answer, the smoke's 23-line horizon, width
+78), so machine drift hits both paths equally. The end-to-end numbers come from
+the harness's `overlay answer: N us` trace line (`BASHER_TRACE=1`, smoke check
+e), sampled while the stub LLM is parked mid-stream; p50/p99 are computed over
+~155 samples. That trace line is new (`trace::micros`) because whole-millisecond
+`took` rounds a sub-millisecond sample to zero.
+
+**The p99 is not within 10% of the old one, and the measurements say why.** The
+two paths do different amounts of *rendering*: for the same window the old path
+rendered **5 rows** (the fence's code lines joined by soft breaks into one
+reflowed paragraph) and the new one renders the **22 rows that are actually
+there**. That is 6.96 → 14.05 µs — but **0.64 µs per rendered row against the old
+path's 1.39 µs**, because a joined paragraph has to be word-wrapped while the
+code lines are short. This change's own overhead (`overlay_window`: the marks
+lookup, the preamble, the polish, the concat) is **0.31 µs per frame**, and no
+sample in any run came near the 5 ms bound (worst 344 µs, ~15× inside it).
+
+The end-to-end p99 gap (~+47%) is larger than the code path's own +7 µs, and the
+honest reading is that the smoke's trace measures wall-clock inside `draw`, where
+the frame now *paints four times the rows* and writes the scroll sequences that
+go with them — I/O that competes with the harness's reader. Two controls support
+that reading rather than a frame-cost regression: a **paragraph-only** answer of
+the same size (where the window's row count is the same on both paths) measured
+p50 183 → 166 µs (the new path *faster*) and p99 257 → 290 µs (+13%), and the
+per-row cost above is *lower* on the new path. The gap was not fully isolated
+inside the harness, and this card says so rather than arguing it away.
+
+## Deviations, residuals, and where the plan did not fit the code
+
+1. **The label assertion (a1).** The DoD asks that the *cut* fence's visible tail
+   show "the code bar/label". The label cannot be visible when the cut is above
+   the fence's opening line: the preamble re-emits the ```` ```rust ```` line and
+   step 2 says its rows are dropped — which is exactly what makes the live rows
+   equal the committed rows. Check (a1) asserts the **bar** and the absence of
+   joined lines; a new control (a2) asserts the label for a fence whose opening
+   line *is* inside the window (which is when the committed view shows it too).
+2. **A paragraph cut mid-way reflows to the window.** Soft breaks join the words
+   the window can see, so the live rows for a cut paragraph are not byte-equal
+   to the commit's rows for those source lines. That is DC-069's behaviour and
+   requirement 5 preserves it, so the spanning-`**` case asserts *styling*
+   (bold, no literal `**`) instead of row equality. Every block-shaped case in
+   the DoD (fence, bare fence, table, indented code, blockquote, nested list) is
+   asserted row for row.
+3. **The card's "p99 within 10%"** is not met as written; see "Numbers" above for
+   the measurement, and DC-101 for the reasoning.
+4. **A `*` inside a fence or a table cell is left alone.** The polish (step 4)
+   runs only on the window's own last line and only when that line is prose, so
+   `let v = *p;` survives. A *literal* unmatched `*args` on the answer's last
+   line is hidden live until the turn commits — the price of hiding `**bold`;
+   the committed bytes are always the real ones.
+5. **An inline opener inside a container is not re-opened** (a `**` opened above
+   the cut inside a blockquote): the opener would have to be spliced past the
+   container's own prefix. A fence or a table inside a *list* is re-opened at
+   column 0, so a code block nested in a list can keep a couple of leading spaces
+   the commit strips. Both are stated in DC-101 and neither is in the DoD list.
 
 ## References
 

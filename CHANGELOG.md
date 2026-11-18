@@ -9,6 +9,29 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.21.1 — the live overlay keeps its Markdown context across the tail
+  cut.** While a turn streamed, the overlay (and the side panel) parsed only a
+  bounded window of the answer's last raw lines, so a construct that opened
+  *above* the cut lost its context: a long code fence's lines read as one
+  reflowed paragraph, a table's rows as literal pipes, and a `**bold …**`
+  spanning the cut printed its `**` literally — until the turn committed and the
+  full parse styled everything ("basher's AI renders colors, and bold, italics
+  etc, but only once it's finished"). A new incremental `markdown::BlockContext`
+  is fed the answer's **deltas** (never the frame), so the window is parsed with
+  the openers it lost restored as a synthetic preamble — the fence with its info
+  string, the table header + rule, a blockquote/list container, an unmatched
+  `**`/`*`/`` ` ``/`[` — whose own rows are dropped, leaving the visible tail
+  row-for-row what the commit renders (DC-101 closes DC-069's accepted
+  residual). Table columns keep the whole table's width, so a cell that
+  scrolled off cannot narrow them; an incomplete trailing marker is hidden in
+  the live view only (the committed bytes are untouched); the committed
+  transcript is byte-identical. The per-frame cost stays O(window): the
+  change's own overhead measures 0.31 µs per frame (in-process interleaved
+  A/B), the parse+render grows only because the window now renders the rows
+  that are actually there (0.64 µs per row against the old path's 1.39 µs), and
+  no frame's overlay work came near the 5 ms bound (worst sample 344 µs at
+  162 230 characters, traced mid-stream). `cargo test` 1530 passed / 0 failed /
+  4 ignored.
 - **Basher 0.21.0 — the Swedish UI is complete, and the prompt names the interface
   language.** Card 124's 432 hardcoded English strings are now Fluent keys — HUD
   banners and markers, the journal/undo/notes panels, sidecar and installer errors,

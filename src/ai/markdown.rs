@@ -25,6 +25,8 @@
 //! - **tables**: GFM tables become aligned, two-space-separated columns with a
 //!   dashed header rule.
 
+use std::borrow::Cow;
+
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -171,6 +173,21 @@ pub fn parse(markdown: &str) -> Vec<MdLine> {
 /// constraint).
 #[must_use]
 pub fn parse_with_width(markdown: &str, width: usize) -> Vec<MdLine> {
+    parse_windowed(markdown, width, None)
+}
+
+/// Parse `markdown` with the live overlay's windowed context (task 125): the
+/// open table's per-column maxima, which the window may have lost above the
+/// cut.
+///
+/// A column is never *narrowed* by them — they are the widest cell the whole
+/// table has shown — so a table whose widest cell scrolled off the top of the
+/// live window keeps the width the committed parse will give it, instead of
+/// re-flowing every row. The commit path passes `None` and measures the rows
+/// it parses, which is the same number: the live widths converge *to* the
+/// committed ones and never overshoot (DC-045).
+#[must_use]
+pub fn parse_windowed(markdown: &str, width: usize, table_maxima: Option<&[usize]>) -> Vec<MdLine> {
     let options = Options::empty()
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -178,6 +195,7 @@ pub fn parse_with_width(markdown: &str, width: usize) -> Vec<MdLine> {
     let parser = Parser::new_ext(markdown, options);
     let mut builder = Builder::new();
     builder.width = width;
+    builder.table_maxima = table_maxima;
     for event in parser {
         builder.handle(event);
     }
@@ -236,6 +254,672 @@ pub fn overlay_tail(text: &str, min_lines: usize) -> &str {
         Some(p) => &text[start + p + 2..],
         None => &text[start..],
     }
+}
+
+// --- task 125: the live window's block/inline context -----------------------
+
+/// The inline delimiters open at a point in the answer (task 125).
+///
+/// A windowed parse that starts *inside* a construct sees the closer without
+/// its opener (`… more**`), so it renders the delimiters literally. This is
+/// what the context preamble re-opens, and what the trailing-delimiter polish
+/// is seeded with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Inline {
+    strong: bool,
+    emphasis: bool,
+    code: bool,
+    link: bool,
+}
+
+/// The inline construct a delimiter run belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delim {
+    Strong,
+    Emphasis,
+    Code,
+    Link,
+}
+
+impl Inline {
+    /// Whether nothing is open.
+    fn is_empty(self) -> bool {
+        !self.strong && !self.emphasis && !self.code && !self.link
+    }
+
+    /// The opener text that re-establishes this state (`**`, `*`, `` ` ``,
+    /// `[`), outermost first.
+    fn opener(self) -> String {
+        let mut out = String::new();
+        if self.strong {
+            out.push_str("**");
+        }
+        if self.emphasis {
+            out.push('*');
+        }
+        if self.code {
+            out.push('`');
+        }
+        if self.link {
+            out.push('[');
+        }
+        out
+    }
+
+    /// Scan one raw line's inline delimiters into the state.
+    fn scan(&mut self, line: &str) {
+        let _ = walk_inline(line, self);
+    }
+}
+
+/// Set one construct's open flag.
+fn set_open(state: &mut Inline, kind: Delim, open: bool) {
+    match kind {
+        Delim::Strong => state.strong = open,
+        Delim::Emphasis => state.emphasis = open,
+        Delim::Code => state.code = open,
+        Delim::Link => state.link = open,
+    }
+}
+
+/// Forget the opening run a closer just closed.
+fn forget(opened: &mut Vec<((usize, usize), Delim)>, kind: Delim) {
+    if let Some(at) = opened.iter().rposition(|(_, other)| *other == kind) {
+        opened.remove(at);
+    }
+}
+
+/// Walk one line's inline delimiters from `state`, returning the byte ranges
+/// of the runs that *opened* and never closed — the incomplete markers.
+///
+/// The flanking test is a deliberately light reading of CommonMark's rules: a
+/// run of `*`/`_`/`` ` `` opens when a non-space follows it and a space (or
+/// the line's start) precedes it, and closes when a non-space precedes it;
+/// anything else (`2 * 3`) is left alone. Tracking the real delimiter stack is
+/// not worth it here — a miss costs one moment of a literal `**` in the *live*
+/// view, and the committed parse is always exact.
+fn walk_inline(line: &str, state: &mut Inline) -> Vec<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut opened: Vec<((usize, usize), Delim)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                if !state.link {
+                    state.link = true;
+                    opened.push(((i, i + 1), Delim::Link));
+                }
+                i += 1;
+            }
+            b']' if bytes.get(i + 1) == Some(&b'(') => {
+                if state.link {
+                    state.link = false;
+                    forget(&mut opened, Delim::Link);
+                }
+                i += 1;
+            }
+            b'*' | b'_' | b'`' => {
+                let ch = bytes[i];
+                let start = i;
+                while i < bytes.len() && bytes[i] == ch {
+                    i += 1;
+                }
+                let run = i - start;
+                let before_space = start == 0 || bytes[start - 1].is_ascii_whitespace();
+                let after_space = i >= bytes.len() || bytes[i].is_ascii_whitespace();
+                let kind = if ch == b'`' {
+                    Delim::Code
+                } else if run >= 2 {
+                    Delim::Strong
+                } else {
+                    Delim::Emphasis
+                };
+                let open = match kind {
+                    Delim::Strong => state.strong,
+                    Delim::Emphasis => state.emphasis,
+                    Delim::Code => state.code,
+                    Delim::Link => state.link,
+                };
+                if open {
+                    if !before_space {
+                        set_open(state, kind, false);
+                        forget(&mut opened, kind);
+                    }
+                } else if before_space && !after_space {
+                    set_open(state, kind, true);
+                    opened.push(((start, i), kind));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    opened.into_iter().map(|(range, _)| range).collect()
+}
+
+/// [`polish_last_line`] applied to a window's own last line, so the bytes
+/// before it are never touched (and never re-allocated when nothing is
+/// dropped).
+fn polish_window(window: &str, seed: Inline) -> Cow<'_, str> {
+    let start = window.rfind('\n').map_or(0, |at| at + 1);
+    let line = &window[start..];
+    // A fence delimiter is never an inline code span.
+    if fence_open(line).is_some() {
+        return Cow::Borrowed(window);
+    }
+    match polish_last_line(line, seed) {
+        Cow::Borrowed(_) => Cow::Borrowed(window),
+        Cow::Owned(fixed) => Cow::Owned(format!("{}{fixed}", &window[..start])),
+    }
+}
+
+/// Drop the *incomplete* inline markers at the end of the live text (task 125
+/// step 4): the runs of `*`, `_` or `` ` `` that opened inside the last line
+/// and never closed — the literal `**bold`, `*italic` or `` `code `` the user
+/// watches while the model is still writing the closer.
+///
+/// The live path only, and only the window's own last line (never a preamble
+/// line), so the committed transcript keeps the real bytes. Safe by
+/// construction: a *complete* construct (`**bold**`, `` `code` ``) closes its
+/// opener, so nothing is dropped and the styled text is what shows, while an
+/// incomplete one is exactly the marker that was showing literally. An
+/// unmatched `[` is a link opener and is left to the preamble.
+fn polish_last_line(line: &str, seed: Inline) -> Cow<'_, str> {
+    let mut state = seed;
+    let mut ranges = walk_inline(line, &mut state);
+    ranges.retain(|(start, _)| line.as_bytes()[*start] != b'[');
+    if ranges.is_empty() {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0usize;
+    for (start, end) in ranges {
+        out.push_str(&line[at..start]);
+        at = end;
+    }
+    out.push_str(&line[at..]);
+    Cow::Owned(out)
+}
+
+/// The block/inline context of the answer at a line boundary (task 125).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BlockState {
+    /// The open fenced code block: its delimiter character and info string.
+    fence: Option<(char, String)>,
+    /// The open table's raw header cells — the row the cut removed.
+    table: Option<Vec<String>>,
+    /// The open blockquote depth.
+    quote: usize,
+    /// The open list item: its marker's indentation (columns) and the marker.
+    list: Option<(usize, String)>,
+    /// Whether an indented code block is open.
+    indented: bool,
+    /// Whether a paragraph is open (an indented line cannot interrupt one).
+    paragraph: bool,
+    /// The inline delimiters open at the end of the line.
+    inline: Inline,
+}
+
+/// The live overlay's parse input (task 125): a bounded raw window of the
+/// answer with the block/inline context the cut removed restored as a
+/// synthetic preamble.
+pub struct OverlayWindow {
+    /// The text to parse: the preamble followed by the (polished) raw window.
+    pub text: String,
+    /// The rendered lines the preamble contributes at the front of the parse.
+    /// The live renderer drops exactly these — the preamble is context, never
+    /// answer, so the visible rows stay row-for-row the committed ones.
+    pub preamble_lines: usize,
+    /// The open table's per-column maxima (display columns, `CELL_CAP`-capped),
+    /// so a cell that scrolled off the window's top cannot narrow the live
+    /// table.
+    pub table_maxima: Vec<usize>,
+    /// Whether the window is a strict suffix of the answer.
+    pub clipped: bool,
+}
+
+/// An incremental scanner over the answer's block/inline context (task 125).
+///
+/// The live overlay renders a bounded window of the answer's last raw lines
+/// (DC-069: the cut is what keeps the frame time flat), and a window parsed on
+/// its own loses every construct that opened above the cut — the visible tail
+/// then reads as plain reflowed text until the turn commits. This context is
+/// fed the **deltas** as they arrive (the answer only ever grows), so by the
+/// time a frame is composed the state at the cut is a lookup: the frame does
+/// no scanning of the answer at all. The performance budget is a hard
+/// constraint — see the card; nothing here runs in `draw` beyond the O(window)
+/// window itself.
+#[derive(Debug, Clone)]
+pub struct BlockContext {
+    /// The state at the end of the fed text.
+    state: BlockState,
+    /// The state at the start of every line where it changed, in order. The
+    /// first entry is line 0, so a lookup is always defined.
+    marks: Vec<(usize, BlockState)>,
+    /// The number of complete (newline-terminated) lines fed.
+    lines: usize,
+    /// The current, not-yet-terminated line.
+    pending: String,
+    /// The previous line's cells, when it looked like a table row: a row only
+    /// *becomes* a table once its delimiter row arrives.
+    pending_row: Option<Vec<String>>,
+    /// The open table's per-column maxima, kept for the whole table: a cell
+    /// that scrolled off the live window must never narrow a column (step 5).
+    table_maxima: Vec<usize>,
+}
+
+impl Default for BlockContext {
+    /// The empty context. The line-0 mark is what makes `state_at_line` total,
+    /// so it is set here rather than left to a derived (empty) `Vec`.
+    fn default() -> Self {
+        Self {
+            state: BlockState::default(),
+            marks: vec![(0, BlockState::default())],
+            lines: 0,
+            pending: String::new(),
+            pending_row: None,
+            table_maxima: Vec::new(),
+        }
+    }
+}
+
+impl BlockContext {
+    /// An empty context: the start of a turn's answer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one answer delta. O(delta), and called where the answer already
+    /// accumulates (`AgentEvent::ContentDelta`) — never from the frame.
+    pub fn feed(&mut self, delta: &str) {
+        let mut rest = delta;
+        while let Some(at) = rest.find('\n') {
+            self.pending.push_str(&rest[..at]);
+            rest = &rest[at + 1..];
+            let line = std::mem::take(&mut self.pending);
+            self.push_line(&line);
+        }
+        self.pending.push_str(rest);
+    }
+
+    /// The live overlay's parse input for `text`, the answer this context was
+    /// fed: the bounded window plus the context the cut removed.
+    #[must_use]
+    pub fn overlay_window(&self, text: &str, min_lines: usize) -> OverlayWindow {
+        let window = overlay_tail(text, min_lines);
+        let clipped = window.len() != text.len();
+        let last_state = self.state_at_line(self.last_line_index());
+        // The trailing-delimiter polish (step 4) runs on the window's own last
+        // line, and only where that line is prose: inside a fence or a table
+        // cell a `*` is literal text (`let v = *p;`) and must survive.
+        let polished = if last_state.fence.is_none() && last_state.table.is_none() {
+            polish_window(window, last_state.inline)
+        } else {
+            Cow::Borrowed(window)
+        };
+        if !clipped {
+            // Nothing was cut, so nothing is missing: the window parses on its
+            // own exactly as the full answer does for those rows.
+            return OverlayWindow {
+                text: polished.into_owned(),
+                preamble_lines: 0,
+                table_maxima: Vec::new(),
+                clipped,
+            };
+        }
+        // The window starts after the `min_lines`-th newline counted from the
+        // end, so its first line is `lines - newlines` (this context counts
+        // every newline the answer has, in order).
+        let newlines = window.bytes().filter(|byte| *byte == b'\n').count();
+        let first_line = self.lines.saturating_sub(newlines);
+        let state = self.state_at_line(first_line);
+        let (preamble, preamble_lines) = preamble_for(state);
+        // A preamble that ends in a newline is a set of whole lines; the
+        // count must match what it renders. An inline opener (no newline) is
+        // *prepended to the window's first line* and renders no line of its
+        // own.
+        debug_assert!(
+            !preamble.ends_with('\n') || parse_with_width(&preamble, 0).len() == preamble_lines,
+            "the preamble must contribute exactly its declared lines: {preamble:?}"
+        );
+        let table_maxima = if state.table.is_some() {
+            self.table_maxima.clone()
+        } else {
+            Vec::new()
+        };
+        OverlayWindow {
+            text: format!("{preamble}{polished}"),
+            preamble_lines,
+            table_maxima,
+            clipped,
+        }
+    }
+
+    /// The state at the start of line `line`. The marks are sparse (one per
+    /// change), so this is a binary search, not a walk.
+    #[must_use]
+    fn state_at_line(&self, line: usize) -> &BlockState {
+        let mut low = 0usize;
+        let mut high = self.marks.len();
+        while low + 1 < high {
+            let mid = (low + high) / 2;
+            if self.marks[mid].0 <= line {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        &self.marks[low].1
+    }
+
+    /// The index of the answer's last line: the pending one when the answer
+    /// does not end in a newline.
+    #[must_use]
+    fn last_line_index(&self) -> usize {
+        if self.pending.is_empty() {
+            self.lines.saturating_sub(1)
+        } else {
+            self.lines
+        }
+    }
+
+    /// Advance over one complete raw line, recording a mark where the state
+    /// changed.
+    fn push_line(&mut self, line: &str) {
+        let before = self.state.clone();
+        self.step(line);
+        if self.state != before {
+            self.marks.push((self.lines + 1, self.state.clone()));
+        }
+        self.lines += 1;
+    }
+
+    /// Grow the open table's per-column maxima from one row.
+    fn record_row(&mut self, cells: &[String]) {
+        if self.table_maxima.len() < cells.len() {
+            self.table_maxima.resize(cells.len(), 0);
+        }
+        for (index, cell) in cells.iter().enumerate() {
+            let width = cell_width(cell);
+            self.table_maxima[index] = self.table_maxima[index].max(width);
+        }
+    }
+
+    /// Advance the state over one complete raw line.
+    fn step(&mut self, line: &str) {
+        // Inside a fence everything is literal until its own closing
+        // delimiter — a blank line included, which is exactly how
+        // `overlay_tail`'s blank-line search can cut *inside* a code block.
+        if let Some((ch, _)) = self.state.fence {
+            if fence_close(line, ch) {
+                self.state.fence = None;
+            }
+            return;
+        }
+        // A table runs while its own rows do.
+        if self.state.table.is_some() {
+            if let Some(cells) = table_cells(line) {
+                self.record_row(&cells);
+                return;
+            }
+            self.state.table = None;
+        }
+        let (quote, body) = split_quote(line);
+        if body.trim().is_empty() {
+            // A blank line ends the blockquote, the list item and the
+            // indented code block (the blockquote's own empty line is not a
+            // continuation in the answer's raw text).
+            self.state.quote = 0;
+            self.state.list = None;
+            self.state.indented = false;
+            self.state.paragraph = false;
+            self.state.inline = Inline::default();
+            self.pending_row = None;
+            return;
+        }
+        // A container's own prefix, or the previous depth for a lazy
+        // continuation (a line that belongs to the open blockquote without
+        // repeating its marker).
+        if quote > 0 {
+            self.state.quote = quote;
+        }
+        // A fence opener.
+        if let Some((ch, info)) = fence_open(body) {
+            self.state.fence = Some((ch, info));
+            self.state.indented = false;
+            self.state.paragraph = false;
+            self.state.inline = Inline::default();
+            self.pending_row = None;
+            return;
+        }
+        // A table's delimiter row is what turns the remembered header row
+        // into a table.
+        let cells = table_cells(body);
+        if let Some(cells) = &cells {
+            if is_delimiter_row(cells) {
+                if let Some(header) = self.pending_row.take() {
+                    // The maxima cover the *body* rows: the header is always
+                    // above the cut, so the preamble re-emits it and the
+                    // parse measures it exactly.
+                    self.table_maxima = Vec::new();
+                    self.state.table = Some(header);
+                    self.state.indented = false;
+                    self.state.paragraph = false;
+                    self.state.inline = Inline::default();
+                    return;
+                }
+            }
+        }
+        self.pending_row = cells;
+        // An indented code block cannot interrupt a paragraph.
+        if !self.state.paragraph && is_indented(body) {
+            self.state.indented = true;
+            self.state.list = None;
+            self.state.inline = Inline::default();
+            return;
+        }
+        self.state.indented = false;
+        // A list item opens one; an indented line continues it.
+        if let Some(marker) = list_marker(body) {
+            self.state.list = Some(marker);
+        } else if !body.starts_with(' ') {
+            self.state.list = None;
+        }
+        self.state.paragraph = true;
+        self.state.inline.scan(body);
+    }
+}
+
+/// The synthetic opener lines the cut removed (task 125 step 2), and how many
+/// rendered lines they contribute at the front of the parse.
+///
+/// The count is structural — a fence's `· lang` label exists only for a
+/// non-empty info string, a table's header and its dashed rule are two rows,
+/// and a re-opened container's own empty line renders nothing — and a debug
+/// build checks it against what the parse actually produced.
+fn preamble_for(state: &BlockState) -> (String, usize) {
+    let container = "> ".repeat(state.quote);
+    let mut out = String::new();
+    let mut lines = 0usize;
+    if let Some((ch, info)) = &state.fence {
+        out.push_str(&container);
+        out.push_str(&ch.to_string().repeat(3));
+        out.push_str(info);
+        out.push('\n');
+        lines += usize::from(!info.is_empty());
+    } else if let Some(header) = &state.table {
+        if !header.is_empty() {
+            out.push_str(&container);
+            out.push_str(&format!("| {} |\n", header.join(" | ")));
+            out.push_str(&container);
+            out.push_str(&format!("| {} |\n", vec!["---"; header.len()].join(" | ")));
+            lines += 2;
+        }
+    } else if state.quote > 0 || state.list.is_some() {
+        // A lazy continuation: the window's first line belongs to a container
+        // it no longer names. The marker sits at column 0 (a deeper indent
+        // would read as an indented code block), and an empty container line
+        // renders nothing, so re-opening it costs no visible row.
+        out.push_str(&container);
+        if let Some((_, marker)) = &state.list {
+            out.push_str(marker);
+        }
+        out.push('\n');
+    }
+    // An inline construct that opened above the cut: its opener goes on the
+    // window's first line. Only when no block opener was emitted — inside a
+    // container the opener would have to be spliced past the container's own
+    // prefix, which is left as a residual (the committed parse is exact).
+    if out.is_empty() && !state.indented && !state.inline.is_empty() {
+        out.push_str(&state.inline.opener());
+    }
+    (out, lines)
+}
+
+/// Split a line's blockquote prefix off: the depth and the rest.
+fn split_quote(line: &str) -> (usize, &str) {
+    let mut rest = line;
+    let mut depth = 0usize;
+    loop {
+        let trimmed = rest.trim_start_matches(' ');
+        if rest.len() - trimmed.len() > 3 || !trimmed.starts_with('>') {
+            break;
+        }
+        let after = &trimmed[1..];
+        if !after.is_empty() && !after.starts_with(' ') {
+            break;
+        }
+        depth += 1;
+        rest = after.strip_prefix(' ').unwrap_or(after);
+    }
+    (depth, rest)
+}
+
+/// The opening fence of a line, if it has one: the delimiter character and the
+/// info string.
+fn fence_open(body: &str) -> Option<(char, String)> {
+    let trimmed = body.trim_start_matches(' ');
+    if body.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let run = trimmed.chars().take_while(|c| *c == ch).count();
+    if run < 3 {
+        return None;
+    }
+    let info = trimmed
+        .chars()
+        .skip(run)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    // A backtick fence's info string may not contain a backtick.
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    Some((ch, info))
+}
+
+/// Whether a line closes a fence opened with `ch`.
+fn fence_close(line: &str, ch: char) -> bool {
+    let trimmed = line.trim();
+    let run = trimmed.chars().take_while(|c| *c == ch).count();
+    run >= 3 && trimmed.chars().skip(run).all(|c| c == ' ' || c == '\t')
+}
+
+/// A line's table cells, when it looks like a table row (a leading pipe — the
+/// form every model answer uses).
+fn table_cells(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    let body = trimmed.strip_prefix('|')?;
+    let body = body.strip_suffix('|').unwrap_or(body);
+    Some(body.split('|').map(|cell| cell.trim().to_owned()).collect())
+}
+
+/// Whether a row of cells is a GFM delimiter row (`---`, `:--:`, …).
+fn is_delimiter_row(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let core = cell.trim_matches(':');
+            !core.is_empty() && core.chars().all(|c| c == '-')
+        })
+}
+
+/// Whether a line is indented four columns (an indented code block).
+fn is_indented(body: &str) -> bool {
+    body.starts_with("    ") || body.starts_with('\t')
+}
+
+/// A list item's marker: its indentation (columns) and the marker text.
+fn list_marker(body: &str) -> Option<(usize, String)> {
+    let indent = body.chars().take_while(|c| *c == ' ').count();
+    let rest = &body[indent..];
+    let first = rest.chars().next()?;
+    if first == '-' || first == '+' || first == '*' {
+        if rest.starts_with("- ") || rest.starts_with("+ ") || rest.starts_with("* ") {
+            return Some((indent, rest[..2].to_owned()));
+        }
+        return None;
+    }
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+    let after = rest.chars().nth(digits)?;
+    if (after == '.' || after == ')') && rest.chars().nth(digits + 1) == Some(' ') {
+        return Some((indent, format!("{}. ", &rest[..digits])));
+    }
+    None
+}
+
+/// A table cell's rendered width. The inline markers the parser *removes* are
+/// taken out first, so a `**bold**` cell measures like the committed parse
+/// measures it: the maxima may undershoot a cell with unusual literal markers
+/// (the live column is then narrower and the commit widens it), but they never
+/// overshoot and narrow a column the commit keeps. An intraword `_` is part of
+/// the word (`a_very_long_name` is one cell), not emphasis.
+fn cell_width(cell: &str) -> usize {
+    let mut text = String::with_capacity(cell.len());
+    let mut last: Option<char> = None;
+    let mut chars = cell.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' | '`' | '~' => {}
+            '_' => {
+                let before_word = last.is_some_and(|c| c.is_alphanumeric());
+                let after_word = chars.peek().is_some_and(|c| c.is_alphanumeric());
+                if before_word && after_word {
+                    text.push('_');
+                    last = Some('_');
+                }
+            }
+            // A link's text is what renders; its target is not.
+            '[' => {
+                for inner in chars.by_ref() {
+                    if inner == ']' {
+                        break;
+                    }
+                    text.push(inner);
+                }
+                if chars.peek() == Some(&'(') {
+                    for inner in chars.by_ref() {
+                        if inner == ')' {
+                            break;
+                        }
+                    }
+                }
+                last = text.chars().last();
+            }
+            _ => {
+                text.push(ch);
+                last = Some(ch);
+            }
+        }
+    }
+    display_width(&text).min(CELL_CAP)
 }
 
 /// Whether two spans carry the same style (so they can merge).
@@ -571,6 +1255,13 @@ fn sgr_for_span(span: &MdSpan) -> String {
     codes.join(";")
 }
 
+/// One table cell's width is never grown past this: a paragraph pasted into a
+/// cell must not push every other column off the row.
+const CELL_CAP: usize = 40;
+
+/// A table column is never shrunk below this either.
+const MIN_COLUMN: usize = 6;
+
 /// A nested list's state (its numbering and kind).
 struct ListState {
     ordered: bool,
@@ -588,7 +1279,7 @@ struct Table {
 }
 
 /// A small state machine that walks pulldown-cmark events into [`MdLine`]s.
-struct Builder {
+struct Builder<'a> {
     lines: Vec<MdLine>,
     current: Vec<MdSpan>,
     /// First-row indent for the line being built (see [`MdLine::indent`]).
@@ -617,9 +1308,13 @@ struct Builder {
     table: Option<Table>,
     /// The rendering width, for laying tables out (0 = unconstrained).
     width: usize,
+    /// The live overlay's per-column table maxima (task 125): the widest cell
+    /// the *whole* table has shown, which the windowed parse may have lost
+    /// above its cut. Consumed by the first table the parse emits.
+    table_maxima: Option<&'a [usize]>,
 }
 
-impl Builder {
+impl<'a> Builder<'a> {
     fn new() -> Self {
         Self {
             lines: Vec::new(),
@@ -639,6 +1334,7 @@ impl Builder {
             prefixed: false,
             table: None,
             width: 0,
+            table_maxima: None,
         }
     }
 
@@ -1001,12 +1697,6 @@ impl Builder {
     /// No box glyphs: `│`/`┼` are East-Asian-width ambiguous and would
     /// misalign on some terminals. Two spaces separate the columns.
     fn emit_table(&mut self, table: Table) {
-        /// One column's width is never grown past this (a paragraph pasted
-        /// into a cell must not push every other column off the row).
-        const CELL_CAP: usize = 40;
-        /// A column is never shrunk below this either.
-        const MIN_COLUMN: usize = 6;
-
         if table.rows.is_empty() {
             return;
         }
@@ -1018,6 +1708,15 @@ impl Builder {
         for row in &table.rows {
             for (index, cell) in row.iter().enumerate() {
                 widths[index] = widths[index].max(display_width(cell).min(CELL_CAP));
+            }
+        }
+        // The live overlay's window may have lost the widest cells above its
+        // cut; the turn's own maxima (task 125) keep the column as wide as the
+        // whole table is, so the live layout equals the committed one. Only
+        // the first table in the parse consumes them (the preamble's table).
+        if let Some(maxima) = self.table_maxima.take() {
+            for (index, width) in widths.iter_mut().enumerate() {
+                *width = (*width).max(maxima.get(index).copied().unwrap_or(0).min(CELL_CAP));
             }
         }
         // Fit the available width by shrinking the widest column, one cell at
@@ -1621,6 +2320,492 @@ mod tests {
         // bar: the bar's East-Asian width is ambiguous across terminals).
         assert_eq!(ANSWER_INDENT, "  ");
         assert_eq!(ANSWER_INDENT.chars().count(), 2);
+    }
+
+    // --- task 125: the live window's block/inline context ---
+
+    /// A context fed the whole text in one delta.
+    fn context_of(text: &str) -> BlockContext {
+        let mut context = BlockContext::new();
+        context.feed(text);
+        context
+    }
+
+    /// A rendered line's text.
+    fn line_string(line: &Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    /// The live path's lines for `text`: the window, the parse (with its
+    /// table maxima), the render, and the preamble's own rows dropped —
+    /// exactly what `compose_overlay` and `push_panel_window` do.
+    fn live_lines(
+        text: &str,
+        context: &BlockContext,
+        min_lines: usize,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        let window = context.overlay_window(text, min_lines);
+        let maxima = (!window.table_maxima.is_empty()).then_some(window.table_maxima.as_slice());
+        let md = parse_windowed(&window.text, width, maxima);
+        let mut lines = to_ratatui_lines(&md, width);
+        lines.drain(..window.preamble_lines.min(lines.len()));
+        lines
+    }
+
+    fn live_rows(
+        text: &str,
+        context: &BlockContext,
+        min_lines: usize,
+        width: usize,
+    ) -> Vec<String> {
+        live_lines(text, context, min_lines, width)
+            .iter()
+            .map(line_string)
+            .collect()
+    }
+
+    /// The full parse's rows — the committed reference the live tail must
+    /// agree with (DC-045).
+    fn full_rows(text: &str, width: usize) -> Vec<String> {
+        to_ratatui_lines(&parse_with_width(text, width), width)
+            .iter()
+            .map(line_string)
+            .collect()
+    }
+
+    /// The window's rows must be the *tail* of the full parse's rows.
+    fn assert_live_tail_is_the_full_tail(text: &str, min_lines: usize, width: usize) {
+        let full = full_rows(text, width);
+        let live = live_rows(text, &context_of(text), min_lines, width);
+        assert!(!live.is_empty(), "the live window rendered nothing");
+        let n = live.len();
+        assert!(
+            n <= full.len(),
+            "the window is longer than the answer: {live:?}"
+        );
+        assert_eq!(
+            &full[full.len() - n..],
+            &live[..],
+            "the live tail must equal the full parse's tail"
+        );
+    }
+
+    #[test]
+    fn the_context_reports_an_open_fence_and_its_info_string() {
+        let open = context_of("```rust\nlet x = 1;\n");
+        assert_eq!(open.state.fence, Some(('`', "rust".to_owned())));
+        // A bare fence carries an empty info string…
+        assert_eq!(
+            context_of("```\ncode\n").state.fence,
+            Some(('`', String::new()))
+        );
+        // …and a closing delimiter ends it.
+        assert_eq!(context_of("```rust\ncode\n```\n").state.fence, None);
+        // A tilde fence is a fence too.
+        assert_eq!(
+            context_of("~~~sh\nx\n").state.fence,
+            Some(('~', "sh".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_context_reports_an_open_table_with_its_header() {
+        let context = context_of("| name | status |\n| --- | --- |\n| a | ok |\n");
+        assert_eq!(
+            context.state.table,
+            Some(vec!["name".to_owned(), "status".to_owned()])
+        );
+        // A row line that is never followed by a delimiter row is prose, not a
+        // table.
+        assert_eq!(
+            context_of("| not | a table |\njust text\n").state.table,
+            None
+        );
+        // …and a blank line after the table closes it.
+        assert_eq!(
+            context_of("| a | b |\n| --- | --- |\n| 1 | 2 |\n\ntext\n")
+                .state
+                .table,
+            None
+        );
+    }
+
+    #[test]
+    fn the_context_reports_an_open_indented_code_block() {
+        let context = context_of("text\n\n    code one\n    code two\n");
+        assert!(context.state.indented, "{:?}", context.state);
+        // An indented line inside a paragraph is a lazy continuation, not code.
+        assert!(!context_of("a paragraph\n    more of it\n").state.indented);
+    }
+
+    #[test]
+    fn the_context_reports_a_blockquote_depth() {
+        assert_eq!(context_of("> quoted\n").state.quote, 1);
+        assert_eq!(context_of("> > deep\n").state.quote, 2);
+        // A lazy continuation keeps the depth; a blank line ends it.
+        assert_eq!(context_of("> quoted\nlazily continued\n").state.quote, 1);
+        assert_eq!(context_of("> quoted\n\nafter\n").state.quote, 0);
+    }
+
+    #[test]
+    fn the_context_reports_a_nested_list_marker() {
+        let context = context_of("- one\n  - deep\n- two\n");
+        // The last line is a top-level item again…
+        assert_eq!(context.state.list, Some((0, "- ".to_owned())));
+        // …and the nesting of the line before it is visible at its own line.
+        assert_eq!(
+            context.state_at_line(2).list,
+            Some((2, "- ".to_owned())),
+            "the nested item's marker and indentation"
+        );
+        // An ordered item keeps its number in the marker.
+        assert_eq!(
+            context_of("3. three\n").state.list,
+            Some((0, "3. ".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_context_tracks_the_inline_delimiters_across_lines() {
+        let context = context_of("a **bold opener\nand its text\n");
+        assert!(context.state.inline.strong, "{:?}", context.state.inline);
+        assert_eq!(context.state.inline.opener(), "**");
+        // A closer empties it again.
+        assert!(context_of("**bold**\n").state.inline.is_empty());
+        // `` `code `` and `*italic` are tracked too.
+        assert_eq!(context_of("a `code span\n").state.inline.opener(), "`");
+        assert_eq!(context_of("an *italic\n").state.inline.opener(), "*");
+        // `2 * 3` is not a construct.
+        assert!(context_of("2 * 3 * 4\n").state.inline.is_empty());
+    }
+
+    #[test]
+    fn feeding_in_deltas_equals_feeding_at_once() {
+        let text = "intro\n\n```rust\nlet x = 1;\nlet y = 2;\n```\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n";
+        let at_once = context_of(text);
+        let mut in_deltas = BlockContext::new();
+        for chunk in text.as_bytes().chunks(3) {
+            in_deltas.feed(std::str::from_utf8(chunk).expect("ascii"));
+        }
+        assert_eq!(at_once.state, in_deltas.state);
+        assert_eq!(at_once.lines, in_deltas.lines);
+        assert_eq!(at_once.table_maxima, in_deltas.table_maxima);
+    }
+
+    #[test]
+    fn a_cut_fence_renders_like_the_full_parse() {
+        let body: String = (0..60).map(|i| format!("let x{i} = {i};\n")).collect();
+        let text = format!("```rust\n{body}```\n");
+        assert_live_tail_is_the_full_tail(&text, 10, 40);
+        let live = live_rows(&text, &context_of(&text), 10, 40);
+        // The code bar is back, one statement per row — the joined paragraph
+        // the owner saw is gone.
+        assert!(live.len() >= 5, "{live:?}");
+        assert!(
+            live.iter().all(|row| row.starts_with("| let x")),
+            "{live:?}"
+        );
+    }
+
+    #[test]
+    fn a_cut_bare_fence_renders_like_the_full_parse() {
+        // No info string: the preamble contributes no label row at all.
+        let body: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        let text = format!("```\n{body}```\n");
+        assert_live_tail_is_the_full_tail(&text, 8, 40);
+    }
+
+    #[test]
+    fn a_cut_table_renders_like_the_full_parse() {
+        let mut text = String::from("| name | status |\n| --- | --- |\n");
+        text.push_str("| a_very_long_name_indeed | ok |\n");
+        for i in 2..40 {
+            text.push_str(&format!("| row{i} | ok |\n"));
+        }
+        assert_live_tail_is_the_full_tail(&text, 10, 60);
+        let live = live_rows(&text, &context_of(&text), 10, 60);
+        assert!(!live.iter().any(|row| row.contains('|')), "{live:?}");
+    }
+
+    #[test]
+    fn a_cut_indented_code_block_renders_like_the_full_parse() {
+        let body: String = (0..30).map(|i| format!("    code line {i}\n")).collect();
+        let text = format!("text\n\n{body}");
+        assert_live_tail_is_the_full_tail(&text, 8, 40);
+    }
+
+    #[test]
+    fn a_cut_blockquote_renders_like_the_full_parse() {
+        // Hard breaks keep one source line per rendered row, so the tail can
+        // be compared row for row.
+        let body: String = (0..30).map(|i| format!("> quoted line {i}  \n")).collect();
+        let text = format!("intro\n\n{body}");
+        assert_live_tail_is_the_full_tail(&text, 8, 40);
+        let live = live_rows(&text, &context_of(&text), 8, 40);
+        assert!(live.iter().all(|row| row.starts_with("> ")), "{live:?}");
+    }
+
+    #[test]
+    fn a_cut_nested_list_renders_like_the_full_parse() {
+        let mut text = String::from("intro\n\n");
+        for i in 0..30 {
+            text.push_str(&format!("- item {i}\n  - nested {i}\n"));
+        }
+        assert_live_tail_is_the_full_tail(&text, 8, 40);
+        let live = live_rows(&text, &context_of(&text), 8, 40);
+        assert!(
+            live.iter().any(|row| row.starts_with("  • nested")),
+            "{live:?}"
+        );
+    }
+
+    #[test]
+    fn an_emphasis_that_opened_above_the_cut_stays_bold() {
+        let text = "intro\n\n**bold text that opened above the cut\nand continues here**\n";
+        let live = live_lines(text, &context_of(text), 2, 60);
+        assert_eq!(
+            live.len(),
+            1,
+            "{:?}",
+            live.iter().map(line_string).collect::<Vec<_>>()
+        );
+        // The trailing `**` is no longer printed literally, and the text is
+        // bold — the whole point of the inline preamble.
+        assert_eq!(line_string(&live[0]), "and continues here");
+        // The words are bold (the separator spaces are deliberately plain).
+        assert!(
+            live[0]
+                .spans
+                .iter()
+                .filter(|span| !span.content.trim().is_empty())
+                .all(|span| span.style.add_modifier.contains(Modifier::BOLD)),
+            "not bold: {:?}",
+            live[0].spans
+        );
+    }
+
+    #[test]
+    fn an_unmatched_link_opener_above_the_cut_is_re_opened() {
+        let text = "see [the docs\nand the target](https://example.com) here\n";
+        // `min_lines = 2`: the answer's trailing newline makes its last raw
+        // line empty, so the window is the two lines before it.
+        let live = live_rows(text, &context_of(text), 2, 60);
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert_eq!(live[0], "and the target here");
+        let lines = live_lines(text, &context_of(text), 2, 60);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|span| span.style.add_modifier.contains(Modifier::UNDERLINED)),
+            "the link is not underlined: {:?}",
+            lines[0].spans
+        );
+    }
+
+    // --- the trailing-delimiter polish (step 4) ---
+
+    #[test]
+    fn an_incomplete_marker_is_hidden_live_and_kept_in_the_commit() {
+        let text = "here is **bold text with no closer yet";
+        // Live: the dangling `**` is dropped, so the words show plain.
+        assert_eq!(
+            live_rows(text, &context_of(text), 10, 80),
+            vec!["here is bold text with no closer yet".to_owned()]
+        );
+        // Committed: the bytes are untouched — the marker is still in the
+        // answer, and the commit renders it (DC-045's exception, exactly).
+        let committed = to_ansi_lines_wrapped(&parse_with_width(text, 80), 80);
+        assert!(committed[0].contains("**"), "{:?}", committed[0]);
+    }
+
+    #[test]
+    fn a_complete_construct_is_never_polished() {
+        let none = Inline::default();
+        assert_eq!(polish_last_line("a **bold** word", none), "a **bold** word");
+        assert_eq!(polish_last_line("a `code` word", none), "a `code` word");
+        assert_eq!(polish_last_line("2 * 3 * 4", none), "2 * 3 * 4");
+        assert_eq!(polish_last_line("snake_case_name", none), "snake_case_name");
+        // A closer that closes a construct opened *above* the cut is kept.
+        let seeded = Inline {
+            strong: true,
+            ..Inline::default()
+        };
+        assert_eq!(polish_last_line("more**", seeded), "more**");
+        // …and the window's own last line is the only one touched.
+        let window = "a **bold** opener\nand a `dangling one";
+        let polished = polish_window(window, none);
+        assert!(polished.contains("**bold**"), "{polished:?}");
+        assert!(!polished.contains("`dangling"), "{polished:?}");
+    }
+
+    #[test]
+    fn the_polish_never_touches_a_fence_or_a_table_line() {
+        // A fence's last line is code: `let v = *p;` must survive (the window
+        // is cut inside the fence, so its label row is the preamble's).
+        let body: String = (0..20).map(|i| format!("let x{i} = {i};\n")).collect();
+        let code = format!("```rust\n{body}let v = *p;\n");
+        let context = context_of(&code);
+        let live = live_rows(&code, &context, 4, 40);
+        assert!(live.len() >= 3, "{live:?}");
+        assert!(live.iter().any(|row| row == "| let v = *p;"), "{live:?}");
+        // A table cell's `*` is literal text too.
+        let table = "| a | b |\n| --- | --- |\n| *p | ok |\n";
+        let live = live_rows(table, &context_of(table), 10, 40);
+        assert!(live.iter().any(|row| row.contains("*p")), "{live:?}");
+        // A fence delimiter is not an inline code span.
+        assert_eq!(polish_window("```rust", Inline::default()), "```rust");
+    }
+
+    // --- the monotonic column widths (step 5) ---
+
+    #[test]
+    fn a_table_whose_wide_cell_scrolled_off_keeps_its_column_width() {
+        let mut text = String::from("| name | status |\n| --- | --- |\n");
+        text.push_str("| a_very_long_name_indeed | ok |\n");
+        for i in 2..20 {
+            text.push_str(&format!("| row{i} | ok |\n"));
+        }
+        let live = live_rows(&text, &context_of(&text), 5, 60);
+        assert!(live.len() >= 4, "{live:?}");
+        for row in &live {
+            let base = row.len() - row.trim_start().len();
+            let status = row.find("ok").expect("the status column");
+            assert_eq!(
+                status - base,
+                "a_very_long_name_indeed".len() + 2,
+                "the widest cell's width was lost: {row:?}"
+            );
+        }
+        // Without the maxima the window narrows to the rows it can see — the
+        // flicker the card forbids (this is the pre-change live path: the
+        // window parsed on its own).
+        let context = context_of(&text);
+        let window = context.overlay_window(&text, 5);
+        let without = to_ratatui_lines(&parse_with_width(&window.text, 60), 60);
+        let row = without
+            .iter()
+            .map(line_string)
+            .find(|row| row.starts_with("row1"))
+            .expect("a body row");
+        let base = row.len() - row.trim_start().len();
+        assert_ne!(
+            row.find("ok").expect("status") - base,
+            "a_very_long_name_indeed".len() + 2
+        );
+    }
+
+    // --- the committed bytes are the reference (step 6) ---
+
+    #[test]
+    fn the_windowed_parse_is_the_plain_parse_without_maxima() {
+        let text = "# H\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n- one\n- two\n\n```rust\nlet x = 1;\n```\n";
+        assert_eq!(
+            to_ansi_lines_wrapped(&parse_with_width(text, 40), 40),
+            to_ansi_lines_wrapped(&parse_windowed(text, 40, None), 40)
+        );
+    }
+
+    #[test]
+    fn a_window_that_cut_nothing_is_the_answer_itself() {
+        // The live view of a short answer is the answer's own bytes: no
+        // preamble, no maxima, and nothing dropped.
+        let text = "one\n\ntwo\n";
+        let context = context_of(text);
+        let window = context.overlay_window(text, 100);
+        assert!(!window.clipped);
+        assert_eq!(window.text, text);
+        assert_eq!(window.preamble_lines, 0);
+        assert!(window.table_maxima.is_empty());
+        // …and its rows are the full parse's rows, byte for byte.
+        assert_eq!(full_rows(text, 40), live_rows(text, &context, 100, 40));
+    }
+
+    #[test]
+    fn a_clipped_window_keeps_the_answer_ending_exactly() {
+        // The DC-045 agreement property the existing tail test protects: the
+        // live text still ends at the answer's end (plus the preamble in
+        // front of it).
+        let mut text = String::new();
+        for i in 0..80 {
+            text.push_str(&format!(
+                "## Heading {i}\n\nsome body text {i} with words\n\n"
+            ));
+        }
+        let context = context_of(&text);
+        let window = context.overlay_window(&text, 60);
+        assert!(window.clipped);
+        assert!(
+            window.text.ends_with(&text[text.len() - 20..]),
+            "{}",
+            window.text
+        );
+        assert_eq!(
+            full_rows(&text, 40).last(),
+            live_rows(&text, &context, 60, 40).last()
+        );
+    }
+
+    // --- the performance budget (DC-069's measurement, task 125) ---
+
+    /// A ~150k-character answer of the shape the owner streams.
+    fn big_answer(blocks: usize) -> String {
+        let mut text = String::new();
+        for i in 0..blocks {
+            text.push_str(&format!("Paragraph {i}: {}\n\n", "word ".repeat(60)));
+            let body: String = (0..120).map(|j| format!("let x{j} = {j};\n")).collect();
+            text.push_str(&format!("```rust\n{body}```\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn the_windowed_parse_stays_flat_at_150k_characters() {
+        let big = big_answer(80);
+        assert!(big.len() > 150_000, "{} chars", big.len());
+        let context = context_of(&big);
+        let at = std::time::Instant::now();
+        let live = live_rows(&big, &context, 24, 78);
+        let windowed = at.elapsed();
+        let at = std::time::Instant::now();
+        let full = full_rows(&big, 78);
+        let whole = at.elapsed();
+        assert!(!live.is_empty());
+        assert!(full.len() > live.len());
+        // O(window), not O(answer): the window is a few dozen rows of a 150k
+        // answer, so it must be an order of magnitude cheaper than the parse
+        // DC-069 removed from the frame path.
+        assert!(
+            windowed * 10 < whole,
+            "windowed {windowed:?} vs full {whole:?} at {} chars",
+            big.len()
+        );
+        // …and it must not grow with the answer either: the same window of a
+        // ten-times-shorter answer costs the same.
+        let small = big_answer(8);
+        let small_context = context_of(&small);
+        let at = std::time::Instant::now();
+        let _ = live_rows(&small, &small_context, 24, 78);
+        let small_windowed = at.elapsed();
+        assert!(
+            windowed < small_windowed * 4 + std::time::Duration::from_millis(2),
+            "the window grew with the answer: {windowed:?} at {} chars vs {small_windowed:?} at {}",
+            big.len(),
+            small.len()
+        );
+        // The DC-069 gate itself, on a release build: no frame's render work
+        // over 5 ms. (A debug build is ~10x slower and asserts the ratio
+        // above instead.)
+        if !cfg!(debug_assertions) {
+            assert!(
+                windowed < std::time::Duration::from_millis(5),
+                "the overlay's window work took {windowed:?}"
+            );
+        }
     }
 
     #[test]

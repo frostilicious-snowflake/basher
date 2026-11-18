@@ -1202,10 +1202,18 @@ impl CompactionNote {
 /// marker) and accumulates the streamed text (shown when the marker is
 /// uncollapsed with Tab); a tool start pushes an activity entry; a tool
 /// finish completes it (status); a notice is appended; content deltas extend
-/// the answer; a compaction event (task 022) sets the compaction note.
-/// Approval and `Finished` events are handled on the turn itself, not here.
+/// the answer — and the answer's block context (task 125), which is what lets
+/// the live overlay's bounded window keep the styling of a construct that
+/// opened above its cut. The context is fed here, on the delta, so the frame
+/// never scans the answer (the performance budget is a hard constraint).
+/// A compaction event (task 022) sets the compaction note. Approval and
+/// `Finished` events are handled on the turn itself, not here.
+// The turn's fields are passed separately so this pure core is unit-testable
+// without an `App` (and without a PTY); the context is one more of them.
+#[allow(clippy::too_many_arguments)]
 fn apply_event_to_turn(
     answer: &mut String,
+    context: &mut crate::ai::markdown::BlockContext,
     reasoning: &mut bool,
     reasoning_text: &mut String,
     activity: &mut Vec<ActivityEntry>,
@@ -1219,6 +1227,7 @@ fn apply_event_to_turn(
             reasoning_text.push_str(&text);
         }
         AgentEvent::ContentDelta(text) => {
+            context.feed(&text);
             answer.push_str(&text);
         }
         AgentEvent::ToolStarted {
@@ -2836,6 +2845,11 @@ struct ActiveTurn {
     state_rx: Receiver<TurnOutcome>,
     /// Accumulated visible answer text (ContentDeltas).
     answer: String,
+    /// The answer's block/inline context (task 125), advanced on every
+    /// `ContentDelta` — never on the frame. It is what lets the live overlay's
+    /// bounded window (DC-069) keep the styling of a construct that opened
+    /// above its cut, without scanning the answer in `draw`.
+    answer_context: crate::ai::markdown::BlockContext,
     /// Whether the `> Reasoning…` marker line shows. Initialized to `true` at
     /// turn start (immediate visible feedback below the command) and stays
     /// true once a reasoning delta arrives.
@@ -5109,6 +5123,7 @@ fn apply_turn_event(turn: &mut ActiveTurn, event: AgentEvent) -> bool {
         );
     apply_event_to_turn(
         &mut turn.answer,
+        &mut turn.answer_context,
         &mut turn.reasoning,
         &mut turn.reasoning_text,
         &mut turn.activity,
@@ -9568,8 +9583,10 @@ fn truncated_line(width: usize) -> Vec<Line<'static>> {
 /// an `App` (which needs a terminal and a PTY).
 struct LivePanelTurn<'a> {
     head: TurnHead<'a>,
-    /// The streamed answer, already cut to the caller's tail bound.
-    answer: &'a str,
+    /// The streamed answer's bounded window, with the block context its cut
+    /// removed (task 125) — the panel and the inline overlay share it, so the
+    /// panel cannot keep the defect.
+    answer: crate::ai::markdown::OverlayWindow,
     /// Whether that bound clipped the answer (defect F).
     answer_truncated: bool,
     error: Option<&'a str>,
@@ -9588,14 +9605,16 @@ struct LivePanelTurn<'a> {
 impl<'a> LivePanelTurn<'a> {
     /// The panel's view of a running turn: the answer is cut to its last 80
     /// lines (`PANEL_TURN_MAX_CHARS`-style cost bound) and the reasoning to
-    /// the last 60 raw lines, exactly as the pre-composer code did.
+    /// the last 60 raw lines, exactly as the pre-composer code did. The cut
+    /// carries the block/inline context it removed (task 125).
     fn from_active(
         turn: &'a ActiveTurn,
         deferred: bool,
         lane: &'a str,
         queued: &'a [String],
     ) -> Self {
-        let answer = crate::ai::markdown::overlay_tail(&turn.answer, 80);
+        let answer = turn.answer_context.overlay_window(&turn.answer, 80);
+        let answer_truncated = answer.clipped;
         let reasoning_stream = if turn.reasoning_expanded {
             last_raw_lines(&turn.reasoning_text, 60)
         } else {
@@ -9616,7 +9635,7 @@ impl<'a> LivePanelTurn<'a> {
                 go: turn.go,
             },
             answer,
-            answer_truncated: answer.len() != turn.answer.len(),
+            answer_truncated,
             error: error_of(turn.reason.as_ref()),
             stopped: matches!(turn.reason, Some(FinishReason::Stopped)),
             compaction: turn.compaction.as_ref(),
@@ -9674,7 +9693,7 @@ fn push_live_panel_turn(
     if turn.answer_truncated {
         lines.extend(truncated_line(width));
     }
-    push_panel_answer(lines, turn.answer, width);
+    push_panel_window(lines, &turn.answer, width);
     if let Some(tail) = tail_line(turn.error) {
         lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
     } else if turn.stopped {
@@ -9705,10 +9724,37 @@ fn push_live_panel_turn(
 fn push_panel_answer(lines: &mut Vec<Line<'static>>, answer: &str, width: usize) {
     let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
     let render_width = width.saturating_sub(indent);
+    // Task 125: the panel's own per-frame answer work, measured like the
+    // overlay's (the panel keeps its own 80-line window).
+    let answer_at = std::time::Instant::now();
     let md = crate::ai::markdown::parse_with_width(answer, render_width);
     lines.extend(crate::ai::markdown::indent_ratatui_lines(
         crate::ai::markdown::to_ratatui_lines(&md, render_width),
     ));
+    crate::trace::micros("panel answer", answer_at.elapsed());
+}
+
+/// Append a *live* turn's answer window to the panel (task 125): the same
+/// parse as [`push_panel_answer`], but the window carries the block context
+/// its cut removed — so a fence or a table that opened above the cut keeps
+/// its styling in the panel too, and the preamble's own rows are dropped.
+fn push_panel_window(
+    lines: &mut Vec<Line<'static>>,
+    window: &crate::ai::markdown::OverlayWindow,
+    width: usize,
+) {
+    let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
+    let render_width = width.saturating_sub(indent);
+    let answer_at = std::time::Instant::now();
+    let md = crate::ai::markdown::parse_windowed(
+        &window.text,
+        render_width,
+        (!window.table_maxima.is_empty()).then_some(window.table_maxima.as_slice()),
+    );
+    let mut answer_lines = crate::ai::markdown::to_ratatui_lines(&md, render_width);
+    answer_lines.drain(..window.preamble_lines.min(answer_lines.len()));
+    lines.extend(crate::ai::markdown::indent_ratatui_lines(answer_lines));
+    crate::trace::micros("panel answer", answer_at.elapsed());
 }
 
 /// The panel's prompt rows (task 058, defect D): a `> ` prefix, the editor
@@ -10461,6 +10507,7 @@ impl App {
             stop,
             state_rx: outcome_receiver,
             answer: String::new(),
+            answer_context: crate::ai::markdown::BlockContext::new(),
             reasoning: true,
             reasoning_text: String::new(),
             reasoning_expanded: false,
@@ -12809,18 +12856,35 @@ impl App {
             .saturating_sub(1)
             .max(capacity)
             + 4;
-        let answer_tail = crate::ai::markdown::overlay_tail(&turn.answer, horizon);
         // Task 011: the answer block is indented (the head's tool-step and
         // reasoning markers are not — the indent marks the model's text). The
         // wrap is done at the reduced width so the indented lines still fit.
         let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
         let render_width = width.saturating_sub(indent);
+        // Task 125: the live answer's own per-frame work, measured (the
+        // harness asserts no frame's render work exceeds 5 ms at 150k chars).
+        let answer_at = std::time::Instant::now();
+        // The window carries the block/inline context its cut removed (task
+        // 125): without it a fence, a table or a `**` that opened above the
+        // cut rendered as plain reflowed text until the turn committed. The
+        // context is looked up, not scanned — it was fed by the deltas — so
+        // the per-frame cost stays O(window), never O(answer).
+        let window = turn.answer_context.overlay_window(&turn.answer, horizon);
         // The same width the commit will use (task 052), so a table is laid
-        // out identically while the answer streams and after it lands.
-        let answer_md = crate::ai::markdown::parse_with_width(answer_tail, render_width);
-        lines.extend(crate::ai::markdown::indent_ratatui_lines(
-            crate::ai::markdown::to_ratatui_lines(&answer_md, render_width),
-        ));
+        // out identically while the answer streams and after it lands; the
+        // maxima are the whole table's, so a cell that scrolled off cannot
+        // narrow a live column.
+        let answer_md = crate::ai::markdown::parse_windowed(
+            &window.text,
+            render_width,
+            (!window.table_maxima.is_empty()).then_some(window.table_maxima.as_slice()),
+        );
+        let mut answer_lines = crate::ai::markdown::to_ratatui_lines(&answer_md, render_width);
+        // The preamble is context, never answer: its rows are dropped, so the
+        // visible tail stays row-for-row the committed one (DC-045).
+        answer_lines.drain(..window.preamble_lines.min(answer_lines.len()));
+        lines.extend(crate::ai::markdown::indent_ratatui_lines(answer_lines));
+        crate::trace::micros("overlay answer", answer_at.elapsed());
         if let Some(tail) = tail_line(error).or_else(|| stopped_line(turn.reason.as_ref())) {
             lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
         }
@@ -13888,6 +13952,17 @@ mod tests {
         );
     }
 
+    /// A live answer window as the render path builds it (task 125): the text
+    /// as given, no context preamble and no table maxima.
+    fn window(text: &str) -> crate::ai::markdown::OverlayWindow {
+        crate::ai::markdown::OverlayWindow {
+            text: text.to_owned(),
+            preamble_lines: 0,
+            table_maxima: Vec::new(),
+            clipped: false,
+        }
+    }
+
     /// Task 106, defect B: the compaction note goes at the top of the *live
     /// turn's* body — after the committed history, before the head — not above
     /// all history, and the marker arithmetic still accounts for it.
@@ -13902,7 +13977,7 @@ mod tests {
         let mut lines = vec![Line::from("history one"), Line::from("history two")];
         let turn = LivePanelTurn {
             head: TurnHead::static_head("what happened?", true, &[], &[]),
-            answer: "an answer",
+            answer: window("an answer"),
             answer_truncated: false,
             error: None,
             stopped: false,
@@ -13935,7 +14010,7 @@ mod tests {
     fn a_clipped_answer_tail_says_so() {
         let turn = LivePanelTurn {
             head: TurnHead::static_head("why", false, &[], &[]),
-            answer: "the visible tail",
+            answer: window("the visible tail"),
             answer_truncated: true,
             error: None,
             stopped: false,
@@ -14366,6 +14441,7 @@ mod tests {
     #[test]
     fn reasoning_deltas_mark_the_turn_and_accumulate_the_text() {
         let mut answer = String::new();
+        let mut context = crate::ai::markdown::BlockContext::new();
         let mut reasoning = false;
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
@@ -14373,6 +14449,7 @@ mod tests {
         let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14382,6 +14459,7 @@ mod tests {
         );
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14401,6 +14479,7 @@ mod tests {
     #[test]
     fn content_deltas_extend_the_answer_only() {
         let mut answer = String::new();
+        let mut context = crate::ai::markdown::BlockContext::new();
         let mut reasoning = false;
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
@@ -14408,6 +14487,7 @@ mod tests {
         let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14417,6 +14497,7 @@ mod tests {
         );
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14433,6 +14514,7 @@ mod tests {
     #[test]
     fn tool_start_pushes_a_step_and_finish_completes_it() {
         let mut answer = String::new();
+        let mut context = crate::ai::markdown::BlockContext::new();
         let mut reasoning = false;
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
@@ -14440,6 +14522,7 @@ mod tests {
         let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14459,6 +14542,7 @@ mod tests {
         );
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14472,6 +14556,7 @@ mod tests {
     #[test]
     fn tool_finish_matches_by_call_id() {
         let mut answer = String::new();
+        let mut context = crate::ai::markdown::BlockContext::new();
         let mut reasoning = false;
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
@@ -14479,6 +14564,7 @@ mod tests {
         let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14488,6 +14574,7 @@ mod tests {
         );
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14497,6 +14584,7 @@ mod tests {
         );
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14511,6 +14599,7 @@ mod tests {
     #[test]
     fn notices_are_appended_in_order() {
         let mut answer = String::new();
+        let mut context = crate::ai::markdown::BlockContext::new();
         let mut reasoning = false;
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
@@ -14518,6 +14607,7 @@ mod tests {
         let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14527,6 +14617,7 @@ mod tests {
         );
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14546,6 +14637,7 @@ mod tests {
     #[test]
     fn the_activity_list_is_capped() {
         let mut answer = String::new();
+        let mut context = crate::ai::markdown::BlockContext::new();
         let mut reasoning = false;
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
@@ -14554,6 +14646,7 @@ mod tests {
         for i in 0..(MAX_ACTIVITY + 10) {
             apply_event_to_turn(
                 &mut answer,
+                &mut context,
                 &mut reasoning,
                 &mut reasoning_text,
                 &mut activity,
@@ -14571,6 +14664,7 @@ mod tests {
     #[test]
     fn approval_and_finished_events_do_not_touch_the_transcript() {
         let mut answer = String::new();
+        let mut context = crate::ai::markdown::BlockContext::new();
         let mut reasoning = false;
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
@@ -14578,6 +14672,7 @@ mod tests {
         let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -14590,6 +14685,7 @@ mod tests {
         );
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -16419,6 +16515,7 @@ mod tests {
 
         // The turn's transcript state builds like any other turn's…
         let mut answer = String::new();
+        let mut context = crate::ai::markdown::BlockContext::new();
         let mut reasoning = false;
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
@@ -16426,6 +16523,7 @@ mod tests {
         let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -16435,6 +16533,7 @@ mod tests {
         );
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -16444,6 +16543,7 @@ mod tests {
         );
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
@@ -17198,6 +17298,7 @@ mod tests {
                 stop: Arc::new(AtomicBool::new(false)),
                 state_rx: outcome_rx,
                 answer: String::new(),
+                answer_context: crate::ai::markdown::BlockContext::new(),
                 reasoning: false,
                 reasoning_text: String::new(),
                 reasoning_expanded: false,
@@ -17673,6 +17774,7 @@ mod tests {
     #[test]
     fn the_compacted_event_applies_to_the_transcript_state() {
         let mut answer = String::new();
+        let mut context = crate::ai::markdown::BlockContext::new();
         let mut reasoning = false;
         let mut reasoning_text = String::new();
         let mut activity = Vec::new();
@@ -17680,6 +17782,7 @@ mod tests {
         let mut compaction = None;
         apply_event_to_turn(
             &mut answer,
+            &mut context,
             &mut reasoning,
             &mut reasoning_text,
             &mut activity,
