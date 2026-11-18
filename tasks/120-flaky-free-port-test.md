@@ -58,10 +58,40 @@ bug.
 
 ## Definition of done
 
-- [ ] The test asserts distinctness of two *simultaneously bound* ports
-- [ ] Ten consecutive full-suite runs on Linux, zero failures of this test
-- [ ] `cargo test` green on Windows, Linux and macOS
-- [ ] CHANGELOG + patch bump; card moved to `tasks/done/` on merge
+- [x] The test asserts distinctness of two *simultaneously bound* ports — the
+      first listener is held open while the second port is allocated, so the
+      assertion no longer depends on post-close port reuse
+- [ ] Ten consecutive full-suite runs on Linux with no failure of this test —
+      run by the reviewer at the frozen commit; the count is recorded in the
+      session summary and the sprint report
+- [x] `cargo test` green on Windows (full suite 1498 passed / 0 failed, and the
+      `free_port` tests five consecutive runs); Linux runs at the frozen commit;
+      macOS is the owner's build
+- [ ] CHANGELOG + patch bump 0.20.7; card keeps a status line until the branch
+      merges
+
+## Session summary
+
+Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
+owner builds macOS off this branch).
+
+- **One test, four lines.** `free_port_allocates_distinct_ports` asserted that
+  two successive `free_port()` calls return different ports, but `free_port()`
+  binds `127.0.0.1:0`, reads the port and **drops the listener** — nothing
+  obliges the kernel to hand a different ephemeral port to the next `:0` bind.
+  It fired once in a full parallel run (`52414 != 52414`) and passed 10/10 in
+  isolation, so it was a flake inside the very gate used to prove "no Linux
+  regressions" — indistinguishable at a glance from a real port-allocation bug.
+- **The fix** holds the first listener open while allocating the second, which
+  asserts the property callers actually rely on: two simultaneously bound
+  services do not collide. `free_port()`, `free_port_returns_a_bindable_port`
+  and all production code are untouched.
+- **Found by the reviewer**, not by a failing build: the card exists because the
+  first Linux gate run after task 119 went red on this test while the tests
+  either side of it were green.
+- **Why it was carded before being fixed**: the sprint's only sanctioned change
+  to unix code was task 119, so this waited for the owner's explicit go-ahead
+  rather than being slipped in.
 
 ## References
 

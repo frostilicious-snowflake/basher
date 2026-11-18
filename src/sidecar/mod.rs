@@ -650,9 +650,13 @@ mod tests {
 
     #[test]
     fn free_port_allocates_distinct_ports() {
-        let a = free_port().expect("port a");
-        let b = free_port().expect("port b");
-        assert_ne!(a, b);
+        // Hold the first listener open while allocating the second: the OS may
+        // reuse a port the moment its listener is dropped, so "two calls
+        // differ" is not a guarantee. Two *simultaneously bound* services,
+        // however, never collide — that is the property worth asserting.
+        let first = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("first listener");
+        let second = free_port().expect("second port");
+        assert_ne!(first.local_addr().expect("first addr").port(), second);
     }
 
     #[test]

@@ -72,6 +72,16 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Basher 0.20.7 — the free-port test stops asserting what the OS does not
+  promise.** `free_port_allocates_distinct_ports` called `free_port()` twice and
+  required the two ports to differ, but `free_port()` drops its listener before
+  the next `:0` bind, so the kernel may legitimately hand the same port back. It
+  failed once in a full parallel run and passed ten times in isolation — a flake
+  sitting inside the gate used to prove there are no Linux regressions. It now
+  holds the first listener open while allocating the second, which asserts the
+  property callers actually rely on: two simultaneously bound services never
+  collide (task 120).
+
 - **Basher 0.20.6 — Windows support: `~` in the resume picker.**
   `shorten_cwd` stripped the home prefix only when the byte following it was
   `/`, so on Windows the check never fired and every resume row and path label
