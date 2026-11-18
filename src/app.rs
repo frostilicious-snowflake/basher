@@ -16169,8 +16169,16 @@ mod tests {
             Some(std::path::Path::new("/home/k")),
             None,
         );
-        assert!(input
-            .starts_with("Explain the last command output:\ncurrent directory: /home/k\n\n---\n"));
+        // The request context: the ask, the cwd, the sidecar's shell dialect
+        // when it differs from the user's (card 114), then the fenced block.
+        let mut expected =
+            String::from("Explain the last command output:\ncurrent directory: /home/k");
+        if let Some(dialect) = crate::sidecar::ai_shell_dialect() {
+            expected.push('\n');
+            expected.push_str(dialect);
+        }
+        expected.push_str("\n\n---\n");
+        assert!(input.starts_with(&expected), "input: {input}");
         assert!(input.ends_with("5\n---"));
 
         // The turn's transcript state builds like any other turn's…

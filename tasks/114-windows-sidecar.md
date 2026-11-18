@@ -136,19 +136,80 @@ healthy, and stop cleanly.
 
 ## Definition of done
 
-- [ ] Private `uv` installs and runs on Windows (no system `uv`, no PATH edit)
-- [ ] `uv.exe`/`uvx.exe` resolved everywhere (install check and spawn)
-- [ ] API key generation works without `/dev/urandom` (delivered by 119; verify,
-      do not re-implement)
-- [ ] `pid_alive`/`terminate_pid`/tree-kill are real on Windows; no orphans
-- [ ] SearXNG + fetch venv paths and `TEMP`/`TMP` correct
-- [ ] The assistant's commands run in the sidecar's cmd shell on Windows
-- [ ] `cargo test` green on Windows
-- [ ] CHANGELOG + version bump; card moved to `tasks/done/`
+- [x] Private `uv` installs and runs on Windows (no system `uv`, no PATH edit) —
+      proven end to end: the real `install.ps1` ran into a throwaway directory,
+      `uv.exe`/`uvx.exe`/`uvw.exe` landed, and `uv --version` answered
+- [x] `uv.exe`/`uvx.exe` resolved everywhere (install check and spawn) — one
+      `exe_name()` helper, exercised by the tests above
+- [x] API key generation works without `/dev/urandom` (delivered by 119; verified
+      present, not re-implemented)
+- [x] `pid_alive`/`terminate_pid`/tree-kill are real on Windows; no orphans —
+      a live test kills a `cmd`→`ping` pair and asserts the grandchild is gone;
+      `Get-Process` showed no survivors after any run
+- [x] SearXNG + fetch venv paths and `TEMP`/`TMP` correct — unit-tested paths, and
+      the fetcher's `--python` resolves through the same helper. **Not** proven
+      against a live SearXNG instance or a real trafilatura install
+- [x] The assistant's commands run in the sidecar's cmd shell on Windows — the
+      dialect line is in the request context and both prompt strings name the
+      platform; the shell itself is upstream's, verified from the installed
+      package (`runner.py`: `COMSPEC`)
+- [x] `cargo test` green on Windows — full suite 1498 passed / 0 failed (with the
+      other cards' work in the same tree); `sidecar::` 95 passed / 0 failed
+- [x] CHANGELOG + version 0.20.8; card keeps a status line until the branch
+      merges
 
 ## References
 
 - DC-014 (sidecar self-bootstrap), DC-034 (single artifact), DC-025 (seams).
-- 062 (core shell/cwd), 115 (RAM badge — shares the Toolhelp walk), 116 (dist).
+- 062 (core shell/cwd), 115 (RAM badge - shares the Toolhelp walk), 116 (dist).
 - Upstream: `open-webui/open-terminal` `open_terminal/utils/runner.py`
   (`WinPtyRunner`, `COMSPEC`), `pyproject.toml` (`pywinpty` on win32).
+
+## Session summary
+
+Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
+owner builds macOS off this branch).
+
+- **The bulk of the Windows port.** `src/sidecar/{uv,mod,searxng,fetch,release}.rs`,
+  `src/ai/capture.rs`, plus two strings that DC-098's merge had made wrong
+  (`src/agent/prompt.rs`, `src/tools/open_terminal.rs`) and one approved test
+  assertion in `src/app.rs`.
+- **Where things live matches DC-025**: the platform branches sit in the sidecar
+  seam (`#[cfg(windows)]`/`cfg!(windows)` helpers) — `exe_name`, `venv_bin_dir`,
+  `installer_program`, `windows_pid_alive`, `windows_terminate_tree`,
+  `windows_descendants`, `ai_shell_dialect`, `python_env` — so no `cfg` reached
+  app code.
+- **Three defects that compiling could not have found** (all three were
+  established by *running* the real installer and the real sidecar):
+  1. the card's premise about the installer was wrong —
+     `INSTALLER_NO_MODIFY_PATH` is ignored; the Windows script reads
+     `UV_NO_MODIFY_PATH`, and with neither set it appended its install directory
+     to the user's `Path` (observed, then removed);
+  2. the pinned `open-terminal@0.16.1` cannot start on Windows without
+     `PYTHONUTF8=1`: Basher always redirects the sidecar's stdout to a log, so
+     Python 3.13 selects the locale encoding and dies on its own box-drawing
+     banner with `UnicodeEncodeError`. `python_env()` sets it for every Python
+     child (Open Terminal, SearXNG's server, the fetcher). **This is a
+     unix-visible change too** — deliberately platform-agnostic, because a
+     misconfigured unix locale would hit the identical crash — and the Linux
+     gate covers it;
+  3. the installer rewrites the *user's* shared uv receipt
+     (`%LOCALAPPDATA%\uv\uv-receipt.json`), which on this machine repointed the
+     owner's own receipt at a deleted temp directory and relabelled its version.
+     The reviewer found it, repaired the receipt by hand, and the production fix
+     — `UV_DISABLE_UPDATE=1` — means an app-initiated install can never touch a
+     receipt it does not own again.
+- **Accepted design**: the assistant's commands run in upstream's `cmd.exe`
+  session on Windows, and the model is told so per request. No PowerShell option
+  exists upstream; the dialect line plus the two corrected prompt strings are
+  how the mismatch is closed.
+- **Machine state touched and restored**: the uv receipt (repaired; the polluted
+  copy is in `%TEMP%\uv-receipt-polluted-backup.json`), and two dead temp
+  entries the implementer's own scratch runs had appended to the user `Path`
+  (removed by it, then independently confirmed clean).
+- **Not verified**: the first-run wizard and a live chat turn (both need a TTY
+  and a model); SearXNG end to end (~165 MB, long first start) and a real
+  trafilatura fetch; unix and macOS runtime.
+- **Known duplication, left alone deliberately**: `windows_descendants` here and
+  the Toolhelp walk in `src/hud/ram.rs` (task 115) walk the same table. Sharing
+  one would be better; each was written inside its own card's seam.

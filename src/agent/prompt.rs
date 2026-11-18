@@ -83,19 +83,25 @@ pub fn system_prompt_with_skills_and_notes(
     // built-in roster.
     let load_skill_registered = tools.iter().any(|(name, _)| name == "load_skill");
     // The agent's commands do not run in the user's shell (DC-098): the
-    // open-terminal sidecar executes each one with `/bin/sh -c`, so aliases,
-    // functions and rc files are absent and zsh/fish syntax can fail. Saying so
-    // stops the model from blaming the terminal for its own tool's shell and
-    // from suggesting alias-only commands. Named only when the tool exists
-    // (the honesty rule of task 026).
+    // Open Terminal sidecar executes each one in its own non-interactive
+    // shell — a POSIX `/bin/sh` on macOS and Linux, and `cmd.exe` on Windows
+    // (upstream's runner reads `COMSPEC`; there is no PowerShell option) — so
+    // aliases, functions and rc files are absent and the interactive shell's
+    // syntax can fail. Saying so stops the model from blaming the terminal for
+    // its own tool's shell and from suggesting alias-only commands. Every
+    // platform is named here; which one *this* machine is, is named per
+    // request by the sidecar's dialect line (card 114). Named only when the
+    // tool exists (the honesty rule of task 026).
     let run_command_registered = tools.iter().any(|(name, _)| name == "run_command");
     let shell_block = if run_command_registered {
-        "\n- Commands you run go to a non-interactive POSIX shell (`/bin/sh` on \
-         macOS and Linux), not the user's interactive shell: aliases, functions \
-         and startup files (`.zshrc`, `.bashrc`, …) are not loaded. Use the full \
-         command or an absolute path, and POSIX syntax only — never zsh- or \
-         fish-only syntax. That tool shell is not the terminal the user types \
-         in: the user's prompt runs their real interactive shell."
+        "\n- Commands you run go to a non-interactive shell of the sidecar — a \
+         POSIX `/bin/sh` on macOS and Linux, `cmd.exe` on Windows — not the \
+         user's interactive shell: aliases, functions and startup files \
+         (`.zshrc`, `.bashrc`, …) are not loaded. Use the full command or an \
+         absolute path, and only that shell's own syntax — never zsh- or \
+         fish-only syntax, and never PowerShell syntax on Windows. That tool \
+         shell is not the terminal the user types in: the user's prompt runs \
+         their real interactive shell."
     } else {
         ""
     };
@@ -353,17 +359,22 @@ mod tests {
         assert!(prompt.contains("must be something you checked"), "{prompt}");
     }
 
-    /// DC-098: the model must know that `run_command` uses a non-interactive
-    /// POSIX shell, not the user's zsh/bash — its aliases and rc files are not
-    /// there, and zsh/fish-only syntax fails.
+    /// DC-098: the model must know that `run_command` does not run in the
+    /// user's shell — its aliases and rc files are not there, and the
+    /// interactive shell's syntax can fail. Card 114: the tool shell differs
+    /// by platform, so the wording names both and promises neither POSIX nor
+    /// PowerShell syntax everywhere.
     #[test]
     fn the_prompt_names_the_shell_its_commands_run_in() {
         let prompt = system_prompt(&config(), &sample_tools());
         for needle in [
-            "non-interactive POSIX shell (`/bin/sh`",
+            "non-interactive shell of the sidecar",
+            "`/bin/sh` on macOS and Linux, `cmd.exe` on Windows",
             "aliases, functions and startup files",
             "not loaded",
-            "POSIX syntax only",
+            "that shell's own syntax",
+            "never zsh- or fish-only syntax",
+            "never PowerShell syntax on Windows",
             "their real interactive shell",
         ] {
             assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
@@ -372,6 +383,7 @@ mod tests {
         // describes.
         let without = system_prompt(&config(), &sample_tools()[1..]);
         assert!(!without.contains("/bin/sh"), "{without}");
+        assert!(!without.contains("cmd.exe"), "{without}");
     }
 
     #[test]

@@ -9,6 +9,30 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Basher 0.20.8 — Windows support: the assistant's tools.** The Open Terminal
+  sidecar bootstraps and runs on Windows, so the assistant gets its hands there:
+  `uv` installs through the platform's own script (`install.ps1`) into Basher's
+  private directory, `uv.exe`/`uvx.exe` are resolved with the platform suffix
+  everywhere — the install check *and* every spawn, since a bare name does not
+  resolve through `CreateProcess` — and the virtualenv tools of the managed
+  SearXNG and the page fetcher live under `venv\Scripts` rather than `venv/bin`.
+  Liveness and teardown are real (`OpenProcess` + `GetExitCodeProcess`,
+  `TerminateProcess`, and a Toolhelp tree walk, because a Windows parent does
+  not die with its children — without the walk, `uvx`'s Python child and the
+  `cmd.exe` a command runs in would outlive Basher). The assistant is told which
+  shell its commands land in: `os: windows, shell: cmd.exe` in the request
+  context, and the prompt strings now read "`/bin/sh` on macOS and Linux,
+  `cmd.exe` on Windows" — upstream's runner hardcodes `COMSPEC` and offers no
+  PowerShell option, so the dialect is stated rather than assumed.
+  Three defects only *running* it could find: `INSTALLER_NO_MODIFY_PATH` is not
+  the variable the Windows installer reads (`UV_NO_MODIFY_PATH` is, and with
+  neither set it appended its install directory to the user's `Path`); the
+  pinned Open Terminal cannot start on Windows without `PYTHONUTF8=1` (Python
+  3.13 takes the locale encoding for a redirected stdout and dies on its own
+  box-drawing banner); and the installer rewrites the **user's** shared uv
+  receipt — so Basher now sets `UV_DISABLE_UPDATE=1` and never repoints a
+  receipt that belongs to someone else's uv install (task 114).
+
 - **Basher 0.20.4 — Windows support: PowerShell aliases reach the router.** A
   line that starts with a name your PowerShell profile defines now goes to the
   shell instead of the assistant, exactly as a bash or zsh alias does (DC-067).

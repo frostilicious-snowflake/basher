@@ -3,7 +3,9 @@
 //! Basher owns the full lifecycle of a local, bare-metal Open Terminal
 //! service: a private `uv` install, a pinned `open-terminal` version run via
 //! `uvx`, a dynamically allocated port on `127.0.0.1`, a random API key, a
-//! health-check loop, a runtime state file, and SIGTERM teardown.
+//! health-check loop, a runtime state file, and teardown that leaves nothing
+//! behind (`SIGTERM` on unix; on Windows a `uvx` launcher does not die with
+//! the Python it started, so the whole process tree is walked and terminated).
 //!
 //! The manager takes explicit paths (`Sidecar::with_paths`) so unit tests
 //! never touch the real home directory; `Sidecar::new` resolves the real
@@ -212,7 +214,9 @@ impl Sidecar {
                 });
             }
             // Stale state: stop the old process (if alive) and clear the file.
-            if let Err(err) = terminate_pid(state.pid) {
+            // The whole tree goes: on Windows the `uvx` launcher and the
+            // Python it started are separate processes (card 114).
+            if let Err(err) = terminate_tree(state.pid) {
                 eprintln!(
                     "[basher:sidecar] failed to stop stale instance (pid {}): {err}",
                     state.pid
@@ -243,11 +247,11 @@ impl Sidecar {
         })
     }
 
-    /// Stop the saved instance (SIGTERM) and remove the state file.
-    /// Best-effort: failures are logged, never fatal.
+    /// Stop the saved instance and remove the state file. Best-effort:
+    /// failures are logged, never fatal.
     pub fn terminate(&self) {
         if let Some(state) = load_state(&self.paths.state_file) {
-            if let Err(err) = terminate_pid(state.pid) {
+            if let Err(err) = terminate_tree(state.pid) {
                 eprintln!(
                     "[basher:sidecar] failed to terminate pid {}: {err}",
                     state.pid
@@ -306,6 +310,10 @@ impl Sidecar {
             .arg(port.to_string())
             .arg("--api-key")
             .arg(&api_key)
+            // The pinned Open Terminal prints a Unicode banner: with stdout
+            // redirected to our log file and a legacy locale encoding it dies
+            // at startup (see `python_env`).
+            .envs(python_env())
             .stdout(stdout)
             .stderr(stderr);
         let child = command
@@ -332,7 +340,7 @@ impl Sidecar {
                 ))));
             }
             if Instant::now() >= deadline {
-                let _ = terminate_pid(pid);
+                let _ = terminate_tree(pid);
                 return Err(fail(AppError::Sidecar(format!(
                     "open terminal did not become healthy within {}s (first start may download the \
                      package; see {})",
@@ -483,21 +491,32 @@ pub fn should_reuse(healthy: bool, saved_version: &str) -> bool {
     healthy && saved_version == OPEN_TERMINAL_PIN
 }
 
-/// Whether a process with `pid` exists (unix `kill(pid, 0)`).
+/// Whether a process with `pid` exists.
+///
+/// Unix: `kill(pid, 0)`. Windows:
+/// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+/// `GetExitCodeProcess() == STILL_ACTIVE` — and a pid we may not open because
+/// of access rights counts as **alive**, since a process we cannot query may
+/// still be running (card 114 requirement 4).
 #[must_use]
 pub fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         unsafe { libc::kill(pid as libc::c_int, 0) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_pid_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false
     }
 }
 
-/// Send SIGTERM to `pid`. A pid that no longer exists is not an error.
+/// Send SIGTERM to `pid` (unix) / `TerminateProcess` it (Windows). A pid that
+/// no longer exists is not an error.
 #[cfg(unix)]
 pub fn terminate_pid(pid: u32) -> Result<(), AppError> {
     let result = unsafe { libc::kill(pid as libc::c_int, libc::SIGTERM) };
@@ -513,12 +532,273 @@ pub fn terminate_pid(pid: u32) -> Result<(), AppError> {
     )))
 }
 
-#[cfg(not(unix))]
+/// Terminate `pid`. A pid that no longer exists is not an error.
+#[cfg(windows)]
+pub fn terminate_pid(pid: u32) -> Result<(), AppError> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    if pid == 0 {
+        return Ok(());
+    }
+    // SAFETY: opening a handle to `pid` with the least privilege that can end
+    // it; the handle is closed on every path below.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        // SAFETY: `GetLastError` reads the calling thread's last error.
+        let code = unsafe { GetLastError() };
+        // ERROR_INVALID_PARAMETER means there is no such process (the pid
+        // exited between the liveness probe and now): nothing to do. Access
+        // denied is a real process we may not touch: report it.
+        if code == ERROR_ACCESS_DENIED {
+            return Err(AppError::Sidecar(format!(
+                "could not open pid {pid} to terminate it (access denied)"
+            )));
+        }
+        return Ok(());
+    }
+    // SAFETY: `handle` is a live process handle opened above; the exit code is
+    // arbitrary (1) because the process is being killed, not asked to stop.
+    let started = unsafe { TerminateProcess(handle, 1) };
+    // SAFETY: `handle` was opened above and is not used afterwards.
+    unsafe {
+        CloseHandle(handle);
+    }
+    if started == 0 {
+        // SAFETY: `GetLastError` reads the calling thread's last error.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_ACCESS_DENIED {
+            return Err(AppError::Sidecar(format!(
+                "could not terminate pid {pid} (access denied)"
+            )));
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn terminate_pid(pid: u32) -> Result<(), AppError> {
     let _ = pid;
     Err(AppError::Sidecar(
-        "sidecar teardown is only supported on unix".to_owned(),
+        "sidecar teardown is only supported on unix and windows".to_owned(),
     ))
+}
+
+/// Stop the process **group** led by `pid`.
+///
+/// Unix: SIGTERM to `-pid` (the sidecars that need this spawn themselves as
+/// their own group leader). Windows: the whole process tree, because a Windows
+/// process does **not** die with its children — without the walk, a
+/// `granian`-forks-nothing child of the server would survive Basher.
+#[cfg(unix)]
+pub fn terminate_group(pid: u32) -> Result<(), AppError> {
+    if pid == 0 {
+        return Ok(());
+    }
+    let result = unsafe { libc::kill(-(pid as libc::c_int), libc::SIGTERM) };
+    if result == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return Ok(());
+    }
+    Err(AppError::Sidecar(format!(
+        "failed to send SIGTERM to the process group {pid}: {err}"
+    )))
+}
+
+#[cfg(windows)]
+pub fn terminate_group(pid: u32) -> Result<(), AppError> {
+    terminate_tree(pid)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn terminate_group(pid: u32) -> Result<(), AppError> {
+    let _ = pid;
+    Err(AppError::Sidecar(
+        "sidecar teardown is only supported on unix and windows".to_owned(),
+    ))
+}
+
+/// Stop `pid` **and everything it started**.
+///
+/// On unix this is [`terminate_pid`]: the process it kills is the one that
+/// matters, and the sidecars that spawn their own group ask for
+/// [`terminate_group`] instead. On Windows a parent does not die with its
+/// children, so a `uvx`-launched server's Python child — and the `cmd.exe` the
+/// terminal runner hands a command to — would outlive Basher unless the tree
+/// is walked (card 114 requirements 4 and 9).
+pub fn terminate_tree(pid: u32) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        terminate_pid(pid)
+    }
+    #[cfg(windows)]
+    {
+        windows_terminate_tree(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        Err(AppError::Sidecar(
+            "sidecar teardown is only supported on unix and windows".to_owned(),
+        ))
+    }
+}
+
+/// A pid that answers `GetExitCodeProcess` with `STILL_ACTIVE`. A pid whose
+/// handle cannot be opened for lack of rights counts as alive.
+#[cfg(windows)]
+#[must_use]
+fn windows_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: opening a handle to `pid` with the least privilege that can read
+    // its state; the handle is closed on every path below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        // SAFETY: `GetLastError` reads the calling thread's last error.
+        let code = unsafe { GetLastError() };
+        // A process we may not query may still be running; only a pid the OS
+        // rejects outright is dead.
+        return code == ERROR_ACCESS_DENIED;
+    }
+    let mut exit_code = 0u32;
+    // SAFETY: `handle` is a live process handle and `exit_code` is a writable
+    // `u32`.
+    let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    // SAFETY: `handle` was opened above and is not used afterwards.
+    unsafe {
+        CloseHandle(handle);
+    }
+    queried != 0 && exit_code == STILL_ACTIVE as u32
+}
+
+/// Terminate `pid` and its whole descendant tree, deepest processes first.
+///
+/// A leaf that was already gone is not an error, so the walk is best-effort
+/// but a genuine failure (access denied) is reported.
+#[cfg(windows)]
+fn windows_terminate_tree(pid: u32) -> Result<(), AppError> {
+    let mut victims = windows_descendants(pid);
+    victims.push(pid);
+    let mut first_error = None;
+    for victim in victims {
+        if let Err(err) = terminate_pid(victim) {
+            first_error.get_or_insert(err);
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Every descendant of `root` from a Toolhelp snapshot, deepest first.
+///
+/// The snapshot's parent links are the only tree the OS exposes without a
+/// debugger, and a process that exits mid-walk simply is not in it (best
+/// effort, the same contract as the RAM badge's walk).
+#[cfg(windows)]
+fn windows_descendants(root: u32) -> Vec<u32> {
+    use std::collections::HashMap;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: taking a process snapshot needs no pointer arguments; the handle
+    // it returns is closed on every path below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    // SAFETY: `PROCESSENTRY32W` is a plain C struct, so zeroed is a valid
+    // starting state; `dwSize` must name the struct's size before the first
+    // call or the walk fails outright.
+    let mut raw: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    raw.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: `snapshot` is a live snapshot handle and `raw` is a writable,
+    // correctly-sized `PROCESSENTRY32W` whose `dwSize` names that size.
+    let mut more = unsafe { Process32FirstW(snapshot, &mut raw) } != 0;
+    while more {
+        if raw.th32ProcessID != 0 {
+            children
+                .entry(raw.th32ParentProcessID)
+                .or_default()
+                .push(raw.th32ProcessID);
+        }
+        // SAFETY: same contract as `Process32FirstW` above.
+        more = unsafe { Process32NextW(snapshot, &mut raw) } != 0;
+    }
+    // SAFETY: `snapshot` was opened above and is not used afterwards.
+    unsafe {
+        CloseHandle(snapshot);
+    }
+
+    let mut descendants = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some(kids) = children.get(&node) {
+            for &kid in kids {
+                descendants.push(kid);
+                stack.push(kid);
+            }
+        }
+    }
+    // Deepest first: end the leaves before the process that owns them.
+    descendants.reverse();
+    descendants
+}
+
+/// The dialect the assistant's own commands must be written in, as one line
+/// for the request context — `None` where the line would only restate the
+/// user's own shell.
+///
+/// The sidecar runs AI-issued commands with `cmd.exe` on Windows (upstream's
+/// `WinPtyRunner` reads `COMSPEC`; there is no PowerShell option), while the
+/// user's interactive shell there is PowerShell. Without this line the model
+/// writes POSIX commands into a cmd session and they simply fail, so the
+/// per-request context says where its commands land (card 114 requirement 6).
+/// Kept here, in the platform seam, so no `cfg` reaches app code (DC-025).
+#[must_use]
+pub fn ai_shell_dialect() -> Option<&'static str> {
+    if cfg!(windows) {
+        Some("os: windows, shell: cmd.exe")
+    } else {
+        None
+    }
+}
+
+/// The environment every Python-based sidecar child is spawned with.
+///
+/// UTF-8 stdio, because a sidecar's output goes to a **log file**, not a
+/// console: a Python that picks up a legacy locale encoding (cp1252 on
+/// Windows, ISO-8859-1 on a misconfigured unix) raises `UnicodeEncodeError` on
+/// the first non-ASCII byte it prints. The pinned Open Terminal is exactly
+/// that — its box-drawing banner killed the server at startup on Windows
+/// ARM64 until this was set (verified end-to-end). SearXNG's server and the
+/// page fetcher (whose stdout *is* the extracted page text) are spawned with
+/// the same contract.
+///
+/// `PYTHONUTF8` is PEP 540's switch; it is set for our children only, never in
+/// the user's environment (DC-014).
+#[must_use]
+pub fn python_env() -> [(&'static str, &'static str); 1] {
+    [("PYTHONUTF8", "1")]
 }
 
 /// Probe the sidecar's public `GET /health` endpoint.
@@ -692,6 +972,81 @@ mod tests {
         assert!(pid_alive(std::process::id()));
     }
 
+    /// Every Python child gets UTF-8 stdio: a sidecar's output goes to a log
+    /// file rather than a console, so a legacy locale encoding would crash it
+    /// on the first non-ASCII byte (the pinned Open Terminal proved it).
+    #[test]
+    fn python_children_get_utf8_stdio() {
+        let env = python_env();
+        assert!(env.contains(&("PYTHONUTF8", "1")), "env: {env:?}");
+    }
+
+    /// A real teardown: a child that outlives this call only if the kill path
+    /// does not work. On Windows this is the tree walk (`cmd` plus the `ping`
+    /// it started — the grandchild is exactly what a plain `TerminateProcess`
+    /// would orphan); on unix it is the SIGTERM path.
+    #[test]
+    fn terminate_tree_leaves_nothing_behind() {
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30");
+            command
+        };
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a long-lived child");
+        let pid = child.id();
+        assert!(pid_alive(pid), "the child must be alive right after spawn");
+
+        // On Windows, wait for the child to have started its own child, so the
+        // walk has a grandchild to find (that is the process the OS would
+        // leave behind).
+        #[cfg(windows)]
+        let descendants = {
+            let mut found = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                found = windows_descendants(pid);
+                if !found.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!found.is_empty(), "cmd should have started ping");
+            found
+        };
+
+        terminate_tree(pid).expect("terminate the tree");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pid_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let still_alive = pid_alive(pid);
+        let _ = child.wait();
+        assert!(!still_alive, "the child must be gone after terminate_tree");
+
+        // The whole point: nothing the child started is left behind.
+        #[cfg(windows)]
+        for descendant in descendants {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pid_alive(descendant) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                !pid_alive(descendant),
+                "descendant {descendant} must not survive Basher"
+            );
+        }
+    }
+
     #[test]
     fn startup_timeout_is_300_seconds() {
         assert_eq!(STARTUP_TIMEOUT, Duration::from_secs(300));
@@ -804,5 +1159,93 @@ mod tests {
         worker.join().expect("worker join");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real end-to-end (card 114 requirement 9, no wizard, no UI): a
+    /// private `uv` launches the pinned `open-terminal` through the production
+    /// code path, it answers `/health`, a second call reuses the instance, and
+    /// teardown leaves nothing behind. Opt-in (network + the pinned package):
+    ///
+    /// ```text
+    /// cargo test --bin basher open_terminal_real -- --ignored --nocapture
+    /// ```
+    ///
+    /// `BASHER_UV_TEST_DIR` may point at a ready private `uv` (both binaries
+    /// present) to reuse it; otherwise this test installs one of its own into
+    /// its throwaway directory.
+    ///
+    /// **It never touches the shared uv receipt.** cargo-dist's installer
+    /// writes `%LOCALAPPDATA%\uv\uv-receipt.json` (or `$XDG_CONFIG_HOME/uv/…`
+    /// when that is set) on every run, and that file is what `uv self update`
+    /// reads to find the install to update — a receipt written by a test would
+    /// point a developer's own `uv` at a directory this test deletes. So the
+    /// installer runs only through [`uv::install_without_receipt`], which
+    /// suppresses the write and redirects the receipt home into the throwaway
+    /// directory, and a supplied `BASHER_UV_TEST_DIR` is never installed into
+    /// at all (the test asserts it is ready instead).
+    #[test]
+    #[ignore = "downloads the pinned open-terminal package and starts a real server"]
+    fn open_terminal_real_start_reuse_and_teardown() {
+        let dir = temp_dir("open-terminal-real");
+        let uv_dir = match std::env::var_os("BASHER_UV_TEST_DIR").map(PathBuf::from) {
+            Some(configured) => {
+                assert!(
+                    !uv::needs_install(&configured),
+                    "BASHER_UV_TEST_DIR must point at a ready private uv (both binaries \
+                     present): {} — this test will not install into a directory it did not \
+                     create, because the installer rewrites the shared uv receipt",
+                    configured.display()
+                );
+                configured
+            }
+            None => {
+                let uv_dir = dir.join("uv");
+                uv::install_without_receipt(&uv_dir).expect("the isolated uv install");
+                assert!(
+                    !uv_dir.join("uv").join("uv-receipt.json").is_file(),
+                    "the isolated install must not write a receipt, not even its own"
+                );
+                uv_dir
+            }
+        };
+        let sidecar = Sidecar::with_paths(SidecarPaths::for_dirs(
+            uv_dir,
+            dir.join("open-terminal.json"),
+            dir.join("open-terminal.log"),
+        ));
+
+        let info = sidecar
+            .ensure_running()
+            .expect("the pinned open terminal must start");
+        assert!(
+            health_check(info.port, Duration::from_secs(2)),
+            "the instance must answer /health (see {})",
+            sidecar.paths().log_file.display()
+        );
+        assert!(pid_alive(info.pid), "the saved pid must be alive");
+
+        // A second call reuses the healthy instance: same pid, same port, no
+        // second spawn.
+        let again = sidecar.ensure_running().expect("reuse");
+        assert_eq!(again.pid, info.pid);
+        assert_eq!(again.port, info.port);
+
+        // Teardown must end the whole tree. The listener is the honest check:
+        // the spawned child is never reaped by this process, so `pid_alive`
+        // alone would not prove the server stopped answering.
+        sidecar.terminate();
+        assert!(!sidecar.paths().state_file.is_file());
+        let start = Instant::now();
+        while health_check(info.port, Duration::from_millis(300))
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let still_serving = health_check(info.port, Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !still_serving,
+            "the port must stop answering after terminate (no orphan)"
+        );
     }
 }

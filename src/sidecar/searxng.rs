@@ -10,7 +10,9 @@
 //! The managed path is deliberately the same shape as the Open Terminal
 //! sidecar (DC-014): a private `uv`, a pinned upstream revision, a
 //! dynamically allocated port on `127.0.0.1`, a runtime state file, a
-//! health-check loop, reuse of a healthy instance, and SIGTERM teardown.
+//! health-check loop, reuse of a healthy instance, and teardown that ends the
+//! whole process tree (SIGTERM to the group on unix; the walked tree on
+//! Windows, where a child does not die with its parent).
 //! It is deliberately **not** docker: one install path, no daemon, no root,
 //! a private Python environment instead of a container runtime (≈165 MB
 //! for the instance itself; ≈450 MB total including uv and its caches).
@@ -36,7 +38,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::error::AppError;
 
-use super::{free_port, generate_api_key_random, open_log_file, pid_alive, terminate_pid, uv};
+use super::{
+    free_port, generate_api_key_random, open_log_file, pid_alive, python_env, terminate_group,
+    terminate_pid, uv,
+};
 
 /// The pinned upstream revision Basher installs (single source of truth).
 ///
@@ -255,10 +260,11 @@ pub fn venv_dir(install_root: &Path) -> PathBuf {
     install_root.join("venv")
 }
 
-/// The `granian` executable inside the managed virtualenv.
+/// The `granian` executable inside the managed virtualenv
+/// (`venv/bin/granian` on unix, `venv\Scripts\granian.exe` on Windows).
 #[must_use]
 pub fn granian_binary(install_root: &Path) -> PathBuf {
-    venv_dir(install_root).join("bin").join("granian")
+    uv::venv_tool(&venv_dir(install_root), "granian")
 }
 
 /// The settings directory (`SEARXNG_SETTINGS_PATH`); `settings.yml` lives in it.
@@ -473,7 +479,7 @@ pub fn venv_step(uv_binary: &Path, install_root: &Path) -> InstallStep {
 #[must_use]
 pub fn deps_step(uv_binary: &Path, install_root: &Path) -> InstallStep {
     let src = src_dir(install_root);
-    let venv_python = venv_dir(install_root).join("bin").join("python");
+    let venv_python = uv::venv_tool(&venv_dir(install_root), "python");
     InstallStep {
         label: t("sidecar-searxng-step-deps"),
         program: uv_binary.display().to_string(),
@@ -519,11 +525,21 @@ pub fn server_env(install_root: &Path) -> Vec<(String, String)> {
         ("GRANIAN_HOST".to_owned(), "127.0.0.1".to_owned()),
         ("GRANIAN_WEBSOCKETS".to_owned(), "false".to_owned()),
         // SearXNG's sqlite caches (engine data, engines list) are hard-coded
-        // to `tempfile.gettempdir()` — i.e. `TMPDIR` or `/tmp`. Point that at
-        // our own directory so a managed instance never litters the system
-        // temp dir, and its caches die with the install root.
+        // to `tempfile.gettempdir()`. Point that at our own directory so a
+        // managed instance never litters the system temp dir, and its caches
+        // die with the install root. All three names are set: unix Python
+        // reads `TMPDIR`, Windows Python reads `TEMP`/`TMP` (and falls back to
+        // the Windows directory when none is set).
         (
             "TMPDIR".to_owned(),
+            tmp_dir(install_root).display().to_string(),
+        ),
+        (
+            "TEMP".to_owned(),
+            tmp_dir(install_root).display().to_string(),
+        ),
+        (
+            "TMP".to_owned(),
             tmp_dir(install_root).display().to_string(),
         ),
     ]
@@ -753,10 +769,11 @@ impl SearxngSidecar {
         }
     }
 
-    /// SIGTERM the instance's process group, then the process itself.
+    /// Stop the instance's process tree, then the process itself.
     ///
-    /// The server is spawned as its own process group leader, so the group
-    /// signal also reaches the workers `granian` forks — nothing is left
+    /// On unix the server is spawned as its own process group leader, so the
+    /// group signal also reaches the workers `granian` forks; on Windows the
+    /// group is meaningless and the tree walk does that job — nothing is left
     /// behind when Basher exits.
     fn stop_saved(&self, pid: u32) {
         if !pid_alive(pid) {
@@ -804,6 +821,8 @@ impl SearxngSidecar {
             .args(&args)
             .current_dir(src_dir(&self.paths.install_root))
             .envs(server_env(&self.paths.install_root))
+            // Its stdout is our log file: UTF-8, like every Python child.
+            .envs(python_env())
             .stdin(std::process::Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
@@ -1002,33 +1021,6 @@ fn run_step(step: &InstallStep, cwd: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Send SIGTERM to the process group led by `pid` (a missing group is fine).
-#[cfg(unix)]
-fn terminate_group(pid: u32) -> Result<(), AppError> {
-    if pid == 0 {
-        return Ok(());
-    }
-    let result = unsafe { libc::kill(-(pid as libc::c_int), libc::SIGTERM) };
-    if result == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    if err.kind() == std::io::ErrorKind::NotFound {
-        return Ok(());
-    }
-    Err(AppError::Sidecar(format!(
-        "failed to send SIGTERM to the process group {pid}: {err}"
-    )))
-}
-
-#[cfg(not(unix))]
-fn terminate_group(pid: u32) -> Result<(), AppError> {
-    let _ = pid;
-    Err(AppError::Sidecar(
-        "sidecar teardown is only supported on unix".to_owned(),
-    ))
-}
-
 /// Probe the instance's `GET /healthz` liveness endpoint (upstream answers
 /// `OK` as soon as the WSGI app is serving).
 fn health_check(port: u16, timeout: Duration) -> bool {
@@ -1117,6 +1109,9 @@ mod tests {
         let uv = PathBuf::from("/tmp/uv/uv");
         let steps = install_steps(&uv, &root);
         assert_eq!(steps.len(), 3);
+        // Arguments are a command line, so they are compared as paths: a
+        // string comparison would pin the platform's separator (card 114).
+        let has = |args: &[String], path: &Path| args.iter().any(|arg| Path::new(arg) == path);
 
         // 1. curl downloads the pinned tarball.
         assert_eq!(steps[0].program, "curl");
@@ -1124,25 +1119,25 @@ mod tests {
         assert!(steps[0].args.contains(&"-LsSf".to_owned()));
 
         // 2. uv builds the venv with the pinned Python.
-        assert_eq!(steps[1].program, "/tmp/uv/uv");
+        assert_eq!(PathBuf::from(&steps[1].program), uv);
         assert_eq!(steps[1].args[0], "venv");
         assert!(steps[1].args.contains(&SEARXNG_PYTHON.to_owned()));
-        assert!(steps[1].args.iter().any(|a| a == "/tmp/root/venv"));
+        assert!(has(&steps[1].args, &venv_dir(&root)));
 
         // 3. uv installs BOTH upstream requirement files into that venv.
         assert_eq!(steps[2].args[0], "pip");
-        assert!(steps[2]
-            .args
-            .iter()
-            .any(|a| a == "/tmp/root/src/requirements.txt"));
-        assert!(steps[2]
-            .args
-            .iter()
-            .any(|a| a == "/tmp/root/src/requirements-server.txt"));
-        assert!(steps[2]
-            .args
-            .iter()
-            .any(|a| a == "/tmp/root/venv/bin/python"));
+        assert!(has(
+            &steps[2].args,
+            &src_dir(&root).join("requirements.txt")
+        ));
+        assert!(has(
+            &steps[2].args,
+            &src_dir(&root).join("requirements-server.txt")
+        ));
+        assert!(has(
+            &steps[2].args,
+            &uv::venv_tool(&venv_dir(&root), "python")
+        ));
         // No docker, no git, no pip install of the project itself.
         let all = steps.iter().map(InstallStep::display).collect::<Vec<_>>();
         let all = all.join("\n");
@@ -1165,7 +1160,7 @@ mod tests {
     fn server_command_is_granian_wsgi_on_the_given_port() {
         let root = PathBuf::from("/tmp/root");
         let (program, args) = server_command(&root, 45678);
-        assert_eq!(program, PathBuf::from("/tmp/root/venv/bin/granian"));
+        assert_eq!(program, granian_binary(&root));
         let joined = args.join(" ");
         // granian defaults to RSGI: the WSGI interface must be explicit.
         assert!(joined.contains("--interface wsgi"), "args: {joined}");
@@ -1185,13 +1180,21 @@ mod tests {
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default()
         };
-        assert_eq!(find("SEARXNG_SETTINGS_PATH"), "/tmp/root/etc");
+        // Paths are compared as paths, not as display strings (card 114).
+        assert_eq!(
+            PathBuf::from(find("SEARXNG_SETTINGS_PATH")),
+            settings_dir(&root)
+        );
         assert_eq!(find("SEARXNG_DISABLE_ETC_SETTINGS"), "1");
-        assert_eq!(find("PYTHONPATH"), "/tmp/root/src");
+        assert_eq!(PathBuf::from(find("PYTHONPATH")), src_dir(&root));
         assert_eq!(find("GRANIAN_PROCESS_NAME"), "searxng");
         assert_eq!(find("GRANIAN_WEBSOCKETS"), "false");
         // SearXNG's caches are hard-coded to the temp dir: keep them ours.
-        assert_eq!(find("TMPDIR"), "/tmp/root/tmp");
+        // Unix reads TMPDIR, Windows reads TEMP/TMP — all three point at the
+        // same private directory.
+        assert_eq!(PathBuf::from(find("TMPDIR")), tmp_dir(&root));
+        assert_eq!(PathBuf::from(find("TEMP")), tmp_dir(&root));
+        assert_eq!(PathBuf::from(find("TMP")), tmp_dir(&root));
     }
 
     #[test]
@@ -1402,7 +1405,12 @@ mod tests {
 
         std::fs::create_dir_all(src_dir(&root).join("searx")).expect("src");
         std::fs::write(src_dir(&root).join("searx").join("webapp.py"), "x").expect("webapp");
-        std::fs::create_dir_all(venv_dir(&root).join("bin")).expect("venv bin");
+        std::fs::create_dir_all(
+            granian_binary(&root)
+                .parent()
+                .expect("the venv's script directory"),
+        )
+        .expect("venv scripts");
         std::fs::write(granian_binary(&root), "x").expect("granian");
         std::fs::create_dir_all(settings_dir(&root)).expect("etc");
         std::fs::write(settings_path(&root), "x").expect("settings");
@@ -1599,6 +1607,16 @@ mod tests {
     #[test]
     fn run_step_quotes_the_failing_output() {
         let dir = temp_dir("run-step-fail");
+        // The shell is the platform's: `sh` does not exist on Windows, so the
+        // test asks `cmd` there. What is under test is `run_step` quoting a
+        // failing program's output and exit code, not the shell's identity.
+        #[cfg(windows)]
+        let step = InstallStep {
+            label: "failing…".to_owned(),
+            program: "cmd".to_owned(),
+            args: vec!["/C".to_owned(), "echo boom 1>&2 & exit 3".to_owned()],
+        };
+        #[cfg(not(windows))]
         let step = InstallStep {
             label: "failing…".to_owned(),
             program: "sh".to_owned(),
@@ -1607,6 +1625,11 @@ mod tests {
         let err = run_step(&step, &dir).expect_err("must fail");
         let message = err.to_string();
         assert!(message.contains("boom"), "message: {message}");
+        // `ExitStatus` renders as "exit status: 3" on unix and
+        // "exit code: 3" on Windows.
+        #[cfg(windows)]
+        assert!(message.contains("exit code: 3"), "message: {message}");
+        #[cfg(not(windows))]
         assert!(message.contains("exit status: 3"), "message: {message}");
         let _ = std::fs::remove_dir_all(&dir);
     }
