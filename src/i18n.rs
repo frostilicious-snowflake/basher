@@ -221,6 +221,38 @@ mod tests {
         assert!(!line.contains("Svara"), "{line}");
     }
 
+    /// Card 124's catalogue is really translated: a sample of keys that exist
+    /// only in the app surface must differ from English, so a Swedish file that
+    /// was silently copied from English cannot pass (the parity check compares
+    /// key sets and placeholders, never values).
+    #[test]
+    fn the_app_catalogue_is_swedish() {
+        for key in [
+            "strip-auto-runs-without-asking-go-off",
+            "strip-afk-read-only-auto-run-writes-need",
+            "app-truncated",
+            "app-ai-active",
+            "strip-approval-waiting-y-n",
+        ] {
+            let sv = lookup_in(&SV, key);
+            assert_ne!(sv, lookup_in(&EN, key), "{key} is still English");
+            assert_ne!(sv, key, "{key} did not resolve");
+        }
+        // The plural arms are Swedish on both sides of the select.
+        let one = lookup_args_in(
+            &SV,
+            "app-turns-turn",
+            &[("turns", "1".to_owned()), ("arg1", String::new())],
+        );
+        let many = lookup_args_in(
+            &SV,
+            "app-turns-turn",
+            &[("turns", "3".to_owned()), ("arg1", "s".to_owned())],
+        );
+        assert_eq!(one, "1 tur");
+        assert_eq!(many, "3 turer");
+    }
+
     /// The default active language is English, and `name()` reports it.
     #[test]
     fn the_default_active_language_is_english() {
