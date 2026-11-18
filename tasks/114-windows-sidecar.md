@@ -5,15 +5,17 @@
 - **Origin**: split out of 062 (owner: "full parity, well-scoped cards",
   2026-11-18). The sidecar is the whole AI half of Basher; without it Windows
   has a terminal but no assistant.
-- **Depends on**: 062 (the app must run before the sidecar matters).
+- **Depends on**: 062 (the app must run before the sidecar matters) and 119
+  (portable entropy — the API key path is fixed there, on every platform, in
+  its own commit; this card must not touch it).
 
 ## Description
 
 Make the self-bootstrapping sidecar work on Windows: install a private `uv`
-with the PowerShell installer, use `.exe` names, generate the API key without
-`/dev/urandom`, answer liveness queries, terminate a process tree, and find the
-Python tooling in `venv\Scripts` instead of `venv/bin`. Then Open Terminal,
-SearXNG and page fetching all start, report healthy, and stop cleanly.
+with the PowerShell installer, use `.exe` names, answer liveness queries,
+terminate a process tree, and find the Python tooling in `venv\Scripts` instead
+of `venv/bin`. Then Open Terminal, SearXNG and page fetching all start, report
+healthy, and stop cleanly.
 
 ## Verified findings (audited 2026-11-18)
 
@@ -28,7 +30,8 @@ SearXNG and page fetching all start, report healthy, and stop cleanly.
   `install_script_command` runs `sh <script>` (absent on Windows).
 - `src/sidecar/uv.rs:86` — temp file is named `…-{pid}.sh`; needs `.ps1`.
 - `src/sidecar/mod.rs:483-486` — `generate_api_key_random()` reads
-  `/dev/urandom`; fails on Windows.
+  `/dev/urandom`; fails on Windows. **Not this card's work**: 119 replaces it
+  with `getrandom` on every platform, first.
 - `src/sidecar/mod.rs:497-531` — `pid_alive` returns `false` off unix and
   `terminate_pid` returns "only supported on unix". Sidecar reuse, restart and
   teardown are all broken on Windows.
@@ -74,8 +77,10 @@ SearXNG and page fetching all start, report healthy, and stop cleanly.
 2. Binary names carry the platform suffix (`uv.exe`/`uvx.exe` on Windows)
    through `uv_binary`/`uvx_binary`, `needs_install` **and** every spawn site.
    Pure functions stay unit-tested with injected paths.
-3. `generate_api_key_random()` uses `getrandom` (in the lock) instead of
-   `/dev/urandom`; the key still looks the same to the sidecar.
+3. The API key path is untouched: 119 has already replaced `/dev/urandom` with
+   `getrandom` for every platform. Verify `generate_api_key_random()` has no
+   `cfg` and leave it alone; if a Windows-specific problem surfaces here, it is
+   a 119 bug report, not a patch in this card.
 4. `pid_alive` → `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
    `GetExitCodeProcess() == STILL_ACTIVE`; access-denied counts as alive (a pid
    we cannot query may still be running). `terminate_pid` → `TerminateProcess`,
@@ -111,9 +116,9 @@ SearXNG and page fetching all start, report healthy, and stop cleanly.
    PowerShell.
 3. Run the wizard on Windows; confirm `~/.local/share/basher/uv/uv.exe` and
    `uvx.exe`, then `uvx open-terminal@0.16.1 run` starts.
-4. `getrandom` API key; `pid_alive`/`terminate_pid` via `windows-sys`;
-   `terminate_group` reuse. Unit-test the pure parts; verify the real ones by
-   killing a sidecar and checking `Get-Process`.
+4. `pid_alive`/`terminate_pid` via `windows-sys`; `terminate_group` reuse.
+   Unit-test the pure parts; verify the real ones by killing a sidecar and
+   checking `Get-Process`.
 5. `venv` path helper; SearXNG + trafilatura; `TEMP`/`TMP`.
 6. Dialect line in the AI request context (`ai/capture.rs`) + test asserting
    the line is present on Windows and absent (or unchanged) elsewhere.
@@ -133,7 +138,8 @@ SearXNG and page fetching all start, report healthy, and stop cleanly.
 
 - [ ] Private `uv` installs and runs on Windows (no system `uv`, no PATH edit)
 - [ ] `uv.exe`/`uvx.exe` resolved everywhere (install check and spawn)
-- [ ] API key generation works without `/dev/urandom`
+- [ ] API key generation works without `/dev/urandom` (delivered by 119; verify,
+      do not re-implement)
 - [ ] `pid_alive`/`terminate_pid`/tree-kill are real on Windows; no orphans
 - [ ] SearXNG + fetch venv paths and `TEMP`/`TMP` correct
 - [ ] The assistant's commands run in the sidecar's cmd shell on Windows
