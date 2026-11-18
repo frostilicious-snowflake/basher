@@ -16,10 +16,101 @@ use crate::error::AppError;
 use crate::terminal::shell_integration::Osc7Scanner;
 use crate::terminal::wake::Wake;
 
-/// Default shell used when `$SHELL` is unset (unix only: Windows resolves its
-/// shell through [`shell_profile`]).
-#[cfg(unix)]
+/// The platform's fallback shell, used when neither `$SHELL` nor the account's
+/// login shell names a usable one (DC-098).
+///
+/// Linux keeps `/bin/bash` (tier 1), macOS gets `/bin/zsh` — the system login
+/// shell since 10.15 and the shell `shell_defs` already parses — and other
+/// Unixes get the POSIX `/bin/sh`. Windows has no entry here: its fallback is
+/// the PowerShell-first profile [`shell_profile`] resolves (DC-025, task 062).
+#[cfg(target_os = "linux")]
 const DEFAULT_SHELL: &str = "/bin/bash";
+#[cfg(target_os = "macos")]
+const DEFAULT_SHELL: &str = "/bin/zsh";
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+const DEFAULT_SHELL: &str = "/bin/sh";
+
+/// The user's shell, resolved once and shared by the PTY spawn and the rc-file
+/// router (`input::shell_defs`), so the shell that runs and the shell whose
+/// aliases are parsed cannot disagree (DC-098).
+///
+/// Unix order: `$SHELL` when it is usable, then the account's login shell from
+/// the password database (`getpwuid_r`), then [`DEFAULT_SHELL`]. `$SHELL` wins
+/// because a user who sets it means it; the account entry is the authoritative
+/// login shell when the environment is bare (a launcher, `env -i`, a daemon),
+/// which is the macOS case that used to hand zsh users a bash 3.2.
+#[cfg(unix)]
+#[must_use]
+pub fn shell() -> String {
+    let from_env = std::env::var("SHELL").ok();
+    resolve_shell(from_env.as_deref(), account_shell())
+}
+
+/// Windows resolves its shell through the PowerShell-first profile
+/// ([`shell_profile`], DC-025/task 062) — the profile *is* the resolver there,
+/// so the spawn and the rc-file router still read one answer (DC-098).
+#[cfg(not(unix))]
+#[must_use]
+pub fn shell() -> String {
+    shell_profile().program.to_string_lossy().into_owned()
+}
+
+/// The pure resolution rule behind the unix [`shell`], unit-tested without
+/// touching the process environment.
+#[cfg(unix)]
+fn resolve_shell(from_env: Option<&str>, account: Option<String>) -> String {
+    match from_env.map(str::trim) {
+        Some(shell) if usable(shell) => shell.to_owned(),
+        _ => account
+            .filter(|shell| usable(shell))
+            .unwrap_or_else(|| DEFAULT_SHELL.to_owned()),
+    }
+}
+
+/// Whether `shell` can be spawned. A bare name (no `/`) is a `PATH` lookup and
+/// is left to the spawner; an absolute or relative *path* must exist, so a
+/// stale `$SHELL` falls through to the account entry instead of failing the
+/// spawn.
+#[cfg(unix)]
+fn usable(shell: &str) -> bool {
+    !shell.is_empty() && (!shell.contains('/') || std::path::Path::new(shell).is_file())
+}
+
+/// The account's login shell from the password database (`pw_shell`).
+#[cfg(unix)]
+fn account_shell() -> Option<String> {
+    use std::ffi::CStr;
+
+    let mut passwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    // 4 KiB is the usual `_SC_GETPW_R_SIZE_MAX`; a truncated answer is treated
+    // as "unknown" rather than retried, because the fallback is always safe.
+    let mut buf = [0 as libc::c_char; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `passwd` and `buf` are writable and live for the call; `result`
+    // is a valid out-pointer. On success `result` points at `passwd`, and
+    // `pw_shell` points into `buf`, which outlives every use below.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            passwd.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: `getpwuid_r` returned 0 and set `result` to `passwd`, so every
+    // field is initialised.
+    let passwd = unsafe { passwd.assume_init() };
+    if passwd.pw_shell.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_shell` is a NUL-terminated string pointing into `buf`.
+    let shell = unsafe { CStr::from_ptr(passwd.pw_shell) };
+    shell.to_str().ok().map(ToOwned::to_owned)
+}
 
 /// Whether the reader thread answers ConPTY's cursor-position query
 /// (`ESC[6n`) with a Cursor Position Report.
@@ -149,20 +240,19 @@ impl PtyWriter {
 }
 
 impl Pty {
-    /// Spawn the user's shell as an interactive shell inside a PTY of the given
-    /// size, and start the reader thread.
+    /// Spawn the user's shell ([`shell`]) as an interactive shell inside a PTY
+    /// of the given size, and start the reader thread.
     ///
-    /// On unix that is `$SHELL` (default `/bin/bash`) with `-i -l`; on Windows
-    /// it is the PowerShell-first profile [`shell_profile`] resolves (DC-025,
-    /// task 062).
+    /// On unix that is `$SHELL` → the account's login shell → the platform
+    /// default, always with `-i -l` (DC-098); on Windows it is the
+    /// PowerShell-first profile [`shell_profile`] resolves (DC-025, task 062).
     pub fn spawn(rows: u16, cols: u16) -> Result<Self, AppError> {
         // The directory Basher was launched from; the shell must start here
         // rather than in `$HOME` (see `spawn_in`).
         let cwd = std::env::current_dir().ok();
         #[cfg(unix)]
         {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| DEFAULT_SHELL.to_owned());
-            Self::spawn_in(rows, cols, &shell, cwd.as_deref())
+            Self::spawn_in(rows, cols, &shell(), cwd.as_deref())
         }
         #[cfg(not(unix))]
         {
@@ -1065,5 +1155,67 @@ mod tests {
             assert!(profile.args.is_empty());
             assert!(!profile.osc7);
         }
+    }
+
+    /// DC-098: the unix resolution order is `$SHELL` → the account's login
+    /// shell → the platform default, and only a *usable* value wins at each
+    /// step. (Windows resolves through the shell profile instead, which
+    /// [`shell`] answers from — see the `not(unix)` arm.)
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_resolution_order_is_env_then_account_then_platform() {
+        // `usable` deliberately requires an absolute path to *exist* (that is
+        // what makes a stale `$SHELL` fall through instead of failing the
+        // spawn), so a fixture must be a shell every unix has. `/bin/zsh` is
+        // not one: macOS ships it as the default login shell, but a Debian
+        // container does not — this test used to fail there, asserting that
+        // zsh was installed rather than testing the resolution order.
+        const PRESENT: &str = "/bin/sh";
+        assert_eq!(
+            resolve_shell(Some(PRESENT), Some("/bin/bash".to_owned())),
+            PRESENT,
+            "$SHELL wins over the account entry"
+        );
+        assert_eq!(
+            resolve_shell(Some("  "), Some(PRESENT.to_owned())),
+            PRESENT,
+            "a blank $SHELL falls through"
+        );
+        assert_eq!(
+            resolve_shell(Some("/definitely/not/a/shell"), Some(PRESENT.to_owned())),
+            PRESENT,
+            "a stale path falls through instead of failing the spawn"
+        );
+        // A bare name beats the platform default on every unix, including the
+        // ones whose default is also `/bin/sh` (where an absolute fixture could
+        // not tell the two apart).
+        assert_eq!(
+            resolve_shell(None, Some("sh".to_owned())),
+            "sh",
+            "the account entry beats the platform default"
+        );
+        assert_eq!(
+            resolve_shell(Some("zsh"), None),
+            "zsh",
+            "a bare name is a PATH lookup and is honourable"
+        );
+        assert_eq!(resolve_shell(None, None), DEFAULT_SHELL);
+    }
+
+    /// The account lookup must never panic, and an answer it does give is a
+    /// non-empty path. (The absence of an entry is host state — a sandbox may
+    /// have none — not a contract of the seam.)
+    #[cfg(unix)]
+    #[test]
+    fn the_account_login_shell_is_readable() {
+        if let Some(shell) = account_shell() {
+            assert!(!shell.is_empty(), "{shell:?}");
+        }
+    }
+
+    /// `shell()` is the spawn's input, so it must always be non-empty.
+    #[test]
+    fn the_resolved_shell_is_never_empty() {
+        assert!(!shell().is_empty());
     }
 }

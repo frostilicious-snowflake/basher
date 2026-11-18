@@ -81,6 +81,56 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.20.3 (merged from `main`).** A bugfix for the AI-mode prompt: a
+  sentence that wraps no longer loses its first lines when the prompt sits on
+  the grid's last row
+  (BR-014, DC-099). The owner: *"when I type a long sentence at the prompt and
+  it requires a new line, the terminal display doesn't scroll, so I can't see
+  both lines."* The shell's own echo wraps correctly; the overlay editor did
+  not. It is painted from the shell cursor's row down, and with the prompt on
+  the bottom row there was exactly one row to paint in, so the composer's
+  window kept only the caret's line — the prose appeared to lose its head while
+  the screen sat still. The editor now reports the rows its full wrap needs, and
+  the grid scrolls the terminal content (the prompt included) up by the
+  deficit, exactly the rule the streaming transcript already follows (task 043):
+  the wrapped rows land on real rows, the newest line stays on the bottom, and
+  the top of the sentence goes into the scrollback rather than vanishing.
+  Backspacing does not scroll back — a real terminal does not either — and the
+  shell keeps working after Esc because a caller that follows relative cursor
+  moves (readline/zsh) is unaffected by the extra scroll. (On `main` this was
+  numbered 0.19.5; both numbers were already used on this branch, and the merge
+  takes 0.20.3.)
+
+- **Basher 0.20.3 (merged from `main`).** A bugfix that settles the macOS shell
+  question: the
+  terminal keeps the user's real shell, and the agent is told which shell its
+  own commands get (BR-013, DC-098). The owner: *"On mac, the agent keeps
+  telling me that basher runs /bin/sh instead of the standard zsh and that some
+  things there won't work properly (for example .zsh aliases)."* Two findings:
+  - **The terminal was never `/bin/sh`.** It runs `$SHELL -i -l`; on the
+    owner's Mac that is `/bin/zsh -i -l`, with `.zshrc` aliases live. The agent
+    was describing its own `run_command` tools, which the open-terminal sidecar
+    executes with `/bin/sh -c`, and blaming the terminal. It no longer has to
+    guess: `run_command`'s description and the system prompt now state that its
+    commands run in a non-interactive POSIX shell, that aliases, functions and
+    startup files are absent, and that POSIX syntax and full paths are
+    required. The executor itself is unchanged — `/bin/sh -c` is the reliable
+    target for tool calls, and zsh `-c` would not load `.zshrc` either.
+  - **The fallback default was stale.** With `$SHELL` unset, Basher spawned the
+    hard-coded `/bin/bash` (3.2 on macOS) and the router read bash's rc files.
+    One resolver now feeds both the PTY and the router: `$SHELL` when usable,
+    then the account's login shell (`getpwuid_r`), then the platform default —
+    Linux `/bin/bash` (unchanged), macOS `/bin/zsh`, other Unixes `/bin/sh`.
+    Windows resolves through its PowerShell-first shell profile instead, which
+    the same resolver answers from (task 062), so the spawn and the router still
+    read one answer there. A stale `$SHELL` path falls through instead of
+    failing the spawn.
+
+  Verified by 4 new unit tests (the resolution order, a stale path, the passwd
+  lookup, a non-empty result), `cargo test` 1460 passed / 0 failed / 3 ignored,
+  `cargo fmt --check` clean, `cargo build --release` clean, and
+  `scripts/smoke_zsh.py` 8/8 on a PTY. (On `main` this was numbered 0.19.4.)
+
 - **Basher 0.19.5.** Build plumbing for the Windows port, landed before any
   Windows code so each card touches only its own source: a target-scoped
   `windows-sys` dependency (console, process, memory and Toolhelp APIs) and

@@ -200,6 +200,9 @@ pub fn str_width(chars: &[char]) -> usize {
 pub struct WrappedBuffer {
     /// The visible rows as char ranges into the buffer.
     pub rows: Vec<(usize, usize)>,
+    /// The number of rows in the full (unwindowed) layout — what the caller
+    /// needs to make room for before windowing (DC-099).
+    pub total_rows: usize,
     /// The index (in the full layout) of `rows[0]`.
     pub window_start: usize,
     /// The cursor's row within `rows` and its display column in that row
@@ -224,6 +227,7 @@ pub fn wrap_buffer(
     let cursor = cursor.min(buf.len());
 
     let rows = wrap_rows(&buf, first_width, cont_width);
+    let total_rows = rows.len();
 
     // The caret sits before char `cursor`. Its row is the last row that
     // starts before it; if the caret is inside that row the column is the
@@ -269,6 +273,7 @@ pub fn wrap_buffer(
 
     WrappedBuffer {
         rows,
+        total_rows,
         window_start,
         cursor_row,
         cursor_col,
@@ -696,6 +701,9 @@ mod tests {
         assert_eq!(w.window_start, 3);
         assert_eq!(w.cursor_row, 1); // the caret row is the bottom one
         assert_eq!(w.rows, &full[3..]);
+        // The full row count survives the window (DC-099): the caller uses it
+        // to make room on screen instead of silently losing the top rows.
+        assert_eq!(w.total_rows, 5);
 
         // The window never drops the caret row: a caret inside full row 1
         // keeps rows 0..=1 visible, with the caret on the bottom row.
@@ -704,6 +712,7 @@ mod tests {
         assert_eq!(w.window_start, 0);
         assert_eq!(w.cursor_row, 1);
         assert_eq!(w.rows, &full[0..2]);
+        assert_eq!(w.total_rows, 5);
     }
 
     /// The unwindowed rows of a wrap (test helper).

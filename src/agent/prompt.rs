@@ -82,6 +82,23 @@ pub fn system_prompt_with_skills_and_notes(
     // (the honesty rule of task 026), and the seeds are examples, not a
     // built-in roster.
     let load_skill_registered = tools.iter().any(|(name, _)| name == "load_skill");
+    // The agent's commands do not run in the user's shell (DC-098): the
+    // open-terminal sidecar executes each one with `/bin/sh -c`, so aliases,
+    // functions and rc files are absent and zsh/fish syntax can fail. Saying so
+    // stops the model from blaming the terminal for its own tool's shell and
+    // from suggesting alias-only commands. Named only when the tool exists
+    // (the honesty rule of task 026).
+    let run_command_registered = tools.iter().any(|(name, _)| name == "run_command");
+    let shell_block = if run_command_registered {
+        "\n- Commands you run go to a non-interactive POSIX shell (`/bin/sh` on \
+         macOS and Linux), not the user's interactive shell: aliases, functions \
+         and startup files (`.zshrc`, `.bashrc`, …) are not loaded. Use the full \
+         command or an absolute path, and POSIX syntax only — never zsh- or \
+         fish-only syntax. That tool shell is not the terminal the user types \
+         in: the user's prompt runs their real interactive shell."
+    } else {
+        ""
+    };
     let skills_block = {
         let dir = crate::skills::skills_dir()
             .map(|dir| dir.display().to_string())
@@ -142,7 +159,7 @@ How to work:
   extends your world (skills, notes, settings). When you are unsure what you can
   do, look it up — the files these instructions name, the data directory, the
   project's own documentation — instead of answering from memory; "I cannot"
-  must be something you checked, not something you assumed.
+  must be something you checked, not something you assumed.{shell_block}
 
 Safety:
 - Never run destructive commands (rm, sudo, dd, git reset --hard, ...)
@@ -334,6 +351,27 @@ mod tests {
         let prompt = system_prompt(&config(), &sample_tools());
         assert!(prompt.contains("look it up"), "{prompt}");
         assert!(prompt.contains("must be something you checked"), "{prompt}");
+    }
+
+    /// DC-098: the model must know that `run_command` uses a non-interactive
+    /// POSIX shell, not the user's zsh/bash — its aliases and rc files are not
+    /// there, and zsh/fish-only syntax fails.
+    #[test]
+    fn the_prompt_names_the_shell_its_commands_run_in() {
+        let prompt = system_prompt(&config(), &sample_tools());
+        for needle in [
+            "non-interactive POSIX shell (`/bin/sh`",
+            "aliases, functions and startup files",
+            "not loaded",
+            "POSIX syntax only",
+            "their real interactive shell",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?}: {prompt}");
+        }
+        // The honesty rule of task 026: no shell contract without the tool it
+        // describes.
+        let without = system_prompt(&config(), &sample_tools()[1..]);
+        assert!(!without.contains("/bin/sh"), "{without}");
     }
 
     #[test]
