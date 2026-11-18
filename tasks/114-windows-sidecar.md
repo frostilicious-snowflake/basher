@@ -1,0 +1,143 @@
+# 114 — Windows sidecar: uv bootstrap, liveness, venv paths
+
+- **Type**: feature (platform support)
+- **Phase**: cross-platform (plan 060, S4)
+- **Origin**: split out of 062 (owner: "full parity, well-scoped cards",
+  2026-11-18). The sidecar is the whole AI half of Basher; without it Windows
+  has a terminal but no assistant.
+- **Depends on**: 062 (the app must run before the sidecar matters).
+
+## Description
+
+Make the self-bootstrapping sidecar work on Windows: install a private `uv`
+with the PowerShell installer, use `.exe` names, generate the API key without
+`/dev/urandom`, answer liveness queries, terminate a process tree, and find the
+Python tooling in `venv\Scripts` instead of `venv/bin`. Then Open Terminal,
+SearXNG and page fetching all start, report healthy, and stop cleanly.
+
+## Verified findings (audited 2026-11-18)
+
+- `src/sidecar/uv.rs:21` — `INSTALLER_URL = https://astral.sh/uv/install.sh`.
+  Windows needs `https://astral.sh/uv/install.ps1`.
+- `src/sidecar/uv.rs:25-33` — `uv_binary`/`uvx_binary` return `uv`/`uvx`.
+  Windows installs `uv.exe`/`uvx.exe`, so `needs_install` (`:37`) always says
+  "missing", **and** `Command::new(<path without .exe>)` does not resolve — this
+  breaks the spawn, not just the check.
+- `src/sidecar/uv.rs:41-59` — `download_command` is `curl -LsSf <url> -o <dest>`
+  (fine: `C:\WINDOWS\system32\curl.exe` exists on Win10 1803+);
+  `install_script_command` runs `sh <script>` (absent on Windows).
+- `src/sidecar/uv.rs:86` — temp file is named `…-{pid}.sh`; needs `.ps1`.
+- `src/sidecar/mod.rs:483-486` — `generate_api_key_random()` reads
+  `/dev/urandom`; fails on Windows.
+- `src/sidecar/mod.rs:497-531` — `pid_alive` returns `false` off unix and
+  `terminate_pid` returns "only supported on unix". Sidecar reuse, restart and
+  teardown are all broken on Windows.
+- `src/sidecar/searxng.rs:261,476` — `venv/bin/granian`, `venv/bin/python`.
+- `src/sidecar/searxng.rs:1006-1030` — `terminate_group` errors off unix.
+- `src/sidecar/searxng.rs:521-528` — sets only `TMPDIR`; Windows Python ignores
+  it and reads `TEMP`/`TMP`.
+- `src/sidecar/searxng.rs:445` — the source download uses `curl`; already fine.
+- `src/sidecar/fetch.rs:69,108` — `venv/bin/trafilatura`, `venv/bin/python`.
+- Already fine: `llamacpp.rs`, `release.rs` (zip assets + `.exe` from the
+  archive), `gpu.rs:491-510` (WMI probe), `sidecar/mod.rs:92-93` (paths via the
+  config seam → `dirs`).
+- **Upstream fact (drives Requirement 6)**: pinned `open-terminal` runs on
+  Windows via `pywinpty` but executes commands with
+  `COMSPEC`/`cmd.exe` — there is no PowerShell option. So AI-issued commands on
+  Windows are cmd-flavoured, while the user's shell (062) is PowerShell.
+
+## Architecture
+
+- **DC-014** — Basher owns a private `uv` under its data dir and never touches
+  the user's PATH/rc files. `UV_INSTALL_DIR` and `INSTALLER_NO_MODIFY_PATH`
+  must keep holding on Windows (the PowerShell installer mirrors the shell
+  installer's environment contract; verify at run time, fail loudly if the
+  binaries do not appear in `uv_dir`).
+- **DC-034** — single self-contained artifact: nothing new is bundled, the
+  installer still downloads the tool at first run.
+- **DC-025** — platform branches stay inside the sidecar seam
+  (`uv.rs`, `mod.rs`, `searxng.rs`, `fetch.rs`); no `cfg(windows)` in app code.
+- `windows-sys` is already in the lock (0.61.2, transitively): declaring it for
+  the sidecar/RAM/console work adds no new download.
+
+## Requirements
+
+1. `uv` installs and runs on Windows: `install.ps1` downloaded to a `.ps1` temp
+   file and executed with `powershell -NoProfile -ExecutionPolicy Bypass -File
+   <script>` (absolute `powershell.exe` path from `%SystemRoot%`, not `sh`), the
+   same two env vars, and a clear error naming the log tail when it fails.
+2. Binary names carry the platform suffix (`uv.exe`/`uvx.exe` on Windows)
+   through `uv_binary`/`uvx_binary`, `needs_install` **and** every spawn site.
+   Pure functions stay unit-tested with injected paths.
+3. `generate_api_key_random()` uses `getrandom` (in the lock) instead of
+   `/dev/urandom`; the key still looks the same to the sidecar.
+4. `pid_alive` → `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+   `GetExitCodeProcess() == STILL_ACTIVE`; access-denied counts as alive (a pid
+   we cannot query may still be running). `terminate_pid` → `TerminateProcess`,
+   and the tree-kill variant (`searxng::terminate_group`) → `taskkill /PID
+   <pid> /T /F` or a Toolhelp-walk + `TerminateProcess` loop. Detached children
+   must not survive Basher.
+5. `venv` paths go through one helper: `venv/bin/<tool>` on unix,
+   `venv\Scripts\<tool>.exe` on Windows (SearXNG's `granian`/`python`,
+   trafilatura). No `/` literals in the spawn paths.
+6. AI command dialect: when the sidecar runs on Windows, the assistant's
+   request context carries the platform and the sidecar's shell
+   (`os: windows`, `shell: cmd.exe`) so the model writes commands that actually
+   run — today `ai/capture.rs` sends only cwd and exit code, and nothing tells
+   the model the dialect. Keep it to one line; do not leak paths.
+7. SearXNG: set `TEMP` and `TMP` alongside `TMPDIR`; the child must start, bind,
+   answer, and die with its tree.
+8. `cargo test` green on Windows: gate tests that assert `/tmp/...` display
+   strings (`searxng.rs:1130` style — `PathBuf` → `PathBuf` comparisons are
+   fine), and make `run_step_quotes_the_failing_output`
+   (`searxng.rs:1600`) use `cmd /C` on Windows instead of `sh -c`.
+9. End-to-end: wizard install → Open Terminal starts → a chat turn completes →
+   Basher quits → no `uv`, `open-terminal`, `searxng` or `granian` process is
+   left behind (verified with `Get-Process`).
+10. CHANGELOG `[Unreleased]`, ADR only if the tree-kill or dialect decision
+    needs one; version bump per AGENTS.md (minor).
+
+## Implementation plan
+
+1. `uv_binary`/`uvx_binary` suffix + `needs_install`; unit tests on both
+   platforms' expectations.
+2. `INSTALLER_URL` as a per-OS constant; `install_script_command` branches
+   (`sh` vs `powershell -File`); `.ps1` temp name; error text mentions
+   PowerShell.
+3. Run the wizard on Windows; confirm `~/.local/share/basher/uv/uv.exe` and
+   `uvx.exe`, then `uvx open-terminal@0.16.1 run` starts.
+4. `getrandom` API key; `pid_alive`/`terminate_pid` via `windows-sys`;
+   `terminate_group` reuse. Unit-test the pure parts; verify the real ones by
+   killing a sidecar and checking `Get-Process`.
+5. `venv` path helper; SearXNG + trafilatura; `TEMP`/`TMP`.
+6. Dialect line in the AI request context (`ai/capture.rs`) + test asserting
+   the line is present on Windows and absent (or unchanged) elsewhere.
+7. Test triage; run the full Windows `cargo test`; wizard end-to-end; CHANGELOG.
+
+## Open questions
+
+- Tree-kill: `taskkill /T /F` (simple, external process, locale-independent
+  enough) or Toolhelp + `TerminateProcess` (no child process spawned)? Recommend
+  Toolhelp, since we already need the snapshot walk for 115; `taskkill` as the
+  documented fallback if the walk proves flaky.
+- Does the dialect line belong in the request context or in the seeded system
+  prompt? Recommend the per-request context: it is where cwd already lives and
+  it cannot go stale.
+
+## Definition of done
+
+- [ ] Private `uv` installs and runs on Windows (no system `uv`, no PATH edit)
+- [ ] `uv.exe`/`uvx.exe` resolved everywhere (install check and spawn)
+- [ ] API key generation works without `/dev/urandom`
+- [ ] `pid_alive`/`terminate_pid`/tree-kill are real on Windows; no orphans
+- [ ] SearXNG + fetch venv paths and `TEMP`/`TMP` correct
+- [ ] The assistant's commands run in the sidecar's cmd shell on Windows
+- [ ] `cargo test` green on Windows
+- [ ] CHANGELOG + version bump; card moved to `tasks/done/`
+
+## References
+
+- DC-014 (sidecar self-bootstrap), DC-034 (single artifact), DC-025 (seams).
+- 062 (core shell/cwd), 115 (RAM badge — shares the Toolhelp walk), 116 (dist).
+- Upstream: `open-webui/open-terminal` `open_terminal/utils/runner.py`
+  (`WinPtyRunner`, `COMSPEC`), `pyproject.toml` (`pywinpty` on win32).
