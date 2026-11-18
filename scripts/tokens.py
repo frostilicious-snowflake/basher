@@ -4,8 +4,10 @@
 Keeps `data/tokens.json` updated: how many tokens have been used for
 JUST this project, and which models were used.
 
-Source: opencode session storage (~/.local/share/opencode/opencode.db),
-filtered by directory = this repo.
+Source: opencode session storage (~/.local/share/opencode/opencode.db, also on
+Windows), filtered by directory = this repo. The stored directory uses forward
+slashes on every platform, so it is normalised before comparing (otherwise a
+Windows checkout matches nothing and the report is silently zero).
 
 Usage:
   python3 scripts/tokens.py            # update data/tokens.json
@@ -35,14 +37,41 @@ SELECT id, time_created, model,
        COALESCE(tokens_reasoning, 0), COALESCE(tokens_cache_read, 0),
        COALESCE(tokens_cache_write, 0)
 FROM {table}
-WHERE directory = ?
+WHERE rtrim(replace(directory, '\\', '/'), '/') = ? COLLATE NOCASE
 """
 
 
 def storage_root() -> Path:
+    """opencode's data directory, on any platform.
+
+    The XDG default (`~/.local/share/opencode`) is also what opencode uses on
+    Windows; the platform directories are checked as fallbacks so a future move
+    does not silently report zero tokens.
+    """
+    home_default = Path.home() / ".local" / "share" / "opencode"
     xdg = os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
-    return base / "opencode"
+    candidates: list[Path] = []
+    if xdg:
+        candidates.append(Path(xdg) / "opencode")
+    candidates.append(home_default)
+    for var in ("LOCALAPPDATA", "APPDATA"):
+        base = os.environ.get(var)
+        if base:
+            candidates.append(Path(base) / "opencode")
+    for candidate in candidates:
+        if (candidate / "opencode.db").exists():
+            return candidate
+    return home_default
+
+
+def repo_key(path: Path) -> str:
+    """The `directory` value opencode stores for `path`.
+
+    opencode writes forward slashes on every platform (`C:/Users/me/repo`),
+    while `Path` renders backslashes on Windows — comparing the two strings
+    directly matches nothing. Normalise to slash form, no trailing slash.
+    """
+    return str(path.resolve()).replace("\\", "/").rstrip("/")
 
 
 def day_from_ms(ts: int | None) -> str:
@@ -71,12 +100,15 @@ def collect_opencode() -> list[dict]:
     if not dbpath.exists():
         print(f"warning: {dbpath} not found", file=sys.stderr)
         return []
-    con = sqlite3.connect(f"file:{dbpath}?mode=ro", uri=True)
+    # `as_uri()` percent-encodes the path (spaces, non-ASCII), which a raw
+    # backslash path inside a `file:` URI does not survive.
+    con = sqlite3.connect(f"{dbpath.as_uri()}?mode=ro", uri=True)
     try:
         sessions: list[dict] = []
+        key = repo_key(REPO)
         for table in ("session", "session_v2"):
             try:
-                cur = con.execute(SESSION_SELECT.format(table=table), (str(REPO),))
+                cur = con.execute(SESSION_SELECT.format(table=table), (key,))
                 rows = cur.fetchall()
             except sqlite3.OperationalError:
                 continue  # table doesn't exist in this opencode version
@@ -128,6 +160,23 @@ def collect_opencode() -> list[dict]:
                 pass
         for s in sessions:
             s["calls"] = calls.get(s["id"], 1)
+        if not sessions:
+            # A silent zero is the failure mode this script had on Windows:
+            # say which directories opencode *does* know about.
+            hint = ""
+            try:
+                rows = con.execute(
+                    "SELECT directory, COUNT(*) FROM session_v2"
+                    " GROUP BY directory ORDER BY 2 DESC LIMIT 3"
+                ).fetchall()
+                hint = ", ".join(f"{d} ({n})" for d, n in rows)
+            except sqlite3.OperationalError:
+                pass
+            if hint:
+                print(
+                    f"warning: no opencode sessions in {key}; opencode has: {hint}",
+                    file=sys.stderr,
+                )
         return sessions
     finally:
         con.close()
@@ -183,7 +232,7 @@ def main() -> None:
     t = report["total"]
     print(f"project: {report['path']}")
     print(f"from {args.from_date}: {t['tokens']:,} tokens"
-          f" ({t['local']:,} local · {t['cloud']:,} cloud)"
+          f" ({t['local']:,} local, {t['cloud']:,} cloud)"
           f" in {t['calls']} calls".replace(",", " "))
     for name, m in report["per_model"].items():
         slant = "local" if m["is_local"] else "cloud"

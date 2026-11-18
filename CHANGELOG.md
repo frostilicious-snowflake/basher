@@ -7,6 +7,20 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Basher 0.19.4.** The token counter reports zero on Windows.
+  `scripts/tokens.py` filtered sessions with `WHERE directory = ?`, but opencode
+  stores that directory with forward slashes on every platform
+  (`C:/Users/me/repo`) while `str(Path)` renders backslashes on Windows — so the
+  match found nothing and the report was a silent zero. The comparison is now
+  separator- and case-insensitive, the database is opened through a
+  percent-encoded URI (`Path.as_uri()`, so paths with spaces survive), the
+  storage root falls back to the platform data directories, and a run that
+  matches nothing names the directories opencode does know instead of printing
+  zero. Verified on this machine: 41 745 770 tokens in 279 calls across two
+  models.
+
 ### Changed
 
 - **Basher 0.19.3.** A regression fix that makes full-screen apps usable again
