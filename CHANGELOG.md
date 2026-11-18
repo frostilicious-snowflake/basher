@@ -9,6 +9,23 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.19.5.** A bugfix for the AI-mode prompt: a sentence that wraps no
+  longer loses its first lines when the prompt sits on the grid's last row
+  (BR-014, DC-099). The owner: *"when I type a long sentence at the prompt and
+  it requires a new line, the terminal display doesn't scroll, so I can't see
+  both lines."* The shell's own echo wraps correctly; the overlay editor did
+  not. It is painted from the shell cursor's row down, and with the prompt on
+  the bottom row there was exactly one row to paint in, so the composer's
+  window kept only the caret's line — the prose appeared to lose its head while
+  the screen sat still. The editor now reports the rows its full wrap needs, and
+  the grid scrolls the terminal content (the prompt included) up by the
+  deficit, exactly the rule the streaming transcript already follows (task 043):
+  the wrapped rows land on real rows, the newest line stays on the bottom, and
+  the top of the sentence goes into the scrollback rather than vanishing.
+  Backspacing does not scroll back — a real terminal does not either — and the
+  shell keeps working after Esc because a caller that follows relative cursor
+  moves (readline/zsh) is unaffected by the extra scroll.
+
 - **Basher 0.19.4.** A bugfix that settles the macOS shell question: the
   terminal keeps the user's real shell, and the agent is told which shell its
   own commands get (BR-013, DC-098). The owner: *"On mac, the agent keeps

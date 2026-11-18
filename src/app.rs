@@ -8394,12 +8394,41 @@ impl App {
         self.ai_prompt = self.prompt_capture.settled.clone();
         // The editor starts on the shell cursor's row; the wrap is bounded
         // by the terminal bottom (the rows below the start row).
+        let width = term_area.width as usize;
+        let needed = ai_editor_rows(
+            &self.ai_prompt,
+            self.editor.buffer(),
+            self.editor.cursor(),
+            width,
+        );
+        // Task 043's rule, now for the editor (DC-099): a long sentence grows
+        // downward like real output. With the prompt on the grid's last row
+        // there is only one row below it, so the composer would window the
+        // earlier lines away — the defect: a wrapped sentence showed only its
+        // tail while the screen sat still. Scroll the terminal content (the
+        // prompt included) up by the deficit, so the wrapped rows get real
+        // rows exactly as a shell echo would. Never while the user is
+        // scrolled back through history.
+        let scrolled_back = self.state.term().grid().display_offset() > 0;
+        let delta = if scrolled_back {
+            0
+        } else {
+            editor_scroll_deficit(needed, row, term_area.height)
+        };
+        let row = if delta == 0 {
+            row
+        } else {
+            self.scroll_grid_up(delta);
+            // The cursor follows the scrolled content; read it back rather
+            // than assuming the grid agreed.
+            self.cursor_viewport_row()
+        };
         let max_rows = term_area.height.saturating_sub(row as u16).max(1) as usize;
         let (lines, cursor) = compose_ai_rows(
             &self.ai_prompt,
             self.editor.buffer(),
             self.editor.cursor(),
-            term_area.width as usize,
+            width,
             max_rows,
         );
         Some(AiRow { row, lines, cursor })
@@ -8707,6 +8736,93 @@ fn ai_cursor_style() -> Style {
     Style::default().add_modifier(Modifier::REVERSED)
 }
 
+/// The dim `(AI active)` marker that opens the editor's first row.
+const AI_PREFIX: &str = "(AI active) ";
+
+/// The editor's wrap geometry for a prompt at `width` (DC-021): the prompt as
+/// the first row paints it (ANSI stripped, trailing spaces trimmed, one space
+/// after it) and the buffer's capacity on the first row and on every
+/// continuation row.
+struct AiEditorLayout {
+    prompt_show: String,
+    first_width: usize,
+    cont_width: usize,
+}
+
+/// The geometry [`compose_ai_rows`] wraps into, or `None` when the width
+/// cannot fit the prefix itself (the composer degrades to a single cursor
+/// cell: the user must always see where they are typing).
+///
+/// One function for the composer and [`ai_editor_rows`], so the row count the
+/// grid makes room for is computed with the very widths the editor paints.
+#[must_use]
+fn ai_editor_layout(prompt: &str, width: usize) -> Option<AiEditorLayout> {
+    let prefix_len = AI_PREFIX.chars().count();
+    // Normalize the mirrored prompt: uniform style, no escape bytes, no
+    // trailing spaces.
+    let cleaned = strip_ansi_text(prompt);
+    let prompt = cleaned.trim_end();
+    let prompt_len = prompt.chars().count();
+    let prompt_show = if prompt_len == 0 {
+        // No prompt captured yet: the prefix's own trailing space is the
+        // only one.
+        String::new()
+    } else if prefix_len + prompt_len + 1 > width {
+        // A prompt wider than the row degrades to `…` (the buffer wraps
+        // below, so only the prompt itself is squeezed).
+        "…".to_owned()
+    } else {
+        format!("{prompt} ")
+    };
+    if width <= prefix_len + 1 {
+        return None;
+    }
+    // The buffer's per-row capacity: the first row loses the prefix and the
+    // prompt, the continuation rows only the prefix (alignment column).
+    let first_width = width
+        .saturating_sub(prefix_len)
+        .saturating_sub(prompt_show.chars().count())
+        .max(1);
+    let cont_width = width.saturating_sub(prefix_len).max(1);
+    Some(AiEditorLayout {
+        prompt_show,
+        first_width,
+        cont_width,
+    })
+}
+
+/// The rows the AI editor's buffer occupies in the **full** wrap (DC-099):
+/// how many rows the grid must provide below the shell prompt row before the
+/// composer's window would start hiding the first lines.
+#[must_use]
+fn ai_editor_rows(prompt: &str, buffer: &str, cursor: usize, width: usize) -> usize {
+    let Some(layout) = ai_editor_layout(prompt, width) else {
+        return 1;
+    };
+    // `usize::MAX` = no window: only the row count is wanted here.
+    crate::input::editor::wrap_buffer(
+        buffer,
+        cursor,
+        layout.first_width,
+        layout.cont_width,
+        usize::MAX,
+    )
+    .total_rows
+    .max(1)
+}
+
+/// How many rows to scroll the grid up so an editor needing `needed` rows fits
+/// below the shell cursor at `row` in a grid `height` rows tall (DC-099).
+///
+/// Zero when the rows already fit. The scroll is capped at `row - 1` so the
+/// prompt keeps one row of context above it — the same bound as the streaming
+/// transcript (task 043).
+#[must_use]
+fn editor_scroll_deficit(needed: usize, row: usize, height: u16) -> usize {
+    let available = usize::from(height).saturating_sub(row).max(1);
+    needed.saturating_sub(available).min(row.saturating_sub(1))
+}
+
 /// Compose the AI-mode editor (DC-021, task 011): the dim-red `(AI active)`
 /// prefix and the captured shell prompt on the first row, and the editor
 /// buffer word-wrapped across as many rows as fit (`max_rows`, bounded by
@@ -8734,44 +8850,23 @@ fn compose_ai_rows(
     width: usize,
     max_rows: usize,
 ) -> (Vec<Vec<Span<'static>>>, (usize, usize)) {
-    const PREFIX: &str = "(AI active) ";
-    let prefix_len = PREFIX.chars().count();
     let buf: Vec<char> = buffer.chars().collect();
     let cursor = cursor.min(buf.len());
     // The trailing cursor cell (a reverse space) exists only when the
     // cursor is at the end of the buffer.
     let trailing = cursor == buf.len();
 
-    // Normalize the mirrored prompt (see the function docs): uniform style,
-    // no escape bytes, no trailing spaces.
-    let cleaned = strip_ansi_text(prompt);
-    let prompt = cleaned.trim_end();
-    let prompt_len = prompt.chars().count();
-    let prompt_show = if prompt_len == 0 {
-        // No prompt captured yet: the prefix's own trailing space is the
-        // only one.
-        String::new()
-    } else if prefix_len + prompt_len + 1 > width {
-        // A prompt wider than the row degrades to `…` (the buffer wraps
-        // below, so only the prompt itself is squeezed).
-        "…".to_owned()
-    } else {
-        format!("{prompt} ")
-    };
-    let prompt_show_len = prompt_show.chars().count();
-
     // Degenerate widths: never lose the cursor cell.
-    if width <= prefix_len + 1 {
+    let Some(layout) = ai_editor_layout(prompt, width) else {
         return (vec![vec![Span::styled(" ", ai_cursor_style())]], (0, 0));
-    }
-
-    // The buffer's per-row capacity: the first row loses the prefix and the
-    // prompt, the continuation rows only the prefix (alignment column).
-    let first_width = width
-        .saturating_sub(prefix_len)
-        .saturating_sub(prompt_show_len)
-        .max(1);
-    let cont_width = width.saturating_sub(prefix_len).max(1);
+    };
+    let AiEditorLayout {
+        prompt_show,
+        first_width,
+        cont_width,
+    } = layout;
+    let prompt_show_len = prompt_show.chars().count();
+    let prefix_len = AI_PREFIX.chars().count();
 
     let wrapped =
         crate::input::editor::wrap_buffer(buffer, cursor, first_width, cont_width, max_rows.max(1));
@@ -8780,7 +8875,7 @@ fn compose_ai_rows(
     for (i, &(start, end)) in wrapped.rows.iter().enumerate() {
         let mut spans: Vec<Span<'static>> = if i == 0 && wrapped.window_start == 0 {
             let mut s = Vec::new();
-            s.push(Span::styled(PREFIX.to_owned(), ai_prefix_style()));
+            s.push(Span::styled(AI_PREFIX.to_owned(), ai_prefix_style()));
             if !prompt_show.is_empty() {
                 s.push(Span::raw(prompt_show.clone()));
             }
@@ -8805,7 +8900,7 @@ fn compose_ai_rows(
     }
     // An empty buffer is one (prefix + prompt) row with the trailing caret.
     if lines.is_empty() {
-        let mut spans = vec![Span::styled(PREFIX.to_owned(), ai_prefix_style())];
+        let mut spans = vec![Span::styled(AI_PREFIX.to_owned(), ai_prefix_style())];
         if !prompt_show.is_empty() {
             spans.push(Span::raw(prompt_show));
         }
@@ -15793,6 +15888,44 @@ mod tests {
             format!("{}{} ", " ".repeat(12), "a".repeat(6))
         );
         assert_eq!(cursor, (1, 12 + 6));
+    }
+
+    /// DC-099: the editor's full row count is known *before* the windowing,
+    /// so the screen can make room instead of hiding the first lines.
+    /// Regression: a long sentence at the bottom row showed only its tail.
+    #[test]
+    fn the_editor_reports_the_rows_it_needs_before_windowing() {
+        // 80 cols: first row 64 cells, continuation rows 68 — 70 a's need two
+        // rows, and the composer with one row available used to hide the
+        // first one.
+        let buffer = "a".repeat(70);
+        assert_eq!(ai_editor_rows("p $", &buffer, 70, 80), 2);
+        let (lines, _) = compose_ai_rows("p $", &buffer, 70, 80, 1);
+        assert_eq!(lines.len(), 1, "the composer windows to the rows offered");
+        // Fitting in one row needs one row; an empty buffer is the prompt row.
+        assert_eq!(ai_editor_rows("p $", "short", 5, 80), 1);
+        assert_eq!(ai_editor_rows("p $", "", 0, 80), 1);
+        // The degenerate width fits the composer's single cursor cell.
+        assert_eq!(ai_editor_rows("p $", &buffer, 70, 5), 1);
+    }
+
+    /// DC-099: the scroll deficit is what the prompt's row cannot supply,
+    /// capped so the prompt keeps one row of context above it (task 043's
+    /// bound), and zero when the rows already fit.
+    #[test]
+    fn the_editor_scroll_deficit_fills_the_rows_below_the_prompt() {
+        // A 26-row grid, the prompt on the last row: one row is free, a
+        // two-row editor needs one more.
+        assert_eq!(editor_scroll_deficit(2, 25, 26), 1);
+        // Three rows need two more, and the prompt moves up two rows.
+        assert_eq!(editor_scroll_deficit(3, 25, 26), 2);
+        // A fitting editor never scrolls the screen.
+        assert_eq!(editor_scroll_deficit(1, 25, 26), 0);
+        assert_eq!(editor_scroll_deficit(2, 20, 26), 0);
+        // The cap: the prompt keeps one row above it, so a prompt on row 1
+        // cannot scroll at all, and one on row 3 gives up two rows.
+        assert_eq!(editor_scroll_deficit(30, 1, 26), 0);
+        assert_eq!(editor_scroll_deficit(9, 3, 5), 2);
     }
 
     /// Task 011: the prompt stays on the first row only; wrapped rows are
