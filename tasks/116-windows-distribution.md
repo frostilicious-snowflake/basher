@@ -82,23 +82,61 @@ with a sha256, from a clean checkout, without the developer having to know about
 
 ## Open questions
 
-- Does the arm64 build need `vcvarsarm64.bat` *and* the x64 `vcvarsall.bat`
-  (two child shells), or can one `vcvarsall` environment do both with
-  `--target`? Verify; the script should encode whichever works, not guess.
-- Keep `basher-linux`/`basher-macos` as they are and special-case Windows, or
-  adopt `basher-<os>-<arch>` everywhere? Recommend everywhere now (one rule,
-  and macOS ARM is coming).
+- RESOLVED: **one child `cmd` per target** — `vcvarsall.bat arm64` for
+  `aarch64-pc-windows-msvc`, `vcvarsall.bat x64` for `x86_64-pc-windows-msvc`.
+  Both builds succeeded with that arrangement, so it is measured, not guessed.
+- RESOLVED: **`basher-<os>-<arch>` everywhere** (DC-059 amended). Windows ships
+  two binaries per build and `basher-windows` cannot name both; macOS has the
+  same latent collision, so the rule is uniform rather than a Windows special
+  case.
 
 ## Definition of done
 
-- [ ] `scripts\dist.ps1` produces both Windows artifacts + sha256 from a plain
-      PowerShell
-- [ ] Artifacts run on a second machine (wizard completes)
-- [ ] DC-059 amended; unsigned/SmartScreen documented
-- [ ] README Building/Distributing cover Windows; CHANGELOG + version
-- [ ] Card moved to `tasks/done/`
+- [x] `scripts\dist.ps1` produces both Windows artifacts + sha256 from a plain
+      PowerShell — run by the implementer twice and once end-to-end by the
+      reviewer from a plain PS 5.1 (no MSVC environment, no `clang` on PATH)
+- [ ] Artifacts run on a second machine (wizard completes) — **not verified**:
+      there is no second machine or VM here. Both artifacts run `--version` on
+      this one (the x64 binary under ARM64 emulation); the copy instructions and
+      the SmartScreen step are in the README's Distributing section
+- [x] DC-059 amended; unsigned/SmartScreen documented
+- [x] README Building/Distributing cover Windows; CHANGELOG + version 0.20.2
+- [x] Card keeps a status line and moves to `tasks/done/` only when the branch
+      merges
 
 ## References
 
 - DC-034 (single artifact), DC-059 (artifact naming), DC-025 (tiers).
 - Plan 060 S5/S6. 062 (core), 114 (sidecar), 117 (CI).
+
+## Session summary
+
+Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
+owner builds macOS off this branch).
+
+- **Four files**: `scripts/dist.ps1` (new, 142 lines), `scripts/dist.sh` (the
+  arch suffix plus the Windows pointer), `README.md` (Building + Distributing),
+  `DECISIONS.md` (the DC-059 amendment). Version 0.20.2.
+- **The script is proven, not asserted**: `powershell -NoProfile
+  -ExecutionPolicy Bypass -File scripts\dist.ps1` — the exact user-facing
+  command — was run from a plain PS 5.1 with no MSVC environment and no `clang`
+  on PATH, and produced both artifacts with their sizes and SHA-256 hashes.
+- **Two bugs found by running it**, both fixed: PowerShell does not expand
+  `$cargo.Source` inside a double-quoted string (the temp `.bat` received the
+  literal text), and PS 5.1 decodes a BOM-less UTF-8 script as ANSI, so an em
+  dash closed a string literal mid-line — `dist.ps1` therefore carries a **UTF-8
+  BOM** on purpose, which is PowerShell's native on-disk form.
+- **Review findings fixed before landing**: the docs said `basher-mac-x86_64`
+  while the code emits `basher-mac-x64` (README ×2, the `dist.sh` header, the
+  DC-059 amendment); the README still claimed the RAM badge had no Windows probe
+  after card 115 landed; `Set-Content -Encoding ascii` became `OEM`, the codepage
+  `cmd.exe` actually reads, so a non-ASCII install path survives into the child's
+  `PATH`.
+- **Verification**: `bash -n` on the **index blob** (LF — what a Linux or macOS
+  clone checks out) parses clean; `dist.sh`'s Linux path and its Windows pointer
+  were exercised under WSL with `uname` shims; both artifacts report
+  `basher 0.20.2`.
+- **Accepted limits**: no second machine, so the copy-and-run check belongs to
+  the owner; SmartScreen cannot be triggered on the build machine; `pwsh` 7 is
+  not installed here, so only PS 5.1 was exercised (the script uses no 7-only
+  syntax).

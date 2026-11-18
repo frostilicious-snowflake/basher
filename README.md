@@ -311,16 +311,32 @@ procfs (DC-056).
 Windows 11 (x64 and ARM64) is a supported target. The build needs the **MSVC
 toolchain** *and* **LLVM's `clang` on `PATH`** — `ring`'s build script shells
 out to `clang`, so a plain `cargo` without the Visual Studio environment fails
-early with `failed to find tool "clang"`. With both in the environment a plain
-build works for either target:
+early with `failed to find tool "clang"`. The supported one-command path is
+`scripts/dist.ps1`: it finds the Visual Studio installation through
+`vswhere`, sets up the MSVC environment in a child `cmd` per target (so the
+shell is untouched) and puts LLVM's `clang` on the build's `PATH`, so it runs
+from a **plain** PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dist.ps1
+```
+
+It builds both artifacts (`dist\basher-windows-arm64.exe` and
+`dist\basher-windows-x64.exe`) and prints their SHA-256 hashes (see
+[Distributing to another machine](#distributing-to-another-machine)). With
+both in the environment a plain build works for either target — from a Visual
+Studio Developer PowerShell:
 
 ```powershell
 cargo build --release                            # aarch64-pc-windows-msvc
 cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-Run `basher.exe` in **Windows Terminal** (recommended — the legacy console is
-limited). The embedded shell is **PowerShell**: `pwsh.exe` (PowerShell 7) when
+Run `basher.exe` in **Windows Terminal** — it is required, not a
+recommendation: Basher drives the console through ConPTY and Windows Terminal
+is the tested host; `cmd.exe`'s own window (the legacy console) is a
+different, untested console that may not render the alternate screen
+correctly. The embedded shell is **PowerShell**: `pwsh.exe` (PowerShell 7) when
 it is on `PATH`, otherwise Windows PowerShell 5.1, spawned through ConPTY. The
 status strip's directory follows `Set-Location`, because the shell reports its
 cwd over OSC 7 (task 062). If no PowerShell is found, Basher falls back to
@@ -341,8 +357,8 @@ uv run --with pywinpty python scripts/smoke_windows.py
 Mouse reporting is not covered by it yet.
 
 Not yet on Windows: the AI sidecar's Open Terminal backend hardcodes `cmd.exe`
-(card 114), and the RAM badge has no Windows probe (card 115). Binaries ship
-unsigned, so SmartScreen warns on first run (card 116).
+(card 114). Binaries ship unsigned, so SmartScreen warns on first run — see
+[Distributing to another machine](#distributing-to-another-machine).
 
 ### Running
 
@@ -374,26 +390,38 @@ You can reopen the wizard any time with `./basher.sh --wizard`, or — after set
 Basher ships as a **single self-contained binary** — no Rust toolchain, no system packages, no build step on the target (DC-034):
 
 ```bash
-./scripts/dist.sh            # host build → dist/basher-mac or dist/basher-linux
+./scripts/dist.sh            # host build → dist/basher-mac-arm64, dist/basher-mac-x64
+                             #            or dist/basher-linux-x64
 ./scripts/dist.sh --static   # Linux only: static musl build (any x86_64 Linux)
 ./scripts/dist.sh --macos    # explicit macOS host build
 ```
 
-The artifact is named for the platform it was built for — `basher-mac` on macOS, `basher-linux` on Linux, `basher-windows` on Windows (recognized, not built yet: DC-025 tier 3 / task 062) — so a binary always says which system it belongs to (DC-059).
+On Windows the counterpart is `scripts/dist.ps1` — it sets up the MSVC
+environment and LLVM `clang` itself, builds **both** Windows artifacts, and
+prints a SHA-256 for each:
 
-Copy it (e.g. `dist/basher-mac`) to the other machine (check the printed sha256), `chmod +x` it, and run it. To replace an installed copy in place — a `dist/` artifact or a release build over a Homebrew-style prefix — one command is enough, since the binary is self-contained:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dist.ps1
+# → dist\basher-windows-arm64.exe, dist\basher-windows-x64.exe
+```
+
+The artifact is named for the platform *and architecture* it was built for — `basher-mac-arm64`/`basher-mac-x64` on macOS, `basher-linux-x64` on Linux, `basher-windows-arm64.exe`/`basher-windows-x64.exe` on Windows — so a binary always says which system it belongs to (DC-059, amended: once a platform ships two architectures, the OS alone no longer disambiguates).
+
+Copy it (e.g. `dist/basher-mac-arm64`) to the other machine (check the printed sha256), `chmod +x` it, and run it. To replace an installed copy in place — a `dist/` artifact or a release build over a Homebrew-style prefix — one command is enough, since the binary is self-contained:
 
 ```bash
-sudo install -m 755 ./dist/basher-mac /usr/local/bin/basher
+sudo install -m 755 ./dist/basher-mac-arm64 /usr/local/bin/basher
 ``` On first launch the onboarding wizard runs locally (API key, tools). The Open Terminal sidecar installs its pinned `uv` under the data directory on first use — that one step needs network + curl; without it Basher runs fully, the Open Terminal tool is simply unavailable. All state (config, sessions, journal, notes, skills) lives per-machine under `~/.config/basher/` on Linux and `~/Library/Application Support/basher/` on macOS.
 
 On macOS an unsigned binary that arrived through a browser or a chat app is quarantined by Gatekeeper; clear that one attribute after copying it:
 
 ```bash
-xattr -d com.apple.quarantine ./basher-mac
+xattr -d com.apple.quarantine ./basher-mac-arm64
 ```
 
 Building locally and copying the file yourself does not set the quarantine flag. Signing and notarization need an Apple Developer identity and are a separate packaging step (DC-056).
+
+On Windows the same trust step is **SmartScreen**: the binary ships unsigned (no certificate, no signing identity — the trade-off is a one-time warning, not a per-machine step), so a copy that arrived as a download is warned about on first run. Click **More info → Run anyway**, and clear the file's zone marker with `Unblock-File .\basher-windows-x64.exe` (or right-click → Properties → **Unblock**). A file you build locally and copy over a shared folder or drive carries no zone marker and runs without the warning.
 
 ## When the interface feels slow
 

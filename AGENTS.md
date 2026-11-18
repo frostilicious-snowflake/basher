@@ -28,6 +28,7 @@
 | `plans/` | Feature plans for larger work items |
 | `scripts/tokens.py` | Token counter — reads opencode's storage, writes `data/tokens.json` |
 | `scripts/smoke_*.py` | PTY E2E harnesses (stub LLM, isolated config); run the ones you touch. `smoke_windows.py` is the ConPTY counterpart (`uv run --with pywinpty python scripts/smoke_windows.py`) |
+| `scripts/dist.sh`, `scripts/dist.ps1` | Distribution builds: `dist.sh` on Linux/macOS, `dist.ps1` on Windows (plain PowerShell — it sets up MSVC + clang itself). Artifacts are `basher-<os>-<arch>` (DC-059) |
 | `src/` | Rust source code |
 | `dist/` | Built self-contained binaries (gitignored) |
 | `data/` | Generated/runtime data, `tokens.json` (gitignored) |

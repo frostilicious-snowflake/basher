@@ -9,6 +9,24 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Basher 0.20.2 — Windows support: packaging.** `scripts/dist.ps1` is the one
+  documented command, and it runs from a *plain* PowerShell: it finds the Visual
+  Studio installation through `vswhere`, sets up the MSVC environment in a child
+  `cmd` per target (so the calling shell is untouched), puts LLVM's `clang` on
+  that child's `PATH` — `ring`'s build script shells out to it — builds both
+  `aarch64-pc-windows-msvc` and `x86_64-pc-windows-msvc`, and copies
+  `dist\basher-windows-arm64.exe` and `dist\basher-windows-x64.exe` out with
+  their sizes and SHA-256 hashes. A missing prerequisite (rustup, the VS C++
+  workload, clang, an uninstalled target) is named loudly with the command that
+  fixes it, instead of failing deep inside a build script. Artifacts are named
+  `basher-<os>-<arch>` now (DC-059 amended): a platform can ship two
+  architectures, so the OS alone no longer disambiguates — which also renames
+  the macOS and Linux artifacts (`dist/basher-mac-arm64`, `basher-linux-x64`).
+  Binaries ship unsigned, so SmartScreen warns once on first run ("More info →
+  Run anyway", or `Unblock-File`); the README documents that, and now states
+  that Windows Terminal is *required* rather than recommended, since Basher
+  drives the console through ConPTY and the legacy console is untested.
+
 - **Basher 0.20.1 — Windows support: the RAM badge.** The HUD's memory figure
   now reads the Windows *working set* (`GetProcessMemoryInfo`) instead of
   falling back to the placeholder: the current process through the
