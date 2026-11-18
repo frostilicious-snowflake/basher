@@ -72,6 +72,17 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Basher 0.20.6 — Windows support: `~` in the resume picker.**
+  `shorten_cwd` stripped the home prefix only when the byte following it was
+  `/`, so on Windows the check never fired and every resume row and path label
+  showed the full `C:\Users\<name>\dev\api` where Linux shows `~/dev/api`. It
+  now strips through path components (`Path::strip_prefix`, which accepts the
+  platform's own separator) and renders the remainder with `/`, so the result is
+  `~/…` everywhere and a path outside home is returned unchanged. The module
+  also stops using the deprecated `std::env::home_dir()` in favour of
+  `dirs::home_dir()` — the lookup the HUD already used — so one home source
+  serves `src/` instead of two spellings of it (task 122).
+
 - **Basher 0.20.5 — Windows support: the journal tests stop assuming POSIX.**
   Ten tests in the command journal failed on Windows because their *fixtures*
   were unix-shaped, not because the journal was wrong: absolute fixtures like

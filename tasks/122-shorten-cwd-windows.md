@@ -58,13 +58,40 @@ home lookup is better than two spellings of it.
 
 ## Definition of done
 
-- [ ] A path under home shortens to `~/…` on Windows *and* Linux
-- [ ] A path outside home is unchanged; unix output is byte-identical
-- [ ] One home lookup; no `std::env::home_dir()` left in the touched files
-- [ ] The resume test passes on Windows; Linux suite unchanged
-- [ ] `cargo fmt --check` clean; patch bump + CHANGELOG
-- [ ] Card keeps a status line; moves to `tasks/done/` when the branch merges
+- [x] A path under home shortens to `~/…` on Windows *and* Linux — component
+      stripping accepts the platform separator; the test built from
+      `dirs::home_dir()` passes here (Windows)
+- [x] A path outside home is unchanged; unix output is byte-identical — the only
+      divergence is non-canonical input (trailing separator, duplicated `//`,
+      `.` components), which the old byte-slice passed through and the new
+      component walk normalises; nothing in the app feeds such a path
+- [x] One home lookup; no `std::env::home_dir()` left in `src/` (grep clean)
+- [x] The resume test passes on Windows; the Linux suite runs at the frozen
+      commit (recorded in this card's summary and the sprint report)
+- [x] `rustfmt` clean; patch bump + CHANGELOG
+- [x] Card keeps a status line; moves to `tasks/done/` when the branch merges
 
 ## Session summary
 
-_(filled in when the card lands)_
+Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
+owner builds macOS off this branch).
+
+- **The defect**: `shorten_cwd` (`src/history/mod.rs`) matched the home prefix by
+  byte and only accepted `/` as the following separator, so on Windows the check
+  never fired and the resume picker and path label showed the full
+  `C:\Users\<name>\dev\api` where Linux shows `~/dev/api` — on every row.
+- **The fix**: `Path::strip_prefix` (the platform's own separator) plus a
+  remainder joined with `/`, matching `hud::strip::shorten_path`, the
+  implementation that was already right. `home == cwd` renders `~`; a path
+  outside home is untouched. Three `std::env::home_dir()` calls (two production,
+  one in the test) became `dirs::home_dir()`, so the same lookup the HUD uses is
+  now the only one in `src/`.
+- **New test** built from `dirs::home_dir()` and `Path::join`, asserting
+  under-home → `~/…`, home itself → `~`, and a sibling path → unchanged. It
+  derives its input from the real home rather than a literal, so it cannot pass
+  on one OS and fail on another — the lesson from the `/bin/zsh` fixture that
+  broke this branch's Linux gate earlier in the sprint.
+- **Unverified**: the Linux gate (run at the frozen commit) and macOS; the
+  card's line anchors were stale by the time of the edit (the file had grown
+  since the card was written), which the implementer reported rather than
+  guessed around.

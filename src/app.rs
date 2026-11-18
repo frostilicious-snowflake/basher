@@ -933,7 +933,7 @@ fn palette_view_lines(
 /// "no history yet" notice when the scoped history is empty. Rows are
 /// truncated (no wrap) and head-capped to `capacity` (the newest rows win).
 fn history_view_lines(view: &HistoryView, width: usize, capacity: usize) -> Vec<Line<'static>> {
-    let home = std::env::home_dir()
+    let home = dirs::home_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let mut lines: Vec<Line<'static>> = vec![Line::styled(
@@ -1049,7 +1049,7 @@ fn filter_resume_entries(
 /// turns` plus the read-only mark (`RO`) — truncated (no wrap) and
 /// head-capped to `capacity` (the newest rows win).
 fn resume_view_lines(view: &ResumeView, width: usize, capacity: usize) -> Vec<Line<'static>> {
-    let home = std::env::home_dir()
+    let home = dirs::home_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let mut lines: Vec<Line<'static>> = vec![Line::styled(
@@ -16745,7 +16745,7 @@ mod tests {
 
     #[test]
     fn resume_view_lines_render_time_cwd_title_turns_and_ro() {
-        let home = std::env::home_dir().unwrap_or_default();
+        let home = dirs::home_dir().unwrap_or_default();
         let cwd = home.join("dev/api").display().to_string();
         let mut newest = resume_item("a", "fix the flaky auth test", Some(&cwd), true, 3);
         let naive = chrono::NaiveDateTime::new(
