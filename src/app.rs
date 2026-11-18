@@ -3758,14 +3758,16 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             return Ok(());
                         }
                     } else if let input::KeyOwnership::Scroll(gesture) = ownership {
-                        // Scrolling is always Basher's (task 108, DC-093):
-                        // `Ctrl+Alt+↑/↓` (macOS `Ctrl+Shift+↑/↓`) and
-                        // `PageUp`/`PageDown` scroll the viewport in every
-                        // mode — app mode, over a foreground program, during a
-                        // turn, panel closed — and are never forwarded. This
-                        // deliberately amends DC-047 (which had forwarded them
-                        // to the app) and sits after the panel branch, which
-                        // keeps `PageUp`/`PageDown` for its own transcript.
+                        // Scrolling is Basher's (task 108, DC-093):
+                        // `Ctrl+Alt+↑/↓` (macOS `Ctrl+Shift+↑/↓`) scroll the
+                        // viewport in every mode — app mode, over a foreground
+                        // program, during a turn, panel closed — and are never
+                        // forwarded; the page keys are also Basher's wherever
+                        // there is scrollback. Over an alt-screen app they stay
+                        // the app's (DC-097): that screen has no history, so the
+                        // page keys did nothing there and broke every ncurses
+                        // pager. This sits after the panel branch, which keeps
+                        // `PageUp`/`PageDown` for its own transcript.
                         match gesture {
                             input::ScrollGesture::Up(n) => app.scroll_up(n),
                             input::ScrollGesture::Down(n) => app.scroll_down(n),
@@ -3775,9 +3777,10 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     } else if matches!(ownership, input::KeyOwnership::Bottom) {
                         // `End` while the viewport is scrolled back (task 108,
                         // DC-093): return to the live output. At the live
-                        // prompt `End` stays readline's end-of-line, and over a
-                        // full-screen app the alt screen has no scrollback, so
-                        // this branch is unreachable there.
+                        // prompt `End` stays readline's end-of-line; over a
+                        // full-screen app `key_ownership` never yields this
+                        // branch (DC-097), because the alt screen has no
+                        // scrollback and the app may bind `End` itself.
                         app.scroll_to_bottom();
                     } else if matches!(ownership, input::KeyOwnership::Reset) {
                         // The ownership escape (task 108, DC-093):
@@ -3813,7 +3816,11 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // purpose (task 058): a panel turn can run in the
                         // background while `Esc` has given the app focus
                         // back, and the app must still own every key then.
-                        match input::app_mode_key_action(&key) {
+                        //
+                        // The app's DECCKM bit decides the cursor-key
+                        // encoding (BR-012): ncurses apps (`less`, `htop`)
+                        // bind only the application form.
+                        match input::app_mode_key_action(&key, app.state.app_cursor_keys()) {
                             // The one crossing key (task 058): it toggles the
                             // side panel — opening and focusing it, or
                             // closing it and restoring the full-width app.
@@ -3843,7 +3850,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // app.
                         app.watcher.disarm();
                         app.ghost.abort();
-                        match input::app_mode_key_action(&key) {
+                        match input::app_mode_key_action(&key, app.state.app_cursor_keys()) {
                             input::AppKeyAction::PanelToggle => app.toggle_panel()?,
                             input::AppKeyAction::Forward(bytes) => {
                                 crate::trace::log(format!(

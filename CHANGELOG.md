@@ -9,6 +9,39 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.19.3.** A regression fix that makes full-screen apps usable again
+  (BR-012, DC-097). The owner: *"In full screen apps, arrow keys and tab etc
+  don't work anymore. This stuff used to be bypassed by basher in full screen
+  apps and sent to the app itself, but no longer, which makes these apps
+  useless inside of basher!"* Two independent defects, both reproduced on a
+  PTY:
+  - **The app's cursor-key mode (DECCKM) was ignored.** `less`, `htop`, `tmux`
+    and every ncurses program that sends `ESC[?1h` binds the application form
+    (`ESC O A`, `ESC O B`, …), which is what a real terminal sends once the
+    mode is on. Basher always sent `ESC [ A`/`ESC [ B`: the bytes arrived, but
+    the program did not recognise them (Down in `less` printed `ESC[B` on its
+    error line and did not scroll; `ESC O B` under a real xterm scrolled).
+    Nano and vim tolerated both forms, which is why the app-mode smoke stayed
+    green while `less`/`htop` were unusable. The app/foreground encoder now
+    reads alacritty's live `APP_CURSOR` bit (`TerminalState::app_cursor_keys`)
+    and maps Up/Down/Left/Right/Home/End to `ESC O A/B/C/D/H/F` when it is set;
+    PageUp/PageDown are unchanged by DECCKM, and the shell prompt's bytes are
+    untouched (readline accepts both forms).
+  - **The page keys were Basher's in every mode (DC-093).** Over an alt-screen
+    app that bought nothing — the alternate screen has no scrollback, so
+    `PageUp`/`PageDown` scrolled an empty history — while it took paging away
+    from the pagers that own the screen. `key_ownership` now leaves the page
+    keys (and `End`) to an alt-screen app (`TtyOwner::App`); `Ctrl+Alt+↑/↓`
+    stay Basher's everywhere, and the page keys stay Basher's over the shell
+    and a foreground program, where there is history to scroll.
+  Verified by 3 new unit tests (the DECCKM encoding across all six keys plus
+  the Alt/Meta prefix, the owner-aware page/`End` precedence, and the state
+  machine's `?1h`/`?1l` tracking) and a real-PTY probe: `less` now scrolls on
+  Down (1 → 2 → 3) and pages on PageDown (→ 22), both previously dead;
+  `cargo test` 1455 passed / 0 failed / 3 ignored, `cargo fmt --check` clean,
+  `cargo build --release` clean. DC-093 is amended in place, DC-097 records the
+  decision.
+
 - **Basher 0.19.2.** A bugfix and a retune: the animations were below the
   threshold of noticing (BR-011). The owner: *"Most animations are too quick to
   be noticed. Output: impossible to see the lines drop. Prompt - nothing. Clear
