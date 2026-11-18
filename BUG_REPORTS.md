@@ -179,3 +179,19 @@ Copy this block, fill it in, and append it under **Open reports**:
 - **Reproduce**: `cargo build 2>&1 | grep Apple`.
 - **Status**: `captured`
 
+### BR-014 — A wrapped AI-mode sentence shows only its last line
+
+- **Captured**: 2026-11-18 · the owner, at the prompt
+- **Severity**: S2
+- **Component**: `src/app.rs` — `compose_ai_row_view`, the AI-mode editor overlay
+- **What happens**: with the shell prompt on the grid's last row, typing a
+  sentence long enough to wrap leaves only the tail visible: the editor is
+  bounded by the rows below the cursor (one), so the earlier lines are
+  windowed away and the screen never scrolls — unlike the shell's own echo.
+- **What should happen**: the grid scrolls up as the sentence grows, so every
+  wrapped line stays visible (the way `bash`/`zsh` echo behaves at the bottom
+  row).
+- **Reproduce**: in AI mode (Ctrl+Space), fill the grid (`seq 1 40`), then type
+  a sentence longer than the grid width.
+- **Status**: `captured`
+
