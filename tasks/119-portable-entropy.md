@@ -58,9 +58,10 @@ buffer exactly or fails. No `unsafe`, no path, no `cfg`.
 
 ## Requirements
 
-1. `[dependencies]` in `Cargo.toml` gains exactly one line: `getrandom = "0.3"`,
-   sibling of the existing entries, no features, **not** target-gated (the whole
-   point is one code path).
+1. The `getrandom = "0.3"` line is already in `Cargo.toml` — it landed with the
+   sprint's build plumbing (0.19.5) so that this card touches code, not
+   manifests. Verify it is present, target-independent (no `cfg`), and has no
+   features; if it is missing, add it exactly as described.
 2. `generate_api_key_random()` fills `[u8; API_KEY_BYTES]` through
    `getrandom::fill`, and on error returns
    `AppError::Sidecar(format!("no system entropy source: {err}"))` — an error

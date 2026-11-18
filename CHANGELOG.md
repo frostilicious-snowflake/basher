@@ -23,6 +23,12 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.19.5.** Build plumbing for the Windows port, landed before any
+  Windows code so each card touches only its own source: a target-scoped
+  `windows-sys` dependency (console, process, memory and Toolhelp APIs) and
+  `getrandom` for the sidecar's API key. Neither is a new crate in the tree, and
+  a unix build neither compiles nor links either of them.
+
 - **Basher 0.19.3.** A regression fix that makes full-screen apps usable again
   (BR-012, DC-097). The owner: *"In full screen apps, arrow keys and tab etc
   don't work anymore. This stuff used to be bypassed by basher in full screen
