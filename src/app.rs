@@ -202,12 +202,23 @@ fn drain_pending_events() {
 }
 
 /// Discard unread terminal input: drain crossterm events, then flush the
-/// kernel tty queue (input that arrived but was not translated into events).
+/// kernel tty queue / console input queue (input that arrived but was not
+/// translated into events).
 fn flush_stdin() {
     drain_pending_events();
     #[cfg(unix)]
     unsafe {
         libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+    }
+    // Windows has no `tcflush`; the console's own input buffer is the analogue.
+    // Without this a queued keystroke survives the redraw and is executed by
+    // the parent shell as type-ahead (task 062).
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{
+            FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE,
+        };
+        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
     }
 }
 
@@ -234,6 +245,12 @@ fn capture_terminal_state() {
 #[cfg(not(unix))]
 fn capture_terminal_state() {}
 
+/// The sequences that put the terminal back the way the user left it: show the
+/// cursor, reset the colors twice (SGR default), release the mouse capture and
+/// leave the alternate screen. Written straight to the terminal by
+/// [`restore_terminal`], byte-for-byte as before task 062.
+const RESTORE_SEQUENCES: &[u8] = b"\x1b[?25h\x1b[0m\x1b[0m\x1b[?1000l\x1b[?1049l";
+
 /// Restore the user's terminal after an abnormal exit (a main-thread panic
 /// or an external SIGINT/SIGTERM — task 010): show the cursor, reset colors,
 /// release the mouse capture, leave the alternate screen, and restore the
@@ -250,16 +267,15 @@ fn capture_terminal_state() {}
 fn restore_terminal() {
     #[cfg(unix)]
     {
-        const SEQUENCES: &[u8] = b"\x1b[?25h\x1b[0m\x1b[0m\x1b[?1000l\x1b[?1049l";
         let mut offset = 0;
-        while offset < SEQUENCES.len() {
+        while offset < RESTORE_SEQUENCES.len() {
             // SAFETY: fd 1 is open for the process's lifetime; `write` is
             // async-signal-safe.
             let written = unsafe {
                 libc::write(
                     1,
-                    SEQUENCES[offset..].as_ptr() as *const libc::c_void,
-                    SEQUENCES.len() - offset,
+                    RESTORE_SEQUENCES[offset..].as_ptr() as *const libc::c_void,
+                    RESTORE_SEQUENCES.len() - offset,
                 )
             };
             if written <= 0 {
@@ -274,6 +290,42 @@ fn restore_terminal() {
             }
         }
     }
+    // Windows has no termios to restore (`tcgetattr`/`tcsetattr` are unix-only;
+    // there is nothing captured to put back). The same escape bytes go to the
+    // console through a fresh handle — no Rust stdout lock, so this is safe
+    // from the console control handler's thread — and raw mode is released
+    // through crossterm (task 062).
+    #[cfg(windows)]
+    {
+        write_stdout_bytes(RESTORE_SEQUENCES);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// Write raw bytes straight to the process's stdout handle (Windows).
+///
+/// A fresh [`std::fs::File`] over the inherited handle writes without taking
+/// the shared Rust stdout lock — the unix arm's `libc::write` analogue — so
+/// the abnormal-exit path cannot deadlock against a frame being painted on the
+/// main thread. Best-effort: every failure is ignored.
+#[cfg(windows)]
+fn write_stdout_bytes(bytes: &[u8]) {
+    use std::io::Write;
+    use std::mem::ManuallyDrop;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+
+    // SAFETY: `GetStdHandle` only reads the process's std-handle table.
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    // SAFETY: `handle` is the process's live stdout handle; `ManuallyDrop`
+    // keeps the temporary `File` from closing it on drop.
+    let mut file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
+    let _ = file.write_all(bytes);
+    let _ = file.flush();
 }
 
 /// Install the abnormal-exit guard (task 010): a main-thread panic or an
@@ -315,6 +367,70 @@ fn install_abnormal_exit_guard() {
         install_signal_handler(libc::SIGHUP, sighup_handler);
         install_signal_handler(libc::SIGQUIT, sigquit_handler);
     }
+    // Windows has no POSIX signals; the console's control events are the
+    // analogue, and without a handler the process dies without restoring the
+    // console (task 062).
+    #[cfg(windows)]
+    install_console_ctrl_handler();
+}
+
+/// Install the console control handler (Windows): restore the terminal on
+/// Ctrl-C, Ctrl-Break and console close, mirroring the unix signal handlers.
+///
+/// Raw mode turns off `ENABLE_PROCESSED_INPUT`, so an in-terminal Ctrl+C is a
+/// key event, not a control event — `CTRL_C_EVENT` only arrives from outside
+/// (a peer's `GenerateConsoleCtrlEvent`). `CTRL_BREAK_EVENT` is always
+/// delivered by the console, so Ctrl+Break reaches this handler while the TUI
+/// owns the screen.
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+    // SAFETY: `console_ctrl_handler` is a valid `PHANDLER_ROUTINE`; `add = 1`
+    // registers it (the documented call).
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    }
+}
+
+/// The console control handler (Windows): restore the terminal, then end the
+/// process (task 062). The unix handlers' job, without POSIX signals.
+#[cfg(windows)]
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+
+    match ctrl_type {
+        // Externally-generated interrupts: restore, then die like SIGINT (130).
+        // `_exit` is unavailable here, so `TerminateProcess` on self is the
+        // exact analogue (no at-exit handlers, no lock the main thread holds).
+        CTRL_C_EVENT | CTRL_BREAK_EVENT => {
+            restore_terminal();
+            terminate_process(130);
+        }
+        // The console is going away: restore it, then let the system terminate
+        // us (it does so regardless of the return value).
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => {
+            restore_terminal();
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// End the process immediately with `code` (Windows' `_exit` analogue).
+#[cfg(windows)]
+fn terminate_process(code: u32) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+    // SAFETY: terminating our own process through its pseudo-handle.
+    unsafe {
+        TerminateProcess(GetCurrentProcess(), code);
+    }
+    // `TerminateProcess` on the current process does not return; if it ever
+    // did, fall back to the standard exit.
+    std::process::exit(code as i32);
 }
 
 /// Install a C signal handler (`std::signal` is not available in this

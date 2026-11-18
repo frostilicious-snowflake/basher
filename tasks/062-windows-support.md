@@ -162,6 +162,13 @@ Scanner details that must be right: chunk-boundary-safe state machine, BEL and
    `cwd_resolves_and_tracks_the_shell_directory`), add the Windows equivalents
    (spawn PowerShell, `exit` produces the exit line without eating output,
    `cd` updates `cwd()`), and make `cargo test` green on Windows.
+   **Measured outcome (2026-11-18)**: the two bash tests are gated and their
+   PowerShell equivalents pass, so the suite went from **18 failures at
+   `c06f367`** (the commit before this card) to **16**, measured by running the
+   same suite on a worktree at that commit. All 16 are pre-existing and belong
+   to other cards — 5 to 114 (sidecar), 10 to 121 (POSIX assumptions in the
+   journal tests), 1 to 122 (`shorten_cwd`) — so `cargo test` on Windows goes
+   green when those land, not here. This card adds no failure.
 9. ADR: amend DC-025 (Windows is promoted from tier 3 to a **supported
    target**, alongside macOS, with the PowerShell + OSC 7 profile and the cmd
    fallback's documented `None` cwd), update `AGENTS.md`'s tier sentence, and
@@ -203,17 +210,64 @@ Scanner details that must be right: chunk-boundary-safe state machine, BEL and
 
 ## Definition of done
 
-- [ ] `cargo build --release` green on `aarch64-pc-windows-msvc` and
-      `x86_64-pc-windows-msvc`; `cargo fmt --check` clean
-- [ ] `cargo test` green on Windows (gated bash tests + new PowerShell tests)
-- [ ] PowerShell runs in ConPTY: prompt, keys, resize, mouse, full-screen app
-- [ ] `cwd()` tracks `Set-Location`; strip/AI context/journal follow
-- [ ] Both Windows not-found messages route to the AI seam
-- [ ] Console restored on quit, panic, Ctrl-C, Ctrl-Break, shell exit
-- [ ] DC-025 amended (Windows a supported target); `AGENTS.md`'s tier line
-      updated; README + CHANGELOG updated; version 0.20.0
-- [ ] Card keeps a status line ("implemented on `task-062-windows-support`") and
-      moves to `tasks/done/` only when that branch merges to `main`
+Status: **implemented on `task-062-windows-support`, not merged** (the sprint
+ends with a push; the owner builds macOS off the branch). Evidence below was
+measured on the Windows 11 ARM64 reference machine.
+
+- [x] `cargo build --release` green on `aarch64-pc-windows-msvc` and
+      `x86_64-pc-windows-msvc`; `cargo fmt --check` clean (tree-wide)
+- [x] The terminal-core tests are green on Windows: the two bash-only PTY tests
+      are gated, `exit_check_does_not_eat_output_powershell` and
+      `cwd_tracks_set_location_in_powershell` pass, and the suite's 16
+      remaining failures are pre-existing (base run at `c06f367`: 18 → 16) and
+      owned by cards 114, 121 and 122
+- [x] PowerShell runs in ConPTY: `scripts/smoke_windows.py` (a real ConPTY via
+      pywinpty) passes every step — alternate screen, prompt renders, typed
+      command runs and its output arrives, a resize does not break the session,
+      a full-screen app (Git's `vim`) receives keys and writes its file, Ctrl+Q
+      quits, and the console is restored (leave alternate screen, show cursor).
+      Mouse reporting is **not** covered by that harness
+- [x] `cwd()` tracks `Set-Location` over OSC 7 (the PowerShell PTY test, plus
+      `Pty::cwd()` returning the cell on Windows); the strip/AI context/journal
+      all read `Pty::cwd()`, which needed no app-side change
+- [x] Both Windows "not found" messages route to the AI seam, with tests
+- [x] Console restored on quit, panic, Ctrl-C, Ctrl-Break, shell exit: a
+      non-unix `restore_terminal` arm, `FlushConsoleInputBuffer`,
+      `SetConsoleCtrlHandler`, and `SetStdHandle` for the stderr log (the last
+      one verified with a standalone probe: Rust's `eprintln!` follows
+      `SetStdHandle` even after stderr was used once)
+- [x] DC-025 amended; `AGENTS.md` tier line updated; README + CHANGELOG
+      updated; version 0.20.0
+- [ ] Card moves to `tasks/done/` only when this branch merges to `main`
+
+## Session summary (2026-11-18)
+
+Landed as one commit on `task-062-windows-support`. Verified by the
+orchestrator, not self-certified by the implementing agent:
+
+- arm64 + x64 `check --all-targets`: green, four pre-existing warnings, none in
+  a file this card touched; both release builds green; `cargo fmt --check`
+  clean.
+- Windows suite: 1454 passed / 16 failed, the 16 pre-existing (proved against a
+  worktree at `c06f367`: 18 failed there).
+- Linux (WSL Debian aarch64): the full suite green, unchanged from the
+  pre-card baseline — the unix arms are byte-identical (see the review note
+  below).
+- `scripts/smoke_windows.py`: every step passes (see the DoD).
+
+Two deviations from the card, both Windows-only and both measured rather than
+assumed: ConPTY forwards the child's startup `ESC[6n` to the client and holds
+the shell until it is answered (so the reader thread replies with a Cursor
+Position Report; without it PowerShell emits no prompt at all), and ConPTY never
+closes the output pipe when the child exits (so `exited()` also probes the child
+process). One review correction was made before landing: the removed `cwd_of`
+fallback arm was restored, gated to unix, because deleting it broke every unix
+that is neither Linux nor macOS.
+
+Accepted for v1 and recorded in DC-025: `shell_owns_foreground()` returns `true`
+on Windows (no foreground process group in ConPTY, so password safety stays
+Linux/macOS-only), no wake pipe (input latency bounded by the 16 ms poll), and
+mouse reporting is unverified.
 
 ## References
 

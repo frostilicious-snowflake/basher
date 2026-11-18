@@ -13,10 +13,81 @@ use std::time::Instant;
 use portable_pty::{CommandBuilder, PtySize};
 
 use crate::error::AppError;
+use crate::terminal::shell_integration::Osc7Scanner;
 use crate::terminal::wake::Wake;
 
-/// Default shell used when `$SHELL` is unset.
+/// Default shell used when `$SHELL` is unset (unix only: Windows resolves its
+/// shell through [`shell_profile`]).
+#[cfg(unix)]
 const DEFAULT_SHELL: &str = "/bin/bash";
+
+/// Whether the reader thread answers ConPTY's cursor-position query
+/// (`ESC[6n`) with a Cursor Position Report.
+///
+/// ConPTY forwards the child's DSR to its client — the terminal — and holds the
+/// child until the client answers. Measured on this machine: Windows PowerShell
+/// 5.1, PowerShell 7 and `cmd.exe` all send `ESC[6n` as their very first output
+/// and nothing else (no prompt, no echo) arrives until it is answered; Basher
+/// *is* the terminal for the inner PTY, so it must answer (task 062).
+///
+/// Unix shells never ask, and unix behaviour must stay byte-identical, so this
+/// is a compile-time constant rather than a runtime flag: the `false` branch is
+/// dead code on unix.
+#[cfg(windows)]
+const ANSWER_CONPTY_DSR: bool = true;
+#[cfg(not(windows))]
+const ANSWER_CONPTY_DSR: bool = false;
+
+/// The Cursor Position Report written back for an `ESC[6n` query.
+///
+/// The child's console buffer is still empty when it asks (this is a startup
+/// handshake), so the home position — 1-based, like every CPR — is the truthful
+/// answer. A later query would get the same reply: Basher does not track the
+/// child's cursor separately from its own grid.
+const DSR_REPLY: &[u8] = b"\x1b[1;1R";
+
+/// Detect an `ESC [ 6 n` cursor-position request in the PTY byte stream,
+/// across chunk boundaries. It only inspects bytes; the chunk itself is still
+/// forwarded untouched.
+#[derive(Default)]
+struct DsrDetector {
+    /// The previous chunk's trailing bytes: the pattern can straddle the seam.
+    carry: Vec<u8>,
+}
+
+impl DsrDetector {
+    /// The reply to write when `chunk` completes a cursor-position request.
+    fn detect(&mut self, chunk: &[u8]) -> Option<&'static [u8]> {
+        const PATTERN: &[u8] = b"\x1b[6n";
+        let mut found = chunk.windows(PATTERN.len()).any(|window| window == PATTERN);
+        if !found && !self.carry.is_empty() {
+            let mut seam = self.carry.clone();
+            seam.extend_from_slice(&chunk[..chunk.len().min(PATTERN.len() - 1)]);
+            found = seam.windows(PATTERN.len()).any(|window| window == PATTERN);
+        }
+        self.carry.clear();
+        self.carry
+            .extend_from_slice(&chunk[chunk.len().saturating_sub(PATTERN.len() - 1)..]);
+        found.then_some(DSR_REPLY)
+    }
+}
+
+/// A shell spawn profile (DC-025 seam): the program to run plus its arguments.
+///
+/// On unix this is always `$SHELL -i -l`; on Windows [`shell_profile`] resolves
+/// the PowerShell-first order (PowerShell 7 → Windows PowerShell 5.1 → cmd).
+/// The `osc7` flag only exists off unix, where the kernel cwd query does not: a
+/// shell that speaks OSC 7 is handed the injected prompt wrapper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellProfile {
+    program: PathBuf,
+    args: Vec<String>,
+    /// `true` for PowerShell — it is handed the OSC 7 prompt wrapper through
+    /// `BASHER_SHELL_INTEGRATION`; `false` for `cmd.exe`, which speaks no
+    /// OSC 7 and therefore leaves `cwd()` at `None` (documented in DC-025).
+    #[cfg(not(unix))]
+    osc7: bool,
+}
 
 /// A PTY-backed shell process plus the handles the app needs to drive it.
 pub struct Pty {
@@ -41,6 +112,12 @@ pub struct Pty {
     /// When bytes were last written to the PTY. The main loop takes it on the
     /// first output chunk to log the keystroke→echo latency (task 063).
     last_write: Arc<Mutex<Option<Instant>>>,
+    /// The shell's most recent self-reported working directory (OSC 7, task
+    /// 062), filled by the reader thread from the injected prompt wrapper.
+    ///
+    /// It is the *only* cwd source on Windows ([`Pty::cwd`] returns it there);
+    /// unix prefers the kernel query and never consults it.
+    osc_cwd: Arc<Mutex<Option<PathBuf>>>,
 }
 
 /// Handle for writing input into the PTY. Cheap to clone (shares the writer).
@@ -72,29 +149,60 @@ impl PtyWriter {
 }
 
 impl Pty {
-    /// Spawn `$SHELL` (default `/bin/bash`) as an interactive login shell
-    /// (`-i -l`) inside a PTY of the given size, and start the reader thread.
+    /// Spawn the user's shell as an interactive shell inside a PTY of the given
+    /// size, and start the reader thread.
+    ///
+    /// On unix that is `$SHELL` (default `/bin/bash`) with `-i -l`; on Windows
+    /// it is the PowerShell-first profile [`shell_profile`] resolves (DC-025,
+    /// task 062).
     pub fn spawn(rows: u16, cols: u16) -> Result<Self, AppError> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| DEFAULT_SHELL.to_owned());
         // The directory Basher was launched from; the shell must start here
         // rather than in `$HOME` (see `spawn_in`).
         let cwd = std::env::current_dir().ok();
-        Self::spawn_in(rows, cols, &shell, cwd.as_deref())
+        #[cfg(unix)]
+        {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| DEFAULT_SHELL.to_owned());
+            Self::spawn_in(rows, cols, &shell, cwd.as_deref())
+        }
+        #[cfg(not(unix))]
+        {
+            Self::spawn_profile(rows, cols, &shell_profile(), cwd.as_deref())
+        }
     }
 
-    /// The spawn seam proper (DC-025): spawn `shell` as an interactive login
-    /// shell inside a PTY of the given size, starting in `cwd`, and start the
-    /// reader thread.
+    /// The unix spawn seam entry (DC-025): spawn `shell` as an interactive
+    /// login shell (`-i -l`) inside a PTY of the given size, starting in `cwd`.
+    ///
+    /// The body itself lives in [`Self::spawn_profile`], shared with the
+    /// Windows profile; this constructor is what keeps the unix profile fixed
+    /// at `$SHELL -i -l`.
     ///
     /// `cwd` is explicit because `portable-pty`'s `CommandBuilder` falls back
     /// to `$HOME` for the child's working directory when none is set
     /// (`CommandBuilder::as_command`). Leaving it unset made the embedded shell
     /// always open in the user's home directory instead of the directory
     /// Basher was launched from (task 064).
+    #[cfg(unix)]
     fn spawn_in(
         rows: u16,
         cols: u16,
         shell: &str,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Self, AppError> {
+        let profile = ShellProfile {
+            program: PathBuf::from(shell),
+            args: vec!["-i".to_owned(), "-l".to_owned()],
+        };
+        Self::spawn_profile(rows, cols, &profile, cwd)
+    }
+
+    /// The spawn body proper: open the PTY, configure the child (program, args,
+    /// cwd, environment, `TERM`, the OSC 7 integration environment), start the
+    /// reader thread, and return the handles.
+    fn spawn_profile(
+        rows: u16,
+        cols: u16,
+        profile: &ShellProfile,
         cwd: Option<&std::path::Path>,
     ) -> Result<Self, AppError> {
         let pty_system = portable_pty::native_pty_system();
@@ -108,8 +216,8 @@ impl Pty {
             .openpty(size)
             .map_err(|err| AppError::Pty(err.to_string()))?;
 
-        let mut cmd = CommandBuilder::new(shell);
-        cmd.args(["-i", "-l"]);
+        let mut cmd = CommandBuilder::new(&profile.program);
+        cmd.args(&profile.args);
         // Start in the directory Basher was launched from. Without this
         // portable-pty defaults the child to `$HOME`.
         if let Some(cwd) = cwd {
@@ -126,6 +234,16 @@ impl Pty {
         // sequences that our alacritty state machine understands. Set after
         // the env passthrough so it always wins over the parent's TERM.
         cmd.env("TERM", "xterm-256color");
+        // Hand PowerShell the OSC 7 prompt wrapper (task 062). The script's
+        // path travels in the environment so the `-Command` argument stays
+        // quote-free (`& $env:BASHER_SHELL_INTEGRATION`). Best-effort: without
+        // it the shell simply never reports its cwd.
+        #[cfg(not(unix))]
+        if profile.osc7 {
+            if let Some(script) = write_integration_script() {
+                cmd.env("BASHER_SHELL_INTEGRATION", script);
+            }
+        }
 
         let child = pair
             .slave
@@ -140,41 +258,62 @@ impl Pty {
             .master
             .take_writer()
             .map_err(|err| AppError::Spawn(format!("take_writer failed: {err}")))?;
+        let writer: Arc<Mutex<dyn Write + Send>> = Arc::new(Mutex::new(writer));
 
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let (exit_tx, exit_rx) = mpsc::channel::<()>();
         // The wake pipe: the reader thread pokes it on every chunk so the main
         // loop never waits out a poll timeout for shell output (task 063).
         let wake = Wake::new();
-        spawn_reader_thread(reader, tx, exit_tx, wake.clone());
+        let osc_cwd: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        spawn_reader_thread(
+            reader,
+            tx,
+            exit_tx,
+            wake.clone(),
+            Arc::clone(&osc_cwd),
+            Arc::clone(&writer),
+        );
 
         Ok(Self {
             child,
             master: pair.master,
-            writer: Arc::new(Mutex::new(writer)),
+            writer,
             receiver: rx,
             exit_rx,
             wake,
             last_write: Arc::new(Mutex::new(None)),
+            osc_cwd,
         })
     }
 
-    /// Whether the shell has exited (the PTY reader reached EOF).
+    /// Whether the shell has exited.
     ///
     /// Uses a dedicated one-shot signal channel so liveness checks never touch
     /// the output channel — receiving from `receiver` consumes the chunk, and
     /// probing it from anywhere but the drain loop would silently eat shell
     /// output (the root cause of the "missing prompt / missing MOTD" bug).
+    ///
+    /// On unix the channel *is* the signal: the reader thread reaches EOF when
+    /// the shell's pty master closes. ConPTY is different — the output pipe
+    /// stays open while the client holds the pseudoconsole (measured: typing
+    /// `exit` ends the child but the reader never sees EOF) — so on Windows the
+    /// child process itself is asked (task 062).
     #[must_use]
     pub fn exited(&self) -> bool {
         use std::sync::mpsc::TryRecvError;
         match self.exit_rx.try_recv() {
             // Sentinel received, or the reader thread has dropped its sender:
             // either way the shell is gone. Both states are stable.
-            Ok(()) | Err(TryRecvError::Disconnected) => true,
+            Ok(()) | Err(TryRecvError::Disconnected) => return true,
             // Reader still alive and no sentinel yet: normal idle state.
-            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Empty) => {}
         }
+        #[cfg(windows)]
+        if let Some(pid) = self.child.process_id() {
+            return !process_alive(pid);
+        }
+        false
     }
 
     /// A cloneable handle for writing keystrokes into the PTY.
@@ -218,12 +357,38 @@ impl Pty {
     /// the direct analogue is `proc_pidinfo(PROC_PIDVNODEPATHINFO)`. Both
     /// also work after the shell (or a foreground program) has `cd`-ed,
     /// which beats tracking OSC 7 sequences that many programs never emit.
-    /// Returns `None` when the process id is unavailable, the shell has
-    /// exited, or the platform cannot answer.
+    ///
+    /// Windows has neither query, so the shell *reports* its directory instead
+    /// (the OSC 7 prompt wrapper injected at spawn, task 062) and this returns
+    /// the most recent report; a shell that speaks no OSC 7 (`cmd.exe`) yields
+    /// `None`, which every call site already tolerates. Returns `None` when the
+    /// process id is unavailable, the shell has exited, or the platform cannot
+    /// answer — never a panic, never a guess.
     #[must_use]
     pub fn cwd(&self) -> Option<PathBuf> {
-        let pid = self.child.process_id()?;
-        cwd_of(pid)
+        #[cfg(unix)]
+        {
+            // The kernel query is authoritative on unix, so the OSC 7 report
+            // is deliberately not consulted: the path returned here is exactly
+            // what it was before task 062. The cell is still read so the shared
+            // struct field is not dead code on the platform that ignores it.
+            let _ = self.osc_reported_cwd();
+            let pid = self.child.process_id()?;
+            cwd_of(pid)
+        }
+        #[cfg(not(unix))]
+        {
+            self.osc_reported_cwd()
+        }
+    }
+
+    /// The shell's most recent OSC 7 self-report (task 062), if any.
+    ///
+    /// Written by the reader thread from the injected prompt wrapper's
+    /// `ESC ] 7 ; … BEL` output. It is the only cwd source on Windows.
+    #[must_use]
+    fn osc_reported_cwd(&self) -> Option<PathBuf> {
+        self.osc_cwd.lock().ok().and_then(|cell| cell.clone())
     }
 
     /// Kill the shell child process.
@@ -271,9 +436,9 @@ impl Pty {
 
 /// Resolve a process's current working directory from the kernel.
 ///
-/// This is the single cwd seam (DC-025): `/proc` is Linux-only, macOS has no
-/// procfs, and anything else degrades to "unknown" rather than inventing path
-/// conventions.
+/// This is the unix half of the cwd seam (DC-025): `/proc` on Linux, `libproc`
+/// on macOS. Unices with neither query answer `None`, and Windows answers from
+/// the shell's own OSC 7 report instead — see [`Pty::cwd`].
 #[cfg(target_os = "linux")]
 fn cwd_of(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
@@ -316,30 +481,216 @@ fn cwd_of(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(bytes)))
 }
 
-/// Platforms without a kernel cwd query (Windows is not supported yet).
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Unix platforms without a kernel cwd query (no `/proc`, no `libproc`).
+///
+/// Gated to unix so it can never be compiled — or warn as unused — on Windows,
+/// where [`Pty::cwd`] answers from the shell's OSC 7 report instead.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn cwd_of(_pid: u32) -> Option<PathBuf> {
     None
+}
+
+/// Resolve the Windows shell profile (DC-025 seam, task 062), PowerShell-first.
+///
+/// The order, and why:
+///
+/// 1. **`pwsh.exe`** (PowerShell 7) anywhere on `PATH` — the preferred shell.
+/// 2. **Windows PowerShell 5.1** at
+///    `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`, which is
+///    present on every supported Windows.
+/// 3. **`%COMSPEC%`** (cmd) — always present, no OSC 7 integration, so
+///    `cwd()` stays `None` there.
+///
+/// The probes are injected ([`ShellEnv`]) so the decision is unit-testable
+/// without a real spawn (requirement 2).
+#[cfg(not(unix))]
+fn shell_profile() -> ShellProfile {
+    shell_profile_probed(&SystemShellEnv)
+}
+
+/// The pure decision behind [`shell_profile`].
+#[cfg(not(unix))]
+fn shell_profile_probed(env: &dyn ShellEnv) -> ShellProfile {
+    let powershell = |program: PathBuf| ShellProfile {
+        program,
+        args: powershell_args(),
+        osc7: true,
+    };
+    // 1. PowerShell 7 on PATH.
+    if let Some(pwsh) = find_on_path(env, "pwsh.exe") {
+        return powershell(pwsh);
+    }
+    // 2. Windows PowerShell 5.1.
+    if let Some(root) = env.var("SystemRoot") {
+        let program = std::path::Path::new(&root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if env.exists(&program) {
+            return powershell(program);
+        }
+    }
+    // 3. cmd.exe: always present, no integration.
+    ShellProfile {
+        program: PathBuf::from(env.var("COMSPEC").unwrap_or_else(|| "cmd.exe".to_owned())),
+        args: Vec::new(),
+        osc7: false,
+    }
+}
+
+/// The arguments for an interactive PowerShell with the OSC 7 wrapper loaded.
+///
+/// `-Command & $env:BASHER_SHELL_INTEGRATION` is deliberately quote-free and
+/// path-free: `portable-pty` quotes args for `CreateProcess` and PowerShell
+/// re-parses them, so the script's path must travel in the environment. The
+/// `-ExecutionPolicy Bypass` is process-scoped (never a machine setting) and
+/// lets the injected script run under `AllSigned`/`Restricted` policies too.
+#[cfg(not(unix))]
+fn powershell_args() -> Vec<String> {
+    [
+        "-NoLogo",
+        "-NoExit",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "& $env:BASHER_SHELL_INTEGRATION",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect()
+}
+
+/// A directory on `PATH` that contains `exe`, if any.
+#[cfg(not(unix))]
+fn find_on_path(env: &dyn ShellEnv, exe: &str) -> Option<PathBuf> {
+    let path = env.var("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(exe))
+        .find(|candidate| env.exists(candidate))
+}
+
+/// Write the PowerShell OSC 7 prompt wrapper to the state dir and return its
+/// path for `BASHER_SHELL_INTEGRATION`.
+///
+/// Best-effort: `None` when there is no state dir or the write fails, in which
+/// case the shell simply never reports its cwd (the documented `cmd`-like
+/// degradation, never an error). Rewritten on every launch so an upgrade
+/// replaces an older script.
+#[cfg(not(unix))]
+fn write_integration_script() -> Option<PathBuf> {
+    let dir = crate::config::state_dir()?;
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("shell-integration.ps1");
+    std::fs::write(
+        &path,
+        crate::terminal::shell_integration::PS_INTEGRATION_SCRIPT,
+    )
+    .ok()?;
+    Some(path)
+}
+
+/// The environment probes [`shell_profile`] consults.
+///
+/// Injected so the decision is unit-testable without touching the real machine
+/// (requirement 2): a test supplies a fake `PATH`/`SystemRoot`/`COMSPEC` and a
+/// fake file set, and asserts which branch wins.
+#[cfg(not(unix))]
+trait ShellEnv {
+    /// The value of an environment variable, if set and non-empty.
+    fn var(&self, name: &str) -> Option<String>;
+    /// Whether `path` names an existing file.
+    fn exists(&self, path: &std::path::Path) -> bool;
+}
+
+/// The production probes: the real process environment and filesystem.
+#[cfg(not(unix))]
+struct SystemShellEnv;
+
+#[cfg(not(unix))]
+impl ShellEnv for SystemShellEnv {
+    fn var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|value| !value.is_empty())
+    }
+
+    fn exists(&self, path: &std::path::Path) -> bool {
+        path.is_file()
+    }
+}
+
+/// Whether `pid` names a live process (Windows).
+///
+/// `WaitForSingleObject` on a `SYNCHRONIZE` handle is the cheap, exact "has
+/// this process terminated?" probe: the handle is signalled precisely when the
+/// process exits. A process we spawned is always openable; if it cannot be
+/// opened, it is gone.
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    // SAFETY: opening a handle to a pid with the least privilege that can be
+    // waited on; the handle is closed below.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: `handle` is a valid process handle and the timeout is a poll.
+    let signalled = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
+    // SAFETY: `handle` was opened above and is not used afterwards.
+    unsafe {
+        CloseHandle(handle);
+    }
+    !signalled
 }
 
 /// Start a background thread that reads the PTY master until EOF, forwards
 /// each chunk to `tx` (poking `wake` so the main loop returns from its wait
 /// immediately), and sends a one-shot sentinel on `exit_tx` when it finishes.
+///
+/// Every chunk also feeds the OSC 7 scanner (task 062), which records the
+/// shell's self-reported working directory in `osc_cwd` for [`Pty::cwd`] to
+/// answer with on Windows, and — on Windows — answers ConPTY's startup
+/// cursor-position query through `write_half`. Both only *inspect* the bytes;
+/// the chunk forwarded to the app is untouched.
 fn spawn_reader_thread(
     mut reader: Box<dyn Read + Send>,
     tx: Sender<Vec<u8>>,
     exit_tx: Sender<()>,
     wake: Wake,
+    osc_cwd: Arc<Mutex<Option<PathBuf>>>,
+    write_half: Arc<Mutex<dyn Write + Send>>,
 ) {
     let result = std::thread::Builder::new()
         .name("pty-reader".to_owned())
         .spawn(move || {
             let mut buf = [0u8; 16 * 1024];
+            let mut scanner = Osc7Scanner::new();
+            let mut dsr = DsrDetector::default();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if tx.send(buf[..n].to_vec()).is_err() {
+                        let chunk = &buf[..n];
+                        if let Some(cwd) = scanner.feed(chunk) {
+                            if let Ok(mut cell) = osc_cwd.lock() {
+                                *cell = Some(cwd);
+                            }
+                        }
+                        // Answer ConPTY's cursor-position query so the shell is
+                        // not held waiting for its terminal (Windows; a
+                        // compile-time no-op elsewhere).
+                        if ANSWER_CONPTY_DSR {
+                            if let Some(reply) = dsr.detect(chunk) {
+                                if let Ok(mut out) = write_half.lock() {
+                                    let _ = out.write_all(reply);
+                                    let _ = out.flush();
+                                }
+                            }
+                        }
+                        if tx.send(chunk.to_vec()).is_err() {
                             break;
                         }
                         // Wake the main loop now that a chunk is queued.
@@ -369,6 +720,10 @@ mod tests {
     /// liveness checks used to `try_recv` the *output* channel, which consumed
     /// the first chunk of every burst. The exit check must be side-effect-free
     /// with respect to shell output.
+    ///
+    /// bash/zsh only: the shell is `$SHELL`. PowerShell's equivalent is
+    /// [`exit_check_does_not_eat_output_powershell`] (task 062).
+    #[cfg(unix)]
     #[test]
     fn exit_check_does_not_eat_output() {
         let pty = Pty::spawn(24, 80).expect("spawn PTY in test");
@@ -395,6 +750,11 @@ mod tests {
     /// `cwd()` resolves the live shell's working directory through the kernel
     /// (`/proc` on Linux, `libproc` on macOS), and it *tracks* the shell:
     /// after a `cd` the resolution follows.
+    ///
+    /// bash/zsh only: the shell is `$SHELL` and `/tmp` is a POSIX path.
+    /// PowerShell's OSC 7 equivalent is
+    /// [`cwd_tracks_set_location_in_powershell`] (task 062).
+    #[cfg(unix)]
     #[test]
     fn cwd_resolves_and_tracks_the_shell_directory() {
         let pty = Pty::spawn(24, 80).expect("spawn PTY in test");
@@ -512,5 +872,198 @@ mod tests {
             pty.shell_owns_foreground(),
             "the shell owns the terminal again after the job ends"
         );
+    }
+
+    /// Task 062: the Windows equivalent of [`exit_check_does_not_eat_output`].
+    /// PowerShell in ConPTY prints its prompt (here: the OSC 7 report plus the
+    /// prompt text) and `exit` ends the shell, and the liveness check stays
+    /// side-effect-free with respect to that output.
+    #[cfg(not(unix))]
+    #[test]
+    fn exit_check_does_not_eat_output_powershell() {
+        let pty = Pty::spawn(24, 80).expect("spawn PowerShell in test");
+
+        // While the shell is alive, repeated exit checks must keep reporting
+        // false and must not drain the output channel.
+        for _ in 0..50 {
+            assert!(!pty.exited());
+        }
+
+        // A fresh ConPTY PowerShell prints its prompt; PowerShell can be slow
+        // to start, so allow generously and poll.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut collected = 0usize;
+        while collected == 0 && Instant::now() < deadline {
+            if let Ok(chunk) = pty.receiver.try_recv() {
+                collected += chunk.len();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(collected > 0, "expected PowerShell prompt output, got none");
+
+        // `exit` ends the shell. The output that preceded it must already have
+        // been delivered (the liveness check is side-effect-free).
+        pty.writer().write(b"exit\r").expect("write `exit`");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !pty.exited() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pty.exited(), "PowerShell did not exit on `exit`");
+    }
+
+    /// Task 062: the Windows equivalent of
+    /// [`cwd_resolves_and_tracks_the_shell_directory`]. PowerShell reports its
+    /// directory over OSC 7 (the injected prompt wrapper), and `Set-Location`
+    /// updates the report — this is the whole live-cwd path on Windows.
+    #[cfg(not(unix))]
+    #[test]
+    fn cwd_tracks_set_location_in_powershell() {
+        let pty = Pty::spawn(24, 80).expect("spawn PowerShell in test");
+
+        // The first prompt reports the directory Basher was launched from.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut first = None;
+        while first.is_none() && Instant::now() < deadline {
+            first = pty.cwd();
+            thread::sleep(Duration::from_millis(20));
+        }
+        let first = first.expect("cwd resolves from the OSC 7 report");
+        assert!(
+            first.as_path().is_dir(),
+            "cwd {first:?} must be a directory"
+        );
+
+        // After `Set-Location`, the report follows. Compare canonically so a
+        // drive-letter case difference is not a failure.
+        let dir = std::env::temp_dir().join(format!("basher-pty-osc7-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let expected = std::fs::canonicalize(&dir).expect("canonical temp dir");
+        pty.writer()
+            .write(format!("Set-Location '{}'\r", dir.display()).as_bytes())
+            .expect("write `Set-Location`");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(seen) = pty.cwd() {
+                if std::fs::canonicalize(&seen).ok().as_deref() == Some(expected.as_path()) {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cwd did not track `Set-Location`"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Task 062, requirement 2: the PowerShell-first decision, with injected
+    /// probes and no real spawn.
+    #[cfg(not(unix))]
+    mod shell_profile_tests {
+        use super::super::*;
+
+        /// A fake environment: a fixed variable table and a fixed file set.
+        struct FakeEnv {
+            vars: Vec<(&'static str, String)>,
+            files: Vec<PathBuf>,
+        }
+
+        impl FakeEnv {
+            fn new(vars: &[(&'static str, &str)], files: &[&str]) -> Self {
+                Self {
+                    vars: vars.iter().map(|(k, v)| (*k, (*v).to_owned())).collect(),
+                    files: files.iter().map(PathBuf::from).collect(),
+                }
+            }
+        }
+
+        impl ShellEnv for FakeEnv {
+            fn var(&self, name: &str) -> Option<String> {
+                self.vars
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.clone())
+            }
+
+            fn exists(&self, path: &std::path::Path) -> bool {
+                self.files.iter().any(|file| file == path)
+            }
+        }
+
+        /// PowerShell 7 anywhere on `PATH` wins, and gets the OSC 7 args.
+        #[test]
+        fn pwsh_on_path_wins() {
+            let env = FakeEnv::new(
+                &[
+                    ("PATH", r"C:\Windows;C:\Program Files\PowerShell\7"),
+                    ("SystemRoot", r"C:\Windows"),
+                    ("COMSPEC", r"C:\WINDOWS\system32\cmd.exe"),
+                ],
+                &[
+                    r"C:\Program Files\PowerShell\7\pwsh.exe",
+                    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                ],
+            );
+            let profile = shell_profile_probed(&env);
+            assert_eq!(
+                profile.program,
+                PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe")
+            );
+            assert_eq!(profile.args, powershell_args());
+            assert!(profile.osc7, "PowerShell speaks OSC 7");
+        }
+
+        /// Without `pwsh`, Windows PowerShell 5.1 (always present) is used.
+        #[test]
+        fn windows_powershell_51_is_second() {
+            let env = FakeEnv::new(
+                &[
+                    ("PATH", r"C:\Windows"),
+                    ("SystemRoot", r"C:\Windows"),
+                    ("COMSPEC", r"C:\WINDOWS\system32\cmd.exe"),
+                ],
+                &[r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"],
+            );
+            let profile = shell_profile_probed(&env);
+            assert_eq!(
+                profile.program,
+                PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            );
+            assert_eq!(profile.args, powershell_args());
+            assert!(profile.osc7);
+        }
+
+        /// With neither PowerShell, `%COMSPEC%` (cmd) is the fallback: no args,
+        /// no OSC 7, so `cwd()` stays `None`.
+        #[test]
+        fn comspec_is_the_last_resort() {
+            let env = FakeEnv::new(
+                &[
+                    ("PATH", r"C:\Windows"),
+                    ("COMSPEC", r"C:\WINDOWS\system32\cmd.exe"),
+                ],
+                &[],
+            );
+            let profile = shell_profile_probed(&env);
+            assert_eq!(
+                profile.program,
+                PathBuf::from(r"C:\WINDOWS\system32\cmd.exe")
+            );
+            assert!(profile.args.is_empty(), "cmd takes no arguments");
+            assert!(!profile.osc7, "cmd speaks no OSC 7");
+        }
+
+        /// Even with no `COMSPEC` at all, the profile names `cmd.exe` rather
+        /// than failing (Windows resolves it on `PATH`).
+        #[test]
+        fn missing_comspec_still_names_cmd() {
+            let env = FakeEnv::new(&[], &[]);
+            let profile = shell_profile_probed(&env);
+            assert_eq!(profile.program, PathBuf::from("cmd.exe"));
+            assert!(profile.args.is_empty());
+            assert!(!profile.osc7);
+        }
     }
 }

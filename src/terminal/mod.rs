@@ -5,5 +5,9 @@
 pub mod liveness;
 pub mod pty;
 pub mod render;
+// Shell integration (task 062): the OSC 7 working-directory protocol — the
+// injected prompt wrapper's script text and the scanner that reads its reports
+// out of the PTY stream. Platform-agnostic; only Windows *needs* it.
+pub mod shell_integration;
 pub mod state;
 pub mod wake;

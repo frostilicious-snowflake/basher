@@ -8,6 +8,13 @@
 const BUFFER_CAP: usize = 4096;
 /// The signature phrase bash prints for an unknown command (exit 127).
 const NEEDLE: &str = "command not found";
+/// The signature phrase `cmd.exe` prints for an unknown command.
+const CMD_NEEDLE: &str = "is not recognized as an internal or external command";
+/// The signature phrase PowerShell prints for an unknown command. PowerShell
+/// appends "Check the spelling of the name, …" after the period, so this is a
+/// prefix needle.
+const PS_NEEDLE: &str =
+    "is not recognized as the name of a cmdlet, function, script file, or operable program";
 
 /// Strip ANSI/VT escape sequences from a byte slice, returning the visible text.
 ///
@@ -135,24 +142,51 @@ impl CommandNotFoundDetector {
 }
 
 /// Find the signature phrase in `text` and, if present, return the offending
-/// command name (the text on that line before `: command not found`).
+/// command name.
+///
+/// Three shapes are recognized: bash/zsh's `… command not found` (the name is
+/// the segment before the final `:`), cmd's `'x' is not recognized as an
+/// internal or external command,` and PowerShell's `The term 'x' is not
+/// recognized as the name of a cmdlet, …` (both quote the name in single
+/// quotes). The bash/zsh matching is unchanged.
 #[must_use]
 pub fn detect_command_not_found(text: &str) -> Option<String> {
-    let idx = text.rfind(NEEDLE)?;
-    // Everything before the phrase looks like "bash: cmd:" or "cmd:". The command
-    // name is the segment immediately before the final ':' (which precedes the
-    // phrase). This handles both the plain form and the shell-prefixed form.
-    let before = text[..idx].trim_end();
-    // The trailing ':' before the phrase yields an empty segment; skip empties to
-    // get the command name (handles "cmd:" and "shell: cmd:").
-    let name = before
-        .rsplit(':')
-        .find(|seg| !seg.trim().is_empty())
-        .map(str::trim);
-    match name {
-        Some(n) if !n.is_empty() => Some(n.to_owned()),
-        _ => None,
+    if let Some(idx) = text.rfind(NEEDLE) {
+        // Everything before the phrase looks like "bash: cmd:" or "cmd:". The
+        // command name is the segment immediately before the final ':' (which
+        // precedes the phrase). This handles both the plain form and the
+        // shell-prefixed form.
+        let before = text[..idx].trim_end();
+        // The trailing ':' before the phrase yields an empty segment; skip
+        // empties to get the command name (handles "cmd:" and "shell: cmd:").
+        let name = before
+            .rsplit(':')
+            .find(|seg| !seg.trim().is_empty())
+            .map(str::trim);
+        return match name {
+            Some(n) if !n.is_empty() => Some(n.to_owned()),
+            _ => None,
+        };
     }
+    // The Windows shells quote the offending name in single quotes.
+    if let Some(idx) = text.rfind(PS_NEEDLE) {
+        return quoted_name(text[..idx].trim_end());
+    }
+    if let Some(idx) = text.rfind(CMD_NEEDLE) {
+        return quoted_name(text[..idx].trim_end());
+    }
+    None
+}
+
+/// The last single-quoted token in `text` (`The term 'x' ` → `x`).
+///
+/// Used for the Windows shells' messages, which name the command inside quotes
+/// rather than after a colon.
+fn quoted_name(text: &str) -> Option<String> {
+    let end = text.rfind('\'')?;
+    let start = text[..end].rfind('\'')?;
+    let name = text[start + 1..end].trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 #[cfg(test)]
@@ -217,5 +251,55 @@ mod tests {
         // on their own.
         assert!(d.buffer.is_empty());
         assert_eq!(d.feed(b"all good\n"), None);
+    }
+
+    /// Task 062: cmd.exe's "not recognized" message, whose command name is in
+    /// single quotes.
+    #[test]
+    fn detects_cmd_command_not_found() {
+        let text = "'frobnicate' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n";
+        assert_eq!(
+            detect_command_not_found(text),
+            Some("frobnicate".to_owned())
+        );
+    }
+
+    /// Task 062: PowerShell's "not recognized" message (with its trailing
+    /// "Check the spelling…" sentence).
+    #[test]
+    fn detects_powershell_command_not_found() {
+        let text = "The term 'frobnicate' is not recognized as the name of a cmdlet, function, script file, or operable program. Check the spelling of the name, or if a path was included, verify that the path is correct and try again.";
+        assert_eq!(
+            detect_command_not_found(text),
+            Some("frobnicate".to_owned())
+        );
+    }
+
+    /// The detector fires on the PowerShell form and resets, exactly like the
+    /// bash path.
+    #[test]
+    fn detector_fires_on_powershell_and_resets() {
+        let mut d = CommandNotFoundDetector::new();
+        assert_eq!(
+            d.feed(b"The term 'nope' is not recognized as the name of a cmdlet, function, script file, or operable program. Check the spelling of the name."),
+            Some("nope".to_owned())
+        );
+        assert!(d.buffer.is_empty());
+        assert_eq!(d.feed(b"all good\n"), None);
+    }
+
+    /// The Windows needles never fire without a quoted name, so ordinary prose
+    /// mentioning the phrase does not start an AI turn.
+    #[test]
+    fn windows_needles_require_a_quoted_name() {
+        assert_eq!(detect_command_not_found("the term is not recognized"), None);
+        assert_eq!(
+            detect_command_not_found("is not recognized as an internal or external command"),
+            None
+        );
+        assert_eq!(
+            detect_command_not_found("The term '' is not recognized as the name of a cmdlet"),
+            None
+        );
     }
 }

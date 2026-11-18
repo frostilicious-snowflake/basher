@@ -7,6 +7,25 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Basher 0.20.0 — Windows support: the terminal core.** Basher builds and runs
+  on Windows 11 (ARM64 and x64) and the embedded shell is PowerShell through
+  ConPTY: `pwsh.exe` (PowerShell 7) when it is on `PATH`, otherwise Windows
+  PowerShell 5.1, otherwise `cmd.exe` — which speaks no OSC 7, so the status
+  strip's directory stays blank there rather than showing a wrong path. Windows
+  has no kernel query for a child's working directory, so the shell *reports* it
+  over OSC 7 through a prompt wrapper injected at spawn, and a resumable scanner
+  reads it out of the PTY byte stream without consuming a byte; `Pty::cwd()`
+  answers from that report on Windows and from `/proc`/`libproc` on unix,
+  unchanged. The console is restored on every exit path — clean quit, panic,
+  Ctrl-C, Ctrl-Break, console close — and both Windows "command not found"
+  messages (`cmd`'s and PowerShell's) route to the AI exactly as bash's does.
+  The build needs MSVC **and** LLVM's `clang` on `PATH` (see the README's
+  Windows section). Windows is promoted from tier 3 to a supported target
+  (DC-025). Packaging, the sidecar, the RAM badge and PowerShell alias routing
+  follow on this branch.
+
 ### Fixed
 
 - **Basher 0.19.6.** The sidecar's API key comes from the operating system's

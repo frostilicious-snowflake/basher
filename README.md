@@ -306,6 +306,44 @@ interactive login shell, so on macOS it runs zsh in a PTY, and the cwd,
 journal, HUD and sidecar seams resolve through `libc`/`libproc` rather than
 procfs (DC-056).
 
+#### Windows
+
+Windows 11 (x64 and ARM64) is a supported target. The build needs the **MSVC
+toolchain** *and* **LLVM's `clang` on `PATH`** — `ring`'s build script shells
+out to `clang`, so a plain `cargo` without the Visual Studio environment fails
+early with `failed to find tool "clang"`. With both in the environment a plain
+build works for either target:
+
+```powershell
+cargo build --release                            # aarch64-pc-windows-msvc
+cargo build --release --target x86_64-pc-windows-msvc
+```
+
+Run `basher.exe` in **Windows Terminal** (recommended — the legacy console is
+limited). The embedded shell is **PowerShell**: `pwsh.exe` (PowerShell 7) when
+it is on `PATH`, otherwise Windows PowerShell 5.1, spawned through ConPTY. The
+status strip's directory follows `Set-Location`, because the shell reports its
+cwd over OSC 7 (task 062). If no PowerShell is found, Basher falls back to
+`cmd.exe`, which reports no cwd — the strip's directory stays blank there
+rather than showing a wrong path.
+
+`scripts/smoke_windows.py` is the Windows counterpart of the POSIX smoke
+harnesses: it drives the built binary inside a real ConPTY and checks that the
+app starts in the alternate screen, that the PowerShell prompt renders, that a
+typed command runs and its output arrives, that a resize does not break the
+session, that a full-screen app (Git for Windows' `vim`) receives keys and
+writes its file, and that quitting restores the console:
+
+```powershell
+uv run --with pywinpty python scripts/smoke_windows.py
+```
+
+Mouse reporting is not covered by it yet.
+
+Not yet on Windows: the AI sidecar's Open Terminal backend hardcodes `cmd.exe`
+(card 114), and the RAM badge has no Windows probe (card 115). Binaries ship
+unsigned, so SmartScreen warns on first run (card 116).
+
 ### Running
 
 One command — `basher.sh` handles the toolchain PATH, builds if the binary is stale, and passes all arguments through:

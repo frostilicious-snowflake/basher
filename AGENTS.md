@@ -27,14 +27,14 @@
 | `BUG_REPORTS.md` | Bug inbox — capture first, triage into `tasks/`, delete the row |
 | `plans/` | Feature plans for larger work items |
 | `scripts/tokens.py` | Token counter — reads opencode's storage, writes `data/tokens.json` |
-| `scripts/smoke_*.py` | PTY E2E harnesses (stub LLM, isolated config); run the ones you touch |
+| `scripts/smoke_*.py` | PTY E2E harnesses (stub LLM, isolated config); run the ones you touch. `smoke_windows.py` is the ConPTY counterpart (`uv run --with pywinpty python scripts/smoke_windows.py`) |
 | `src/` | Rust source code |
 | `dist/` | Built self-contained binaries (gitignored) |
 | `data/` | Generated/runtime data, `tokens.json` (gitignored) |
 
 ## Portability Rules
 
-Basher targets Linux as tier 1, macOS as tier 2, and Windows as tier 3 (ConPTY path reserved, work not started) — see `DECISIONS.md` DC-025 for the full decision.
+Basher targets Linux as tier 1, and macOS and Windows as tier 2 (both must compile and pass their unit tests; Windows runs PowerShell through ConPTY, with the cwd reported over OSC 7 and a `cmd.exe` fallback whose `cwd()` is `None`) — see `DECISIONS.md` DC-025 for the full decision.
 
 - **Portable core, named seams**: all OS-specific code lives in an explicit seam — `src/terminal/pty.rs` (shell spawn profile, cwd query), `src/config` (paths via the `dirs` crate; use `config::config_dir()` rather than calling `dirs::config_dir()` directly), `src/hud` (metrics). Never inline `/proc` reads, `~/.config` paths, or POSIX shell assumptions elsewhere.
 - **Shell-agnostic output parsing**: seams that read shell output must match substrings that hold across shells (bash and zsh at minimum), not exact bash strings. Per-shell quirks stay inside the seam.
