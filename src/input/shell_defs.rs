@@ -10,8 +10,10 @@
 //! spawning the shell: startup stays cheap, the user's rc never runs outside
 //! the PTY, and the parser is pure and unit-tested. The file list follows the
 //! shell's name (`bash`, `zsh`, `fish`); an unknown shell (a wrapper script in
-//! `$SHELL`, as the smoke harness uses) reads the bash files, because the
-//! default shell Basher spawns is bash.
+//! `$SHELL`, as the smoke harness uses) reads the bash files, which is the
+//! harnesses' convention. The caller passes the shell resolved by
+//! `terminal::pty::shell` (DC-098), so the rc files parsed are the ones the
+//! spawned shell actually reads.
 //!
 //! Over-approximation is harmless: a name collected from a conditional branch
 //! that did not run still routes to the shell, and bash's own error is caught

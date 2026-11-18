@@ -9,6 +9,33 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.19.4.** A bugfix that settles the macOS shell question: the
+  terminal keeps the user's real shell, and the agent is told which shell its
+  own commands get (BR-013, DC-098). The owner: *"On mac, the agent keeps
+  telling me that basher runs /bin/sh instead of the standard zsh and that some
+  things there won't work properly (for example .zsh aliases)."* Two findings:
+  - **The terminal was never `/bin/sh`.** It runs `$SHELL -i -l`; on the
+    owner's Mac that is `/bin/zsh -i -l`, with `.zshrc` aliases live. The agent
+    was describing its own `run_command` tools, which the open-terminal sidecar
+    executes with `/bin/sh -c`, and blaming the terminal. It no longer has to
+    guess: `run_command`'s description and the system prompt now state that its
+    commands run in a non-interactive POSIX shell, that aliases, functions and
+    startup files are absent, and that POSIX syntax and full paths are
+    required. The executor itself is unchanged — `/bin/sh -c` is the reliable
+    target for tool calls, and zsh `-c` would not load `.zshrc` either.
+  - **The fallback default was stale.** With `$SHELL` unset, Basher spawned the
+    hard-coded `/bin/bash` (3.2 on macOS) and the router read bash's rc files.
+    One resolver now feeds both the PTY and the router: `$SHELL` when usable,
+    then the account's login shell (`getpwuid_r`), then the platform default —
+    Linux `/bin/bash` (unchanged), macOS `/bin/zsh`, other Unixes `/bin/sh`,
+    Windows untouched. A stale `$SHELL` path falls through instead of failing
+    the spawn.
+
+  Verified by 4 new unit tests (the resolution order, a stale path, the passwd
+  lookup, a non-empty result), `cargo test` 1460 passed / 0 failed / 3 ignored,
+  `cargo fmt --check` clean, `cargo build --release` clean, and
+  `scripts/smoke_zsh.py` 8/8 on a PTY.
+
 - **Basher 0.19.3.** A regression fix that makes full-screen apps usable again
   (BR-012, DC-097). The owner: *"In full screen apps, arrow keys and tab etc
   don't work anymore. This stuff used to be bypassed by basher in full screen

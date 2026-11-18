@@ -3221,8 +3221,10 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         ghost::path_executable_names(&std::env::var("PATH").unwrap_or_default());
     // The user's aliases and functions live in the rc files, not on the PATH;
     // without them the router sends `ll` to the assistant instead of the shell
-    // (DC-067).
-    let shell = std::env::var("SHELL").unwrap_or_default();
+    // (DC-067). Resolve the shell exactly as the PTY spawn does (DC-098), so an
+    // unset `$SHELL` cannot make the router read bash's rc files while a zsh
+    // shell is running.
+    let shell = crate::terminal::pty::shell();
     known_commands.extend(input::shell_defs::names(
         &shell,
         dirs::home_dir().as_deref(),

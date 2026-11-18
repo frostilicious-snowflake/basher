@@ -705,6 +705,10 @@ impl Tool for RunCommandTool {
     }
     fn description(&self) -> &str {
         "Run a shell command in the user's working directory and return its output. \
+         The command runs in a non-interactive POSIX shell (`/bin/sh` on macOS and \
+         Linux), not the user's interactive shell: aliases, functions and startup \
+         files are not loaded, so use the full command or an absolute path and \
+         POSIX syntax only — never zsh- or fish-only syntax. \
          Waits `wait_seconds` (default 30) for it to finish — in total, not per \
          round. A command still running then returns its process id, its log path \
          and the output so far with status 'running': it keeps running, so read its \
