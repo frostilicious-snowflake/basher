@@ -72,9 +72,8 @@
       deleted and no gate was added; `journal::` is 129 passed / 0 failed
 - [x] `cargo test` on Windows: 16 failures → 0 (the card's "→ 6" was written
       before the sidecar and `shorten_cwd` cards landed in the same tree)
-- [ ] Linux suite unchanged — run by the reviewer at the frozen commit, after
-      every card in this sprint has landed; the measured number is recorded in
-      this card's session summary and the sprint report
+- [x] Linux suite unchanged — **1493 passed / 0 failed / 4 ignored** at the
+      frozen commit (0.20.9), for ten consecutive runs, in WSL Debian aarch64
 - [x] `~` decision recorded in the session summary
 - [x] `rustfmt` clean; patch bump + CHANGELOG
 - [x] Card keeps a status line; moves to `tasks/done/` when the branch merges

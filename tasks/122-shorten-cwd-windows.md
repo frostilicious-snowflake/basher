@@ -66,8 +66,9 @@ home lookup is better than two spellings of it.
       `.` components), which the old byte-slice passed through and the new
       component walk normalises; nothing in the app feeds such a path
 - [x] One home lookup; no `std::env::home_dir()` left in `src/` (grep clean)
-- [x] The resume test passes on Windows; the Linux suite runs at the frozen
-      commit (recorded in this card's summary and the sprint report)
+- [x] The resume test passes on Windows; the Linux suite is green at the frozen
+      commit — **1493 passed / 0 failed / 4 ignored**, ten consecutive runs, in
+      WSL Debian aarch64
 - [x] `rustfmt` clean; patch bump + CHANGELOG
 - [x] Card keeps a status line; moves to `tasks/done/` when the branch merges
 

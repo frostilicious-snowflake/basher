@@ -61,9 +61,10 @@ bug.
 - [x] The test asserts distinctness of two *simultaneously bound* ports — the
       first listener is held open while the second port is allocated, so the
       assertion no longer depends on post-close port reuse
-- [ ] Ten consecutive full-suite runs on Linux with no failure of this test —
-      run by the reviewer at the frozen commit; the count is recorded in the
-      session summary and the sprint report
+- [x] Ten consecutive full-suite runs on Linux with no failure of this test —
+      **1493 passed / 0 failed / 4 ignored in all ten runs** at the frozen commit
+      (0.20.9), WSL Debian aarch64. Before the fix the same suite failed 10 of 10
+      (the task-114 test bug, not this one)
 - [x] `cargo test` green on Windows (full suite 1498 passed / 0 failed, and the
       `free_port` tests five consecutive runs); Linux runs at the frozen commit;
       macOS is the owner's build

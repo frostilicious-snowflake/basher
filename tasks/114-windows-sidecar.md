@@ -207,9 +207,16 @@ owner builds macOS off this branch).
   copy is in `%TEMP%\uv-receipt-polluted-backup.json`), and two dead temp
   entries the implementer's own scratch runs had appended to the user `Path`
   (removed by it, then independently confirmed clean).
+- **Verified on unix too, after a follow-up**: the reviewer's WSL gate caught one
+  Windows-only assertion in this card's new no-orphans test — the tree assertion
+  ran on every platform, and on unix `terminate_tree` is deliberately the
+  single-pid SIGTERM path. Fixed in 0.20.9 (the test now reaps before probing,
+  which also matters because a zombie still answers `pid_alive`); the full Linux
+  suite is then 1493 passed / 0 failed / 4 ignored, ten runs in a row. So the
+  `python_env`, venv-path and teardown changes are covered on Linux as well.
 - **Not verified**: the first-run wizard and a live chat turn (both need a TTY
   and a model); SearXNG end to end (~165 MB, long first start) and a real
-  trafilatura fetch; unix and macOS runtime.
+  trafilatura fetch; macOS runtime.
 - **Known duplication, left alone deliberately**: `windows_descendants` here and
   the Toolhelp walk in `src/hud/ram.rs` (task 115) walk the same table. Sharing
   one would be better; each was written inside its own card's seam.
