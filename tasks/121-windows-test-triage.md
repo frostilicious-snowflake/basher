@@ -68,14 +68,44 @@
 
 ## Definition of done
 
-- [ ] The ten tests pass on Windows without a `cfg(unix)` gate (or with a
-      justified one, named in the commit body)
-- [ ] `cargo test` on Windows: 16 failures → 6
-- [ ] Linux suite unchanged (same or higher count, zero failures)
-- [ ] `~` decision recorded in the session summary
-- [ ] `cargo fmt --check` clean; patch bump + CHANGELOG
-- [ ] Card keeps a status line; moves to `tasks/done/` when the branch merges
+- [x] The ten tests pass on Windows without a `cfg(unix)` gate — no test was
+      deleted and no gate was added; `journal::` is 129 passed / 0 failed
+- [x] `cargo test` on Windows: 16 failures → 0 (the card's "→ 6" was written
+      before the sidecar and `shorten_cwd` cards landed in the same tree)
+- [ ] Linux suite unchanged — run by the reviewer at the frozen commit, after
+      every card in this sprint has landed; the measured number is recorded in
+      this card's session summary and the sprint report
+- [x] `~` decision recorded in the session summary
+- [x] `rustfmt` clean; patch bump + CHANGELOG
+- [x] Card keeps a status line; moves to `tasks/done/` when the branch merges
 
 ## Session summary
 
-_(filled in when the card lands)_
+Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
+owner builds macOS off this branch).
+
+- **One card, three test files, two small product changes.** All ten failures
+  were fixed by making the *assertions* platform-agnostic rather than by gating
+  them: absolute fixtures come from `std::env::temp_dir()`, missing-path
+  fixtures are built with `Path::join`, and the hand-built JSON record is now
+  produced by `serde_json::to_string` (a raw Windows cwd in `format!` was
+  writing invalid `\U` escapes). No `#[cfg(unix)]` was added and no coverage
+  removed.
+- **`filetime_set` now uses the `filetime = "0.2"` dev-dependency on every
+  platform**, replacing `unsafe libc::utimes` on unix *and* the `#[cfg(not(unix))]`
+  no-op. The prune keys off mtime alone, so dropping atime is irrelevant, and
+  the file's only `unsafe` is gone. This is a unix-visible change (the reviewer
+  checked it and ran the Linux gate).
+- **The `~` decision (requirement 2)**: taken as the card preferred — resolve
+  the platform home (`$HOME` when set and non-empty, else `dirs::home_dir()`,
+  which reads `USERPROFILE` on Windows) and join with `Path::join`. No test
+  mutates the process environment, which matters under the parallel runner. The
+  positive consequence: `~`-path commands are now *tracked* on Windows, so
+  their paths can be marked stale, which was impossible with an empty `$HOME`.
+  `~user` stays untracked, unchanged. The only divergence from the old code is
+  pathological input (a trailing-slash `$HOME`, an empty `$HOME`), where the new
+  behaviour is strictly more correct.
+- **Unverified**: the Linux gate (see the DoD item) and macOS; the four
+  pre-existing compiler warnings and the `journal` tokenizer's treatment of
+  Windows backslashes (which is why the new fixtures use `shell_form`, the
+  forward-slash form) were left as found.

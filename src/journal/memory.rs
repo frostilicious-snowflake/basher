@@ -896,6 +896,13 @@ mod tests {
         dir
     }
 
+    /// The forward-slash form of a path: absolute on every platform, and
+    /// the journal tokenizer takes backslashes as escape characters, so
+    /// command lines always carry this form.
+    fn shell_form(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
     /// Poll the file until a line containing `needle` appears (the append
     /// rides a background thread).
     fn wait_for_file_line(path: &Path, needle: &str) -> bool {
@@ -1487,7 +1494,11 @@ mod tests {
         let memory = Memory::load(&dir);
         memory.remember(
             "open the afolder report",
-            "ls /no/such-a /no/such-b",
+            &format!(
+                "ls {} {}",
+                shell_form(&cwd.join("no-such-a")),
+                shell_form(&cwd.join("no-such-b"))
+            ),
             Some(cwd.clone()),
         );
         let entry = memory
@@ -1506,17 +1517,18 @@ mod tests {
         let cwd = real_dir();
         let dir = temp_dir("some-missing");
         let memory = Memory::load(&dir);
-        memory.remember(
-            "open the afolder report",
-            &format!("ls {} /no/such-a", cwd.display()),
-            Some(cwd.clone()),
+        let command = format!(
+            "ls {} {}",
+            shell_form(&cwd),
+            shell_form(&cwd.join("no-such-a"))
         );
+        memory.remember("open the afolder report", &command, Some(cwd.clone()));
         let cwd_str = cwd.to_str().unwrap();
         let (entry, freshness) = memory
             .validated_lookup("open the afolder report", Some(cwd_str), true)
             .unwrap();
         assert_eq!(freshness, Freshness::Stale);
-        assert_eq!(entry.command, format!("ls {} /no/such-a", cwd.display()));
+        assert_eq!(entry.command, command);
         let _ = std::fs::remove_dir_all(&cwd);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1636,14 +1648,26 @@ mod tests {
     fn load_applies_fail_records_and_ignores_unknown_phrases() {
         let dir = temp_dir("fail-load");
         let path = dir.join(MEMORY_FILE);
+        let cwd = real_dir();
+        // Built with `serde_json` (not `format!`): a Windows cwd carries
+        // backslashes that a hand-built JSON string would smuggle in as
+        // invalid escapes.
+        let remember = serde_json::json!({
+            "kind": "remember",
+            "phrase": "failed pair",
+            "command": "make clean",
+            "cwd": cwd.to_string_lossy(),
+            "ts": 1,
+            "last_used": 2,
+        });
         std::fs::write(
             &path,
             format!(
-                r#"{{"kind":"remember","phrase":"failed pair","command":"make clean","cwd":"{}","ts":1,"last_used":2}}
-{{"kind":"fail","phrase":"failed pair","ts":3}}
-{{"kind":"fail","phrase":"no such entry","ts":4}}
-"#,
-                real_dir().display()
+                "{}
+{{\"kind\":\"fail\",\"phrase\":\"failed pair\",\"ts\":3}}
+{{\"kind\":\"fail\",\"phrase\":\"no such entry\",\"ts\":4}}
+",
+                serde_json::to_string(&remember).unwrap()
             ),
         )
         .unwrap();
@@ -1651,6 +1675,7 @@ mod tests {
         let entries = memory.entries_sorted();
         assert_eq!(entries.len(), 1, "the unknown-phrase fail is a no-op");
         assert_eq!(entries[0].last_failed, Some(3));
+        let _ = std::fs::remove_dir_all(&cwd);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1706,13 +1731,14 @@ mod tests {
         let cwd = real_dir();
         let dir = temp_dir("demote");
         let memory = Memory::load(&dir);
-        memory.remember(
-            "show me the recent logs",
-            // One missing path among two: `Stale` (a single missing path
-            // would be `Gone` — all of them missing).
-            "ls /no/such-dir /tmp",
-            Some(cwd.clone()),
+        // One missing path among two: `Stale` (a single missing path
+        // would be `Gone` — all of them missing).
+        let stale_command = format!(
+            "ls {} {}",
+            shell_form(&cwd.join("no-such-dir")),
+            shell_form(&cwd)
         );
+        memory.remember("show me the recent logs", &stale_command, Some(cwd.clone()));
         memory.remember("show me the recent logs fresh", "ls -lt", Some(cwd.clone()));
         let cwd_str = cwd.to_str().unwrap();
         // Both candidates cross the fuzzy threshold; the healthy one must
@@ -1725,10 +1751,7 @@ mod tests {
         // With only the stale entry stored, it is served (tagged). The
         // append rides a background thread — wait for both records to
         // land before the reload sees them.
-        assert!(wait_for_file_line(
-            &dir.join(MEMORY_FILE),
-            "ls /no/such-dir /tmp"
-        ));
+        assert!(wait_for_file_line(&dir.join(MEMORY_FILE), &stale_command));
         assert!(wait_for_file_line(&dir.join(MEMORY_FILE), "ls -lt"));
         let memory2 = Memory::load(&dir);
         memory2.remove("show me the recent logs fresh");
@@ -1736,7 +1759,7 @@ mod tests {
             .validated_lookup("show me the recent log", Some(cwd_str), true)
             .unwrap();
         assert_eq!(freshness2, Freshness::Stale);
-        assert_eq!(entry2.command, "ls /no/such-dir /tmp");
+        assert_eq!(entry2.command, stale_command);
         let _ = std::fs::remove_dir_all(&cwd);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1746,7 +1769,11 @@ mod tests {
         let cwd = real_dir();
         let dir = temp_dir("listing-stale");
         let memory = Memory::load(&dir);
-        memory.remember("drifted phrase here", "ls /no/such-dir", Some(cwd.clone()));
+        memory.remember(
+            "drifted phrase here",
+            &format!("ls {}", shell_form(&cwd.join("no-such-dir"))),
+            Some(cwd.clone()),
+        );
         memory.remember("healthy phrase here", "ls -la", Some(cwd.clone()));
         let line = memory.render_listing();
         assert!(line.contains("drifted phrase here"), "{line}");

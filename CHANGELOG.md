@@ -72,6 +72,23 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Basher 0.20.5 — Windows support: the journal tests stop assuming POSIX.**
+  Ten tests in the command journal failed on Windows because their *fixtures*
+  were unix-shaped, not because the journal was wrong: absolute fixtures like
+  `/tmp/a` (`Path::is_absolute()` needs both a prefix and a root on Windows), a
+  hand-built JSON record whose raw Windows cwd produced invalid `\U` escapes, a
+  missing-path fixture that never produced an embedded path (so the freshness
+  probe never ran), and `filetime_set`, which was a `#[cfg(not(unix))]` no-op
+  (so a blob could never age out of `PRUNE_GRACE`). Each fix makes the assertion
+  platform-agnostic rather than gating it: fixtures come from
+  `std::env::temp_dir()` and `Path::join`, the record is built with
+  `serde_json::to_string`, and `filetime_set` uses the `filetime`
+  dev-dependency on every platform — which also removes that file's last
+  `unsafe`. Separately, `~` now expands to the platform home (`$HOME` when set,
+  else `dirs::home_dir()`) and joins with `Path::join`, so a `~`-path command is
+  *tracked* on Windows instead of silently untracked. No test was deleted and no
+  `cfg` gate was added (task 121).
+
 - **Basher 0.19.6.** The sidecar's API key comes from the operating system's
   entropy API (`getrandom`) instead of `/dev/urandom`. The path literal was
   unix-only, so on Windows the key could not be generated and the sidecar could
