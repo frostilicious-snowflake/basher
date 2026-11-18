@@ -982,9 +982,12 @@ mod tests {
     }
 
     /// A real teardown: a child that outlives this call only if the kill path
-    /// does not work. On Windows this is the tree walk (`cmd` plus the `ping`
-    /// it started — the grandchild is exactly what a plain `TerminateProcess`
-    /// would orphan); on unix it is the SIGTERM path.
+    /// does not work. On Windows that path is the tree walk (`cmd` plus the
+    /// `ping` it started — the grandchild is exactly what a plain
+    /// `TerminateProcess` would orphan), so both halves are asserted; on unix it
+    /// is the SIGTERM path, which stops the one pid it is given and nothing
+    /// else, so only that pid is asserted. The tree assertion is Windows-only
+    /// because the tree walk is.
     #[test]
     fn terminate_tree_leaves_nothing_behind() {
         let mut command = if cfg!(windows) {
@@ -1025,15 +1028,29 @@ mod tests {
 
         terminate_tree(pid).expect("terminate the tree");
 
+        // Reap the child before asking whether it is alive: on unix a killed
+        // process stays a zombie until it is waited for, and a zombie still
+        // answers `pid_alive` (`kill(pid, 0)` succeeds), so probing first would
+        // fail this assertion on a perfectly correct SIGTERM.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while pid_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
+        let mut exited = false;
+        while Instant::now() < deadline && !exited {
+            exited = child.try_wait().expect("wait for the child").is_some();
+            if !exited {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
-        let still_alive = pid_alive(pid);
+        assert!(exited, "the child must exit after terminate_tree");
         let _ = child.wait();
-        assert!(!still_alive, "the child must be gone after terminate_tree");
+        assert!(
+            !pid_alive(pid),
+            "the child must be gone after terminate_tree"
+        );
 
-        // The whole point: nothing the child started is left behind.
+        // The whole point: nothing the child started is left behind. Asserted
+        // only where the walk exists — on unix `terminate_tree` deliberately
+        // stops this one pid and leaves the grandchild to the caller that leads
+        // its own process group (`terminate_group`).
         #[cfg(windows)]
         for descendant in descendants {
             let deadline = Instant::now() + Duration::from_secs(5);

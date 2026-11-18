@@ -96,6 +96,14 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Basher 0.20.9.** A follow-up to 0.20.8 that the Linux gate caught: the new
+  no-orphans test asserted process-**tree** teardown on every platform, but on
+  unix `terminate_tree` is a SIGTERM to the single pid it is given (and a killed
+  process stays a zombie until it is reaped, which `pid_alive` still reports as
+  alive). It failed on Linux the moment it ran there, and would have failed
+  identically on macOS. The test now reaps the child before probing and keeps
+  the tree assertion where the tree walk actually exists (task 114).
+
 - **Basher 0.20.7 — the free-port test stops asserting what the OS does not
   promise.** `free_port_allocates_distinct_ports` called `free_port()` twice and
   required the two ports to differ, but `free_port()` drops its listener before
