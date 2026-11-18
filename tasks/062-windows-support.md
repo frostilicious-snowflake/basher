@@ -39,9 +39,9 @@ The 2026-11-10 findings were stale; these are the measured ones.
 - `src/terminal/pty.rs:224-227,320-323` — `cwd()` goes through `cwd_of(pid)`,
   which is `/proc` on Linux, `libproc` on macOS, and `None` everywhere else.
   **`Pty::cwd()` is the only cwd seam**: `app.rs:3172` (spawn),
-  `app.rs:3531` (`strip_cwd` refresh), `app.rs:6187`, `6464`, `6593` (AI
-  context, memory, journal) all call it. Fixing this one function gives cwd
-  everywhere — no plumbing changes.
+  `app.rs:3531` (`strip_cwd` refresh) and nine more call sites (AI context,
+  memory, journal, explain, panel capture) all go through it. Fixing this one
+  function gives cwd everywhere — no plumbing changes.
 - `src/app.rs:244-271` — `restore_terminal()` is **entirely** `#[cfg(unix)]`:
   off unix there is no cursor show, no `ResetColor`, no mouse capture disable,
   no `LeaveAlternateScreen`, no raw-mode off. It is the panic hook's
