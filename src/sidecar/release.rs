@@ -193,15 +193,21 @@ pub fn install(
     report: &mut dyn FnMut(LlamaProgress),
 ) -> Result<Runtime, AppError> {
     let pinned = asset(flavor);
-    let label = format!(
-        "the {} llama.cpp build ({})",
-        flavor.backend(),
-        super::llamacpp::display_size(pinned.bytes)
+    let label = crate::i18n::ta(
+        "release-the-llama-cpp-build",
+        &[
+            ("arg1", format!("{}", flavor.backend())),
+            (
+                "arg2",
+                format!("{}", super::llamacpp::display_size(pinned.bytes)),
+            ),
+        ],
     );
 
     if let Some(runtime) = installed(paths, flavor) {
-        report(LlamaProgress::ready(format!(
-            "the {label} is already installed"
+        report(LlamaProgress::ready(crate::i18n::ta(
+            "release-the-label-is-already-installed",
+            &[("label", format!("{label}"))],
         )));
         return Ok(runtime);
     }
@@ -219,7 +225,10 @@ pub fn install(
     if !verified {
         report(LlamaProgress::simple(
             LlamaStage::Downloading,
-            format!("downloading {label}…"),
+            crate::i18n::ta(
+                "release-downloading-label",
+                &[("label", format!("{label}"))],
+            ),
         ));
         match download_file(
             &download_url(&pinned),
@@ -231,24 +240,30 @@ pub fn install(
         )? {
             DownloadOutcome::Cancelled => {
                 // The caller asked to stop: nothing is installed yet.
-                return Err(AppError::Sidecar(format!("cancelled: {label}")));
+                return Err(AppError::Sidecar(crate::i18n::ta(
+                    "release-cancelled-label",
+                    &[("label", format!("{label}"))],
+                )));
             }
             DownloadOutcome::Installed(_) => {}
         }
         let digest = sha256_file(&archive_path)?;
         if digest != pinned.sha256 {
             let _ = fs::remove_file(&archive_path);
-            return Err(AppError::Sidecar(format!(
-                "{label} did not match its pinned sha256 (expected {}, got {digest}); \
-                 the download was removed",
-                pinned.sha256
+            return Err(AppError::Sidecar(crate::i18n::ta(
+                "release-label-did-not-match-its-pinned-sha256",
+                &[
+                    ("label", format!("{label}")),
+                    ("arg1", format!("{}", pinned.sha256)),
+                    ("digest", format!("{digest}")),
+                ],
             )));
         }
     }
 
     report(LlamaProgress::simple(
         LlamaStage::Downloading,
-        format!("unpacking {label}…"),
+        crate::i18n::ta("release-unpacking-label", &[("label", format!("{label}"))]),
     ));
     let staging = archives.join(format!(".extract-{}", flavor.key()));
     let _ = fs::remove_dir_all(&staging);
@@ -260,9 +275,12 @@ pub fn install(
     let content = single_inner_dir(&staging).unwrap_or_else(|| staging.clone());
     if !usable(&content.join(server_exe_name())) {
         let _ = fs::remove_dir_all(&staging);
-        return Err(AppError::Sidecar(format!(
-            "{label} did not contain a usable {}",
-            server_exe_name()
+        return Err(AppError::Sidecar(crate::i18n::ta(
+            "release-label-did-not-contain-a-usable",
+            &[
+                ("label", format!("{label}")),
+                ("arg1", format!("{}", server_exe_name())),
+            ],
         )));
     }
 
@@ -272,15 +290,21 @@ pub fn install(
         fs::create_dir_all(parent)?;
     }
     fs::rename(&content, &dir).map_err(|err| {
-        AppError::Sidecar(format!(
-            "could not move the unpacked runtime into {}: {err}",
-            dir.display()
+        AppError::Sidecar(crate::i18n::ta(
+            "release-could-not-move-the-unpacked-runtime-into",
+            &[
+                ("arg1", format!("{}", dir.display())),
+                ("err", format!("{err}")),
+            ],
         ))
     })?;
     let _ = fs::remove_dir_all(&staging);
     make_executable(&dir.join(server_exe_name()))?;
 
-    report(LlamaProgress::ready(format!("{label} is installed")));
+    report(LlamaProgress::ready(crate::i18n::ta(
+        "release-label-is-installed",
+        &[("label", format!("{label}"))],
+    )));
     Ok(Runtime { flavor, dir })
 }
 
@@ -298,33 +322,50 @@ pub fn extract(archive_path: &Path, staging: &Path, archive: Archive) -> Result<
 
 fn extract_tar_gz(archive_path: &Path, staging: &Path) -> Result<(), AppError> {
     let file = fs::File::open(archive_path).map_err(|err| {
-        AppError::Sidecar(format!(
-            "could not open the downloaded archive {}: {err}",
-            archive_path.display()
+        AppError::Sidecar(crate::i18n::ta(
+            "release-could-not-open-the-downloaded-archive-err",
+            &[
+                ("arg1", format!("{}", archive_path.display())),
+                ("err", format!("{err}")),
+            ],
         ))
     })?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
-    let entries = archive
-        .entries()
-        .map_err(|err| AppError::Sidecar(format!("the downloaded archive is invalid: {err}")))?;
+    let entries = archive.entries().map_err(|err| {
+        AppError::Sidecar(crate::i18n::ta(
+            "release-the-downloaded-archive-is-invalid-err",
+            &[("err", format!("{err}"))],
+        ))
+    })?;
     for entry in entries {
         let mut entry = entry.map_err(|err| {
-            AppError::Sidecar(format!("the downloaded archive is invalid: {err}"))
+            AppError::Sidecar(crate::i18n::ta(
+                "release-the-downloaded-archive-is-invalid-err-2",
+                &[("err", format!("{err}"))],
+            ))
         })?;
         let path = entry
             .path()
-            .map_err(|err| AppError::Sidecar(format!("the archive has an unreadable path: {err}")))?
+            .map_err(|err| {
+                AppError::Sidecar(crate::i18n::ta(
+                    "release-the-archive-has-an-unreadable-path-err",
+                    &[("err", format!("{err}"))],
+                ))
+            })?
             .to_path_buf();
         if !safe_relative(&path) {
-            return Err(AppError::Sidecar(format!(
-                "the archive contains an unsafe path ({}); refusing to unpack it",
-                path.display()
+            return Err(AppError::Sidecar(crate::i18n::ta(
+                "release-the-archive-contains-an-unsafe-path-refusing",
+                &[("arg1", format!("{}", path.display()))],
             )));
         }
         entry.unpack_in(staging).map_err(|err| {
-            AppError::Sidecar(format!(
-                "could not unpack the archive into {}: {err}",
-                staging.display()
+            AppError::Sidecar(crate::i18n::ta(
+                "release-could-not-unpack-the-archive-into-err",
+                &[
+                    ("arg1", format!("{}", staging.display())),
+                    ("err", format!("{err}")),
+                ],
             ))
         })?;
     }
@@ -333,25 +374,38 @@ fn extract_tar_gz(archive_path: &Path, staging: &Path) -> Result<(), AppError> {
 
 fn extract_zip(archive_path: &Path, staging: &Path) -> Result<(), AppError> {
     let file = fs::File::open(archive_path).map_err(|err| {
-        AppError::Sidecar(format!(
-            "could not open the downloaded archive {}: {err}",
-            archive_path.display()
+        AppError::Sidecar(crate::i18n::ta(
+            "release-could-not-open-the-downloaded-archive-err-2",
+            &[
+                ("arg1", format!("{}", archive_path.display())),
+                ("err", format!("{err}")),
+            ],
         ))
     })?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|err| AppError::Sidecar(format!("the downloaded archive is invalid: {err}")))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|err| {
+        AppError::Sidecar(crate::i18n::ta(
+            "release-the-downloaded-archive-is-invalid-err-3",
+            &[("err", format!("{err}"))],
+        ))
+    })?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|err| {
-            AppError::Sidecar(format!("the downloaded archive is invalid: {err}"))
+            AppError::Sidecar(crate::i18n::ta(
+                "release-the-downloaded-archive-is-invalid-err-4",
+                &[("err", format!("{err}"))],
+            ))
         })?;
         let name = entry.name().map_err(|err| {
-            AppError::Sidecar(format!("the archive has an unreadable path: {err}"))
+            AppError::Sidecar(crate::i18n::ta(
+                "release-the-archive-has-an-unreadable-path-err-2",
+                &[("err", format!("{err}"))],
+            ))
         })?;
         let path = PathBuf::from(name.as_ref());
         if !safe_relative(&path) {
-            return Err(AppError::Sidecar(format!(
-                "the archive contains an unsafe path ({}); refusing to unpack it",
-                path.display()
+            return Err(AppError::Sidecar(crate::i18n::ta(
+                "release-the-archive-contains-an-unsafe-path-refusing-2",
+                &[("arg1", format!("{}", path.display()))],
             )));
         }
         let destination = staging.join(&path);
@@ -380,8 +434,15 @@ pub fn safe_relative(path: &Path) -> bool {
 /// The sha256 hex digest of a file, streamed (the archives are tens of MB).
 pub fn sha256_file(path: &Path) -> Result<String, AppError> {
     let mut hasher = Sha256::new();
-    let mut file = fs::File::open(path)
-        .map_err(|err| AppError::Sidecar(format!("could not read {}: {err}", path.display())))?;
+    let mut file = fs::File::open(path).map_err(|err| {
+        AppError::Sidecar(crate::i18n::ta(
+            "release-could-not-read-err",
+            &[
+                ("arg1", format!("{}", path.display())),
+                ("err", format!("{err}")),
+            ],
+        ))
+    })?;
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
         let read = file.read(&mut buffer)?;

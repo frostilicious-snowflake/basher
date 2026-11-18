@@ -284,16 +284,22 @@ impl Notes {
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => warnings.push(format!(
-                "notes: cannot read {}: {err} (the note store starts empty)",
-                path.display()
+            Err(err) => warnings.push(crate::i18n::ta(
+                "notes-notes-cannot-read-err-the-note-store",
+                &[
+                    ("arg1", format!("{}", path.display())),
+                    ("err", format!("{err}")),
+                ],
             )),
         }
         if skipped > 0 {
-            warnings.push(format!(
-                "notes: {skipped} unreadable record{} skipped in {}",
-                if skipped == 1 { "" } else { "s" },
-                NOTES_FILE
+            warnings.push(crate::i18n::ta(
+                "notes-notes-skipped-unreadable-record-skipped-in",
+                &[
+                    ("skipped", format!("{skipped}")),
+                    ("arg1", format!("{}", if skipped == 1 { "" } else { "s" })),
+                    ("arg2", format!("{NOTES_FILE}")),
+                ],
             ));
         }
         let notes = Self {
@@ -382,12 +388,11 @@ impl Notes {
     ) -> Result<RememberOutcome, String> {
         let Some(path) = self.inner.path.clone() else {
             return Err(
-                "the notes store is unavailable (no config directory resolves on this machine)"
-                    .to_owned(),
+                crate::i18n::t("notes-the-notes-store-is-unavailable-no-config").to_owned(),
             );
         };
         let Some(text) = normalize_text(text) else {
-            return Err("the note text is empty".to_owned());
+            return Err(crate::i18n::t("notes-the-note-text-is-empty").to_owned());
         };
         let tags = normalize_tags(tags);
         let scope = normalize_scope(scope);
@@ -410,9 +415,9 @@ impl Notes {
                 .find(|note| note.scope == scope && note.text == text)
                 .map(|note| note.id);
             if let Some(id) = existing {
-                let note = map
-                    .get_mut(&id)
-                    .ok_or_else(|| "the note vanished while updating it".to_owned())?;
+                let note = map.get_mut(&id).ok_or_else(|| {
+                    crate::i18n::t("notes-the-note-vanished-while-updating-it").to_owned()
+                })?;
                 note.updated = Some(now.clone());
                 if !tags.is_empty() {
                     note.tags = tags;
@@ -569,8 +574,15 @@ impl Notes {
     /// record count crosses [`COMPACT_THRESHOLD_RECORDS`].
     fn write_records(&self, path: &Path, records: &[NoteRecord]) -> Result<(), String> {
         for record in records {
-            Self::append_record(path, record)
-                .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+            Self::append_record(path, record).map_err(|err| {
+                crate::i18n::ta(
+                    "notes-cannot-write-err",
+                    &[
+                        ("arg1", format!("{}", path.display())),
+                        ("err", format!("{err}")),
+                    ],
+                )
+            })?;
         }
         let written = records.len() as u64;
         let appended = self
@@ -880,9 +892,7 @@ pub fn prompt_index_lines(notes: &[Note], cwd: Option<&str>) -> Vec<String> {
 #[must_use]
 pub fn render_listing(notes: &[Note]) -> String {
     if notes.is_empty() {
-        return "notes: empty — the AI saves durable facts with its remember tool; \
-                add one with :note <text>"
-            .to_owned();
+        return crate::i18n::t("notes-notes-empty-the-ai-saves-durable-facts").to_owned();
     }
     let now = now_ms();
     let mut sorted: Vec<&Note> = notes.iter().collect();
@@ -902,9 +912,18 @@ pub fn render_listing(notes: &[Note]) -> String {
             )
         })
         .collect();
-    let mut line = format!("notes: {} — {}", sorted.len(), items.join(" · "));
+    let mut line = crate::i18n::ta(
+        "notes-notes",
+        &[
+            ("arg1", format!("{}", sorted.len())),
+            ("arg2", format!("{}", items.join(" · "))),
+        ],
+    );
     if sorted.len() > LIST_LIMIT {
-        line.push_str(&format!(" · … +{} more", sorted.len() - LIST_LIMIT));
+        line.push_str(&crate::i18n::ta(
+            "notes-more",
+            &[("arg1", format!("{}", sorted.len() - LIST_LIMIT))],
+        ));
     }
     line.push_str("  (:notes rm <id>)");
     line
@@ -927,7 +946,13 @@ fn tag_suffix(note: &Note) -> String {
 
 /// `3 hits` / `1 hit` / `0 hits`.
 fn hit_label(hits: u64) -> String {
-    format!("{hits} hit{}", if hits == 1 { "" } else { "s" })
+    crate::i18n::ta(
+        "notes-hits-hit",
+        &[
+            ("hits", format!("{hits}")),
+            ("arg1", format!("{}", if hits == 1 { "" } else { "s" })),
+        ],
+    )
 }
 
 /// A short scope label: `machine`, or `dir:…/<last component>`.

@@ -173,11 +173,11 @@ fn installer_script_name() -> String {
 
 /// A short name for the installer, for failure messages.
 #[must_use]
-fn installer_label() -> &'static str {
+fn installer_label() -> String {
     if cfg!(windows) {
-        "the uv installer (install.ps1, run with PowerShell)"
+        crate::i18n::t("uv-the-uv-installer-install-ps1-run-with")
     } else {
-        "the uv install script (install.sh)"
+        crate::i18n::t("uv-the-uv-install-script-install-sh")
     }
 }
 
@@ -189,9 +189,9 @@ pub fn ensure_uv(uv_dir: &Path) -> Result<PathBuf, AppError> {
     }
     let binary = uv_binary(uv_dir);
     if !binary.is_file() {
-        return Err(AppError::Sidecar(format!(
-            "uv install finished but {} is missing",
-            binary.display()
+        return Err(AppError::Sidecar(crate::i18n::ta(
+            "uv-uv-install-finished-but-is-missing",
+            &[("arg1", format!("{}", binary.display()))],
         )));
     }
     Ok(binary)
@@ -244,16 +244,20 @@ fn install_inner(uv_dir: &Path, isolated_receipt_home: Option<&Path>) -> Result<
     let output = download_command(INSTALLER_URL, &script)
         .output()
         .map_err(|err| {
-            AppError::Sidecar(format!(
-                "failed to run curl to download the uv installer (is curl installed?): {err}"
+            AppError::Sidecar(crate::i18n::ta(
+                "uv-failed-to-run-curl-to-download-the",
+                &[("err", format!("{err}"))],
             ))
         })?;
     if !output.status.success() {
         let _ = std::fs::remove_file(&script);
-        return Err(AppError::Sidecar(format!(
-            "failed to download the uv installer from {INSTALLER_URL} (curl exited with {}){}",
-            output.status,
-            output_tail(&output)
+        return Err(AppError::Sidecar(crate::i18n::ta(
+            "uv-failed-to-download-the-uv-installer-from",
+            &[
+                ("INSTALLER_URL", format!("{INSTALLER_URL}")),
+                ("arg1", format!("{}", output.status)),
+                ("arg2", format!("{}", output_tail(&output))),
+            ],
         )));
     }
 
@@ -266,16 +270,24 @@ fn install_inner(uv_dir: &Path, isolated_receipt_home: Option<&Path>) -> Result<
             .env("LOCALAPPDATA", home)
             .env("XDG_CONFIG_HOME", home);
     }
-    let output = command
-        .output()
-        .map_err(|err| AppError::Sidecar(format!("failed to run {}: {err}", installer_label())))?;
+    let output = command.output().map_err(|err| {
+        AppError::Sidecar(crate::i18n::ta(
+            "uv-failed-to-run-err",
+            &[
+                ("arg1", format!("{}", installer_label())),
+                ("err", format!("{err}")),
+            ],
+        ))
+    })?;
     let _ = std::fs::remove_file(&script);
     if !output.status.success() {
-        return Err(AppError::Sidecar(format!(
-            "{} failed (exited with {}){}",
-            installer_label(),
-            output.status,
-            output_tail(&output)
+        return Err(AppError::Sidecar(crate::i18n::ta(
+            "uv-failed-exited-with",
+            &[
+                ("arg1", format!("{}", installer_label())),
+                ("arg2", format!("{}", output.status)),
+                ("arg3", format!("{}", output_tail(&output))),
+            ],
         )));
     }
     Ok(())

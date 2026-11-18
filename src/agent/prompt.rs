@@ -148,7 +148,7 @@ pub fn system_prompt_with_skills_and_notes(
             )
         }
     };
-    format!(
+    let mut prompt = format!(
         r#"You are Basher's AI, living inside a terminal. You can inspect and act on the
 user's real machine through tools.
 
@@ -182,7 +182,15 @@ Context:
 
 You are running as model {model}."#,
         model = cfg.llm.model
-    )
+    );
+    // The language sentence (DC-100) is the LAST line, and present only when the
+    // interface language is not English — so the default prompt is byte-identical
+    // to one written before the sentence existed.
+    if let Some(line) = crate::i18n::prompt_language_line(&cfg.ui.language) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&line);
+    }
+    prompt
 }
 
 #[cfg(test)]
@@ -207,6 +215,30 @@ mod tests {
             ("web_search".to_owned(), "search the web".to_owned()),
             ("spawn_subagent".to_owned(), "offload a sub-task".to_owned()),
         ]
+    }
+
+    /// DC-100: the language sentence is the prompt's LAST line, and only for a
+    /// non-English interface language.
+    #[test]
+    fn the_language_sentence_is_the_last_line_for_swedish() {
+        let mut cfg = config();
+        cfg.ui.language = "sv".to_owned();
+        let prompt = system_prompt(&cfg, &sample_tools());
+        assert!(prompt.contains("Answer in Swedish (svenska)."), "{prompt}");
+        assert!(prompt.trim_end().ends_with("identifiers."), "{prompt}");
+    }
+
+    /// DC-100: English (and an unknown code) carry no sentence at all, so the
+    /// default prompt is byte-identical to one written before the feature.
+    #[test]
+    fn an_english_prompt_carries_no_language_sentence() {
+        let mut cfg = config();
+        cfg.ui.language = "en".to_owned();
+        let english = system_prompt(&cfg, &sample_tools());
+        cfg.ui.language = "nonsense".to_owned();
+        let unknown = system_prompt(&cfg, &sample_tools());
+        assert_eq!(english, unknown);
+        assert!(!english.contains("Answer in"), "{english}");
     }
 
     #[test]

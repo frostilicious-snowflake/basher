@@ -391,7 +391,13 @@ pub fn delete_cached_models(paths: &LlamaPaths) -> Result<u64, AppError> {
     for path in cached_model_files(paths) {
         let size = fs::metadata(&path).map_or(0, |meta| meta.len());
         fs::remove_file(&path).map_err(|err| {
-            AppError::Sidecar(format!("could not delete {}: {err}", path.display()))
+            AppError::Sidecar(crate::i18n::ta(
+                "llamacpp-could-not-delete-err",
+                &[
+                    ("arg1", format!("{}", path.display())),
+                    ("err", format!("{err}")),
+                ],
+            ))
         })?;
         freed += size;
     }
@@ -404,7 +410,7 @@ pub fn delete_cached_models(paths: &LlamaPaths) -> Result<u64, AppError> {
 pub fn delete_all_cached_models() -> Result<u64, AppError> {
     let Some(sidecar) = LlamaSidecar::new() else {
         return Err(AppError::Sidecar(
-            "no home directory: the model cache cannot be managed".to_owned(),
+            crate::i18n::t("llamacpp-no-home-directory-the-model-cache-cannot").to_owned(),
         ));
     };
     sidecar.terminate();
@@ -520,11 +526,16 @@ impl LlamaSidecar {
 
         let model_path = self.paths.model_path(candidate);
         if !model_installed(&self.paths, candidate) {
-            return Err(AppError::Sidecar(format!(
-                "the local model \"{}\" is not installed (expected {} at {})",
-                candidate.label,
-                display_size(candidate.download_bytes),
-                model_path.display()
+            return Err(AppError::Sidecar(crate::i18n::ta(
+                "llamacpp-the-local-model-is-not-installed-expected",
+                &[
+                    ("arg1", format!("{}", candidate.label)),
+                    (
+                        "arg2",
+                        format!("{}", display_size(candidate.download_bytes)),
+                    ),
+                    ("arg3", format!("{}", model_path.display())),
+                ],
             )));
         }
 
@@ -541,7 +552,10 @@ impl LlamaSidecar {
                     .unwrap_or(saved.ctx_size);
                 report(LlamaProgress::simple(
                     LlamaStage::Ready,
-                    format!("reusing the local model on port {}", saved.port),
+                    crate::i18n::ta(
+                        "llamacpp-reusing-the-local-model-on-port",
+                        &[("arg1", format!("{}", saved.port))],
+                    ),
                 ));
                 return Ok(LlamaInfo {
                     pid: saved.pid,
@@ -557,7 +571,7 @@ impl LlamaSidecar {
 
         report(LlamaProgress::simple(
             LlamaStage::Starting,
-            "starting the local model…",
+            crate::i18n::t("llamacpp-starting-the-local-model"),
         ));
         let port = free_port()?;
         let args = server_args(&model_path, port, ctx_size);
@@ -583,10 +597,13 @@ impl LlamaSidecar {
             command.process_group(0);
         }
         let child = command.spawn().map_err(|err| {
-            AppError::Sidecar(format!(
-                "failed to start {} (see {}): {err}",
-                binary.display(),
-                self.paths.log_file.display()
+            AppError::Sidecar(crate::i18n::ta(
+                "llamacpp-failed-to-start-see-err",
+                &[
+                    ("arg1", format!("{}", binary.display())),
+                    ("arg2", format!("{}", self.paths.log_file.display())),
+                    ("err", format!("{err}")),
+                ],
             ))
         })?;
         let pid = child.id();
@@ -611,17 +628,19 @@ impl LlamaSidecar {
             }
             if !pid_alive(pid) {
                 let _ = fs::remove_file(&self.paths.state_file);
-                return Err(AppError::Sidecar(format!(
-                    "the local model exited during startup (see {})",
-                    self.paths.log_file.display()
+                return Err(AppError::Sidecar(crate::i18n::ta(
+                    "llamacpp-the-local-model-exited-during-startup-see",
+                    &[("arg1", format!("{}", self.paths.log_file.display()))],
                 )));
             }
             if Instant::now() >= deadline {
                 stop_saved(&self.paths, Some(state));
-                return Err(AppError::Sidecar(format!(
-                    "the local model did not become healthy within {}s (see {})",
-                    STARTUP_TIMEOUT.as_secs(),
-                    self.paths.log_file.display()
+                return Err(AppError::Sidecar(crate::i18n::ta(
+                    "llamacpp-the-local-model-did-not-become-healthy",
+                    &[
+                        ("arg1", format!("{}", STARTUP_TIMEOUT.as_secs())),
+                        ("arg2", format!("{}", self.paths.log_file.display())),
+                    ],
                 )));
             }
             std::thread::sleep(HEALTH_POLL_INTERVAL);
@@ -636,12 +655,18 @@ impl LlamaSidecar {
         if effective != ctx_size {
             report(LlamaProgress::simple(
                 LlamaStage::Ready,
-                format!("the device fitted the context to {effective} tokens"),
+                crate::i18n::ta(
+                    "llamacpp-the-device-fitted-the-context-to-effective",
+                    &[("effective", format!("{effective}"))],
+                ),
             ));
         }
         report(LlamaProgress::simple(
             LlamaStage::Ready,
-            format!("local model ready on port {port}"),
+            crate::i18n::ta(
+                "llamacpp-local-model-ready-on-port-port",
+                &[("port", format!("{port}"))],
+            ),
         ));
         Ok(LlamaInfo {
             pid,
@@ -731,7 +756,10 @@ pub fn download_file(
     if fs::metadata(final_path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes) {
         report(LlamaProgress {
             stage: LlamaStage::Downloading,
-            detail: format!("{label} is already installed"),
+            detail: crate::i18n::ta(
+                "llamacpp-label-is-already-installed",
+                &[("label", format!("{label}"))],
+            ),
             received: bytes,
             total: bytes,
         });
@@ -754,7 +782,7 @@ pub fn download_file(
         fs::rename(&part, final_path)?;
         report(LlamaProgress {
             stage: LlamaStage::Downloading,
-            detail: format!("{label} is ready"),
+            detail: crate::i18n::ta("llamacpp-label-is-ready", &[("label", format!("{label}"))]),
             received: bytes,
             total: bytes,
         });
@@ -765,25 +793,41 @@ pub fn download_file(
         .connect_timeout(Duration::from_secs(30))
         .user_agent(concat!("basher/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|err| AppError::Sidecar(format!("could not create the download client: {err}")))?;
+        .map_err(|err| {
+            AppError::Sidecar(crate::i18n::ta(
+                "llamacpp-could-not-create-the-download-client-err",
+                &[("err", format!("{err}"))],
+            ))
+        })?;
     let mut request = client.get(url);
     if start > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={start}-"));
     }
-    let mut response = request
-        .send()
-        .map_err(|err| AppError::Sidecar(format!("could not reach {url}: {err}")))?;
+    let mut response = request.send().map_err(|err| {
+        AppError::Sidecar(crate::i18n::ta(
+            "llamacpp-could-not-reach-url-err",
+            &[("url", format!("{url}")), ("err", format!("{err}"))],
+        ))
+    })?;
 
     let status = response.status();
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        return Err(AppError::Sidecar(format!(
-            "the server rejected the resume range for {label}; delete {} and retry",
-            part.display()
+        return Err(AppError::Sidecar(crate::i18n::ta(
+            "llamacpp-the-server-rejected-the-resume-range-for",
+            &[
+                ("label", format!("{label}")),
+                ("arg1", format!("{}", part.display())),
+            ],
         )));
     }
     if !status.is_success() {
-        return Err(AppError::Sidecar(format!(
-            "the download of {label} failed with HTTP {status} ({url})"
+        return Err(AppError::Sidecar(crate::i18n::ta(
+            "llamacpp-the-download-of-label-failed-with-http",
+            &[
+                ("label", format!("{label}")),
+                ("status", format!("{status}")),
+                ("url", format!("{url}")),
+            ],
         )));
     }
 
@@ -795,10 +839,14 @@ pub fn download_file(
     if let Some(remaining) = response.content_length() {
         let expected = bytes.saturating_sub(start);
         if remaining != expected {
-            return Err(AppError::Sidecar(format!(
-                "{label} has an unexpected size (expected {expected} bytes, server sent {remaining}); \
-                 delete {} and retry",
-                part.display()
+            return Err(AppError::Sidecar(crate::i18n::ta(
+                "llamacpp-label-has-an-unexpected-size-expected-expected",
+                &[
+                    ("label", format!("{label}")),
+                    ("expected", format!("{expected}")),
+                    ("remaining", format!("{remaining}")),
+                    ("arg1", format!("{}", part.display())),
+                ],
             )));
         }
     }
@@ -813,7 +861,10 @@ pub fn download_file(
     let mut last_report = Instant::now();
     report(LlamaProgress {
         stage: LlamaStage::Downloading,
-        detail: format!("downloading {label}…"),
+        detail: crate::i18n::ta(
+            "llamacpp-downloading-label",
+            &[("label", format!("{label}"))],
+        ),
         received,
         total: bytes,
     });
@@ -831,7 +882,10 @@ pub fn download_file(
         if last_report.elapsed() >= Duration::from_millis(200) {
             report(LlamaProgress {
                 stage: LlamaStage::Downloading,
-                detail: format!("downloading {label}…"),
+                detail: crate::i18n::ta(
+                    "llamacpp-downloading-label-2",
+                    &[("label", format!("{label}"))],
+                ),
                 received,
                 total: bytes,
             });
@@ -843,14 +897,22 @@ pub fn download_file(
 
     if received != bytes {
         let _ = fs::remove_file(&part);
-        return Err(AppError::Sidecar(format!(
-            "{label} downloaded {received} bytes, expected {bytes}; the partial file was removed"
+        return Err(AppError::Sidecar(crate::i18n::ta(
+            "llamacpp-label-downloaded-received-bytes-expected-bytes-the",
+            &[
+                ("label", format!("{label}")),
+                ("received", format!("{received}")),
+                ("bytes", format!("{bytes}")),
+            ],
         )));
     }
     fs::rename(&part, final_path)?;
     report(LlamaProgress {
         stage: LlamaStage::Downloading,
-        detail: format!("{label} is ready"),
+        detail: crate::i18n::ta(
+            "llamacpp-label-is-ready-2",
+            &[("label", format!("{label}"))],
+        ),
         received: bytes,
         total: bytes,
     });
@@ -898,12 +960,13 @@ pub fn resolve_binary(paths: &LlamaPaths, flavor: Flavor) -> Result<PathBuf, App
         return Ok(runtime.binary());
     }
     let pinned = crate::sidecar::release::asset(flavor);
-    Err(AppError::Sidecar(format!(
-        "the {} llama.cpp runtime is not installed ({} MB, llm.cpp {}) — open \
-         :settings (or run the wizard) to download it",
-        flavor.backend(),
-        pinned.bytes / 1_000_000,
-        LLAMACPP_TAG
+    Err(AppError::Sidecar(crate::i18n::ta(
+        "llamacpp-the-llama-cpp-runtime-is-not-installed",
+        &[
+            ("arg1", format!("{}", flavor.backend())),
+            ("arg2", format!("{}", pinned.bytes / 1_000_000)),
+            ("arg3", format!("{LLAMACPP_TAG}")),
+        ],
     )))
 }
 
@@ -1022,8 +1085,12 @@ fn save_state(path: &Path, state: &LlamaState) -> Result<(), AppError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(state)
-        .map_err(|err| AppError::Sidecar(format!("failed to serialize llama state: {err}")))?;
+    let json = serde_json::to_string_pretty(state).map_err(|err| {
+        AppError::Sidecar(crate::i18n::ta(
+            "llamacpp-failed-to-serialize-llama-state-err",
+            &[("err", format!("{err}"))],
+        ))
+    })?;
     fs::write(path, json)?;
     Ok(())
 }

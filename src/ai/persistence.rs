@@ -101,8 +101,12 @@ pub fn sessions_dir() -> Option<PathBuf> {
 /// conversation id is overwritten.
 pub fn save(record: &SessionRecord, dir: &Path) -> Result<(), AppError> {
     std::fs::create_dir_all(dir)?;
-    let json = serde_json::to_string_pretty(record)
-        .map_err(|err| AppError::Config(format!("failed to serialize the conversation: {err}")))?;
+    let json = serde_json::to_string_pretty(record).map_err(|err| {
+        AppError::Config(crate::i18n::ta(
+            "persistence-failed-to-serialize-the-conversation-err",
+            &[("err", format!("{err}"))],
+        ))
+    })?;
     std::fs::write(dir.join(format!("{}.json", record.id)), json)?;
     Ok(())
 }
@@ -209,7 +213,7 @@ pub fn auto_title(state: &ConversationState) -> String {
         .iter()
         .find(|m| m.role == ChatRole::User)
     else {
-        return "AI conversation".to_owned();
+        return crate::i18n::t("persistence-ai-conversation").to_owned();
     };
     clean_title(&first.content)
 }
@@ -376,11 +380,12 @@ pub fn append_full_history(dir: &Path, id: &str, messages: &[ChatMessage]) -> Re
     std::fs::create_dir_all(dir)?;
     let mut lines = String::new();
     for message in messages {
-        lines.push_str(
-            &serde_json::to_string(message).map_err(|err| {
-                AppError::Config(format!("failed to serialize the message: {err}"))
-            })?,
-        );
+        lines.push_str(&serde_json::to_string(message).map_err(|err| {
+            AppError::Config(crate::i18n::ta(
+                "persistence-failed-to-serialize-the-message-err",
+                &[("err", format!("{err}"))],
+            ))
+        })?);
         lines.push('\n');
     }
     let mut file = std::fs::OpenOptions::new()
@@ -577,7 +582,10 @@ mod tests {
     #[test]
     fn auto_title_fallback_without_a_user_message() {
         let state = ConversationState::new("conv-x", "You are Basher.");
-        assert_eq!(auto_title(&state), "AI conversation");
+        assert_eq!(
+            auto_title(&state),
+            crate::i18n::t("persistence-ai-conversation")
+        );
     }
 
     #[test]

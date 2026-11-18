@@ -237,7 +237,7 @@ pub fn summarize(
     let text = client.chat(&messages, SUMMARY_MAX_TOKENS, SUMMARY_TEMPERATURE)?;
     if text.trim().is_empty() {
         return Err(AppError::Llm(
-            "the model returned an empty summary".to_owned(),
+            crate::i18n::t("compaction-the-model-returned-an-empty-summary").to_owned(),
         ));
     }
     Ok(text.trim().to_owned())
@@ -302,11 +302,13 @@ pub fn format_tokens(n: usize) -> String {
 /// requirement 2): `┆ context compacted 14k→1.2k tokens — "gist"`.
 #[must_use]
 pub fn compact_line_text(before: usize, after: usize, summary: &str) -> String {
-    format!(
-        "┆ context compacted {}→{} tokens — \"{}\"",
-        format_tokens(before),
-        format_tokens(after),
-        gist(summary)
+    crate::i18n::ta(
+        "compaction-context-compacted-tokens",
+        &[
+            ("arg1", format!("{}", format_tokens(before))),
+            ("arg2", format!("{}", format_tokens(after))),
+            ("arg3", format!("{}", gist(summary))),
+        ],
     )
 }
 

@@ -867,9 +867,12 @@ impl Agent {
             // per-round notice, not an answer.
             let view = assemble(state);
             if view.compressed {
-                emit(AgentEvent::notice(format!(
-                    "(compressing: {} messages, ~{} tokens)",
-                    view.removed_messages, view.removed_tokens
+                emit(AgentEvent::notice(crate::i18n::ta(
+                    "mod-compressing-messages-tokens",
+                    &[
+                        ("arg1", format!("{}", view.removed_messages)),
+                        ("arg2", format!("{}", view.removed_tokens)),
+                    ],
                 )));
             }
             let messages = view.messages;
@@ -937,13 +940,13 @@ impl Agent {
                     // Defensive: an empty round. Retry once, then report.
                     if empty_retries < 1 {
                         empty_retries += 1;
-                        emit(AgentEvent::notice(
-                            "the model returned an empty response — retrying",
-                        ));
+                        emit(AgentEvent::notice(crate::i18n::t(
+                            "mod-the-model-returned-an-empty-response-retrying",
+                        )));
                         continue;
                     }
                     emit(AgentEvent::finished(FinishReason::Error(
-                        "the model returned an empty response".to_owned(),
+                        crate::i18n::t("mod-the-model-returned-an-empty-response").to_owned(),
                     )));
                     return Ok(());
                 }
@@ -1078,9 +1081,9 @@ impl Agent {
         }
 
         // The ceiling: a controlled stop, not a failure.
-        emit(AgentEvent::notice(format!(
-            "reached the round limit ({} rounds); stopping",
-            cfg.max_rounds
+        emit(AgentEvent::notice(crate::i18n::ta(
+            "mod-reached-the-round-limit-rounds-stopping",
+            &[("arg1", format!("{}", cfg.max_rounds))],
         )));
         emit(AgentEvent::finished(FinishReason::MaxRounds));
         Ok(())
@@ -2675,7 +2678,7 @@ mod tests {
         assert_eq!(
             h.events.last(),
             Some(&AgentEvent::finished(FinishReason::Error(
-                "the model returned an empty response".to_owned()
+                crate::i18n::t("mod-the-model-returned-an-empty-response").to_owned()
             )))
         );
     }

@@ -96,21 +96,34 @@ impl SidecarHttpClient {
             None => request,
         };
 
-        let response = request
-            .send()
-            .map_err(|err| transport_error(err, "the open terminal sidecar"))?;
+        let response = request.send().map_err(|err| {
+            transport_error(err, &crate::i18n::t("client-the-open-terminal-sidecar"))
+        })?;
         let status = response.status();
-        let body = response
-            .text()
-            .map_err(|err| transport_error(err, "the open terminal sidecar"))?;
+        let body = response.text().map_err(|err| {
+            transport_error(err, &crate::i18n::t("client-the-open-terminal-sidecar-2"))
+        })?;
         if !status.is_success() {
-            return Err(AppError::Sidecar(format!(
-                "open terminal returned {status}: {}",
-                body.chars().take(ERROR_SNIPPET_LEN).collect::<String>()
+            return Err(AppError::Sidecar(crate::i18n::ta(
+                "client-open-terminal-returned-status",
+                &[
+                    ("status", format!("{status}")),
+                    (
+                        "arg1",
+                        format!(
+                            "{}",
+                            body.chars().take(ERROR_SNIPPET_LEN).collect::<String>()
+                        ),
+                    ),
+                ],
             )));
         }
-        serde_json::from_str(&body)
-            .map_err(|err| AppError::Sidecar(format!("open terminal returned invalid JSON: {err}")))
+        serde_json::from_str(&body).map_err(|err| {
+            AppError::Sidecar(crate::i18n::ta(
+                "client-open-terminal-returned-invalid-json-err",
+                &[("err", format!("{err}"))],
+            ))
+        })
     }
 }
 
@@ -133,11 +146,20 @@ pub fn percent_encode(value: &str) -> String {
 /// Turn a reqwest transport error into a human-readable message.
 fn transport_error(err: reqwest::Error, what: &str) -> AppError {
     let message = if err.is_timeout() {
-        format!("could not reach {what} (timed out)")
+        crate::i18n::ta(
+            "client-could-not-reach-what-timed-out",
+            &[("what", format!("{what}"))],
+        )
     } else if err.is_connect() {
-        format!("could not reach {what} (is the sidecar running?)")
+        crate::i18n::ta(
+            "client-could-not-reach-what-is-the-sidecar",
+            &[("what", format!("{what}"))],
+        )
     } else {
-        format!("request to {what} failed: {err}")
+        crate::i18n::ta(
+            "client-request-to-what-failed-err",
+            &[("what", format!("{what}")), ("err", format!("{err}"))],
+        )
     };
     AppError::Sidecar(message)
 }

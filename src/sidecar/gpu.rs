@@ -196,8 +196,11 @@ impl Detection {
             Some(name) if self.flavor.is_gpu() => {
                 format!("{} ({})", name, self.flavor.backend())
             }
-            Some(name) => format!("{name} — no usable GPU backend, using the CPU build"),
-            None => "no GPU found — using the CPU build".to_owned(),
+            Some(name) => crate::i18n::ta(
+                "gpu-name-no-usable-gpu-backend-using-the",
+                &[("name", format!("{name}"))],
+            ),
+            None => crate::i18n::t("gpu-no-gpu-found-using-the-cpu-build").to_owned(),
         }
     }
 }

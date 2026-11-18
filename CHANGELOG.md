@@ -9,6 +9,16 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.21.0 — the Swedish UI is complete, and the prompt names the interface
+  language.** Card 124's 432 hardcoded English strings are now Fluent keys — HUD
+  banners and markers, the journal/undo/notes panels, sidecar and installer errors,
+  export headings, the approval markers, gate notices and the palette — with 924
+  keys at full `en`/`sv` parity, plural rows as Fluent `select` arms, and 26 rows
+  deliberately identical in both languages. The system prompt now ends with one
+  sentence naming the interface language, built from `ui.language` and omitted for
+  English so the default prompt is byte-identical (DC-100); the describe call
+  carries the same sentence. The English UI is byte-identical: `cargo test` 1506
+  passed / 0 failed / 4 ignored, `scripts/i18n_check.py --locales` green.
 - **Basher 0.20.11 — the 127 seam reads the shell's message, not the phrase.**
   `command not found` in *prose* used to start an AI turn and disappear from the
   display: `cat README.md` — whose line 26 contains the words — handed the

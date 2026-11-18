@@ -248,18 +248,24 @@ pub fn preview(op: &Op, snapshots_dir: &Path) -> Vec<(PreviewKind, String)> {
                 Some(_) => out.push((PreviewKind::File, file.path.clone())),
                 None if file.redacted => out.push((
                     PreviewKind::Note,
-                    format!("{} — redacted (content was never stored)", file.path),
+                    crate::i18n::ta(
+                        "restore-redacted-content-was-never-stored",
+                        &[("arg1", format!("{}", file.path))],
+                    ),
                 )),
                 None => out.push((
                     PreviewKind::Note,
-                    format!("{} — no snapshot (was absent at command time)", file.path),
+                    crate::i18n::ta(
+                        "restore-no-snapshot-was-absent-at-command-time",
+                        &[("arg1", format!("{}", file.path))],
+                    ),
                 )),
             }
         }
         if op.partial {
             out.push((
                 PreviewKind::Note,
-                "partial snapshot — only the first bytes were stored".to_owned(),
+                crate::i18n::t("restore-partial-snapshot-only-the-first-bytes-were").to_owned(),
             ));
         }
         return out;
@@ -273,14 +279,15 @@ pub fn preview(op: &Op, snapshots_dir: &Path) -> Vec<(PreviewKind, String)> {
         if file.redacted {
             out.push((
                 PreviewKind::Note,
-                "redacted — content was never stored, not restorable".to_owned(),
+                crate::i18n::t("restore-redacted-content-was-never-stored-not-restorable")
+                    .to_owned(),
             ));
             continue;
         }
         let Some(hash) = &file.hash else {
             out.push((
                 PreviewKind::Note,
-                "no snapshot (was absent at command time)".to_owned(),
+                crate::i18n::t("restore-no-snapshot-was-absent-at-command-time-2").to_owned(),
             ));
             continue;
         };
@@ -289,7 +296,10 @@ pub fn preview(op: &Op, snapshots_dir: &Path) -> Vec<(PreviewKind, String)> {
             Err(err) => {
                 out.push((
                     PreviewKind::Note,
-                    format!("snapshot missing from disk: {err}"),
+                    crate::i18n::ta(
+                        "restore-snapshot-missing-from-disk-err",
+                        &[("err", format!("{err}"))],
+                    ),
                 ));
                 continue;
             }
@@ -304,14 +314,14 @@ pub fn preview(op: &Op, snapshots_dir: &Path) -> Vec<(PreviewKind, String)> {
         {
             out.push((
                 PreviewKind::Note,
-                "content too large for a preview".to_owned(),
+                crate::i18n::t("restore-content-too-large-for-a-preview").to_owned(),
             ));
             continue;
         }
         if before == after {
             out.push((
                 PreviewKind::Note,
-                "(no change since the snapshot)".to_owned(),
+                crate::i18n::t("restore-no-change-since-the-snapshot").to_owned(),
             ));
             continue;
         }
@@ -324,7 +334,10 @@ pub fn preview(op: &Op, snapshots_dir: &Path) -> Vec<(PreviewKind, String)> {
                 if changed > cap {
                     out.push((
                         PreviewKind::Note,
-                        format!("… (more changed lines not shown, {changed} total)"),
+                        crate::i18n::ta(
+                            "restore-more-changed-lines-not-shown-changed-total",
+                            &[("changed", format!("{changed}"))],
+                        ),
                     ));
                     break;
                 }
@@ -334,7 +347,7 @@ pub fn preview(op: &Op, snapshots_dir: &Path) -> Vec<(PreviewKind, String)> {
         if op.partial {
             out.push((
                 PreviewKind::Note,
-                "partial snapshot — only the first bytes were stored".to_owned(),
+                crate::i18n::t("restore-partial-snapshot-only-the-first-bytes-were-2").to_owned(),
             ));
         }
     }
@@ -347,7 +360,10 @@ const PREVIEW_CHANGED_LINES: usize = 20;
 /// Read at most `cap` bytes of `path`; `None` when the file is missing.
 fn read_capped(path: &Path, cap: u64) -> (Vec<u8>, Option<String>) {
     let Ok(mut file) = std::fs::File::open(path) else {
-        return (Vec::new(), Some("(file is currently missing)".to_owned()));
+        return (
+            Vec::new(),
+            Some(crate::i18n::t("restore-file-is-currently-missing").to_owned()),
+        );
     };
     let mut buf = Vec::with_capacity(cap as usize);
     let mut read = 0u64;
@@ -370,9 +386,9 @@ fn read_capped(path: &Path, cap: u64) -> (Vec<u8>, Option<String>) {
         }
     }
     let note = if read >= cap {
-        Some(format!(
-            "(only the first {} bytes are shown)",
-            human_bytes(cap)
+        Some(crate::i18n::ta(
+            "restore-only-the-first-bytes-are-shown",
+            &[("arg1", format!("{}", human_bytes(cap)))],
         ))
     } else {
         None
@@ -475,15 +491,15 @@ impl DriftReport {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         if !self.drifted.is_empty() {
-            parts.push(format!(
-                "changed outside basher: {}",
-                self.drifted.join(", ")
+            parts.push(crate::i18n::ta(
+                "restore-changed-outside-basher",
+                &[("arg1", format!("{}", self.drifted.join(", ")))],
             ));
         }
         if !self.missing.is_empty() {
-            parts.push(format!(
-                "deleted outside basher: {}",
-                self.missing.join(", ")
+            parts.push(crate::i18n::ta(
+                "restore-deleted-outside-basher",
+                &[("arg1", format!("{}", self.missing.join(", ")))],
             ));
         }
         parts.join("; ")
@@ -556,7 +572,10 @@ pub fn warning_line(op: &Op) -> String {
     } else {
         op.time.as_str()
     };
-    format!("⚠ edited outside basher since {time} — restoring discards those changes")
+    crate::i18n::ta(
+        "restore-edited-outside-basher-since-time-restoring-discards",
+        &[("time", format!("{time}"))],
+    )
 }
 
 /// One dim line per drifted/missing file, naming the drift (the warning
@@ -565,10 +584,16 @@ pub fn warning_line(op: &Op) -> String {
 pub fn drift_details(drift: &DriftReport) -> Vec<String> {
     let mut out = Vec::new();
     for path in &drift.drifted {
-        out.push(format!("  {path} — changed outside basher"));
+        out.push(crate::i18n::ta(
+            "restore-path-changed-outside-basher",
+            &[("path", format!("{path}"))],
+        ));
     }
     for path in &drift.missing {
-        out.push(format!("  {path} — deleted outside basher"));
+        out.push(crate::i18n::ta(
+            "restore-path-deleted-outside-basher",
+            &[("path", format!("{path}"))],
+        ));
     }
     out
 }
@@ -607,34 +632,43 @@ impl RestoreReport {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         if !self.restored.is_empty() {
-            parts.push(format!("restored {}", self.restored.join(", ")));
+            parts.push(crate::i18n::ta(
+                "restore-restored",
+                &[("arg1", format!("{}", self.restored.join(", ")))],
+            ));
         }
         if !self.unchanged.is_empty() {
-            parts.push(format!("unchanged {}", self.unchanged.join(", ")));
+            parts.push(crate::i18n::ta(
+                "restore-unchanged",
+                &[("arg1", format!("{}", self.unchanged.join(", ")))],
+            ));
         }
         if !self.missing.is_empty() {
-            parts.push(format!("no snapshot for {}", self.missing.join(", ")));
+            parts.push(crate::i18n::ta(
+                "restore-no-snapshot-for",
+                &[("arg1", format!("{}", self.missing.join(", ")))],
+            ));
         }
         if !self.redacted.is_empty() {
-            parts.push(format!(
-                "redacted (not restorable) {}",
-                self.redacted.join(", ")
+            parts.push(crate::i18n::ta(
+                "restore-redacted-not-restorable",
+                &[("arg1", format!("{}", self.redacted.join(", ")))],
             ));
         }
         if !self.conflicts.is_empty() {
-            parts.push(format!(
-                "conflict (file re-created since, left alone) {}",
-                self.conflicts.join(", ")
+            parts.push(crate::i18n::ta(
+                "restore-conflict-file-re-created-since-left-alone",
+                &[("arg1", format!("{}", self.conflicts.join(", ")))],
             ));
         }
         for (path, err) in &self.failed {
             parts.push(format!("{path}: {err}"));
         }
         if self.partial {
-            parts.push("partial snapshot (prefix only)".to_owned());
+            parts.push(crate::i18n::t("restore-partial-snapshot-prefix-only").to_owned());
         }
         if parts.is_empty() {
-            "nothing to restore".to_owned()
+            crate::i18n::t("restore-nothing-to-restore").to_owned()
         } else {
             parts.join(" · ")
         }
@@ -704,9 +738,10 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
         let content = match snapshots::read_blob(snap_dir, hash) {
             Ok(content) => content,
             Err(err) => {
-                report
-                    .failed
-                    .push((file.path.clone(), format!("snapshot missing: {err}")));
+                report.failed.push((
+                    file.path.clone(),
+                    crate::i18n::ta("restore-snapshot-missing-err", &[("err", format!("{err}"))]),
+                ));
                 continue;
             }
         };
@@ -728,9 +763,10 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
                 }
                 match write_with_parents(&path, &content) {
                     Ok(()) => report.restored.push(file.path.clone()),
-                    Err(err) => report
-                        .failed
-                        .push((file.path.clone(), format!("write failed: {err}"))),
+                    Err(err) => report.failed.push((
+                        file.path.clone(),
+                        crate::i18n::ta("restore-write-failed-err", &[("err", format!("{err}"))]),
+                    )),
                 }
             }
             // Modify (editors / mv / cp / truncate / redirects / …): the
@@ -740,9 +776,10 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
             // never deletes a file as a side effect.
             OpClass::Modify => match write_with_parents(&path, &content) {
                 Ok(()) => report.restored.push(file.path.clone()),
-                Err(err) => report
-                    .failed
-                    .push((file.path.clone(), format!("write failed: {err}"))),
+                Err(err) => report.failed.push((
+                    file.path.clone(),
+                    crate::i18n::ta("restore-write-failed-err-2", &[("err", format!("{err}"))]),
+                )),
             },
         }
     }
@@ -766,15 +803,18 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
         ts: chrono::Utc::now().to_rfc3339(),
         session: journal.session().to_owned(),
         cwd: op.cwd.clone(),
-        line: format!("undo: {}", op.line),
+        line: crate::i18n::ta("restore-undo", &[("arg1", format!("{}", op.line))]),
         author,
         tracked: fresh,
         partial: fresh_partial,
         redacted: fresh_redacted,
     };
-    journal
-        .append_record(&record)
-        .map_err(|err| format!("restore applied, but the undo was not journaled: {err}"))?;
+    journal.append_record(&record).map_err(|err| {
+        crate::i18n::ta(
+            "restore-restore-applied-but-the-undo-was-not",
+            &[("err", format!("{err}"))],
+        )
+    })?;
 
     Ok(report)
 }
@@ -1360,7 +1400,10 @@ mod tests {
                 assert!(!drift.clean());
                 assert_eq!(
                     drift.summary(),
-                    format!("changed outside basher: {}", file.display())
+                    crate::i18n::ta(
+                        "restore-changed-outside-basher",
+                        &[("arg1", format!("{}", file.display()))]
+                    )
                 );
             }
             Gate::Proceed => panic!("drift must warn"),

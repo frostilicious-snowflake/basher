@@ -721,27 +721,34 @@ pub fn stats_line() -> Option<String> {
 /// Format [`Stats`] (split out so the overage line is unit-testable).
 fn format_stats(s: &Stats) -> String {
     if !s.enabled {
-        return "journal: disabled".to_owned();
+        return crate::i18n::t("mod-journal-disabled").to_owned();
     }
-    let mut line = format!(
-        "journal: {} entries · journal {} · snapshots {}",
-        s.entries,
-        human_size(s.journal_bytes),
-        human_size(s.snapshot_bytes),
+    let mut line = crate::i18n::ta(
+        "mod-journal-entries-journal-snapshots",
+        &[
+            ("arg1", format!("{}", s.entries)),
+            ("arg2", format!("{}", human_size(s.journal_bytes))),
+            ("arg3", format!("{}", human_size(s.snapshot_bytes))),
+        ],
     );
     if s.overage_bytes > 0 {
-        line.push_str(&format!(
-            " ({} over budget — referenced by recent history)",
-            human_size(s.overage_bytes)
+        line.push_str(&crate::i18n::ta(
+            "mod-over-budget-referenced-by-recent-history",
+            &[("arg1", format!("{}", human_size(s.overage_bytes)))],
         ));
     }
-    line.push_str(&format!(
-        " · retention {} d / {}",
-        s.retention_days,
-        human_size(s.retention_bytes),
+    line.push_str(&crate::i18n::ta(
+        "mod-retention-d",
+        &[
+            ("arg1", format!("{}", s.retention_days)),
+            ("arg2", format!("{}", human_size(s.retention_bytes))),
+        ],
     ));
     if s.go_entries > 0 {
-        line.push_str(&format!(" · {} ran under AUTO (go)", s.go_entries));
+        line.push_str(&crate::i18n::ta(
+            "mod-ran-under-auto-go",
+            &[("arg1", format!("{}", s.go_entries))],
+        ));
     }
     line
 }
@@ -1208,7 +1215,7 @@ mod tests {
                 enabled: false,
                 ..fits
             }),
-            "journal: disabled"
+            crate::i18n::t("mod-journal-disabled")
         );
     }
 

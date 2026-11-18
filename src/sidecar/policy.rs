@@ -61,7 +61,7 @@ pub fn choose(vram_bytes: Option<u64>, models: &[CuratedModel]) -> Choice {
             model_id: "",
             ctx: DEFAULT_CONTEXT_SIZE,
             fits: false,
-            note: "no model is available to run locally".to_owned(),
+            note: crate::i18n::t("policy-no-model-is-available-to-run-locally").to_owned(),
         };
     };
 
@@ -74,28 +74,34 @@ pub fn choose(vram_bytes: Option<u64>, models: &[CuratedModel]) -> Choice {
             Some(model) => (
                 *model,
                 true,
-                format!(
-                    "{} GB of GPU memory — {} fits at 128k",
-                    gb(vram),
-                    model.label
+                crate::i18n::ta(
+                    "policy-gb-of-gpu-memory-fits-at-128k",
+                    &[
+                        ("arg1", format!("{}", gb(vram))),
+                        ("arg2", format!("{}", model.label)),
+                    ],
                 ),
             ),
             None => (
                 smallest,
                 false,
-                format!(
-                    "{} GB of GPU memory is below what {} wants (~{} GB); llama.cpp will fit \
-                     the context to your device",
-                    gb(vram),
-                    smallest.label,
-                    gb(smallest.vram_bytes_128k)
+                crate::i18n::ta(
+                    "policy-gb-of-gpu-memory-is-below-what",
+                    &[
+                        ("arg1", format!("{}", gb(vram))),
+                        ("arg2", format!("{}", smallest.label)),
+                        ("arg3", format!("{}", gb(smallest.vram_bytes_128k))),
+                    ],
                 ),
             ),
         },
         None => (
             smallest,
             true,
-            format!("no GPU — the CPU build runs {}", smallest.label),
+            crate::i18n::ta(
+                "policy-no-gpu-the-cpu-build-runs",
+                &[("arg1", format!("{}", smallest.label))],
+            ),
         ),
     };
 

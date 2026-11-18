@@ -67,11 +67,11 @@ impl Scope {
 
     /// The scope's header label.
     #[must_use]
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Scope::Global => "global",
-            Scope::ThisDirectory => "this directory",
-            Scope::ThisSession => "this session",
+            Scope::Global => "global".to_owned(),
+            Scope::ThisDirectory => crate::i18n::t("mod-this-directory"),
+            Scope::ThisSession => crate::i18n::t("mod-this-session"),
         }
     }
 }
@@ -402,8 +402,14 @@ mod tests {
     #[test]
     fn scope_labels() {
         assert_eq!(Scope::Global.label(), "global");
-        assert_eq!(Scope::ThisDirectory.label(), "this directory");
-        assert_eq!(Scope::ThisSession.label(), "this session");
+        assert_eq!(
+            Scope::ThisDirectory.label(),
+            crate::i18n::t("mod-this-directory")
+        );
+        assert_eq!(
+            Scope::ThisSession.label(),
+            crate::i18n::t("mod-this-session")
+        );
     }
 
     // ---- filter ----

@@ -62,15 +62,16 @@ fn default_tools() -> Vec<String> {
 /// the read-only default set, and an explicit empty one does the same
 /// (an empty allowlist is not a meaningful v1 state).
 pub fn parse_skill(raw: &str) -> Result<Skill, String> {
-    let skill: Skill = toml::from_str(raw).map_err(|err| format!("invalid TOML: {err}"))?;
+    let skill: Skill = toml::from_str(raw)
+        .map_err(|err| crate::i18n::ta("skills-invalid-toml-err", &[("err", format!("{err}"))]))?;
     if skill.name.trim().is_empty() {
-        return Err("missing required field 'name'".to_owned());
+        return Err(crate::i18n::t("skills-missing-required-field-name").to_owned());
     }
     if skill.description.trim().is_empty() {
-        return Err("missing required field 'description'".to_owned());
+        return Err(crate::i18n::t("skills-missing-required-field-description").to_owned());
     }
     if skill.prompt.trim().is_empty() {
-        return Err("missing required field 'prompt'".to_owned());
+        return Err(crate::i18n::t("skills-missing-required-field-prompt").to_owned());
     }
     Ok(Skill {
         name: skill.name.trim().to_owned(),
@@ -117,11 +118,17 @@ pub fn load_skills(dir: &Path) -> SkillLoad {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.display().to_string());
         match std::fs::read_to_string(&path)
-            .map_err(|err| format!("unreadable: {err}"))
+            .map_err(|err| crate::i18n::ta("skills-unreadable-err", &[("err", format!("{err}"))]))
             .and_then(|raw| parse_skill(&raw))
         {
             Ok(skill) => load.skills.push(skill),
-            Err(err) => load.warnings.push(format!("skill file {file_name}: {err}")),
+            Err(err) => load.warnings.push(crate::i18n::ta(
+                "skills-skill-file-file-name-err",
+                &[
+                    ("file_name", format!("{file_name}")),
+                    ("err", format!("{err}")),
+                ],
+            )),
         }
     }
     load
@@ -259,10 +266,7 @@ fn seed_skills(skills: &Path) -> Vec<String> {
 #[must_use]
 pub fn render_listing(skills: &[Skill]) -> String {
     if skills.is_empty() {
-        return "no skills installed — skill recipes live in the basher skills/ \
-                config folder as .toml files; add one with a text editor or ask \
-                the assistant to write it"
-            .to_owned();
+        return crate::i18n::t("skills-no-skills-installed-skill-recipes-live-in").to_owned();
     }
     let entries = skills
         .iter()

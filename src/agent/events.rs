@@ -127,22 +127,31 @@ impl AgentEvent {
 pub fn display_for_tool(name: &str, args: &Value) -> String {
     match name {
         "run_command" => arg_str(args, "command")
-            .map(|command| format!("ran: {command}"))
+            .map(|command| {
+                crate::i18n::ta("events-ran-command", &[("command", format!("{command}"))])
+            })
             .unwrap_or_else(|| name.to_owned()),
         "read_file" => arg_str(args, "path")
-            .map(|path| format!("reading {path}"))
+            .map(|path| crate::i18n::ta("events-reading-path", &[("path", format!("{path}"))]))
             .unwrap_or_else(|| name.to_owned()),
         "write_file" => arg_str(args, "path")
-            .map(|path| format!("wrote {path}"))
+            .map(|path| crate::i18n::ta("events-wrote-path", &[("path", format!("{path}"))]))
             .unwrap_or_else(|| name.to_owned()),
         "list_dir" => arg_str(args, "path")
-            .map(|path| format!("listing {path}"))
+            .map(|path| crate::i18n::ta("events-listing-path", &[("path", format!("{path}"))]))
             .unwrap_or_else(|| name.to_owned()),
         "search" => arg_str(args, "query")
-            .map(|query| format!("searching {query}"))
+            .map(|query| {
+                crate::i18n::ta("events-searching-query", &[("query", format!("{query}"))])
+            })
             .unwrap_or_else(|| name.to_owned()),
         "web_search" => arg_str(args, "query")
-            .map(|query| format!("searching the web: {query}"))
+            .map(|query| {
+                crate::i18n::ta(
+                    "events-searching-the-web-query",
+                    &[("query", format!("{query}"))],
+                )
+            })
             .unwrap_or_else(|| name.to_owned()),
         "undo" => match arg_str(args, "op") {
             Some("restore") => {
@@ -152,9 +161,12 @@ pub fn display_for_tool(name: &str, args: &Value) -> String {
                     .map(|i| format!("#{i}"))
                     .or_else(|| arg_str(args, "id").map(str::to_owned))
                     .unwrap_or_default();
-                format!("undo restore {target}")
+                crate::i18n::ta(
+                    "events-undo-restore-target",
+                    &[("target", format!("{target}"))],
+                )
             }
-            Some(_) => "undo list".to_owned(),
+            Some(_) => crate::i18n::t("events-undo-list").to_owned(),
             None => name.to_owned(),
         },
         "spawn_subagent" => arg_str(args, "task")
@@ -163,19 +175,35 @@ pub fn display_for_tool(name: &str, args: &Value) -> String {
         // Basher's own surface (task 084): `basher: quit`, `basher: settings`,
         // `basher: commands`.
         "basher" => arg_str(args, "action")
-            .map(|action| format!("basher: {action}"))
+            .map(|action| {
+                crate::i18n::ta("events-basher-action", &[("action", format!("{action}"))])
+            })
             .unwrap_or_else(|| name.to_owned()),
         // AI notes (task 054, DC-049): the one-line transcript step that makes
         // a silent note save visible.
         "remember" => arg_str(args, "text")
-            .map(|text| format!("remember: {}", truncate_chars(text, 70)))
+            .map(|text| {
+                crate::i18n::ta(
+                    "events-remember",
+                    &[("arg1", format!("{}", truncate_chars(text, 70)))],
+                )
+            })
             .unwrap_or_else(|| name.to_owned()),
         "recall" => arg_str(args, "query")
-            .map(|query| format!("recall: {}", truncate_chars(query, 70)))
-            .unwrap_or_else(|| "recall (recent notes)".to_owned()),
+            .map(|query| {
+                crate::i18n::ta(
+                    "events-recall",
+                    &[("arg1", format!("{}", truncate_chars(query, 70)))],
+                )
+            })
+            .unwrap_or_else(|| crate::i18n::t("events-recall-recent-notes").to_owned()),
         "forget" => match args.get("id") {
-            Some(Value::Number(number)) => format!("forget #{number}"),
-            Some(Value::String(id)) => format!("forget #{id}"),
+            Some(Value::Number(number)) => {
+                crate::i18n::ta("events-forget-number", &[("number", format!("{number}"))])
+            }
+            Some(Value::String(id)) => {
+                crate::i18n::ta("events-forget-id", &[("id", format!("{id}"))])
+            }
             None => name.to_owned(),
             _ => name.to_owned(),
         },
@@ -278,7 +306,7 @@ mod tests {
         );
         assert_eq!(
             display_for_tool("recall", &json!({})),
-            "recall (recent notes)"
+            crate::i18n::t("events-recall-recent-notes")
         );
         assert_eq!(display_for_tool("forget", &json!({"id": 7})), "forget #7");
     }

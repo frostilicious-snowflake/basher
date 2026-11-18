@@ -515,22 +515,17 @@ pub fn ask_line(reason: AskReason, line: &str) -> String {
     match reason {
         // The quote prompt is DC-020's, kept verbatim.
         AskReason::Quote => crate::app::quote_choice_line(line),
-        AskReason::Sentence => format!(
-            "that reads like a sentence: run `{}` in the shell, or send it to the assistant? \
-             [y = assistant · ⏎/n = shell]",
-            first_word(line).unwrap_or(line)
+        AskReason::Sentence => crate::i18n::ta(
+            "intent-that-reads-like-a-sentence-run-in",
+            &[("arg1", format!("{}", first_word(line).unwrap_or(line)))],
         ),
-        AskReason::Prose => format!(
-            "that could be a sentence for the assistant rather than a `{}` command: send it to \
-             the assistant, or run it in the shell? [y = assistant · ⏎/n = shell]",
-            first_word(line).unwrap_or(line)
+        AskReason::Prose => crate::i18n::ta(
+            "intent-that-could-be-a-sentence-for-the",
+            &[("arg1", format!("{}", first_word(line).unwrap_or(line)))],
         ),
         // The line could not be read back (task 107, DC-092): never a silent
         // forward. The default (Enter) is still the shell.
-        AskReason::Unsure => "the line could not be read back from the terminal — it may be \
-             incomplete: send it to the assistant, or run it in the shell? \
-             [y = assistant · ⏎/n = shell]"
-            .to_owned(),
+        AskReason::Unsure => crate::i18n::t("intent-the-line-could-not-be-read-back").to_owned(),
     }
 }
 

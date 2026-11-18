@@ -72,40 +72,54 @@ pub struct StripState {
 }
 
 /// The AFK banner label (task 025): what auto-runs and what still asks.
-pub const AFK_BANNER: &str = "⚠ AFK: read-only auto-run, writes need y";
+pub fn afk_banner() -> String {
+    crate::i18n::t("strip-afk-read-only-auto-run-writes-need")
+}
 
 /// The AUTO banner label (task 109, DC-096): the assistant is running its
 /// commands with no prompt at all, and this is the way out. Never dropped by
 /// the width rules — the mode must be impossible to miss.
-pub const AUTO_BANNER: &str = "⚠ AUTO: runs without asking — :go off";
+pub fn auto_banner() -> String {
+    crate::i18n::t("strip-auto-runs-without-asking-go-off")
+}
 
 /// Over a full-screen app the alternate screen has no history, so the wheel
 /// scrolls nothing (task 108, DC-093): naming that beats silently ignoring the
 /// gesture.
-pub const APP_NO_SCROLLBACK: &str = "app owns the screen · no scrollback";
+pub fn app_no_scrollback() -> String {
+    crate::i18n::t("strip-app-owns-the-screen-no-scrollback")
+}
 
 /// Over a mouse-tracking app the wheel belongs to the app (DC-022): the one
 /// gesture the app never receives is the escape, and the strip names it.
-pub const SHIFT_WHEEL: &str = "Shift+wheel to scroll";
+pub fn shift_wheel() -> String {
+    crate::i18n::t("strip-shift-wheel-to-scroll")
+}
 
 /// A gate cannot be answered while a program or an app owns the tty
 /// (task 108, DC-093): the prompt waits for the shell to come back.
-pub const APPROVAL_WAITS: &str = "approval waits for the program to exit";
+pub fn approval_waits() -> String {
+    crate::i18n::t("strip-approval-waits-for-the-program-to-exit")
+}
 
 /// An approval is up and answerable (task 110, DC-095): the keys that answer
 /// it, spelled out next to the human lane — whose `Enter` submits the lane and
 /// never resolves the gate.
-pub const APPROVAL_WAITING: &str = "approval waiting — y/n";
+pub fn approval_waiting() -> String {
+    crate::i18n::t("strip-approval-waiting-y-n")
+}
 
 /// The flood affordance: how many lines arrived below a scrolled-back
 /// viewport. Thousands are grouped with a space (`↓ 1 234 new lines`), the way
 /// the card reads.
 #[must_use]
 pub fn new_lines_note(count: usize) -> String {
-    format!(
-        "↓ {} new line{}",
-        group_thousands(count),
-        if count == 1 { "" } else { "s" }
+    crate::i18n::ta(
+        "strip-new-line",
+        &[
+            ("arg1", format!("{}", group_thousands(count))),
+            ("arg2", format!("{}", if count == 1 { "" } else { "s" })),
+        ],
     )
 }
 
@@ -136,14 +150,14 @@ pub fn state_note(
     new_lines_below: usize,
 ) -> Option<String> {
     if approval_deferred {
-        return Some(APPROVAL_WAITS.to_owned());
+        return Some(approval_waits());
     }
     if app_owns_screen {
         return Some(
             if mouse_tracking {
-                SHIFT_WHEEL
+                shift_wheel()
             } else {
-                APP_NO_SCROLLBACK
+                app_no_scrollback()
             }
             .to_owned(),
         );
@@ -224,7 +238,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
 
     let mode = if state.ai_active {
         StripItem {
-            label: "ai:ON".to_owned(),
+            label: crate::i18n::t("strip-ai-on").to_owned(),
             // The dim-red active family (DC-021).
             style: dim(theme::ansi(1)),
             start: 0,
@@ -232,7 +246,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
         }
     } else {
         StripItem {
-            label: "ai:OFF".to_owned(),
+            label: crate::i18n::t("strip-ai-off").to_owned(),
             style: dim(theme::ansi(8)),
             start: 0,
             end: 0,
@@ -255,7 +269,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     // prompt, so it must be impossible to miss and impossible to forget.
     if state.auto {
         out.push(StripItem {
-            label: AUTO_BANNER.to_owned(),
+            label: auto_banner(),
             style: dim(theme::ansi(1)),
             start: 0,
             end: 0,
@@ -273,26 +287,34 @@ fn items(state: &StripState) -> Vec<StripItem> {
         // animates, so the bottom line and the head agree; without one the
         // segment keeps its static text.
         let verb = if state.human_busy {
-            "waiting for your command"
+            crate::i18n::t("strip-waiting-for-your-command")
         } else {
-            "working"
+            crate::i18n::t("strip-working")
         };
         let spinner = match state.turn_step_frame {
             Some(frame) if steps > 0 => format!("{frame} "),
             _ => String::new(),
         };
         let step_part = if steps > 0 {
-            format!(" · {steps} steps")
+            crate::i18n::ta("strip-steps-steps", &[("steps", format!("{steps}"))])
         } else {
             String::new()
         };
         let queue_part = if state.queued > 0 {
-            format!(" · {} queued", state.queued)
+            crate::i18n::ta("strip-queued", &[("arg1", format!("{}", state.queued))])
         } else {
             String::new()
         };
         out.push(StripItem {
-            label: format!("assistant: {spinner}{verb}…{step_part}{queue_part} · Esc stops"),
+            label: crate::i18n::ta(
+                "strip-assistant-spinner-verb-step-part-queue-part",
+                &[
+                    ("spinner", format!("{spinner}")),
+                    ("verb", format!("{verb}")),
+                    ("step_part", format!("{step_part}")),
+                    ("queue_part", format!("{queue_part}")),
+                ],
+            ),
             style: dim(theme::ansi(6)),
             start: 0,
             end: 0,
@@ -302,7 +324,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
         // stop, a denial or an error kept them. The head carries the offer
         // (`Enter runs the next, Esc drops`); the strip carries the count.
         out.push(StripItem {
-            label: format!("{} queued", state.queued),
+            label: crate::i18n::ta("strip-queued-2", &[("arg1", format!("{}", state.queued))]),
             style: dim(theme::ansi(6)),
             start: 0,
             end: 0,
@@ -314,7 +336,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     // submits the lane and never resolves it.
     if state.approval_pending {
         out.push(StripItem {
-            label: APPROVAL_WAITING.to_owned(),
+            label: approval_waiting(),
             style: dim(theme::ansi(1)),
             start: 0,
             end: 0,
@@ -325,7 +347,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     // it tells what auto-runs and what still asks while AFK is on.
     if state.afk {
         out.push(StripItem {
-            label: AFK_BANNER.to_owned(),
+            label: afk_banner(),
             style: dim(theme::ansi(3)),
             start: 0,
             end: 0,
@@ -348,7 +370,7 @@ fn items(state: &StripState) -> Vec<StripItem> {
     // invents dollars.
     out.push(match state.used_tokens {
         Some(n) => StripItem {
-            label: format!("{} tok", format_tokens(n)),
+            label: crate::i18n::ta("strip-tok", &[("arg1", format!("{}", format_tokens(n)))]),
             style: Style::default().fg(theme::fg()).bg(theme::bar_bg()),
             start: 0,
             end: 0,
@@ -405,13 +427,13 @@ fn total_width(items: &[StripItem]) -> u16 {
 fn drop_rank(item: &StripItem) -> Option<u8> {
     if item.label == "basher" || item.label.starts_with("ai:") {
         None
-    } else if item.label == AUTO_BANNER {
+    } else if item.label == auto_banner() {
         // AUTO is never dropped (task 109, DC-096): it is the one segment
         // whose absence could make an unattended session look supervised.
         None
     } else if item.label == "$—" || item.label.ends_with(" tok") {
         Some(1) // cost drops first
-    } else if item.label == AFK_BANNER {
+    } else if item.label == afk_banner() {
         Some(2) // then the AFK banner
     } else if item.label.starts_with("ctx ") {
         Some(3) // then the context gauge
@@ -424,10 +446,10 @@ fn drop_rank(item: &StripItem) -> Option<u8> {
         // of affordance: the user's own waiting text, and how to reach it.
         Some(5)
     } else if item.label.starts_with('↓')
-        || item.label == APP_NO_SCROLLBACK
-        || item.label == SHIFT_WHEEL
-        || item.label == APPROVAL_WAITS
-        || item.label == APPROVAL_WAITING
+        || item.label == app_no_scrollback()
+        || item.label == shift_wheel()
+        || item.label == approval_waits()
+        || item.label == approval_waiting()
     {
         // The state note (task 108, DC-093) is the explanation of what is
         // possible: it survives every droppable item, and only the always-kept
@@ -569,7 +591,7 @@ mod tests {
             labels,
             vec![
                 "basher",
-                "ai:OFF",
+                &crate::i18n::t("strip-ai-off"),
                 "ctx ▮▮▯▯▯   34%",
                 "12.4k tok",
                 "~/dev/basher"
@@ -602,7 +624,7 @@ mod tests {
             vec![
                 "basher",
                 "ai:OFF",
-                AFK_BANNER,
+                &afk_banner(),
                 "ctx ▮▮▯▯▯   34%",
                 "12.4k tok",
                 "~/dev/basher"
@@ -630,7 +652,7 @@ mod tests {
         let labels: Vec<&str> = segs.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(labels[0], "basher");
         assert_eq!(labels[1], "ai:OFF");
-        assert_eq!(labels[2], AUTO_BANNER, "AUTO rides right after the mode");
+        assert_eq!(labels[2], auto_banner(), "AUTO rides right after the mode");
         let banner = label(&segs, "AUTO").expect("banner present");
         assert_eq!(banner.style.fg, Some(theme::ansi(1)));
         assert!(banner.style.add_modifier.contains(Modifier::DIM));
@@ -690,7 +712,7 @@ mod tests {
             },
         );
         let mode = label(&segs, "ai:").expect("mode present");
-        assert_eq!(mode.label, "ai:ON");
+        assert_eq!(mode.label, crate::i18n::t("strip-ai-on"));
         assert_eq!(mode.style.fg, Some(theme::ansi(1)));
         assert!(mode.style.add_modifier.contains(Modifier::DIM));
         let off_segs = segments(80, &state());
@@ -972,13 +994,13 @@ mod tests {
             label(&segs, "approval waiting")
                 .expect("gate segment")
                 .label,
-            APPROVAL_WAITING
+            approval_waiting()
         );
         // Untouched: byte-identical to the pre-lane strip.
         let segs = segments(140, &state());
         assert!(label(&segs, "queued").is_none());
         assert!(label(&segs, "approval waiting").is_none());
-        assert!(label(&segs, "waiting for your command").is_none());
+        assert!(label(&segs, &crate::i18n::t("strip-waiting-for-your-command")).is_none());
     }
 
     /// The turn segment survives the drops that cost, the AFK banner, the gauge
@@ -1034,16 +1056,16 @@ mod tests {
         // it (DC-022).
         assert_eq!(
             state_note(false, true, false, 0).as_deref(),
-            Some(APP_NO_SCROLLBACK)
+            Some(app_no_scrollback().as_str())
         );
         assert_eq!(
             state_note(false, true, true, 0).as_deref(),
-            Some(SHIFT_WHEEL)
+            Some(shift_wheel().as_str())
         );
         // A deferred gate outranks both.
         assert_eq!(
             state_note(true, true, true, 7).as_deref(),
-            Some(APPROVAL_WAITS)
+            Some(approval_waits().as_str())
         );
     }
 
@@ -1051,7 +1073,7 @@ mod tests {
     #[test]
     fn the_state_note_drops_after_the_cwd_and_the_turn_segment() {
         let st = StripState {
-            note: Some(APPROVAL_WAITS.to_owned()),
+            note: Some(approval_waits()),
             ..state()
         };
         let has = |w: usize, needle: &str| label(&segments(w, &st), needle).is_some();
@@ -1061,8 +1083,8 @@ mod tests {
                 .find(|w| has(*w, needle))
                 .unwrap_or_else(|| panic!("{needle} never fits"))
         };
-        assert!(narrowest(APPROVAL_WAITS) < narrowest("~/dev/basher"));
-        assert!(narrowest(APPROVAL_WAITS) < narrowest("ctx "));
-        assert!(has(full, APPROVAL_WAITS));
+        assert!(narrowest(&approval_waits()) < narrowest("~/dev/basher"));
+        assert!(narrowest(&approval_waits()) < narrowest("ctx "));
+        assert!(has(full, &approval_waits()));
     }
 }

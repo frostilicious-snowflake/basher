@@ -97,6 +97,47 @@ pub fn ta(key: &str, args: &[(&'static str, String)]) -> String {
     lookup_args_in(current(), key, args)
 }
 
+/// A supported language's name as it appears in a system prompt: the English
+/// name plus its endonym, so the model has both spellings. Adding a language is
+/// one row here — the same edit [`LANGS`] documents.
+const LANG_NAMES: [(u8, &str); 2] = [(0, "English (English)"), (1, "Swedish (svenska)")];
+
+/// The display name of the language a `ui.language` value resolves to, or
+/// `None` when it resolves to English — the default, which carries no language
+/// sentence at all (so an English prompt stays byte-identical to one written
+/// before the sentence existed). Pure; `auto` resolves through the same
+/// [`detect_index`] seam the setting itself uses.
+#[must_use]
+pub fn prompt_language_name(setting: &str) -> Option<&'static str> {
+    let index = resolve_index(setting);
+    if index == 0 {
+        return None;
+    }
+    LANG_NAMES
+        .iter()
+        .find(|(i, _)| *i == index)
+        .map(|(_, name)| *name)
+}
+
+/// The one-sentence language instruction (DC-100): the model answers in the
+/// interface language from its first word, and follows the user afterwards.
+/// The instruction itself stays English — the behavioural contract does not
+/// translate; only the language it names changes.
+#[must_use]
+pub fn language_sentence(name: &str) -> String {
+    format!(
+        "Answer in {name}. Switch to another language only when the user writes to you \
+         in that language or asks you to. Never translate code, commands, paths or \
+         identifiers."
+    )
+}
+
+/// The language sentence for a `ui.language` value, or `None` for English.
+#[must_use]
+pub fn prompt_language_line(setting: &str) -> Option<String> {
+    prompt_language_name(setting).map(language_sentence)
+}
+
 /// Look up `key` for an explicit language, falling back to English and then to
 /// the key text itself — never panicking, and never surfacing
 /// `fluent-templates`' "Unknown localization key" debug string. Pure.
@@ -162,6 +203,22 @@ mod tests {
     fn a_language_without_the_catalogue_falls_back_to_english() {
         let de = langid!("de");
         assert_eq!(lookup_in(&de, "yes"), "Yes");
+    }
+
+    /// The language sentence (DC-100): named for `sv`, absent for English and
+    /// for a language the table does not know — which is what keeps the default
+    /// prompt byte-identical.
+    #[test]
+    fn the_language_sentence_is_named_only_for_a_non_english_language() {
+        assert_eq!(prompt_language_name("en"), None);
+        assert_eq!(prompt_language_name("nonsense"), None);
+        assert_eq!(prompt_language_name("sv"), Some("Swedish (svenska)"));
+        assert_eq!(prompt_language_line("en"), None);
+        let line = prompt_language_line("sv").expect("Swedish sentence");
+        assert!(line.starts_with("Answer in Swedish (svenska)."), "{line}");
+        assert!(line.ends_with("identifiers."), "{line}");
+        // The contract stays English: only the language it names changes.
+        assert!(!line.contains("Svara"), "{line}");
     }
 
     /// The default active language is English, and `name()` reports it.

@@ -184,16 +184,16 @@ fn command_output(result: &str) -> &str {
 
 /// The approval/status line for a tool call that has a result: `approved`
 /// for anything that ran, the specific refusal words otherwise.
-fn approval_status(result: Option<&str>) -> Option<&'static str> {
+fn approval_status(result: Option<&str>) -> Option<String> {
     let output = result?.trim_start();
     if output.starts_with("the user declined") {
-        Some("declined")
+        Some(crate::i18n::t("export-declined"))
     } else if output.starts_with("read-only mode is on") {
-        Some("read-only")
+        Some(crate::i18n::t("export-read-only"))
     } else if output.starts_with("the run was stopped") {
-        Some("stopped")
+        Some(crate::i18n::t("export-stopped"))
     } else {
-        Some("approved")
+        Some(crate::i18n::t("export-approved"))
     }
 }
 
@@ -201,9 +201,9 @@ fn approval_status(result: Option<&str>) -> Option<&'static str> {
 /// privacy-redacted files get a `(redacted)` note (DC-024).
 fn push_journal_line(out: &mut String, rec: &Record) {
     let note = if rec.redacted.is_empty() {
-        ""
+        String::new()
     } else {
-        " (redacted)"
+        crate::i18n::t("export-redacted")
     };
     out.push_str(&format!("- $ {}{}\n", one_line(&rec.line, 120), note));
 }
@@ -259,7 +259,10 @@ fn push_tool_step(
             out.push_str(line);
             out.push('\n');
         }
-        out.push_str(&format!("… {more} more lines\n```\n"));
+        out.push_str(&format!(
+            "{}\n```\n",
+            crate::i18n::ta("export-more-more-lines", &[("more", format!("{more}"))])
+        ));
     }
 }
 
@@ -282,8 +285,14 @@ fn push_turns(out: &mut String, source: &ExportSource, redacted: &[&str]) {
         match message.role {
             ChatRole::User => {
                 out.push_str(&format!(
-                    "\n## {time} ask: \"{}\"\n",
-                    one_line(&message.content, 80)
+                    "\n{}\n",
+                    crate::i18n::ta(
+                        "export-time-ask",
+                        &[
+                            ("time", format!("{time}")),
+                            ("arg1", one_line(&message.content, 80))
+                        ]
+                    )
                 ));
             }
             ChatRole::Assistant => {
@@ -311,10 +320,19 @@ fn push_turns(out: &mut String, source: &ExportSource, redacted: &[&str]) {
 pub fn transcript_markdown(source: &ExportSource, journal: &[Record]) -> String {
     let mut out = String::new();
     out.push_str(&format!("# Basher session: {}\n\n", source.title));
-    out.push_str(&format!("- **Model**: `{}`\n", source.model));
-    out.push_str(&format!("- **Started**: {}\n", source.started_at));
+    out.push_str(&format!(
+        "{}\n",
+        crate::i18n::ta("export-model", &[("arg1", format!("{}", source.model))])
+    ));
+    out.push_str(&format!(
+        "{}\n",
+        crate::i18n::ta(
+            "export-started",
+            &[("arg1", format!("{}", source.started_at))]
+        )
+    ));
     if source.read_only {
-        out.push_str("- **Mode**: read-only\n");
+        out.push_str(&format!("{}\n", crate::i18n::t("export-mode-read-only")));
     }
 
     // The privacy-redacted paths across the journal (DC-024): their
@@ -468,8 +486,8 @@ mod tests {
         assert!(!md.contains("status: completed"));
         assert!(md.contains("The flaky test was a race condition."));
         // No journal: no before/after sections.
-        assert!(!md.contains("## Before the conversation"));
-        assert!(!md.contains("## After the conversation"));
+        assert!(!md.contains(&crate::i18n::t("export-before-the-conversation")));
+        assert!(!md.contains(&crate::i18n::t("export-after-the-conversation")));
     }
 
     #[test]
@@ -595,10 +613,12 @@ mod tests {
 
         let md = transcript_markdown(&source, &journal);
         let before = md
-            .find("## Before the conversation")
+            .find(&crate::i18n::t("export-before-the-conversation"))
             .expect("before section");
         let ask = md.find("## 14:02 ask:").expect("turn heading");
-        let after = md.find("## After the conversation").expect("after section");
+        let after = md
+            .find(&crate::i18n::t("export-after-the-conversation"))
+            .expect("after section");
         assert!(before < ask && ask < after);
         assert!(md[before..ask].contains("- $ cd src"));
         assert!(md[before..ask].contains("- $ git status"));
@@ -646,7 +666,7 @@ mod tests {
 
         let md = transcript_markdown(&source, &journal);
         assert!(!md.contains("topsecret"), "redacted content leaked: {md}");
-        assert!(md.contains("  - (redacted)"));
+        assert!(md.contains(&crate::i18n::t("export-redacted-2")));
     }
 
     #[test]

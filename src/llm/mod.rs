@@ -346,9 +346,9 @@ impl ChatStreamParser {
     /// be parsed (the stream was not a chat stream at all).
     pub fn into_result(self) -> Result<(), AppError> {
         if self.data_lines_seen > 0 && self.data_lines_parsed == 0 {
-            return Err(AppError::Llm(format!(
-                "the model stream contained {} data line(s) but none could be parsed",
-                self.data_lines_seen
+            return Err(AppError::Llm(crate::i18n::ta(
+                "mod-the-model-stream-contained-data-line-s",
+                &[("arg1", format!("{}", self.data_lines_seen))],
             )));
         }
         Ok(())
@@ -505,8 +505,9 @@ impl Iterator for ChatStream {
                     self.pending.extend(self.parser.feed_line(&line));
                 }
                 Some(Err(err)) => {
-                    self.read_error = Some(AppError::Llm(format!(
-                        "the model stream ended mid-response: {err}"
+                    self.read_error = Some(AppError::Llm(crate::i18n::ta(
+                        "mod-the-model-stream-ended-mid-response-err",
+                        &[("err", format!("{err}"))],
                     )));
                     return None;
                 }
@@ -577,10 +578,23 @@ impl LlmClient {
         let latency_ms = start.elapsed().as_millis();
 
         let noun = if models.len() == 1 { "model" } else { "models" };
-        let mut message = format!("connected · {} {noun} · {latency_ms}ms", models.len());
+        let mut message = crate::i18n::ta(
+            "mod-connected-noun-latency-ms-ms",
+            &[
+                ("arg1", format!("{}", models.len())),
+                ("noun", format!("{noun}")),
+                ("latency_ms", format!("{latency_ms}")),
+            ],
+        );
         if let Some(wanted) = model {
             if !models.iter().any(|m| m.id == wanted) {
-                message = format!("{message} · '{wanted}' is not in the model list");
+                message = crate::i18n::ta(
+                    "mod-message-wanted-is-not-in-the-model",
+                    &[
+                        ("message", format!("{message}")),
+                        ("wanted", format!("{wanted}")),
+                    ],
+                );
             }
         }
 
@@ -675,7 +689,7 @@ impl LlmClient {
 
         let text = response.text().map_err(map_transport_error)?;
         parse_chat_content(&text).ok_or_else(|| {
-            AppError::Llm("the endpoint did not return a chat completion content".to_owned())
+            AppError::Llm(crate::i18n::t("mod-the-endpoint-did-not-return-a-chat").to_owned())
         })
     }
 
@@ -747,11 +761,11 @@ impl LlmClient {
 /// Turn a reqwest transport error into a human-readable message.
 fn map_transport_error(err: reqwest::Error) -> AppError {
     let message = if err.is_timeout() {
-        "could not reach the endpoint (timed out)".to_owned()
+        crate::i18n::t("mod-could-not-reach-the-endpoint-timed-out").to_owned()
     } else if err.is_connect() {
-        "could not reach the endpoint".to_owned()
+        crate::i18n::t("mod-could-not-reach-the-endpoint").to_owned()
     } else {
-        format!("request failed: {err}")
+        crate::i18n::ta("mod-request-failed-err", &[("err", format!("{err}"))])
     };
     AppError::Llm(message)
 }
@@ -763,7 +777,10 @@ fn http_status_error(status: reqwest::StatusCode) -> AppError {
         404 => " (wrong endpoint path?)",
         _ => "",
     };
-    AppError::Llm(format!("endpoint returned {status}{hint}"))
+    AppError::Llm(crate::i18n::ta(
+        "mod-endpoint-returned-status-hint",
+        &[("status", format!("{status}")), ("hint", format!("{hint}"))],
+    ))
 }
 
 /// Like [`http_status_error`] but with a snippet of the response body (the
@@ -793,7 +810,8 @@ pub fn parse_chat_content(body: &str) -> Option<String> {
 /// `{"data": [...]}` and a bare top-level array `[{...}]`; anything else is an
 /// error. Items without a string `id` are skipped.
 pub fn parse_models(body: &str) -> Result<Vec<Model>, AppError> {
-    let not_a_list = || AppError::Llm("the endpoint did not return a model list".to_owned());
+    let not_a_list =
+        || AppError::Llm(crate::i18n::t("mod-the-endpoint-did-not-return-a-model").to_owned());
 
     let value: serde_json::Value = serde_json::from_str(body).map_err(|_| not_a_list())?;
 

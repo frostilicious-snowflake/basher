@@ -602,9 +602,12 @@ pub fn resolved_base_url(cfg: &Config, live: Option<&SearxngInfo>) -> Option<Str
 /// so a malformed archive cannot write outside it.
 pub fn extract_tarball(tarball: &Path, install_root: &Path) -> Result<(), AppError> {
     let file = std::fs::File::open(tarball).map_err(|err| {
-        AppError::Sidecar(format!(
-            "could not open the downloaded archive {}: {err}",
-            tarball.display()
+        AppError::Sidecar(crate::i18n::ta(
+            "searxng-could-not-open-the-downloaded-archive-err",
+            &[
+                ("arg1", format!("{}", tarball.display())),
+                ("err", format!("{err}")),
+            ],
         ))
     })?;
     let decoder = flate2::read::GzDecoder::new(file);
@@ -613,20 +616,35 @@ pub fn extract_tarball(tarball: &Path, install_root: &Path) -> Result<(), AppErr
     let staging = install_root.join(".extract");
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|err| {
-        AppError::Sidecar(format!("could not create {}: {err}", staging.display()))
+        AppError::Sidecar(crate::i18n::ta(
+            "searxng-could-not-create-err",
+            &[
+                ("arg1", format!("{}", staging.display())),
+                ("err", format!("{err}")),
+            ],
+        ))
     })?;
 
-    let entries = archive
-        .entries()
-        .map_err(|err| AppError::Sidecar(format!("the downloaded archive is invalid: {err}")))?;
+    let entries = archive.entries().map_err(|err| {
+        AppError::Sidecar(crate::i18n::ta(
+            "searxng-the-downloaded-archive-is-invalid-err",
+            &[("err", format!("{err}"))],
+        ))
+    })?;
     for entry in entries {
         let mut entry = entry.map_err(|err| {
-            AppError::Sidecar(format!("the downloaded archive is invalid: {err}"))
+            AppError::Sidecar(crate::i18n::ta(
+                "searxng-the-downloaded-archive-is-invalid-err-2",
+                &[("err", format!("{err}"))],
+            ))
         })?;
         entry.unpack_in(&staging).map_err(|err| {
-            AppError::Sidecar(format!(
-                "could not unpack the archive into {}: {err}",
-                staging.display()
+            AppError::Sidecar(crate::i18n::ta(
+                "searxng-could-not-unpack-the-archive-into-err",
+                &[
+                    ("arg1", format!("{}", staging.display())),
+                    ("err", format!("{err}")),
+                ],
             ))
         })?;
     }
@@ -634,18 +652,21 @@ pub fn extract_tarball(tarball: &Path, install_root: &Path) -> Result<(), AppErr
     let inner = staging.join(format!("searxng-{SEARXNG_PIN}"));
     if !inner.join("searx").join("webapp.py").is_file() {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(AppError::Sidecar(format!(
-            "the downloaded archive did not contain the pinned source tree (expected {})",
-            inner.display()
+        return Err(AppError::Sidecar(crate::i18n::ta(
+            "searxng-the-downloaded-archive-did-not-contain-the",
+            &[("arg1", format!("{}", inner.display()))],
         )));
     }
 
     let dest = src_dir(install_root);
     let _ = std::fs::remove_dir_all(&dest);
     std::fs::rename(&inner, &dest).map_err(|err| {
-        AppError::Sidecar(format!(
-            "could not move the source tree into {}: {err}",
-            dest.display()
+        AppError::Sidecar(crate::i18n::ta(
+            "searxng-could-not-move-the-source-tree-into",
+            &[
+                ("arg1", format!("{}", dest.display())),
+                ("err", format!("{err}")),
+            ],
         ))
     })?;
     let _ = std::fs::remove_dir_all(&staging);
@@ -960,7 +981,13 @@ impl SearxngSidecar {
         // restart does not invalidate anything holding a session.
         let version_file = src_dir(root).join("searx").join("version_frozen.py");
         std::fs::write(&version_file, version_frozen_source()).map_err(|err| {
-            AppError::Sidecar(format!("could not write {}: {err}", version_file.display()))
+            AppError::Sidecar(crate::i18n::ta(
+                "searxng-could-not-write-err",
+                &[
+                    ("arg1", format!("{}", version_file.display())),
+                    ("err", format!("{err}")),
+                ],
+            ))
         })?;
 
         let settings = settings_path(root);
@@ -970,16 +997,25 @@ impl SearxngSidecar {
         let secret = existing_secret(&settings)
             .unwrap_or_else(|| generate_api_key_random().unwrap_or_else(|_| "basher".to_owned()));
         std::fs::write(&settings, settings_yaml(&secret)).map_err(|err| {
-            AppError::Sidecar(format!("could not write {}: {err}", settings.display()))
+            AppError::Sidecar(crate::i18n::ta(
+                "searxng-could-not-write-err-2",
+                &[
+                    ("arg1", format!("{}", settings.display())),
+                    ("err", format!("{err}")),
+                ],
+            ))
         })?;
 
         // The server's `TMPDIR` (see `server_env`): SearXNG's caches go here.
         std::fs::create_dir_all(tmp_dir(root))?;
 
         std::fs::write(pin_marker(root), format!("{SEARXNG_PIN}\n")).map_err(|err| {
-            AppError::Sidecar(format!(
-                "could not write {}: {err}",
-                pin_marker(root).display()
+            AppError::Sidecar(crate::i18n::ta(
+                "searxng-could-not-write-err-3",
+                &[
+                    ("arg1", format!("{}", pin_marker(root).display())),
+                    ("err", format!("{err}")),
+                ],
             ))
         })?;
         Ok(())
@@ -1003,19 +1039,24 @@ fn run_step(step: &InstallStep, cwd: &Path) -> Result<(), AppError> {
             )));
         }
         Err(err) => {
-            return Err(AppError::Sidecar(format!(
-                "could not run `{}`: {err}",
-                step.program
+            return Err(AppError::Sidecar(crate::i18n::ta(
+                "searxng-could-not-run-err",
+                &[
+                    ("arg1", format!("{}", step.program)),
+                    ("err", format!("{err}")),
+                ],
             )));
         }
     };
     if !output.status.success() {
-        return Err(AppError::Sidecar(format!(
-            "{} `{}` exited with {}{}",
-            step.label,
-            step.display(),
-            output.status,
-            uv::output_tail(&output)
+        return Err(AppError::Sidecar(crate::i18n::ta(
+            "searxng-exited-with",
+            &[
+                ("arg1", format!("{}", step.label)),
+                ("arg2", format!("{}", step.display())),
+                ("arg3", format!("{}", output.status)),
+                ("arg4", format!("{}", uv::output_tail(&output))),
+            ],
         )));
     }
     Ok(())
@@ -1050,7 +1091,10 @@ pub fn save_state(path: &Path, state: &SearxngState) -> Result<(), AppError> {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(state).map_err(|err| {
-        AppError::Sidecar(format!("failed to serialize the SearXNG state: {err}"))
+        AppError::Sidecar(crate::i18n::ta(
+            "searxng-failed-to-serialize-the-searxng-state-err",
+            &[("err", format!("{err}"))],
+        ))
     })?;
     std::fs::write(path, json)?;
     Ok(())

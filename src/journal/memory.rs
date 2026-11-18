@@ -626,8 +626,7 @@ impl Memory {
     pub fn render_listing(&self) -> String {
         let entries = self.entries_sorted();
         if entries.is_empty() {
-            return "memory: empty — accept a ghost suggestion and it is remembered here"
-                .to_owned();
+            return crate::i18n::t("memory-memory-empty-accept-a-ghost-suggestion-and").to_owned();
         }
         let now = now_millis();
         let items: Vec<String> = entries
@@ -641,7 +640,7 @@ impl Memory {
                 // rm`; nothing is auto-deleted.
                 let mark = matches!(self.validate(e), Freshness::Fresh)
                     .then(String::new)
-                    .unwrap_or_else(|| " ⚠ stale?".to_owned());
+                    .unwrap_or_else(|| crate::i18n::t("memory-stale").to_owned());
                 format!(
                     "{}) {} → {} ({}){mark}",
                     i + 1,
@@ -651,11 +650,20 @@ impl Memory {
                 )
             })
             .collect();
-        let mut line = format!("memory: {} — {}", entries.len(), items.join(" · "));
+        let mut line = crate::i18n::ta(
+            "memory-memory",
+            &[
+                ("arg1", format!("{}", entries.len())),
+                ("arg2", format!("{}", items.join(" · "))),
+            ],
+        );
         if entries.len() > 5 {
-            line.push_str(&format!(" · … +{} more", entries.len() - 5));
+            line.push_str(&crate::i18n::ta(
+                "memory-more",
+                &[("arg1", format!("{}", entries.len() - 5))],
+            ));
         }
-        line.push_str("  (:memory rm <n> · AI facts: :notes)");
+        line.push_str(&crate::i18n::t("memory-memory-rm-n-ai-facts-notes"));
         line
     }
 }

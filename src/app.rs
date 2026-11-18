@@ -170,7 +170,9 @@ const HEAD_INDENT: usize = 2;
 const APPROVAL_INDENT: usize = 17;
 /// The visible marker a clipped tail carries, so a silent truncation can
 /// never read as the whole answer (defect F).
-const TRUNCATED_MARKER: &str = "… (truncated)";
+fn truncated_marker() -> String {
+    crate::i18n::t("app-truncated")
+}
 
 /// The outcome of a key the ghost-text feature consumes (task 018): the key
 /// never reaches the shell.
@@ -658,8 +660,9 @@ fn preview_to_lines(
 }
 
 /// One warning-state header legend.
-const UNDO_WARNING_HEADER: &str =
-    ":undo — ⚠ external change detected · r restore anyway · Esc cancel";
+fn undo_warning_header() -> String {
+    crate::i18n::t("app-undo-external-change-detected-r-restore-anyway")
+}
 
 /// Truncate `text` to `width` characters (overlay lines do not wrap).
 fn truncate_line(text: &str, width: usize) -> String {
@@ -706,7 +709,10 @@ fn undo_warning_lines(
         ));
     }
     lines.push(Line::styled(
-        truncate_line("r again to restore anyway · Esc cancels", width),
+        truncate_line(
+            &crate::i18n::t("app-r-again-to-restore-anyway-esc-cancels"),
+            width,
+        ),
         Style::default().add_modifier(Modifier::DIM),
     ));
     lines.extend(preview_to_lines(
@@ -762,11 +768,11 @@ fn undo_confirm_press(
 fn undo_view_lines(view: &UndoView, capacity: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = vec![Line::styled(
         if view.warning.is_some() {
-            UNDO_WARNING_HEADER.to_owned()
+            undo_warning_header()
         } else {
-            format!(
-                ":undo — {} operation(s) · ↑/↓ move · Enter preview · r restore · Esc close",
-                view.ops.len()
+            crate::i18n::ta(
+                "app-undo-operation-s-move-enter-preview-r",
+                &[("arg1", format!("{}", view.ops.len()))],
             )
         },
         Style::default().add_modifier(Modifier::DIM),
@@ -778,12 +784,17 @@ fn undo_view_lines(view: &UndoView, capacity: usize) -> Vec<Line<'static>> {
     } else {
         for (i, op) in view.ops.iter().enumerate() {
             let files = if op.count > 1 {
-                format!("{} saves", op.count)
+                crate::i18n::ta("app-saves", &[("arg1", format!("{}", op.count))])
             } else {
-                format!(
-                    "{} file{}",
-                    op.files.len(),
-                    if op.files.len() == 1 { "" } else { "s" }
+                crate::i18n::ta(
+                    "app-file",
+                    &[
+                        ("arg1", format!("{}", op.files.len())),
+                        (
+                            "arg2",
+                            format!("{}", if op.files.len() == 1 { "" } else { "s" }),
+                        ),
+                    ],
                 )
             };
             let mut text = format!("{}. {}  {}  ({files})", i + 1, op.line, op.time);
@@ -791,10 +802,10 @@ fn undo_view_lines(view: &UndoView, capacity: usize) -> Vec<Line<'static>> {
                 text.push_str("  ⚙");
             }
             if op.partial {
-                text.push_str(" (partial)");
+                text.push_str(&crate::i18n::t("app-partial"));
             }
             if !op.has_snapshot() {
-                text.push_str(" — no snapshot");
+                text.push_str(&crate::i18n::t("app-no-snapshot"));
             }
             let style = if i == view.selected {
                 Style::default().add_modifier(Modifier::REVERSED)
@@ -937,17 +948,19 @@ fn history_view_lines(view: &HistoryView, width: usize, capacity: usize) -> Vec<
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let mut lines: Vec<Line<'static>> = vec![Line::styled(
-        format!(
-            "history ({}) — {} of {} · Tab scope · Enter insert · Alt+Enter run · Esc close",
-            view.scope.label(),
-            view.entries.len(),
-            view.all.len()
+        crate::i18n::ta(
+            "app-history-of-tab-scope-enter-insert-alt",
+            &[
+                ("arg1", format!("{}", view.scope.label())),
+                ("arg2", format!("{}", view.entries.len())),
+                ("arg3", format!("{}", view.all.len())),
+            ],
         ),
         Style::default().add_modifier(Modifier::DIM),
     )];
     if view.entries.is_empty() {
         lines.push(Line::styled(
-            "no history yet",
+            crate::i18n::t("app-no-history-yet"),
             Style::default().add_modifier(Modifier::DIM),
         ));
     } else {
@@ -1053,15 +1066,15 @@ fn resume_view_lines(view: &ResumeView, width: usize, capacity: usize) -> Vec<Li
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let mut lines: Vec<Line<'static>> = vec![Line::styled(
-        format!(
-            "sessions ({}) — type to filter · ↑/↓ move · Enter resume · Esc close",
-            view.entries.len()
+        crate::i18n::ta(
+            "app-sessions-type-to-filter-move-enter-resume",
+            &[("arg1", format!("{}", view.entries.len()))],
         ),
         Style::default().add_modifier(Modifier::DIM),
     )];
     if view.entries.is_empty() {
         lines.push(Line::styled(
-            "no matching sessions",
+            crate::i18n::t("app-no-matching-sessions"),
             Style::default().add_modifier(Modifier::DIM),
         ));
     } else {
@@ -1088,7 +1101,13 @@ fn resume_view_lines(view: &ResumeView, width: usize, capacity: usize) -> Vec<Li
                 .iter()
                 .filter(|m| m.role == crate::llm::ChatRole::User)
                 .count();
-            let turns_text = format!("{turns} turn{}", if turns == 1 { "" } else { "s" });
+            let turns_text = crate::i18n::ta(
+                "app-turns-turn",
+                &[
+                    ("turns", format!("{turns}")),
+                    ("arg1", format!("{}", if turns == 1 { "" } else { "s" })),
+                ],
+            );
             let ro_len = if record.read_only { 3 } else { 0 }; // " RO"
                                                                // Room left for the quoted title: header parts + marks + one
                                                                // cell of slack. Truncated with an ellipsis (head kept), never
@@ -1135,7 +1154,13 @@ fn resume_view_lines(view: &ResumeView, width: usize, capacity: usize) -> Vec<Li
 /// 020).
 #[must_use]
 fn resume_banner(time: &str, messages: usize) -> String {
-    format!("↻ resumed session from {time} ({messages} messages)")
+    crate::i18n::ta(
+        "app-resumed-session-from-time-messages-messages",
+        &[
+            ("time", format!("{time}")),
+            ("messages", format!("{messages}")),
+        ],
+    )
 }
 
 /// Drop the oldest tool steps so the transcript holds at most
@@ -1282,7 +1307,7 @@ fn head_lines(
     }
     if reasoning {
         lines.push(TLine {
-            text: "> Reasoning…".to_owned(),
+            text: crate::i18n::t("app-reasoning").to_owned(),
             kind: TKind::Reasoning,
         });
     }
@@ -1295,7 +1320,7 @@ fn head_lines(
         // dropped, so say so rather than showing a silently shortened list
         // (defect F).
         lines.push(TLine {
-            text: format!("· {TRUNCATED_MARKER}"),
+            text: format!("· {}", truncated_marker()),
             kind: TKind::Notice,
         });
     }
@@ -1314,11 +1339,11 @@ fn head_lines(
         // One tag at most: the trust auto-approval wins the display slot
         // (it is the rarer, more noteworthy case).
         let auto_tag = if step.auto {
-            AUTO_TAG
+            auto_tag()
         } else if step.afk_auto {
-            AFK_TAG
+            afk_tag()
         } else {
-            ""
+            String::new()
         };
         let glyph = match spinning {
             Some((spin_idx, f)) if spin_idx == idx => SPINNER_FRAMES[f],
@@ -1389,9 +1414,12 @@ fn turn_spinner_running(turn: &ActiveTurn) -> bool {
 #[must_use]
 fn reasoning_head_line(frame: usize) -> TLine {
     TLine {
-        text: format!(
-            "> Reasoning {}",
-            SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]
+        text: crate::i18n::ta(
+            "app-reasoning-2",
+            &[(
+                "arg1",
+                format!("{}", SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]),
+            )],
         ),
         kind: TKind::Reasoning,
     }
@@ -1593,9 +1621,9 @@ fn error_of(reason: Option<&FinishReason>) -> Option<&str> {
 /// carries the reason: an oversized payload, or a failed write.
 fn write_clipboard(text: &str) -> Result<(), String> {
     let Some(payload) = crate::export::osc52_clipboard(text) else {
-        return Err(format!(
-            "too large for the clipboard ({} KB) — use :export file",
-            text.len() / 1024
+        return Err(crate::i18n::ta(
+            "app-too-large-for-the-clipboard-kb-use",
+            &[("arg1", format!("{}", text.len() / 1024))],
         ));
     };
     use std::io::Write as _;
@@ -1603,7 +1631,12 @@ fn write_clipboard(text: &str) -> Result<(), String> {
     stdout
         .write_all(payload.as_bytes())
         .and_then(|_| stdout.flush())
-        .map_err(|err| format!("clipboard write failed: {err}"))
+        .map_err(|err| {
+            crate::i18n::ta(
+                "app-clipboard-write-failed-err",
+                &[("err", format!("{err}"))],
+            )
+        })
 }
 
 /// The last `n` raw lines of `text` (cut at a newline). Wrapping plain text
@@ -1635,7 +1668,7 @@ fn last_raw_lines(text: &str, n: usize) -> &str {
 #[must_use]
 fn tail_line(error: Option<&str>) -> Option<TLine> {
     error.map(|err| TLine {
-        text: format!("> error: {err}"),
+        text: crate::i18n::ta("app-error-err", &[("err", format!("{err}"))]),
         kind: TKind::Error,
     })
 }
@@ -1646,18 +1679,22 @@ fn tail_line(error: Option<&str>) -> Option<TLine> {
 #[must_use]
 fn stopped_line(reason: Option<&FinishReason>) -> Option<TLine> {
     matches!(reason, Some(FinishReason::Stopped)).then(|| TLine {
-        text: "> stopped".to_owned(),
+        text: crate::i18n::t("app-stopped").to_owned(),
         kind: TKind::Notice,
     })
 }
 
 /// The dim tag appended to a step that was auto-approved by a session trust
 /// rule (task 021); the overlay renders it as its own dim span.
-const AUTO_TAG: &str = " ⚙ auto-approved";
+fn auto_tag() -> String {
+    crate::i18n::t("app-auto-approved")
+}
 
 /// The dim tag appended to a read-only command auto-run by AFK mode
 /// (task 025, DC-030); rendered like [`AUTO_TAG`].
-const AFK_TAG: &str = " ⚙ auto:";
+fn afk_tag() -> String {
+    crate::i18n::t("app-auto")
+}
 
 /// The prompt marker's AUTO prefix (task 109, DC-096): the `>` of the prompt
 /// and lane lines is preceded by this, so a turn that runs without prompts is
@@ -1682,9 +1719,9 @@ fn head_line_to_line(t: &TLine) -> Line<'static> {
     // the longer of the two, so it can never be a suffix of the AFK one).
     let tag = t
         .text
-        .rfind(AUTO_TAG)
-        .map(|_| AUTO_TAG)
-        .or_else(|| t.text.rfind(AFK_TAG).map(|_| AFK_TAG));
+        .rfind(&auto_tag())
+        .map(|_| auto_tag())
+        .or_else(|| t.text.rfind(&afk_tag()).map(|_| afk_tag()));
     let Some(tag) = tag else {
         return Line::styled(t.text.clone(), style_for(t.kind));
     };
@@ -1697,12 +1734,16 @@ fn head_line_to_line(t: &TLine) -> Line<'static> {
 }
 
 /// The approval line's marker while the gate is answerable (DC-028).
-const APPROVAL_MARKER: &str = "allow? [y/N/d/a] ";
+fn approval_marker() -> String {
+    crate::i18n::t("app-allow-y-n-d-a")
+}
 
 /// The approval line's marker while the gate is *deferred* (task 108,
 /// DC-093): a program or a full-screen app owns the tty, so the prompt is
 /// queued — the key set is never advertised where it cannot reach the gate.
-const APPROVAL_DEFERRED_MARKER: &str = "⏸ approval waits for the program to exit · ";
+fn approval_deferred_marker() -> String {
+    crate::i18n::t("app-approval-waits-for-the-program-to-exit")
+}
 
 /// The inline approval prompt as styled spans (task 021): the reverse-video
 /// base with the command's dangerous tokens (the [`crate::agent::is_destructive`]
@@ -1732,9 +1773,9 @@ fn approval_line(command: &str, deferred: bool) -> Line<'static> {
     };
     let dangers = crate::agent::danger_tokens(command);
     let marker = if deferred {
-        APPROVAL_DEFERRED_MARKER
+        approval_deferred_marker()
     } else {
-        APPROVAL_MARKER
+        approval_marker()
     };
     let mut spans = vec![Span::styled(marker.to_owned(), base)];
     let mut rest = command;
@@ -2073,13 +2114,19 @@ fn lane_head_lines(lane: &str, queued: &[String], go: bool) -> Vec<TLine> {
     let mut lines = Vec::new();
     if !lane.is_empty() {
         lines.push(TLine {
-            text: format!("{prefix}you: {lane}"),
+            text: crate::i18n::ta(
+                "app-prefix-you-lane",
+                &[("prefix", format!("{prefix}")), ("lane", format!("{lane}"))],
+            ),
             kind: TKind::Lane,
         });
     }
     for line in queued {
         lines.push(TLine {
-            text: format!("{prefix}queued: {line}"),
+            text: crate::i18n::ta(
+                "app-prefix-queued-line",
+                &[("prefix", format!("{prefix}")), ("line", format!("{line}"))],
+            ),
             kind: TKind::Queue,
         });
     }
@@ -2091,9 +2138,15 @@ fn lane_head_lines(lane: &str, queued: &[String], go: bool) -> Vec<TLine> {
 /// `2 queued — Enter runs the next, Esc drops`.
 #[must_use]
 fn queue_offer_line(queued: usize) -> String {
-    format!(
-        "· {queued} queued — Enter runs the next, Esc drops {}",
-        if queued == 1 { "it" } else { "them" }
+    crate::i18n::ta(
+        "app-queued-queued-enter-runs-the-next-esc",
+        &[
+            ("queued", format!("{queued}")),
+            (
+                "arg1",
+                format!("{}", if queued == 1 { "it" } else { "them" }),
+            ),
+        ],
     )
 }
 
@@ -2111,7 +2164,10 @@ fn compose_gate_lines(
     let mut out: Vec<Line<'static>> = Vec::new();
     match describe {
         DescribeState::Pending => out.extend(wrap_head_line(
-            Line::styled("┆ describing…".to_owned(), auto_tag_style()),
+            Line::styled(
+                crate::i18n::t("app-describing").to_owned(),
+                auto_tag_style(),
+            ),
             HEAD_INDENT,
             width,
         )),
@@ -2192,12 +2248,21 @@ fn compact_count(n: usize) -> String {
 #[must_use]
 fn context_label_for(screen_lines: usize, budget: usize) -> String {
     if screen_lines == 0 {
-        return truncate_with_marker("no screen", budget);
+        return truncate_with_marker(&crate::i18n::t("app-no-screen"), budget);
     }
     let candidates = [
-        format!("screen: {screen_lines} lines"),
-        format!("screen: {screen_lines}"),
-        format!("screen: {}", compact_count(screen_lines)),
+        crate::i18n::ta(
+            "app-screen-screen-lines-lines",
+            &[("screen_lines", format!("{screen_lines}"))],
+        ),
+        crate::i18n::ta(
+            "app-screen-screen-lines",
+            &[("screen_lines", format!("{screen_lines}"))],
+        ),
+        crate::i18n::ta(
+            "app-screen",
+            &[("arg1", format!("{}", compact_count(screen_lines)))],
+        ),
     ];
     for candidate in &candidates {
         if str_cells(candidate) <= budget {
@@ -2222,13 +2287,13 @@ fn compose_panel_header(
     label_style: Style,
 ) -> Line<'static> {
     let title = if app_mode {
-        "AI · app mode"
+        crate::i18n::t("app-ai-app-mode")
     } else {
-        "AI · side panel"
+        crate::i18n::t("app-ai-side-panel")
     };
-    let title_cells = str_cells(title);
+    let title_cells = str_cells(&title);
     if width <= title_cells {
-        return Line::styled(truncate_with_marker(title, width), title_style);
+        return Line::styled(truncate_with_marker(&title, width), title_style);
     }
     // Two cells separate the title from whatever follows.
     let mut rest = width.saturating_sub(title_cells).saturating_sub(2);
@@ -2244,7 +2309,7 @@ fn compose_panel_header(
     }
     if tail {
         spans.push(Span::raw("  "));
-        spans.push(Span::styled("↓ new", label_style));
+        spans.push(Span::styled(crate::i18n::t("app-new"), label_style));
     }
     Line::from(spans)
 }
@@ -2256,11 +2321,11 @@ fn compose_panel_header(
 #[must_use]
 fn empty_state_lines() -> [String; 3] {
     [
-        "Ask about what is on screen.".to_owned(),
-        "Esc returns to the app · wheel or arrows scroll".to_owned(),
-        format!(
-            "Shift+wheel over an app scrolls too · {} closes",
-            crate::input::Chord::Panel.label()
+        crate::i18n::t("app-ask-about-what-is-on-screen").to_owned(),
+        crate::i18n::t("app-esc-returns-to-the-app-wheel-or").to_owned(),
+        crate::i18n::ta(
+            "app-shift-wheel-over-an-app-scrolls-too",
+            &[("arg1", format!("{}", crate::input::Chord::Panel.label()))],
         ),
     ]
 }
@@ -2306,8 +2371,11 @@ fn style_for(kind: TKind) -> Style {
 /// (task 010).
 #[must_use]
 fn death_reason(thread_finished: bool, has_reason: bool) -> Option<FinishReason> {
-    (thread_finished && !has_reason)
-        .then(|| FinishReason::Error("the agent thread died before finishing the turn".to_owned()))
+    (thread_finished && !has_reason).then(|| {
+        FinishReason::Error(
+            crate::i18n::t("app-the-agent-thread-died-before-finishing-the").to_owned(),
+        )
+    })
 }
 
 /// Draw the inline transcript overlay (plain lines, no borders) into `f`,
@@ -3514,9 +3582,9 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     });
                 } else {
                     app.notice = Some((
-                        format!(
-                            "local model not installed — open :settings to download {}",
-                            candidate.label
+                        crate::i18n::ta(
+                            "app-local-model-not-installed-open-settings-to",
+                            &[("arg1", format!("{}", candidate.label))],
                         ),
                         Instant::now(),
                     ));
@@ -3524,7 +3592,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
             }
         } else {
             app.notice = Some((
-                "local model mode is on but no model is selected — open :settings".to_owned(),
+                crate::i18n::t("app-local-model-mode-is-on-but-no").to_owned(),
                 Instant::now(),
             ));
         }
@@ -3798,8 +3866,12 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     // minimum); the app gets its full width back.
                     if app.panel_open && panel_width(w).is_none() {
                         app.notice = Some((
-                            format!(
-                                "the terminal is too narrow for the side panel (needs {PANEL_MIN_TERMINAL_COLS} columns)"
+                            crate::i18n::ta(
+                                "app-the-terminal-is-too-narrow-for-the",
+                                &[(
+                                    "PANEL_MIN_TERMINAL_COLS",
+                                    format!("{PANEL_MIN_TERMINAL_COLS}"),
+                                )],
                             ),
                             Instant::now(),
                         ));
@@ -4560,7 +4632,10 @@ pub struct QuoteChoice {
 /// it (it contains the very quote that broke the shell).
 #[must_use]
 pub fn quote_choice_line(line: &str) -> String {
-    format!("unterminated quote: {line} — talk to the assistant? [y/N]")
+    crate::i18n::ta(
+        "app-unterminated-quote-line-talk-to-the-assistant",
+        &[("line", format!("{line}"))],
+    )
 }
 
 /// The words that ask Basher to quit when they are typed in AI mode (task
@@ -4592,8 +4667,11 @@ pub struct ExitChoice {
 #[must_use]
 pub fn exit_choice_line(source: Option<&str>) -> String {
     match source {
-        Some(who) => format!("{who} asked to quit Basher — quit? [y/N]"),
-        None => "quit Basher? [y/N]".to_owned(),
+        Some(who) => crate::i18n::ta(
+            "app-who-asked-to-quit-basher-quit-y",
+            &[("who", format!("{who}"))],
+        ),
+        None => crate::i18n::t("app-quit-basher-y-n").to_owned(),
     }
 }
 
@@ -4653,9 +4731,7 @@ pub struct GoChoice {
 /// means, and the two keys that accept it.
 #[must_use]
 pub fn go_choice_line() -> String {
-    "AUTO: the assistant runs its commands with no prompt until this session ends \
-     (read-only mode and the hard-deny list still refuse) — y, or :go again, to confirm [y/N]"
-        .to_owned()
+    crate::i18n::t("app-auto-the-assistant-runs-its-commands-with").to_owned()
 }
 
 /// What a key press does to the open `:go` confirmation (task 109, DC-096):
@@ -5258,11 +5334,11 @@ impl App {
             // over the app. It is kept for the side panel — say so once.
             if self.turn.is_some() && !self.panel_open {
                 self.notice = Some((
-                    format!(
-                        "a full-screen app took the screen — the assistant's answer goes to the side panel ({})",
-                        input::Chord::Panel.label()
+                    crate::i18n::ta(
+                        "app-a-full-screen-app-took-the-screen",
+                        &[("arg1", format!("{}", input::Chord::Panel.label()))],
                     )
-                        .to_owned(),
+                    .to_owned(),
                     Instant::now(),
                 ));
             }
@@ -5281,7 +5357,9 @@ impl App {
             // owned the screen is applied now, at the prompt it was meant for.
             if let Some(action) = self.deferred_action.take() {
                 match action {
-                    AppAction::Quit => self.confirm_exit(Some("the assistant")),
+                    AppAction::Quit => {
+                        self.confirm_exit(Some(&crate::i18n::t("app-the-assistant")))
+                    }
                     AppAction::Settings => {
                         if self.open_settings() {
                             self.quit_requested = true;
@@ -5429,7 +5507,7 @@ impl App {
                 // keyboard chord is already the app's; the click refuses too.
                 if self.app_owns_screen {
                     self.notice = Some((
-                        "AI mode stays off while a full-screen app owns the screen".to_owned(),
+                        crate::i18n::t("app-ai-mode-stays-off-while-a-full").to_owned(),
                         Instant::now(),
                     ));
                     self.dirty = true;
@@ -5440,7 +5518,7 @@ impl App {
                 // cannot.
                 if self.turn.is_some() {
                     self.notice = Some((
-                        "a turn is running — Ctrl+Space toggles AI mode after it".to_owned(),
+                        crate::i18n::t("app-a-turn-is-running-ctrl-space-toggles").to_owned(),
                         Instant::now(),
                     ));
                     self.dirty = true;
@@ -5590,7 +5668,7 @@ impl App {
             .or_else(|| self.state.selection_text().filter(|text| !text.is_empty()));
         let Some(text) = text else {
             self.notice = Some((
-                "nothing is selected — drag over the text with the mouse".to_owned(),
+                crate::i18n::t("app-nothing-is-selected-drag-over-the-text").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -5599,8 +5677,14 @@ impl App {
         let chars = text.chars().count();
         let lines = text.lines().count().max(1);
         let notice = match write_clipboard(&text) {
-            Ok(()) if lines == 1 => format!("copied {chars} chars · 1 line"),
-            Ok(()) => format!("copied {chars} chars · {lines} lines"),
+            Ok(()) if lines == 1 => crate::i18n::ta(
+                "app-copied-chars-chars-1-line",
+                &[("chars", format!("{chars}"))],
+            ),
+            Ok(()) => crate::i18n::ta(
+                "app-copied-chars-chars-lines-lines",
+                &[("chars", format!("{chars}")), ("lines", format!("{lines}"))],
+            ),
             Err(err) => err,
         };
         self.notice = Some((notice, Instant::now()));
@@ -5618,7 +5702,10 @@ impl App {
             return Ok(());
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
-            self.notice = Some(("AI is not configured".to_owned(), Instant::now()));
+            self.notice = Some((
+                crate::i18n::t("app-ai-is-not-configured").to_owned(),
+                Instant::now(),
+            ));
             self.dirty = true;
             return Ok(());
         }
@@ -5637,7 +5724,7 @@ impl App {
         self.prompt_capture = PromptCapture::default();
         self.ai_prompt_frozen_until = None;
         self.notice = Some((
-            "AI mode on — type a message for the assistant, Ctrl+Space or Esc to exit".to_owned(),
+            crate::i18n::t("app-ai-mode-on-type-a-message-for").to_owned(),
             Instant::now(),
         ));
         // AI mode owns the prompt row (task 018): cancel any ghost.
@@ -5783,7 +5870,7 @@ impl App {
     fn reset_terminal(&mut self) {
         if self.turn.is_some() {
             self.notice = Some((
-                "a turn is running — Esc stops it before :reset".to_owned(),
+                crate::i18n::t("app-a-turn-is-running-esc-stops-it").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -5796,7 +5883,10 @@ impl App {
             self.app_owns_screen
         ));
         if let Err(err) = self.pty.writer().write(sequence) {
-            self.notice = Some((format!("reset: {err}"), Instant::now()));
+            self.notice = Some((
+                crate::i18n::ta("app-reset-err", &[("err", format!("{err}"))]),
+                Instant::now(),
+            ));
             self.dirty = true;
             return;
         }
@@ -5814,9 +5904,9 @@ impl App {
         self.pending.take();
         self.scrollback_new_lines = 0;
         self.notice = Some((
-            format!(
-                "reset: interrupted the foreground job and reset the terminal ({})",
-                input::Chord::Reset.label()
+            crate::i18n::ta(
+                "app-reset-interrupted-the-foreground-job-and-reset",
+                &[("arg1", format!("{}", input::Chord::Reset.label()))],
             ),
             Instant::now(),
         ));
@@ -6021,14 +6111,21 @@ impl App {
             return Ok(());
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
-            self.notice = Some(("AI is not configured".to_owned(), Instant::now()));
+            self.notice = Some((
+                crate::i18n::t("app-ai-is-not-configured-2").to_owned(),
+                Instant::now(),
+            ));
             self.dirty = true;
             return Ok(());
         }
         if panel_width(self.size.0).is_none() {
             self.notice = Some((
-                format!(
-                    "the terminal is too narrow for the side panel (needs {PANEL_MIN_TERMINAL_COLS} columns)"
+                crate::i18n::ta(
+                    "app-the-terminal-is-too-narrow-for-the-2",
+                    &[(
+                        "PANEL_MIN_TERMINAL_COLS",
+                        format!("{PANEL_MIN_TERMINAL_COLS}"),
+                    )],
                 ),
                 Instant::now(),
             ));
@@ -6092,7 +6189,7 @@ impl App {
             .is_some_and(|turn| turn.approval_pending.is_some())
         {
             self.notice = Some((
-                "answer the approval first (y/N/d/a)".to_owned(),
+                crate::i18n::t("app-answer-the-approval-first-y-n-d").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -6246,7 +6343,7 @@ impl App {
     fn submit_panel_line(&mut self) {
         if self.turn.is_some() {
             self.notice = Some((
-                "a turn is already running — wait for it to finish".to_owned(),
+                crate::i18n::t("app-a-turn-is-already-running-wait-for").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -6291,16 +6388,16 @@ impl App {
                 }
                 builtins::Builtin::Unknown(name) => {
                     self.notice = Some((
-                        format!(
-                            "unknown built-in command '{name}' — press F1 for the command list"
+                        crate::i18n::ta(
+                            "app-unknown-built-in-command-name-press-f1",
+                            &[("name", format!("{name}"))],
                         ),
                         Instant::now(),
                     ));
                 }
                 _ => {
                     self.notice = Some((
-                        "that command belongs to the shell prompt — Esc returns to the app"
-                            .to_owned(),
+                        crate::i18n::t("app-that-command-belongs-to-the-shell-prompt").to_owned(),
                         Instant::now(),
                     ));
                 }
@@ -6832,7 +6929,7 @@ impl App {
         // of hiding it; the turn keeps the screen and `Esc` stops it.
         if self.turn.is_some() {
             self.notice = Some((
-                "a turn is running — Esc stops it first, then settings opens".to_owned(),
+                crate::i18n::t("app-a-turn-is-running-esc-stops-it-2").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -6957,7 +7054,7 @@ impl App {
         }
         self.context_usage = self.context_usage_of();
         self.notice = Some((
-            "settings saved — the new config is active (no restart needed)".to_owned(),
+            crate::i18n::t("app-settings-saved-the-new-config-is-active").to_owned(),
             Instant::now(),
         ));
         self.dirty = true;
@@ -6972,9 +7069,12 @@ impl App {
             session.read_only = self.read_only;
         }
         self.notice = Some((
-            format!(
-                "read-only mode {}",
-                if self.read_only { "on" } else { "off" }
+            crate::i18n::ta(
+                "app-read-only-mode",
+                &[(
+                    "arg1",
+                    format!("{}", if self.read_only { "on" } else { "off" }),
+                )],
             ),
             Instant::now(),
         ));
@@ -7087,7 +7187,10 @@ impl App {
                 self.dirty = true;
             }
             ChoiceDecision::Decline => {
-                self.notice = Some(("quit cancelled".to_owned(), Instant::now()));
+                self.notice = Some((
+                    crate::i18n::t("app-quit-cancelled").to_owned(),
+                    Instant::now(),
+                ));
                 self.dirty = true;
             }
             // Keep waiting: the confirmation stays open.
@@ -7105,7 +7208,7 @@ impl App {
         // eating `y`/`n`. Refuse it with a notice, like `:settings`.
         if self.turn.is_some() {
             self.notice = Some((
-                "a turn is running — Esc stops it first, then quit".to_owned(),
+                crate::i18n::t("app-a-turn-is-running-esc-stops-it-3").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -7128,7 +7231,7 @@ impl App {
         // rows — say so instead, exactly as `:resume` does.
         if self.turn.is_some() {
             self.notice = Some((
-                "a turn is running — :undo is unavailable until it ends".to_owned(),
+                crate::i18n::t("app-a-turn-is-running-undo-is-unavailable").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -7136,7 +7239,7 @@ impl App {
         }
         let Some(journal) = crate::journal::get() else {
             self.notice = Some((
-                "journal: not initialized — nothing to undo".to_owned(),
+                crate::i18n::t("app-journal-not-initialized-nothing-to-undo").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -7149,7 +7252,7 @@ impl App {
         let ops = crate::journal::restore::build_ops(&records, UNDO_LIST_LIMIT);
         if ops.is_empty() {
             self.notice = Some((
-                "no undoable operations in the journal".to_owned(),
+                crate::i18n::t("app-no-undoable-operations-in-the-journal").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -7264,7 +7367,7 @@ impl App {
             }
             UndoAction::Restore(index) => {
                 let Some(journal) = crate::journal::get() else {
-                    self.undo_error("journal: not initialized");
+                    self.undo_error(crate::i18n::t("app-journal-not-initialized"));
                     return;
                 };
                 let verify = self.config.tools.journal.verify_external;
@@ -7289,7 +7392,7 @@ impl App {
     /// line — it never crashes.
     fn undo_restore(&mut self, index: usize) {
         let Some(journal) = crate::journal::get() else {
-            self.undo_error("journal: not initialized");
+            self.undo_error(crate::i18n::t("app-journal-not-initialized-2"));
             return;
         };
         let Some(op) = self
@@ -7327,7 +7430,7 @@ impl App {
     fn open_history(&mut self) {
         let Some(journal) = crate::journal::get() else {
             self.notice = Some((
-                "journal: not initialized — no history".to_owned(),
+                crate::i18n::t("app-journal-not-initialized-no-history").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -7477,7 +7580,7 @@ impl App {
     fn open_resume(&mut self) {
         if self.turn.is_some() {
             self.notice = Some((
-                "a turn is running — :resume is unavailable until it ends".to_owned(),
+                crate::i18n::t("app-a-turn-is-running-resume-is-unavailable").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -7485,7 +7588,7 @@ impl App {
         }
         let Some(dir) = crate::ai::persistence::sessions_dir() else {
             self.notice = Some((
-                "no config directory — no saved sessions".to_owned(),
+                crate::i18n::t("app-no-config-directory-no-saved-sessions").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -7493,7 +7596,10 @@ impl App {
         };
         let all = crate::ai::persistence::list_sessions(&dir);
         if all.is_empty() {
-            self.notice = Some(("no saved sessions yet".to_owned(), Instant::now()));
+            self.notice = Some((
+                crate::i18n::t("app-no-saved-sessions-yet").to_owned(),
+                Instant::now(),
+            ));
             self.dirty = true;
             return;
         }
@@ -7621,7 +7727,10 @@ impl App {
             .is_some_and(|session| session.state.session_id == record.id)
         {
             self.resume_view = None;
-            self.notice = Some(("already in this conversation".to_owned(), Instant::now()));
+            self.notice = Some((
+                crate::i18n::t("app-already-in-this-conversation").to_owned(),
+                Instant::now(),
+            ));
             self.dirty = true;
             return;
         }
@@ -7678,7 +7787,10 @@ impl App {
             .set_session_cwd(&record.id, std::path::Path::new(cwd))
             {
                 self.notice = Some((
-                    format!("could not restore the session cwd: {err}"),
+                    crate::i18n::ta(
+                        "app-could-not-restore-the-session-cwd-err",
+                        &[("err", format!("{err}"))],
+                    ),
                     Instant::now(),
                 ));
             }
@@ -7691,7 +7803,7 @@ impl App {
             self.panel_history.clear();
             self.panel_screen_lines = 0;
             self.notice = Some((
-                "resumed a saved conversation — panel history reset".to_owned(),
+                crate::i18n::t("app-resumed-a-saved-conversation-panel-history-reset").to_owned(),
                 Instant::now(),
             ));
         } else {
@@ -7824,7 +7936,10 @@ impl App {
         match builtin {
             builtins::Builtin::Unknown(name) => {
                 self.notice = Some((
-                    format!("unknown built-in command '{name}' — press F1 for the command list"),
+                    crate::i18n::ta(
+                        "app-unknown-built-in-command-name-press-f1-2",
+                        &[("name", format!("{name}"))],
+                    ),
                     Instant::now(),
                 ));
                 self.dirty = true;
@@ -7876,7 +7991,7 @@ impl App {
                 // (file sizes + a line count), only when
                 // asked.
                 let line = crate::journal::stats_line()
-                    .unwrap_or_else(|| "journal: not initialized".to_owned());
+                    .unwrap_or_else(|| crate::i18n::t("app-journal-not-initialized-3").to_owned());
                 self.notice = Some((line, Instant::now()));
                 self.dirty = true;
             }
@@ -7911,10 +8026,11 @@ impl App {
                 // as a tombstone in memory.jsonl).
                 let line = match rm {
                     Some(target) => match self.memory.remove(&target) {
-                        Some(entry) => {
-                            format!("memory: removed '{}'", entry.phrase)
-                        }
-                        None => "memory: no such entry".to_owned(),
+                        Some(entry) => crate::i18n::ta(
+                            "app-memory-removed",
+                            &[("arg1", format!("{}", entry.phrase))],
+                        ),
+                        None => crate::i18n::t("app-memory-no-such-entry").to_owned(),
                     },
                     // The store is two things now (task 054): the input
                     // memory (its listing carries a pointer to `:notes`).
@@ -7929,16 +8045,21 @@ impl App {
                 // file read, only when the user asks.
                 let notes = crate::notes::load_current();
                 let line = if !notes.is_enabled() {
-                    "notes: unavailable (no config directory)".to_owned()
+                    crate::i18n::t("app-notes-unavailable-no-config-directory").to_owned()
                 } else {
                     match rm {
                         Some(target) => match notes.remove(&target) {
-                            Some(note) => format!(
-                                "notes: removed #{} — {}",
-                                note.id,
-                                truncate_line(&note.text, 60)
+                            Some(note) => crate::i18n::ta(
+                                "app-notes-removed",
+                                &[
+                                    ("arg1", format!("{}", note.id)),
+                                    ("arg2", format!("{}", truncate_line(&note.text, 60))),
+                                ],
                             ),
-                            None => format!("notes: no note matches '{target}'"),
+                            None => crate::i18n::ta(
+                                "app-notes-no-note-matches-target",
+                                &[("target", format!("{target}"))],
+                            ),
                         },
                         None => crate::notes::render_listing(&notes.entries()),
                     }
@@ -7955,17 +8076,25 @@ impl App {
                 let cwd = cwd.as_deref().and_then(std::path::Path::to_str);
                 let notes = crate::notes::load_current();
                 let line = if text.trim().is_empty() {
-                    "notes: :note <text> — save a fact by hand".to_owned()
+                    crate::i18n::t("app-notes-note-text-save-a-fact-by").to_owned()
                 } else {
                     let source = crate::notes::NoteSource::human(cwd);
                     match notes.remember(&text, &[], crate::notes::MACHINE_SCOPE, &source) {
-                        Ok(outcome) => format!(
-                            "notes: {} #{} — {}",
-                            if outcome.created { "saved" } else { "updated" },
-                            outcome.note.id,
-                            truncate_line(&outcome.note.text, 60)
+                        Ok(outcome) => crate::i18n::ta(
+                            "app-notes",
+                            &[
+                                (
+                                    "arg1",
+                                    format!(
+                                        "{}",
+                                        if outcome.created { "saved" } else { "updated" }
+                                    ),
+                                ),
+                                ("arg2", format!("{}", outcome.note.id)),
+                                ("arg3", format!("{}", truncate_line(&outcome.note.text, 60))),
+                            ],
                         ),
-                        Err(err) => format!("notes: {err}"),
+                        Err(err) => crate::i18n::ta("app-notes-err", &[("err", format!("{err}"))]),
                     }
                 };
                 self.notice = Some((line, Instant::now()));
@@ -7980,14 +8109,14 @@ impl App {
                     match &mut self.turn {
                         Some(turn) => {
                             turn.trust.clear();
-                            "trust: all rules cleared".to_owned()
+                            crate::i18n::t("app-trust-all-rules-cleared").to_owned()
                         }
                         _ => match &mut self.ai {
                             Some(session) => {
                                 session.trust.clear();
-                                "trust: all rules cleared".to_owned()
+                                crate::i18n::t("app-trust-all-rules-cleared-2").to_owned()
                             }
-                            None => "trust: no rules".to_owned(),
+                            None => crate::i18n::t("app-trust-no-rules").to_owned(),
                         },
                     }
                 } else {
@@ -8065,11 +8194,12 @@ impl App {
             }
             builtins::Builtin::Unknown(name) => {
                 self.notice = Some((
-                                    format!(
-                                        "unknown built-in command '{name}' — try :settings, :ro, :skills, :journal, :undo, :explain, :export, :resume, :memory, :notes, :trust, :afk, :new, :compress, :kill, :copy, :reset, :exit"
-                                    ),
-                                    Instant::now(),
-                                ));
+                    crate::i18n::ta(
+                        "app-unknown-built-in-command-name-try-settings",
+                        &[("name", format!("{name}"))],
+                    ),
+                    Instant::now(),
+                ));
                 self.dirty = true;
             }
         }
@@ -8084,14 +8214,14 @@ impl App {
     /// the tools use), so this can never touch another session's work.
     fn kill_commands(&self, target: Option<&str>, force: bool) -> String {
         let Some(info) = self.sidecar_info.as_ref() else {
-            return "kill: the terminal service is not running — nothing to kill".to_owned();
+            return crate::i18n::t("app-kill-the-terminal-service-is-not-running").to_owned();
         };
         let Some(session_id) = self
             .ai
             .as_ref()
             .map(|session| session.state.session_id.clone())
         else {
-            return "kill: no commands (nothing has been run in this session)".to_owned();
+            return crate::i18n::t("app-kill-no-commands-nothing-has-been-run").to_owned();
         };
         let client = OpenTerminalClient::new(
             format!("http://127.0.0.1:{}", info.port),
@@ -8106,7 +8236,7 @@ impl App {
         };
         if target == "all" {
             if processes.is_empty() {
-                return "kill: no commands are running".to_owned();
+                return crate::i18n::t("app-kill-no-commands-are-running").to_owned();
             }
             let mut stopped = 0usize;
             let mut failed: Vec<String> = Vec::new();
@@ -8116,20 +8246,29 @@ impl App {
                     Err(err) => failed.push(format!("{id}: {err}")),
                 }
             }
-            let mut line = format!(
-                "kill: stopped {stopped} command(s){}",
-                if force { " (SIGKILL)" } else { "" }
+            let mut line = crate::i18n::ta(
+                "app-kill-stopped-stopped-command-s",
+                &[
+                    ("stopped", format!("{stopped}")),
+                    ("arg1", format!("{}", if force { " (SIGKILL)" } else { "" })),
+                ],
             );
             if !failed.is_empty() {
-                line.push_str(&format!(" — failed: {}", failed.join("; ")));
+                line.push_str(&crate::i18n::ta(
+                    "app-failed",
+                    &[("arg1", format!("{}", failed.join("; ")))],
+                ));
             }
             return line;
         }
         match crate::tools::open_terminal::resolve_process(&processes, target) {
             Ok(id) => match client.kill_process(&session_id, id, force) {
-                Ok(_) => format!(
-                    "kill: stopped {id}{}",
-                    if force { " (SIGKILL)" } else { "" }
+                Ok(_) => crate::i18n::ta(
+                    "app-kill-stopped-id",
+                    &[
+                        ("id", format!("{id}")),
+                        ("arg1", format!("{}", if force { " (SIGKILL)" } else { "" })),
+                    ],
                 ),
                 Err(err) => format!("kill: {err}"),
             },
@@ -8175,9 +8314,13 @@ impl App {
             )
         };
         let verb = if force { "SIGKILL" } else { "SIGTERM" };
-        crate::trace::log(format!(
-            "cancel: requested ({verb}, {running_count} command(s) running, {} to signal)",
-            plan.len()
+        crate::trace::log(crate::i18n::ta(
+            "app-cancel-requested-verb-running-count-command-s",
+            &[
+                ("verb", format!("{verb}")),
+                ("running_count", format!("{running_count}")),
+                ("arg1", format!("{}", plan.len())),
+            ],
         ));
         // The stop flag always: the tool's poll loop checks it between polls
         // and the agent loop checks it between rounds.
@@ -8190,12 +8333,17 @@ impl App {
         // notice names what was not signalled.
         let Some(info) = self.sidecar_info.as_ref() else {
             let pids = all_pids.join(", ");
-            crate::trace::log(format!(
-                "cancel: service unreachable — {pids} not signalled"
+            crate::trace::log(crate::i18n::ta(
+                "app-cancel-service-unreachable-pids-not-signalled",
+                &[("pids", format!("{pids}"))],
             ));
             self.notice = Some((
-                format!(
-                    "stopped: cancelling '{first_command}'… (the terminal service is unreachable — {pids} left to the OS)"
+                crate::i18n::ta(
+                    "app-stopped-cancelling-first-command-the-terminal-service",
+                    &[
+                        ("first_command", format!("{first_command}")),
+                        ("pids", format!("{pids}")),
+                    ],
                 ),
                 Instant::now(),
             ));
@@ -8221,12 +8369,20 @@ impl App {
                         .and_then(|turn| turn.cancel.as_ref())
                         .map(|state| state.requested_at.elapsed().as_millis())
                         .unwrap_or_default();
-                    crate::trace::log(format!(
-                        "cancel: {verb} sent to {pid} ({ms} ms since the press)"
+                    crate::trace::log(crate::i18n::ta(
+                        "app-cancel-verb-sent-to-pid-ms-ms",
+                        &[
+                            ("verb", format!("{verb}")),
+                            ("pid", format!("{pid}")),
+                            ("ms", format!("{ms}")),
+                        ],
                     ));
                 }
                 Err(err) => {
-                    crate::trace::log(format!("cancel: kill failed for {pid}: {err}"));
+                    crate::trace::log(crate::i18n::ta(
+                        "app-cancel-kill-failed-for-pid-err",
+                        &[("pid", format!("{pid}")), ("err", format!("{err}"))],
+                    ));
                     failed.push(format!("{pid}: {err}"));
                 }
             }
@@ -8249,14 +8405,20 @@ impl App {
         }
         if failed.is_empty() {
             self.notice = Some((
-                format!("stopped: cancelling '{first_command}'…"),
+                crate::i18n::ta(
+                    "app-stopped-cancelling-first-command",
+                    &[("first_command", format!("{first_command}"))],
+                ),
                 Instant::now(),
             ));
         } else {
             self.notice = Some((
-                format!(
-                    "stopped: cancelling '{first_command}'… — kill failed: {}",
-                    failed.join("; ")
+                crate::i18n::ta(
+                    "app-stopped-cancelling-first-command-kill-failed",
+                    &[
+                        ("first_command", format!("{first_command}")),
+                        ("arg1", format!("{}", failed.join("; "))),
+                    ],
                 ),
                 Instant::now(),
             ));
@@ -8291,14 +8453,20 @@ impl App {
                 .map(|command| command.process_id.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            crate::trace::log(format!(
-                "turn end: {} command(s) still running — {pids} left running (DC-015)",
-                turn.running.len()
+            crate::trace::log(crate::i18n::ta(
+                "app-turn-end-command-s-still-running-pids",
+                &[
+                    ("arg1", format!("{}", turn.running.len())),
+                    ("pids", format!("{pids}")),
+                ],
             ));
             self.notice = Some((
-                format!(
-                    "turn ended — {} command(s) still running ({pids}) — :kill lists them",
-                    turn.running.len()
+                crate::i18n::ta(
+                    "app-turn-ended-command-s-still-running-pids",
+                    &[
+                        ("arg1", format!("{}", turn.running.len())),
+                        ("pids", format!("{pids}")),
+                    ],
                 ),
                 Instant::now(),
             ));
@@ -8337,12 +8505,14 @@ impl App {
                 .map(|(pid, _)| pid.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            crate::trace::log(format!(
-                "turn end: service unreachable — {pids} left running"
+            crate::trace::log(crate::i18n::ta(
+                "app-turn-end-service-unreachable-pids-left-running",
+                &[("pids", format!("{pids}"))],
             ));
             self.notice = Some((
-                format!(
-                    "turn ended — {pids} left running (the terminal service is unreachable — :kill once it is back)"
+                crate::i18n::ta(
+                    "app-turn-ended-pids-left-running-the-terminal",
+                    &[("pids", format!("{pids}"))],
                 ),
                 Instant::now(),
             ));
@@ -8359,10 +8529,16 @@ impl App {
             match client.kill_process(&session_id, pid, false) {
                 Ok(_) => {
                     stopped += 1;
-                    crate::trace::log(format!("turn end: SIGTERM sent to {pid}"));
+                    crate::trace::log(crate::i18n::ta(
+                        "app-turn-end-sigterm-sent-to-pid",
+                        &[("pid", format!("{pid}"))],
+                    ));
                 }
                 Err(err) => {
-                    crate::trace::log(format!("turn end: kill failed for {pid}: {err}"));
+                    crate::trace::log(crate::i18n::ta(
+                        "app-turn-end-kill-failed-for-pid-err",
+                        &[("pid", format!("{pid}")), ("err", format!("{err}"))],
+                    ));
                     failed.push(format!("{pid}: {err}"));
                 }
             }
@@ -8370,14 +8546,23 @@ impl App {
         let first = &pending[0].1;
         if failed.is_empty() {
             self.notice = Some((
-                format!("turn ended — stopped {stopped} command(s) started by it ('{first}')"),
+                crate::i18n::ta(
+                    "app-turn-ended-stopped-stopped-command-s-started",
+                    &[
+                        ("stopped", format!("{stopped}")),
+                        ("first", format!("{first}")),
+                    ],
+                ),
                 Instant::now(),
             ));
         } else {
             self.notice = Some((
-                format!(
-                    "turn ended — killing '{first}'… failed: {}",
-                    failed.join("; ")
+                crate::i18n::ta(
+                    "app-turn-ended-killing-first-failed",
+                    &[
+                        ("first", format!("{first}")),
+                        ("arg1", format!("{}", failed.join("; "))),
+                    ],
                 ),
                 Instant::now(),
             ));
@@ -8859,7 +9044,9 @@ fn ai_cursor_style() -> Style {
 }
 
 /// The dim `(AI active)` marker that opens the editor's first row.
-const AI_PREFIX: &str = "(AI active) ";
+fn ai_prefix() -> String {
+    crate::i18n::t("app-ai-active")
+}
 
 /// The editor's wrap geometry for a prompt at `width` (DC-021): the prompt as
 /// the first row paints it (ANSI stripped, trailing spaces trimmed, one space
@@ -8879,7 +9066,7 @@ struct AiEditorLayout {
 /// grid makes room for is computed with the very widths the editor paints.
 #[must_use]
 fn ai_editor_layout(prompt: &str, width: usize) -> Option<AiEditorLayout> {
-    let prefix_len = AI_PREFIX.chars().count();
+    let prefix_len = ai_prefix().chars().count();
     // Normalize the mirrored prompt: uniform style, no escape bytes, no
     // trailing spaces.
     let cleaned = strip_ansi_text(prompt);
@@ -8988,7 +9175,7 @@ fn compose_ai_rows(
         cont_width,
     } = layout;
     let prompt_show_len = prompt_show.chars().count();
-    let prefix_len = AI_PREFIX.chars().count();
+    let prefix_len = ai_prefix().chars().count();
 
     let wrapped =
         crate::input::editor::wrap_buffer(buffer, cursor, first_width, cont_width, max_rows.max(1));
@@ -8997,7 +9184,7 @@ fn compose_ai_rows(
     for (i, &(start, end)) in wrapped.rows.iter().enumerate() {
         let mut spans: Vec<Span<'static>> = if i == 0 && wrapped.window_start == 0 {
             let mut s = Vec::new();
-            s.push(Span::styled(AI_PREFIX.to_owned(), ai_prefix_style()));
+            s.push(Span::styled(ai_prefix(), ai_prefix_style()));
             if !prompt_show.is_empty() {
                 s.push(Span::raw(prompt_show.clone()));
             }
@@ -9022,7 +9209,7 @@ fn compose_ai_rows(
     }
     // An empty buffer is one (prefix + prompt) row with the trailing caret.
     if lines.is_empty() {
-        let mut spans = vec![Span::styled(AI_PREFIX.to_owned(), ai_prefix_style())];
+        let mut spans = vec![Span::styled(ai_prefix(), ai_prefix_style())];
         if !prompt_show.is_empty() {
             spans.push(Span::raw(prompt_show));
         }
@@ -9354,7 +9541,10 @@ fn push_panel_turn(lines: &mut Vec<Line<'static>>, turn: &PanelTurn, width: usiz
     } else if turn.stopped {
         // Task 086 (DC-073): a stopped panel turn says so, like the inline one.
         lines.extend(wrap_head_line(
-            Line::styled("> stopped".to_owned(), style_for(TKind::Notice)),
+            Line::styled(
+                crate::i18n::t("app-stopped-2").to_owned(),
+                style_for(TKind::Notice),
+            ),
             HEAD_INDENT,
             width,
         ));
@@ -9366,7 +9556,7 @@ fn push_panel_turn(lines: &mut Vec<Line<'static>>, turn: &PanelTurn, width: usiz
 #[must_use]
 fn truncated_line(width: usize) -> Vec<Line<'static>> {
     wrap_head_line(
-        Line::styled(TRUNCATED_MARKER.to_owned(), auto_tag_style()),
+        Line::styled(truncated_marker(), auto_tag_style()),
         HEAD_INDENT,
         width,
     )
@@ -9489,7 +9679,10 @@ fn push_live_panel_turn(
         lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
     } else if turn.stopped {
         lines.extend(wrap_head_line(
-            Line::styled("> stopped".to_owned(), style_for(TKind::Notice)),
+            Line::styled(
+                crate::i18n::t("app-stopped-3").to_owned(),
+                style_for(TKind::Notice),
+            ),
             HEAD_INDENT,
             width,
         ));
@@ -9688,7 +9881,7 @@ impl App {
             // excludes this; the guard keeps the method safe standalone and
             // now speaks — the lane can reach `:explain` mid-turn, task 112).
             self.notice = Some((
-                "a turn is running — Esc stops it first, then :explain".to_owned(),
+                crate::i18n::t("app-a-turn-is-running-esc-stops-it-4").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -9701,20 +9894,23 @@ impl App {
         // misleading capture. Task 058 will replace this with a grid snapshot.
         if self.app_owns_screen {
             self.notice = Some((
-                "explain is unavailable while a full-screen app owns the screen".to_owned(),
+                crate::i18n::t("app-explain-is-unavailable-while-a-full-screen").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
             return;
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
-            self.notice = Some(("AI is not configured".to_owned(), Instant::now()));
+            self.notice = Some((
+                crate::i18n::t("app-ai-is-not-configured-3").to_owned(),
+                Instant::now(),
+            ));
             self.dirty = true;
             return;
         }
         if self.capture.is_empty() {
             self.notice = Some((
-                "nothing to explain — run a command first".to_owned(),
+                crate::i18n::t("app-nothing-to-explain-run-a-command-first").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -9757,9 +9953,9 @@ impl App {
         // explain refuses); this is the backstop.
         if self.app_owns_screen && panel_prompt.is_none() {
             self.notice = Some((
-                format!(
-                    "a full-screen app owns the screen — press {} to ask in the side panel",
-                    input::Chord::Panel.label()
+                crate::i18n::ta(
+                    "app-a-full-screen-app-owns-the-screen",
+                    &[("arg1", format!("{}", input::Chord::Panel.label()))],
                 )
                 .to_owned(),
                 Instant::now(),
@@ -9924,8 +10120,7 @@ impl App {
                         sidecar_info: None,
                     });
                     notify(AgentEvent::finished(FinishReason::Error(
-                        "local model mode is on but no model is selected (open :settings)"
-                            .to_owned(),
+                        crate::i18n::t("app-local-model-mode-is-on-but-no-2").to_owned(),
                     )));
                     return Ok(());
                 };
@@ -9935,7 +10130,9 @@ impl App {
                     Some(manager) if manager.healthy_instance(candidate, ctx, flavor).is_some()
                 );
                 if notice_llama {
-                    notify(AgentEvent::notice("starting the local model…"));
+                    notify(AgentEvent::notice(crate::i18n::t(
+                        "app-starting-the-local-model",
+                    )));
                 }
                 match llama {
                     Some(manager) => match manager.ensure_running(candidate, ctx, flavor) {
@@ -9954,9 +10151,9 @@ impl App {
                                 state,
                                 sidecar_info: None,
                             });
-                            notify(AgentEvent::finished(FinishReason::Error(format!(
-                                "the local model failed to start: {err} — retry, pick another model, \
-                                 or switch to an endpoint in :settings"
+                            notify(AgentEvent::finished(FinishReason::Error(crate::i18n::ta(
+                                "app-the-local-model-failed-to-start-err",
+                                &[("err", format!("{err}"))],
                             ))));
                             return Ok(());
                         }
@@ -9967,7 +10164,8 @@ impl App {
                             sidecar_info: None,
                         });
                         notify(AgentEvent::finished(FinishReason::Error(
-                            "no home directory: the local model cannot be managed".to_owned(),
+                            crate::i18n::t("app-no-home-directory-the-local-model-cannot")
+                                .to_owned(),
                         )));
                         return Ok(());
                     }
@@ -9981,14 +10179,18 @@ impl App {
             let notice_start = config.tools.open_terminal.enabled
                 && !matches!(&sidecar, Some(s) if s.healthy_instance().is_some());
             if notice_start {
-                notify(AgentEvent::notice("starting the terminal service…"));
+                notify(AgentEvent::notice(crate::i18n::t(
+                    "app-starting-the-terminal-service",
+                )));
             }
             // The same courtesy for the managed web-search service.
             let notice_searxng = config.tools.searxng.enabled
                 && config.tools.searxng.managed
                 && !matches!(&searxng, Some(s) if s.healthy_instance().is_some());
             if notice_searxng {
-                notify(AgentEvent::notice("starting web search…"));
+                notify(AgentEvent::notice(crate::i18n::t(
+                    "app-starting-web-search",
+                )));
             }
 
             // The sidecar is only needed when the Open Terminal tools are
@@ -10004,8 +10206,9 @@ impl App {
                                 state,
                                 sidecar_info: None,
                             });
-                            notify(AgentEvent::finished(FinishReason::Error(format!(
-                                "the terminal service failed to start: {err}"
+                            notify(AgentEvent::finished(FinishReason::Error(crate::i18n::ta(
+                                "app-the-terminal-service-failed-to-start-err",
+                                &[("err", format!("{err}"))],
                             ))));
                             return Ok(());
                         }
@@ -10016,7 +10219,8 @@ impl App {
                             sidecar_info: None,
                         });
                         notify(AgentEvent::finished(FinishReason::Error(
-                            "no home directory: the terminal service cannot be managed".to_owned(),
+                            crate::i18n::t("app-no-home-directory-the-terminal-service-cannot")
+                                .to_owned(),
                         )));
                         return Ok(());
                     }
@@ -10039,15 +10243,16 @@ impl App {
                     Some(searxng) => match searxng.ensure_running() {
                         Ok(info) => Some(info),
                         Err(err) => {
-                            notify(AgentEvent::notice(format!(
-                                "web search is unavailable: {err}"
+                            notify(AgentEvent::notice(crate::i18n::ta(
+                                "app-web-search-is-unavailable-err",
+                                &[("err", format!("{err}"))],
                             )));
                             None
                         }
                     },
                     None => {
                         notify(AgentEvent::notice(
-                            "no home directory: web search cannot be managed".to_owned(),
+                            crate::i18n::t("app-no-home-directory-web-search-cannot-be").to_owned(),
                         ));
                         None
                     }
@@ -10076,8 +10281,9 @@ impl App {
                     info.api_key.clone(),
                 );
                 if let Err(err) = sidecar_client.set_session_cwd(&state.session_id, cwd) {
-                    notify(AgentEvent::notice(format!(
-                        "could not sync the agent's working directory: {err}"
+                    notify(AgentEvent::notice(crate::i18n::ta(
+                        "app-could-not-sync-the-agent-s-working",
+                        &[("err", format!("{err}"))],
                     )));
                 }
             }
@@ -10125,8 +10331,9 @@ impl App {
                             summary: report.summary,
                         });
                     }
-                    Err(err) => notify(AgentEvent::notice(format!(
-                        "compaction failed: {err} — the turn proceeds without it"
+                    Err(err) => notify(AgentEvent::notice(crate::i18n::ta(
+                        "app-compaction-failed-err-the-turn-proceeds-without",
+                        &[("err", format!("{err}"))],
                     ))),
                 }
             }
@@ -10409,8 +10616,13 @@ impl App {
                     turn.auto_approved.push(command.clone());
                 }
                 self.notice = Some((
-                    rule.map(|r| format!("trust: '{r}' is now auto-approved (this session only)"))
-                        .unwrap_or_else(|| "trust: nothing to add".to_owned()),
+                    rule.map(|r| {
+                        crate::i18n::ta(
+                            "app-trust-r-is-now-auto-approved-this",
+                            &[("r", format!("{r}"))],
+                        )
+                    })
+                    .unwrap_or_else(|| crate::i18n::t("app-trust-nothing-to-add").to_owned()),
                     Instant::now(),
                 ));
                 self.dirty = true;
@@ -10432,11 +10644,11 @@ impl App {
                 }
                 self.notice = Some((
                     added.map_or_else(
-                        || "trust: nothing to add".to_owned(),
+                        || crate::i18n::t("app-trust-nothing-to-add-2").to_owned(),
                         |text| {
-                            format!(
-                                "explicit trust: '{text}' is allowed for this session only \
-                                 (overrides the danger rule)"
+                            crate::i18n::ta(
+                                "app-explicit-trust-text-is-allowed-for-this",
+                                &[("text", format!("{text}"))],
                             )
                         },
                     ),
@@ -10453,9 +10665,7 @@ impl App {
                 // command — and it names the two real escapes instead of
                 // dead-ending (task 109, DC-096, requirement 6).
                 self.notice = Some((
-                    "dangerous commands can't be trusted with `a` — press `A` to allow this \
-                     exact command, or `:go` to let the session run on its own"
-                        .to_owned(),
+                    crate::i18n::t("app-dangerous-commands-can-t-be-trusted-with").to_owned(),
                     Instant::now(),
                 ));
                 self.dirty = true;
@@ -10564,8 +10774,9 @@ impl App {
     fn queue_line(&mut self, line: String) {
         if !self.human.push(line) {
             self.notice = Some((
-                format!(
-                    "the prompt queue is full ({QUEUE_MAX}) — wait for the turn, or Esc clears it"
+                crate::i18n::ta(
+                    "app-the-prompt-queue-is-full-queue-max",
+                    &[("QUEUE_MAX", format!("{QUEUE_MAX}"))],
                 ),
                 Instant::now(),
             ));
@@ -10712,7 +10923,10 @@ impl App {
             self.human.queue.clear();
             crate::trace::log(format!("human lane: dropped {dropped} queued prompt(s)"));
             self.notice = Some((
-                format!("dropped {dropped} queued prompt(s)"),
+                crate::i18n::ta(
+                    "app-dropped-dropped-queued-prompt-s",
+                    &[("dropped", format!("{dropped}"))],
+                ),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -10806,7 +11020,7 @@ impl App {
             return;
         }
         let (base_url, key, model) = self.llm_target();
-        let messages = describe_messages(command);
+        let messages = describe_messages(command, &self.config.ui.language);
         let tx = self.describe_tx.clone();
         let Some(turn) = &mut self.turn else {
             return;
@@ -10842,7 +11056,7 @@ impl App {
         }
         if !Self::can_compact(self.ai.is_some(), self.turn.is_some()) {
             self.notice = Some((
-                "no conversation to compact (start an AI conversation first)".to_owned(),
+                crate::i18n::t("app-no-conversation-to-compact-start-an-ai").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -10944,7 +11158,7 @@ impl App {
     fn compress_now(&mut self, focus: Option<String>) {
         if self.turn.is_some() {
             self.notice = Some((
-                "a turn is running — wait for it (or press Esc) before :compress".to_owned(),
+                crate::i18n::t("app-a-turn-is-running-wait-for-it").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -10952,7 +11166,7 @@ impl App {
         }
         if self.ai.is_none() {
             self.notice = Some((
-                "no conversation to compress (start an AI conversation first)".to_owned(),
+                crate::i18n::t("app-no-conversation-to-compress-start-an-ai").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -10962,7 +11176,7 @@ impl App {
         // nothing to measure (and the summary call would still cost a call).
         if crate::agent::compaction::auto_threshold(self.config.llm.context_size).is_none() {
             self.notice = Some((
-                "compaction needs a context size — set one with :settings".to_owned(),
+                crate::i18n::t("app-compaction-needs-a-context-size-set-one").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -10979,7 +11193,7 @@ impl App {
         };
         let Some(plan) = crate::agent::compaction::plan(&session.state, keep_turns) else {
             self.notice = Some((
-                "nothing to compact yet (the conversation is too short)".to_owned(),
+                crate::i18n::t("app-nothing-to-compact-yet-the-conversation-is").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -11045,7 +11259,10 @@ impl App {
                     }
                 }
                 Err(err) => {
-                    self.notice = Some((format!("compaction failed: {err}"), Instant::now()));
+                    self.notice = Some((
+                        crate::i18n::ta("app-compaction-failed-err", &[("err", format!("{err}"))]),
+                        Instant::now(),
+                    ));
                 }
             }
             self.dirty = true;
@@ -11193,12 +11410,15 @@ impl App {
         if self.go_mode() {
             let n = turn.auto_ran;
             let line = if n > 0 {
-                format!(
-                    "ran {n} command{} on its own — AUTO still on (`:go off` stops it)",
-                    if n == 1 { "" } else { "s" }
+                crate::i18n::ta(
+                    "app-ran-n-command-on-its-own-auto",
+                    &[
+                        ("n", format!("{n}")),
+                        ("arg1", format!("{}", if n == 1 { "" } else { "s" })),
+                    ],
                 )
             } else {
-                "AUTO is still on — nothing ran on its own this turn".to_owned()
+                crate::i18n::t("app-auto-is-still-on-nothing-ran-on").to_owned()
             };
             self.notice = Some((line, Instant::now()));
         }
@@ -11236,12 +11456,12 @@ impl App {
                     if self.app_owns_screen {
                         self.deferred_action = Some(AppAction::Quit);
                         self.notice = Some((
-                            "the assistant asked to quit — confirm when the full-screen app exits"
+                            crate::i18n::t("app-the-assistant-asked-to-quit-confirm-when")
                                 .to_owned(),
                             Instant::now(),
                         ));
                     } else {
-                        self.confirm_exit(Some("the assistant"));
+                        self.confirm_exit(Some(&crate::i18n::t("app-the-assistant-2")));
                     }
                 }
                 AppAction::Settings => {
@@ -11250,7 +11470,7 @@ impl App {
                     // modal later would be worse than a notice now).
                     if self.app_owns_screen {
                         self.notice = Some((
-                            "the assistant asked to open settings — exit the full-screen app first"
+                            crate::i18n::t("app-the-assistant-asked-to-open-settings-exit")
                                 .to_owned(),
                             Instant::now(),
                         ));
@@ -11512,7 +11732,7 @@ impl App {
         // the gate. `:go off` stays live — it removes a mode, never adds one.
         if self.turn.is_some() {
             self.notice = Some((
-                "a turn is running — Esc stops it first, then :go".to_owned(),
+                crate::i18n::t("app-a-turn-is-running-esc-stops-it-5").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -11520,7 +11740,7 @@ impl App {
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
-                "AI is not configured — :go needs it".to_owned(),
+                crate::i18n::t("app-ai-is-not-configured-go-needs-it").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -11528,7 +11748,7 @@ impl App {
         }
         if self.go_mode() {
             self.notice = Some((
-                "AUTO is already on — `:go off` turns it back off".to_owned(),
+                crate::i18n::t("app-auto-is-already-on-go-off-turns").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -11552,16 +11772,19 @@ impl App {
     fn disable_go(&mut self) {
         self.go_choice = None;
         if !self.go_mode() {
-            self.notice = Some(("AUTO is already off".to_owned(), Instant::now()));
+            self.notice = Some((
+                crate::i18n::t("app-auto-is-already-off").to_owned(),
+                Instant::now(),
+            ));
             self.dirty = true;
             return;
         }
         let policy = ApprovalPolicy::from(self.config.agent.approval_policy);
         self.set_approval_policy(policy);
         self.notice = Some((
-            format!(
-                "AUTO off — back to {}: commands ask again",
-                self.policy_label()
+            crate::i18n::ta(
+                "app-auto-off-back-to-commands-ask-again",
+                &[("arg1", format!("{}", self.policy_label()))],
             ),
             Instant::now(),
         ));
@@ -11572,9 +11795,7 @@ impl App {
         self.go_choice = None;
         self.set_approval_policy(ApprovalPolicy::AutoApprove);
         self.notice = Some((
-            "AUTO on: the assistant runs its commands without asking — `:go off` stops it, \
-             Esc still stops a turn"
-                .to_owned(),
+            crate::i18n::t("app-auto-on-the-assistant-runs-its-commands").to_owned(),
             Instant::now(),
         ));
     }
@@ -11586,8 +11807,8 @@ impl App {
     #[must_use]
     fn policy_label(&self) -> String {
         match self.approval_policy() {
-            ApprovalPolicy::ConfirmRiskyOnly => "confirm risky".to_owned(),
-            ApprovalPolicy::ConfirmAll => "confirm all".to_owned(),
+            ApprovalPolicy::ConfirmRiskyOnly => crate::i18n::t("app-confirm-risky").to_owned(),
+            ApprovalPolicy::ConfirmAll => crate::i18n::t("app-confirm-all").to_owned(),
             ApprovalPolicy::AutoApprove => "auto".to_owned(),
         }
     }
@@ -11607,7 +11828,10 @@ impl App {
             }
             Some(ChoiceDecision::Decline) => {
                 self.go_choice = None;
-                self.notice = Some(("AUTO not enabled".to_owned(), Instant::now()));
+                self.notice = Some((
+                    crate::i18n::t("app-auto-not-enabled").to_owned(),
+                    Instant::now(),
+                ));
                 self.dirty = true;
                 true
             }
@@ -11638,7 +11862,7 @@ impl App {
     fn toggle_afk(&mut self) {
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
-                "AI is not configured — :afk needs it".to_owned(),
+                crate::i18n::t("app-ai-is-not-configured-afk-needs-it").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -11646,7 +11870,7 @@ impl App {
         }
         if self.turn.is_some() {
             self.notice = Some((
-                "AFK rides the running turn — press Esc to stop it (that exits AFK)".to_owned(),
+                crate::i18n::t("app-afk-rides-the-running-turn-press-esc").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -11672,10 +11896,9 @@ impl App {
         }
         self.notice = Some((
             if self.afk {
-                "AFK on: read-only commands auto-run, writes ask for y — Esc or :afk exits"
-                    .to_owned()
+                crate::i18n::t("app-afk-on-read-only-commands-auto-run").to_owned()
             } else {
-                "AFK off".to_owned()
+                crate::i18n::t("app-afk-off").to_owned()
             },
             Instant::now(),
         ));
@@ -11696,7 +11919,7 @@ impl App {
     fn start_new_conversation(&mut self) {
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
-                "AI is not configured — :new needs it".to_owned(),
+                crate::i18n::t("app-ai-is-not-configured-new-needs-it").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -11704,7 +11927,7 @@ impl App {
         }
         if self.turn.is_some() {
             self.notice = Some((
-                "a turn is running — press Esc to stop it, then :new".to_owned(),
+                crate::i18n::t("app-a-turn-is-running-press-esc-to").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -11712,7 +11935,7 @@ impl App {
         }
         if self.ai.is_none() {
             self.notice = Some((
-                "no conversation to clear — the next turn starts fresh".to_owned(),
+                crate::i18n::t("app-no-conversation-to-clear-the-next-turn").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -11724,7 +11947,7 @@ impl App {
         self.pending = PendingLine::new();
         self.shell_log.clear();
         self.notice = Some((
-            "new conversation started — the old one is saved (try :resume)".to_owned(),
+            crate::i18n::t("app-new-conversation-started-the-old-one-is").to_owned(),
             Instant::now(),
         ));
         self.dirty = true;
@@ -11752,7 +11975,7 @@ impl App {
         };
         let Some(source) = source else {
             self.notice = Some((
-                "no session to export (start an AI conversation first)".to_owned(),
+                crate::i18n::t("app-no-session-to-export-start-an-ai").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -11771,9 +11994,9 @@ impl App {
         if clip {
             self.notice = Some((
                 match write_clipboard(&markdown) {
-                    Ok(()) => format!(
-                        "exported {} line(s) to the clipboard",
-                        markdown.lines().count()
+                    Ok(()) => crate::i18n::ta(
+                        "app-exported-line-s-to-the-clipboard",
+                        &[("arg1", format!("{}", markdown.lines().count()))],
                     ),
                     Err(err) => err,
                 },
@@ -11782,7 +12005,7 @@ impl App {
         } else {
             let Some(path) = crate::export::export_path(chrono::Local::now()) else {
                 self.notice = Some((
-                    "export failed: no home directory".to_owned(),
+                    crate::i18n::t("app-export-failed-no-home-directory").to_owned(),
                     Instant::now(),
                 ));
                 self.dirty = true;
@@ -11790,8 +12013,13 @@ impl App {
             };
             self.notice = Some((
                 match crate::export::write_file(&path, &markdown) {
-                    Ok(()) => format!("exported to {}", path.display()),
-                    Err(err) => format!("export failed: {err}"),
+                    Ok(()) => crate::i18n::ta(
+                        "app-exported-to",
+                        &[("arg1", format!("{}", path.display()))],
+                    ),
+                    Err(err) => {
+                        crate::i18n::ta("app-export-failed-err", &[("err", format!("{err}"))])
+                    }
                 },
                 Instant::now(),
             ));
@@ -12152,7 +12380,7 @@ impl App {
             .is_some_and(|turn| turn.approval_pending.is_some())
         {
             self.notice = Some((
-                "answer the approval first (y/N/d/a)".to_owned(),
+                crate::i18n::t("app-answer-the-approval-first-y-n-d-2").to_owned(),
                 Instant::now(),
             ));
             self.dirty = true;
@@ -12170,9 +12398,9 @@ impl App {
                 Ok(()) => {
                     self.panel_focus = PaneFocus::App;
                     self.notice = Some((
-                        format!(
-                            "the turn moved to the side panel — {} brings it back",
-                            input::Chord::Panel.label()
+                        crate::i18n::ta(
+                            "app-the-turn-moved-to-the-side-panel",
+                            &[("arg1", format!("{}", input::Chord::Panel.label()))],
                         ),
                         Instant::now(),
                     ));
@@ -12280,11 +12508,11 @@ impl App {
             let mut text = ghost::ghost_text(self.watcher.line(), suggestion);
             if self.ghost_remembered {
                 // The remembered tag (task 023): dim, after the command.
-                text.push_str(" · remembered");
+                text.push_str(&crate::i18n::t("app-remembered"));
                 if self.ghost_stale {
                     // The drift guard (task 028): the pair has drifted
                     // from reality (missing paths, or a recent failure).
-                    text.push_str(" ⚠ stale?");
+                    text.push_str(&crate::i18n::t("app-stale"));
                 }
             }
             return Some(GhostView {
@@ -12416,7 +12644,10 @@ impl App {
         // the cursor — `compact ▸ <steering text>` (an empty text means
         // the default summary).
         if self.compact_open {
-            let line = format!("compact ▸ {}", self.compact_editor.buffer());
+            let line = crate::i18n::ta(
+                "app-compact",
+                &[("arg1", format!("{}", self.compact_editor.buffer()))],
+            );
             return Some(Overlay {
                 anchor_row,
                 lines: vec![Line::styled(line, auto_tag_style())],
@@ -12649,7 +12880,7 @@ impl App {
             f.buffer_mut()
                 .set_style(area, Style::default().bg(theme::bg()));
             let msg = Line::styled(
-                "shell exited — press any key to quit",
+                crate::i18n::t("app-shell-exited-press-any-key-to-quit"),
                 Style::default().fg(Color::Yellow).bg(theme::bg()).bold(),
             );
             let block = Block::default()
@@ -13628,7 +13859,7 @@ mod tests {
     #[test]
     fn a_deferred_gate_line_says_it_is_waiting() {
         let answerable = approval_line("rm -rf /tmp/x", false);
-        assert!(line_text(&answerable).starts_with(APPROVAL_MARKER));
+        assert!(line_text(&answerable).starts_with(&approval_marker()));
         assert!(answerable
             .spans
             .iter()
@@ -13637,7 +13868,7 @@ mod tests {
         let deferred = approval_line("rm -rf /tmp/x", true);
         let text = line_text(&deferred);
         assert!(
-            text.starts_with(APPROVAL_DEFERRED_MARKER),
+            text.starts_with(&approval_deferred_marker()),
             "the deferred marker: {text:?}"
         );
         assert!(
@@ -13717,7 +13948,7 @@ mod tests {
         push_live_panel_turn(&mut lines, &turn, 40);
         let text: Vec<String> = lines.iter().map(line_text).collect();
         assert!(
-            text.iter().any(|line| line.contains(TRUNCATED_MARKER)),
+            text.iter().any(|line| line.contains(&truncated_marker())),
             "a truncated tail is announced: {text:?}"
         );
         // A committed turn that lost its head to the 4 000-char cap says so too.
@@ -13735,7 +13966,7 @@ mod tests {
         push_panel_turn(&mut lines, &committed, 40);
         let text: Vec<String> = lines.iter().map(line_text).collect();
         assert!(
-            text.iter().any(|line| line.contains(TRUNCATED_MARKER)),
+            text.iter().any(|line| line.contains(&truncated_marker())),
             "a capped history answer is announced: {text:?}"
         );
     }
@@ -13758,7 +13989,7 @@ mod tests {
             }
         }
         let header = compose_panel_header(30, false, 1234, false, plain, plain);
-        assert!(line_text(&header).starts_with("AI · side panel"));
+        assert!(line_text(&header).starts_with(&crate::i18n::t("app-ai-side-panel")));
         assert!(
             !line_text(&header).contains("1234 lines"),
             "the full label does not fit 30 columns: {:?}",
@@ -13774,11 +14005,11 @@ mod tests {
         let narrow = compose_panel_header(16, false, 1234, false, plain, plain);
         assert_eq!(line_text(&narrow), "AI · side panel", "title only");
         let app = compose_panel_header(30, true, 0, false, plain, plain);
-        assert!(line_text(&app).starts_with("AI · app mode"));
+        assert!(line_text(&app).starts_with(&crate::i18n::t("app-ai-app-mode")));
         // The `↓ new` affordance (defect G) yields cells to the label.
         let with_new = compose_panel_header(30, false, 1234, true, plain, plain);
         assert!(
-            line_text(&with_new).ends_with("↓ new"),
+            line_text(&with_new).ends_with(&crate::i18n::t("app-new")),
             "{:?}",
             line_text(&with_new)
         );
@@ -14126,7 +14357,8 @@ mod tests {
             })
             .collect();
         assert!(
-            text.iter().any(|line| line == "> stopped"),
+            text.iter()
+                .any(|line| line == &crate::i18n::t("app-stopped")),
             "stopped line missing: {text:?}"
         );
     }
@@ -14291,7 +14523,7 @@ mod tests {
             &mut activity,
             &mut notes,
             &mut compaction,
-            AgentEvent::Notice("starting the terminal service…".into()),
+            AgentEvent::Notice(crate::i18n::t("app-starting-the-terminal-service").into()),
         );
         apply_event_to_turn(
             &mut answer,
@@ -14472,7 +14704,7 @@ mod tests {
     #[test]
     fn the_reasoning_marker_is_present_iff_reasoning() {
         let lines = commit_body(true, &[], &[], "", None);
-        assert_eq!(lines, vec!["> Reasoning…".to_owned()]);
+        assert_eq!(lines, vec![crate::i18n::t("app-reasoning").to_owned()]);
         assert!(commit_body(false, &[], &[], "", None).is_empty());
     }
 
@@ -14852,7 +15084,7 @@ mod tests {
             lines
                 .iter()
                 .any(|line| line.text.contains("sudo apt install foo")
-                    && line.text.contains(AUTO_TAG)),
+                    && line.text.contains(&auto_tag())),
             "{:?}",
             lines.iter().map(|l| &l.text).collect::<Vec<_>>()
         );
@@ -15154,7 +15386,11 @@ mod tests {
             "half an answer",
             Some(&FinishReason::Stopped),
         );
-        assert_eq!(stopped.last().map(String::as_str), Some("> stopped"));
+        let stopped_line = crate::i18n::t("app-stopped-2");
+        assert_eq!(
+            stopped.last().map(String::as_str),
+            Some(stopped_line.as_str())
+        );
         // Only a real stop gets the line: a finished answer, a round-limit stop
         // and no reason at all do not.
         for reason in [
@@ -15173,7 +15409,7 @@ mod tests {
     #[test]
     fn stopped_line_is_only_for_a_user_stop() {
         let line = stopped_line(Some(&FinishReason::Stopped)).expect("a stop line");
-        assert_eq!(line.text, "> stopped");
+        assert_eq!(line.text, crate::i18n::t("app-stopped-3"));
         assert_eq!(line.kind, TKind::Notice);
         assert!(stopped_line(Some(&FinishReason::FinalAnswer)).is_none());
         assert!(stopped_line(Some(&FinishReason::MaxRounds)).is_none());
@@ -16640,7 +16876,9 @@ mod tests {
         };
         let lines = history_view_lines(&view, 80, 10);
         assert_eq!(lines.len(), 2);
-        assert!(lines[1].to_string().contains("no history yet"));
+        assert!(lines[1]
+            .to_string()
+            .contains(&crate::i18n::t("app-no-history-yet")));
     }
 
     /// Task 010: rendering the clamped overlay into a buffer smaller than the
@@ -16812,15 +17050,20 @@ mod tests {
         };
         let lines = resume_view_lines(&view, 80, 10);
         assert_eq!(lines.len(), 2);
-        assert!(lines[1].to_string().contains("no matching sessions"));
+        assert!(lines[1]
+            .to_string()
+            .contains(&crate::i18n::t("app-no-matching-sessions")));
     }
 
     // ── Task 084: the quit confirmation and the `basher` tool ────────────
 
     #[test]
     fn the_exit_confirmation_names_who_asked() {
-        assert_eq!(exit_choice_line(None), "quit Basher? [y/N]");
-        let asked = exit_choice_line(Some("the assistant"));
+        assert_eq!(
+            exit_choice_line(None),
+            crate::i18n::t("app-quit-basher-y-n")
+        );
+        let asked = exit_choice_line(Some(&crate::i18n::t("app-the-assistant")));
         assert!(asked.contains("the assistant asked to quit Basher"));
         assert!(asked.contains("[y/N]"));
     }
@@ -17214,7 +17457,7 @@ mod tests {
         assert_eq!(turn.activity.len(), 1);
         assert!(turn.activity[0].afk_auto, "the step is tagged");
         let line = head_lines("", false, &turn.activity, &[], None, &[]);
-        assert!(line[0].text.ends_with(AFK_TAG), "{}", line[0].text);
+        assert!(line[0].text.ends_with(&afk_tag()), "{}", line[0].text);
     }
 
     #[test]
@@ -17367,7 +17610,7 @@ mod tests {
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.spans.len(), 2, "{line:?}");
         assert!(line.spans[1].style.add_modifier.contains(Modifier::DIM));
-        assert_eq!(line.spans[1].content.as_ref(), AFK_TAG);
+        assert_eq!(line.spans[1].content.as_ref(), afk_tag());
         // The trust tag wins the slot when (never) both would be set.
         let entry = ActivityEntry {
             auto: true,
@@ -17376,7 +17619,7 @@ mod tests {
         };
         let lines = head_lines("", false, std::slice::from_ref(&entry), &[], None, &[]);
         let line = head_line_to_line(&lines[0]);
-        assert_eq!(line.spans[1].content.as_ref(), AUTO_TAG);
+        assert_eq!(line.spans[1].content.as_ref(), auto_tag());
     }
 
     #[test]
@@ -17549,11 +17792,11 @@ mod tests {
         let lines = head_lines("", false, &entries, &[], None, &[]);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].text.starts_with("> ran: git status ✓"));
-        assert!(lines[0].text.ends_with(AUTO_TAG));
+        assert!(lines[0].text.ends_with(&auto_tag()));
         let line = head_line_to_line(&lines[0]);
         let spans = &line.spans;
         assert_eq!(spans.len(), 2);
-        assert_eq!(spans[1].content.to_string(), AUTO_TAG);
+        assert_eq!(spans[1].content.to_string(), auto_tag());
         assert_eq!(spans[1].style, auto_tag_style());
     }
 
@@ -17613,7 +17856,7 @@ mod tests {
         let client = LlmClient::new(format!("http://127.0.0.1:{port}"), None).with_model("stub");
         let description = client
             .chat(
-                &describe_messages("rm -rf /tmp/x"),
+                &describe_messages("rm -rf /tmp/x", "en"),
                 DESCRIBE_MAX_TOKENS,
                 0.0,
             )

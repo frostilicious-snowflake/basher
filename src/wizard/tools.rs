@@ -350,7 +350,7 @@ impl Tools {
                             setup.progress = Some(progress);
                             setup.phase = SetupPhase::Installing {
                                 stage: None,
-                                detail: "starting…".to_owned(),
+                                detail: crate::i18n::t("tools-starting").to_owned(),
                             };
                         }
                     }

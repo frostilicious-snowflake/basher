@@ -445,8 +445,9 @@ where
         Raw::Word(word) => match word.as_str() {
             "never" | "off" | "false" => Ok(false),
             "always" | "first_launch" | "on" | "true" => Ok(true),
-            other => Err(serde::de::Error::custom(format!(
-                "ui.splash: expected true or false, got `{other}`"
+            other => Err(serde::de::Error::custom(crate::i18n::ta(
+                "mod-ui-splash-expected-true-or-false-got",
+                &[("other", format!("{other}"))],
             ))),
         },
     }
@@ -575,7 +576,13 @@ impl Config {
         }
         let raw = std::fs::read_to_string(path)?;
         serde_json::from_str(&raw).map_err(|err| {
-            AppError::Config(format!("malformed config file {}: {err}", path.display()))
+            AppError::Config(crate::i18n::ta(
+                "mod-malformed-config-file-err",
+                &[
+                    ("arg1", format!("{}", path.display())),
+                    ("err", format!("{err}")),
+                ],
+            ))
         })
     }
 
@@ -583,7 +590,9 @@ impl Config {
     pub fn save(&self) -> Result<(), AppError> {
         match config_path() {
             Some(path) => self.save_to(&path),
-            None => Err(AppError::Config("no config directory available".to_owned())),
+            None => Err(AppError::Config(
+                crate::i18n::t("mod-no-config-directory-available").to_owned(),
+            )),
         }
     }
 
@@ -592,8 +601,12 @@ impl Config {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|err| AppError::Config(format!("failed to serialize config: {err}")))?;
+        let json = serde_json::to_string_pretty(self).map_err(|err| {
+            AppError::Config(crate::i18n::ta(
+                "mod-failed-to-serialize-config-err",
+                &[("err", format!("{err}"))],
+            ))
+        })?;
         std::fs::write(path, json)?;
         Ok(())
     }

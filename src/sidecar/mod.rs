@@ -204,7 +204,10 @@ impl Sidecar {
             if should_reuse(healthy, &state.version) {
                 report(SidecarProgress {
                     stage: SidecarStage::Ready,
-                    detail: format!("✓ running on port {}", state.port),
+                    detail: crate::i18n::ta(
+                        "mod-running-on-port",
+                        &[("arg1", format!("{}", state.port))],
+                    ),
                 });
                 return Ok(SidecarInfo {
                     pid: state.pid,
@@ -282,12 +285,12 @@ impl Sidecar {
 
         report(SidecarProgress {
             stage: SidecarStage::UvBootstrap,
-            detail: "installing uv…".to_owned(),
+            detail: crate::i18n::t("mod-installing-uv").to_owned(),
         });
         uv::ensure_uv(&self.paths.uv_dir).map_err(fail)?;
         report(SidecarProgress {
             stage: SidecarStage::Starting,
-            detail: "starting Open Terminal (first run downloads it)…".to_owned(),
+            detail: crate::i18n::t("mod-starting-open-terminal-first-run-downloads-it").to_owned(),
         });
         let port = free_port().map_err(fail)?;
         let api_key = generate_api_key_random().map_err(fail)?;
@@ -319,7 +322,10 @@ impl Sidecar {
         let child = command
             .spawn()
             .map_err(|err| {
-                AppError::Sidecar(format!("failed to spawn open terminal via uvx: {err}"))
+                AppError::Sidecar(crate::i18n::ta(
+                    "mod-failed-to-spawn-open-terminal-via-uvx",
+                    &[("err", format!("{err}"))],
+                ))
             })
             .map_err(fail)?;
         let pid = child.id();
@@ -334,18 +340,19 @@ impl Sidecar {
                 break;
             }
             if !pid_alive(pid) {
-                return Err(fail(AppError::Sidecar(format!(
-                    "open terminal exited during startup (see {})",
-                    self.paths.log_file.display()
+                return Err(fail(AppError::Sidecar(crate::i18n::ta(
+                    "mod-open-terminal-exited-during-startup-see",
+                    &[("arg1", format!("{}", self.paths.log_file.display()))],
                 ))));
             }
             if Instant::now() >= deadline {
                 let _ = terminate_tree(pid);
-                return Err(fail(AppError::Sidecar(format!(
-                    "open terminal did not become healthy within {}s (first start may download the \
-                     package; see {})",
-                    STARTUP_TIMEOUT.as_secs(),
-                    self.paths.log_file.display()
+                return Err(fail(AppError::Sidecar(crate::i18n::ta(
+                    "mod-open-terminal-did-not-become-healthy-within",
+                    &[
+                        ("arg1", format!("{}", STARTUP_TIMEOUT.as_secs())),
+                        ("arg2", format!("{}", self.paths.log_file.display())),
+                    ],
                 ))));
             }
             std::thread::sleep(HEALTH_POLL_INTERVAL);
@@ -367,7 +374,7 @@ impl Sidecar {
         .map_err(fail)?;
         report(SidecarProgress {
             stage: SidecarStage::Ready,
-            detail: format!("✓ running on port {port}"),
+            detail: crate::i18n::ta("mod-running-on-port-port", &[("port", format!("{port}"))]),
         });
         Ok(info)
     }
@@ -405,9 +412,9 @@ pub fn run_with_timeout(
             Some(_) => return Ok(child.wait_with_output()?),
             None if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
-                return Err(AppError::Sidecar(format!(
-                    "it took longer than {} s and was stopped",
-                    timeout.as_secs()
+                return Err(AppError::Sidecar(crate::i18n::ta(
+                    "mod-it-took-longer-than-s-and-was",
+                    &[("arg1", format!("{}", timeout.as_secs()))],
                 )));
             }
             None => std::thread::sleep(std::time::Duration::from_millis(50)),
@@ -479,8 +486,12 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// Entropy failure aborts sidecar startup loudly.
 pub fn generate_api_key_random() -> Result<String, AppError> {
     let mut bytes = [0u8; API_KEY_BYTES];
-    getrandom::fill(&mut bytes)
-        .map_err(|err| AppError::Sidecar(format!("no system entropy source: {err}")))?;
+    getrandom::fill(&mut bytes).map_err(|err| {
+        AppError::Sidecar(crate::i18n::ta(
+            "mod-no-system-entropy-source-err",
+            &[("err", format!("{err}"))],
+        ))
+    })?;
     Ok(hex_encode(&bytes))
 }
 
@@ -527,8 +538,9 @@ pub fn terminate_pid(pid: u32) -> Result<(), AppError> {
     if err.kind() == std::io::ErrorKind::NotFound {
         return Ok(());
     }
-    Err(AppError::Sidecar(format!(
-        "failed to send SIGTERM to pid {pid}: {err}"
+    Err(AppError::Sidecar(crate::i18n::ta(
+        "mod-failed-to-send-sigterm-to-pid-pid",
+        &[("pid", format!("{pid}")), ("err", format!("{err}"))],
     )))
 }
 
@@ -551,8 +563,9 @@ pub fn terminate_pid(pid: u32) -> Result<(), AppError> {
         // exited between the liveness probe and now): nothing to do. Access
         // denied is a real process we may not touch: report it.
         if code == ERROR_ACCESS_DENIED {
-            return Err(AppError::Sidecar(format!(
-                "could not open pid {pid} to terminate it (access denied)"
+            return Err(AppError::Sidecar(crate::i18n::ta(
+                "mod-could-not-open-pid-pid-to-terminate",
+                &[("pid", format!("{pid}"))],
             )));
         }
         return Ok(());
@@ -568,8 +581,9 @@ pub fn terminate_pid(pid: u32) -> Result<(), AppError> {
         // SAFETY: `GetLastError` reads the calling thread's last error.
         let code = unsafe { GetLastError() };
         if code == ERROR_ACCESS_DENIED {
-            return Err(AppError::Sidecar(format!(
-                "could not terminate pid {pid} (access denied)"
+            return Err(AppError::Sidecar(crate::i18n::ta(
+                "mod-could-not-terminate-pid-pid-access-denied",
+                &[("pid", format!("{pid}"))],
             )));
         }
         return Ok(());
@@ -604,8 +618,9 @@ pub fn terminate_group(pid: u32) -> Result<(), AppError> {
     if err.kind() == std::io::ErrorKind::NotFound {
         return Ok(());
     }
-    Err(AppError::Sidecar(format!(
-        "failed to send SIGTERM to the process group {pid}: {err}"
+    Err(AppError::Sidecar(crate::i18n::ta(
+        "mod-failed-to-send-sigterm-to-the-process",
+        &[("pid", format!("{pid}")), ("err", format!("{err}"))],
     )))
 }
 

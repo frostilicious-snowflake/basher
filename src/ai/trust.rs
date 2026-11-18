@@ -153,14 +153,19 @@ impl TrustRules {
     /// `2 prefix rules: docker compose, git status`.
     fn prefix_summary(&self) -> String {
         if self.rules.is_empty() {
-            return "no prefix rules".to_owned();
+            return crate::i18n::t("trust-no-prefix-rules").to_owned();
         }
         let joined: Vec<String> = self.rules.iter().map(|r| r.display()).collect();
-        format!(
-            "{} prefix rule{}: {}",
-            self.rules.len(),
-            if self.rules.len() == 1 { "" } else { "s" },
-            joined.join(", ")
+        crate::i18n::ta(
+            "trust-prefix-rule",
+            &[
+                ("arg1", format!("{}", self.rules.len())),
+                (
+                    "arg2",
+                    format!("{}", if self.rules.len() == 1 { "" } else { "s" }),
+                ),
+                ("arg3", format!("{}", joined.join(", "))),
+            ],
         )
     }
 
@@ -172,14 +177,14 @@ impl TrustRules {
         let mut parts = vec![
             format!("policy: {policy}"),
             if auto {
-                "AUTO on".to_owned()
+                crate::i18n::t("trust-auto-on").to_owned()
             } else {
-                "AUTO off".to_owned()
+                crate::i18n::t("trust-auto-off").to_owned()
             },
             self.prefix_summary(),
         ];
         if self.explicit.is_empty() {
-            parts.push("no explicit commands".to_owned());
+            parts.push(crate::i18n::t("trust-no-explicit-commands").to_owned());
         } else {
             let joined: Vec<String> = self
                 .explicit
@@ -192,7 +197,7 @@ impl TrustRules {
                 joined.join(", ")
             ));
         }
-        format!("trust — {}", parts.join(" · "))
+        crate::i18n::ta("trust-trust", &[("arg1", format!("{}", parts.join(" · ")))])
     }
 }
 
@@ -244,10 +249,19 @@ command do, including any visible side effects. No preamble, no markdown.";
 
 pub const DESCRIBE_MAX_TOKENS: u32 = 200;
 
-/// The messages for the describe call.
-pub fn describe_messages(command: &str) -> Vec<ChatMessage> {
+/// The messages for the describe call, for the `ui.language` setting in
+/// `language`.
+///
+/// The description is one sentence rendered in the UI, so it follows the
+/// interface language (DC-100) — the same sentence the main prompt carries.
+pub fn describe_messages(command: &str, language: &str) -> Vec<ChatMessage> {
+    let mut system = DESCRIBE_SYSTEM_PROMPT.to_owned();
+    if let Some(line) = crate::i18n::prompt_language_line(language) {
+        system.push(' ');
+        system.push_str(&line);
+    }
     vec![
-        ChatMessage::system(DESCRIBE_SYSTEM_PROMPT),
+        ChatMessage::system(system),
         ChatMessage::user(format!("Command: {command}")),
     ]
 }
@@ -304,7 +318,7 @@ mod tests {
         assert!(
             rules
                 .render_report("confirm risky", false)
-                .contains("no prefix rules"),
+                .contains(&crate::i18n::t("trust-no-prefix-rules")),
             "nothing was stored"
         );
     }
@@ -397,7 +411,10 @@ mod tests {
         rules.add_explicit("sudo systemctl restart nginx");
         let report = rules.render_report("confirm risky", false);
         assert!(report.contains("policy: confirm risky"), "{report}");
-        assert!(report.contains("AUTO off"), "{report}");
+        assert!(
+            report.contains(&crate::i18n::t("trust-auto-off")),
+            "{report}"
+        );
         assert!(report.contains("1 prefix rule: git status"), "{report}");
         assert!(
             report.contains("sudo systemctl restart nginx (explicit)"),
@@ -406,9 +423,12 @@ mod tests {
 
         let empty = TrustRules::new().render_report("auto", true);
         assert!(empty.contains("no prefix rules"), "{empty}");
-        assert!(empty.contains("no explicit commands"), "{empty}");
+        assert!(
+            empty.contains(&crate::i18n::t("trust-no-explicit-commands")),
+            "{empty}"
+        );
         assert!(empty.contains("policy: auto"), "{empty}");
-        assert!(empty.contains("AUTO on"), "{empty}");
+        assert!(empty.contains(&crate::i18n::t("trust-auto-on")), "{empty}");
     }
 
     #[test]
@@ -484,7 +504,7 @@ mod tests {
 
     #[test]
     fn describe_messages_and_sanitize() {
-        let msgs = describe_messages("git push --force");
+        let msgs = describe_messages("git push --force", "en");
         assert_eq!(msgs.len(), 2);
         assert!(msgs[0].content.contains("one short sentence"));
         assert!(msgs[1].content.contains("git push --force"));
