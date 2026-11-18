@@ -9,6 +9,21 @@ and this project adheres to semantic versioning.
 
 ### Added
 
+- **Basher 0.20.4 — Windows support: PowerShell aliases reach the router.** A
+  line that starts with a name your PowerShell profile defines now goes to the
+  shell instead of the assistant, exactly as a bash or zsh alias does (DC-067).
+  The profile set is resolved the way PowerShell itself resolves `$PROFILE` —
+  through `dirs::document_dir()`, so a OneDrive-redirected or localised
+  Documents folder still works, plus the AllUsers profiles best-effort — and one
+  lexical parser learns both dialects in the same pass: `Set-Alias`/`New-Alias`
+  (and `sal`/`nal`) in any parameter order, and `function`/`filter` with an
+  optional scope. PowerShell keywords are matched case-insensitively, the POSIX
+  arms are untouched, and aliases stay over-approximated on purpose: a name that
+  no longer exists falls through to the `command not found` seam, which is
+  recoverable, while a name that wrongly reaches the assistant is not. Aliases
+  created by `Import-Module` or inside a script cannot be seen — the seam is the
+  safety net in that direction (task 118).
+
 - **Basher 0.20.2 — Windows support: packaging.** `scripts/dist.ps1` is the one
   documented command, and it runs from a *plain* PowerShell: it finds the Visual
   Studio installation through `vswhere`, sets up the MSVC environment in a child

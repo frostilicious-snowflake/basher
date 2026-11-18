@@ -86,13 +86,52 @@ profile-defined name goes to the shell instead of the assistant.
 
 ## Definition of done
 
-- [ ] Profile aliases and functions route to the shell on Windows
-- [ ] Session-typed `Set-Alias` routes immediately
-- [ ] POSIX parsing unchanged (existing tests untouched and green)
-- [ ] Pure tests for every shape; no real profile read in tests
-- [ ] CHANGELOG + version; card moved to `tasks/done/`
+- [x] Profile aliases and functions route to the shell on Windows — the parser,
+      the profile resolver and the routing decision are unit-tested with
+      injected bases and a temp profile (`intent::route` → `Route::Shell`).
+      **Not verified against a live profile**: this machine has no PowerShell
+      profile at all (all four `$PROFILE` paths absent), and the implementer
+      deliberately did not create one in the user's OneDrive Documents
+- [x] Session-typed `Set-Alias` routes immediately — `learn` matches it. See the
+      gap in the session summary: the *line router* still does not know
+      PowerShell cmdlets, so a typed `Set-Alias` reaches the assistant
+- [x] POSIX parsing unchanged (all 11 pre-existing tests pass untouched)
+- [x] Pure tests for every shape; no real profile read in tests
+- [x] CHANGELOG + version 0.20.4; card keeps a status line and moves to
+      `tasks/done/` only when the branch merges
 
 ## References
 
 - DC-067 (alias routing), DC-044 (line router), DC-025 (seams).
-- 062 (PowerShell shell + seam needle).
+- 062 (PowerShell shell + seam needle). 123 (the line-router gap this card's
+  reports surfaced).
+
+## Session summary
+
+Implemented 2026-11-18 on `task-062-windows-support` (not merged to `main`; the
+owner builds macOS off this branch).
+
+- **One file**: `src/input/shell_defs.rs`, +510/−37. `names(shell, home)`'s
+  signature is unchanged, so `src/app.rs`'s call site stayed untouched.
+- **Resolver**: `dirs::document_dir()` + `%ProgramFiles%`/`%SystemRoot%` give
+  PowerShell's six profile paths in its own read order; the pure part takes
+  injected bases, so tests never read a real profile. Verified on this machine
+  that `dirs::document_dir()` really is the OneDrive-redirected
+  `C:\Users\khash\OneDrive\Documents` — a `home/Documents` join would have read
+  the wrong folder, which is exactly why the card specified the `dirs` lookup.
+- **Parser**: one lexical pass, both dialects. PowerShell keywords are matched
+  case-insensitively (PowerShell is), POSIX keywords stay case-sensitive, and a
+  statement starts at a line start or `;` — deliberately not `{`, which keeps
+  the POSIX output byte-identical. `Remove-Alias`/`-Option ReadOnly` are
+  over-approximated per the card's recommendation.
+- **Notable finding (carded as 123)**: a `Set-Alias ll ls` line typed at the
+  prompt is still routed to the *assistant*, because `intent::route` knows
+  neither PowerShell cmdlets nor `Set-Alias`, and the line has no shell
+  operator. `learn` does fire, so the router learns a name PowerShell never
+  defined. Fixing it means a Windows-gated cmdlet list in `intent.rs` — a file
+  outside this card's scope, and one where a global addition would change unix
+  behaviour.
+- **Unverified**: live routing in the TUI (no profile on this machine, and no
+  interactive session was driven); PowerShell Core on unix
+  (`~/.config/powershell/…`) is not read; the `cmd.exe` fallback keeps the bash
+  fallback list.
