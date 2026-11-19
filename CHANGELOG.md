@@ -20,10 +20,14 @@ and this project adheres to semantic versioning.
   **scrollable reply overlay** — one item per line, **all** of them, Esc/q to
   close, arrows/PageUp/PageDown/Home/End to scroll — instead of a one-line
   notice, and a **status notice** no longer expires on a 1.5 s timer: it stays
-  until the next key. **Every picker** (the palette, `:undo`, `Ctrl+R`,
-  `:resume`, the reply overlay) now anchors at the **top of the grid** and may
-  use its full height, so `:help` on a nearly-full screen shows the whole list
-  instead of its last line. And a **`:`-line recovered at a stale Enter** (after
+  until the next key. Every picker (the palette, `:undo`, `Ctrl+R`, `:resume`,
+  the reply overlay) is now drawn as a **floating box**: a `bar_bg`-filled,
+  bordered panel over the grid, cleared before it paints so the banner or shell
+  output behind it can never bleed through — closing it reveals that content
+  again (the grid is repainted every frame). **A picker** therefore also
+  anchors at the **top of the grid** and may use its full height, so `:help` on
+  a nearly-full screen shows the whole list instead of its last line. And a
+  **`:`-line recovered at a stale Enter** (after
   ↑ history recall, Tab, a yank …) finally runs its built-in instead of leaking
   `:notes` to bash — the "some commands are flaky" report (the mirror
   reconcile, task 107, only fed the router).

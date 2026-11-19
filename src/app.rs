@@ -559,8 +559,14 @@ struct TLine {
     kind: TKind,
 }
 
-/// The composed inline transcript overlay (DC-019): the anchor screen row
-/// (one below the shell cursor) and the visible lines (the tail).
+/// A composed inline overlay (DC-019): the anchor screen row (one below the
+/// shell cursor) and the visible lines (the tail).
+///
+/// A **picker** (the palette, `:undo`, `Ctrl+R`, `:resume`, the reply overlay)
+/// is drawn as a floating **box** — a bordered, filled panel over the grid, so
+/// the content behind it (the startup banner, shell output) never bleeds
+/// through. The transcript, the choices and the lane are plain lines painted
+/// directly over the grid.
 #[derive(Debug, Clone)]
 struct Overlay {
     /// The screen row (0-based within the visible screen) where the first
@@ -573,6 +579,31 @@ struct Overlay {
     /// turn's transcript is visible and the marker survived the tail cap.
     /// Left-click target for toggling the streamed reasoning (DC-060).
     reasoning_row: Option<usize>,
+    /// Whether to draw a floating box (fill + border) around the lines.
+    is_boxed: bool,
+}
+
+impl Overlay {
+    /// A plain overlay (the transcript, a choice, the lane): no frame — the
+    /// lines paint directly over the grid.
+    fn plain(anchor_row: usize, lines: Vec<Line<'static>>, reasoning_row: Option<usize>) -> Self {
+        Self {
+            anchor_row,
+            lines,
+            reasoning_row,
+            is_boxed: false,
+        }
+    }
+
+    /// A boxed picker overlay: a bordered, `bar_bg`-filled floating box.
+    fn boxed(anchor_row: usize, lines: Vec<Line<'static>>) -> Self {
+        Self {
+            anchor_row,
+            lines,
+            reasoning_row: None,
+            is_boxed: true,
+        }
+    }
 }
 
 /// A picker's modal transition (task 102, DC-089), resolved before the draw
@@ -2485,32 +2516,57 @@ fn death_reason(thread_finished: bool, has_reason: bool) -> Option<FinishReason>
     })
 }
 
-/// Draw the inline transcript overlay (plain lines, no borders) into `f`,
-/// starting at the anchor row. The lines are already capped to fit by
-/// [`App::compose_overlay`], and [`overlay_area`] re-clamps them to the
-/// grid's bottom as a defense (task 010).
+/// Draw the composed overlay into `f`, starting at the anchor row.
+///
+/// A plain overlay (the transcript, a choice, the lane) paints its lines
+/// directly. A boxed picker paints a floating box first: a `bar_bg` fill
+/// behind an all-sides border, then its lines inside — so the grid content
+/// underneath (a banner, shell output) can never bleed through the box. The
+/// lines are already capped to fit by [`App::compose_overlay`], and
+/// [`overlay_area`] re-clamps the box to the grid's bottom as a defense
+/// (task 010).
 fn draw_overlay(f: &mut ratatui::Frame, overlay: &Overlay, term_area: Rect) {
     let Some(area) = overlay_area(overlay, term_area) else {
         return;
     };
-    f.render_widget(Paragraph::new(&overlay.lines[..area.height as usize]), area);
+    if overlay.is_boxed {
+        let surface = Style::default().bg(theme::bar_bg()).fg(theme::fg());
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme::ansi(8)).bg(theme::bar_bg()))
+            .style(surface);
+        let inner = block.inner(area);
+        // Clear the box area first: a Paragraph only writes the cells its text
+        // covers, so without this the grid's own glyphs (a banner, shell
+        // output) would still show through the gaps between a picker's rows.
+        // `Clear` blanks every symbol; `set_style` then fills the box surface.
+        f.render_widget(ratatui::widgets::Clear, area);
+        f.buffer_mut().set_style(area, surface);
+        f.render_widget(block, area);
+        let rows = (inner.height as usize).min(overlay.lines.len());
+        f.render_widget(Paragraph::new(&overlay.lines[..rows]).style(surface), inner);
+    } else {
+        f.render_widget(Paragraph::new(&overlay.lines[..area.height as usize]), area);
+    }
 }
 
 /// The area the overlay renders into, or `None` when nothing should be
 /// drawn: an out-of-range anchor draws nothing, and the lines are capped to
 /// the space between the anchor and the bottom of the grid, so the overlay
-/// can never paint past the grid's bottom (task 010).
+/// can never paint past the grid's bottom (task 010). A boxed overlay reserves
+/// two extra rows for its top and bottom borders.
 #[must_use]
 fn overlay_area(overlay: &Overlay, term_area: Rect) -> Option<Rect> {
     if overlay.lines.is_empty() {
         return None;
     }
+    let border = u16::from(overlay.is_boxed) * 2;
     let anchor = overlay.anchor_row as u16;
     let height = term_area.height.checked_sub(anchor)?;
     if height == 0 {
         return None;
     }
-    let height = (overlay.lines.len() as u16).min(height);
+    let height = (overlay.lines.len() as u16 + border).min(height);
     Some(Rect::new(
         term_area.x,
         term_area.y + anchor,
@@ -12959,12 +13015,10 @@ impl App {
         // Rows available between the anchor and the bottom of the terminal area.
         let mut capacity = term_area.height.saturating_sub(anchor_row as u16) as usize;
 
-        // BR-018: a picker (the palette, the undo list, the history and session
-        // pickers) is a modal that owns the keyboard, so it is anchored at the
-        // **top of the grid** and may use its full height. Before this it
-        // anchored one row below the shell cursor and was clamped to the grid
-        // bottom, so `:help` on a nearly-full screen had a single row of room
-        // and only the last line was visible.
+        // BR-018 / UX: a picker (the palette, `:undo`, `Ctrl+R`, `:resume`, the
+        // reply overlay) is a modal that owns the keyboard, so it is anchored
+        // at the **top of the grid**, drawn as a floating box, and may use the
+        // full grid — the box's border costs two rows and two columns.
         if self.palette.is_some()
             || self.undo_view.is_some()
             || self.history_view.is_some()
@@ -12972,59 +13026,40 @@ impl App {
             || self.info_view.is_some()
         {
             anchor_row = 0;
-            capacity = term_area.height as usize;
+            capacity = term_area.height.saturating_sub(2) as usize;
         }
+        // The width a picker's rows may use, inside the box's left/right
+        // borders.
+        let picker_width = term_area.width.saturating_sub(2) as usize;
 
-        // The undo list (DC-024): anchored below the shell cursor like the
-        // other overlays, clamped to the terminal bottom by the caller.
         // The command palette (task 046): the only overlay that is pure
         // information, so it wins over everything else.
         if let Some(palette) = &self.palette {
-            let lines = palette_view_lines(palette, term_area.width as usize, capacity);
-            return Some(Overlay {
-                anchor_row,
-                lines,
-                reasoning_row: None,
-            });
+            let lines = palette_view_lines(palette, picker_width, capacity);
+            return Some(Overlay::boxed(anchor_row, lines));
         }
 
         if let Some(view) = &self.undo_view {
             let lines = undo_view_lines(view, capacity);
-            return Some(Overlay {
-                anchor_row,
-                lines,
-                reasoning_row: None,
-            });
+            return Some(Overlay::boxed(anchor_row, lines));
         }
 
         // The history picker (task 019): the same anchor pattern.
         if let Some(view) = &self.history_view {
-            let lines = history_view_lines(view, term_area.width as usize, capacity);
-            return Some(Overlay {
-                anchor_row,
-                lines,
-                reasoning_row: None,
-            });
+            let lines = history_view_lines(view, picker_width, capacity);
+            return Some(Overlay::boxed(anchor_row, lines));
         }
 
         // The session picker (task 020): the same anchor pattern.
         if let Some(view) = &self.resume_view {
-            let lines = resume_view_lines(view, term_area.width as usize, capacity);
-            return Some(Overlay {
-                anchor_row,
-                lines,
-                reasoning_row: None,
-            });
+            let lines = resume_view_lines(view, picker_width, capacity);
+            return Some(Overlay::boxed(anchor_row, lines));
         }
 
         // The reply overlay (BR-017): the scrollable listing of a `:`-command.
         if let Some(view) = &self.info_view {
-            let lines = info_view_lines(view, term_area.width as usize, capacity);
-            return Some(Overlay {
-                anchor_row,
-                lines,
-                reasoning_row: None,
-            });
+            let lines = info_view_lines(view, picker_width, capacity);
+            return Some(Overlay::boxed(anchor_row, lines));
         }
 
         // The compaction steering prompt (task 022): one dim line below
@@ -13035,11 +13070,11 @@ impl App {
                 "app-compact",
                 &[("arg1", format!("{}", self.compact_editor.buffer()))],
             );
-            return Some(Overlay {
+            return Some(Overlay::plain(
                 anchor_row,
-                lines: vec![Line::styled(line, auto_tag_style())],
-                reasoning_row: None,
-            });
+                vec![Line::styled(line, auto_tag_style())],
+                None,
+            ));
         }
 
         // The compacted-context note (task 022): the one-line marker below
@@ -13052,11 +13087,7 @@ impl App {
                     lines.push(Line::styled(piece, auto_tag_style()));
                 }
             }
-            return Some(Overlay {
-                anchor_row,
-                lines,
-                reasoning_row: None,
-            });
+            return Some(Overlay::plain(anchor_row, lines, None));
         }
 
         // Task 085 (DC-072): a full-screen app owns the grid. Basher's own
@@ -13098,11 +13129,7 @@ impl App {
                     .into_iter()
                     .map(|text| Line::styled(text, style_for(TKind::Approval)))
                     .collect();
-                return Some(Overlay {
-                    anchor_row,
-                    lines,
-                    reasoning_row: None,
-                });
+                return Some(Overlay::plain(anchor_row, lines, None));
             }
             if !self.human.is_active() {
                 return None;
@@ -13125,11 +13152,7 @@ impl App {
                 ));
             }
             debug_assert_fit(width, "lane", &lines);
-            return Some(Overlay {
-                anchor_row,
-                lines,
-                reasoning_row: None,
-            });
+            return Some(Overlay::plain(anchor_row, lines, None));
         };
 
         // The transcript as ratatui lines: the styled head (reasoning marker,
@@ -13267,11 +13290,7 @@ impl App {
             lines = lines.split_off(skip);
             reasoning_row = reasoning_row.and_then(|i| i.checked_sub(skip));
         }
-        Some(Overlay {
-            anchor_row,
-            lines,
-            reasoning_row,
-        })
+        Some(Overlay::plain(anchor_row, lines, reasoning_row))
     }
 
     /// Render the "shell exited" screen and wait for a key to quit.
@@ -15760,15 +15779,15 @@ mod tests {
     /// screen.
     #[test]
     fn overlay_reasoning_screen_row_maps_anchor_plus_index() {
-        let overlay = Overlay {
-            anchor_row: 5,
-            lines: vec![
+        let overlay = Overlay::plain(
+            5,
+            vec![
                 Line::from("> the prompt"),
                 Line::from("> Reasoning…"),
                 Line::from("> ran: ls ✓"),
             ],
-            reasoning_row: Some(1),
-        };
+            Some(1),
+        );
         assert_eq!(overlay_reasoning_screen_row(&overlay, 2), Some(8));
         let no_marker = Overlay {
             reasoning_row: None,
@@ -16531,13 +16550,13 @@ mod tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
         // The 9-row grid's last row: the cursor sits there, so the clamped
         // anchor falls back onto it.
-        let overlay = Overlay {
-            anchor_row: overlay_anchor_clamped(overlay_anchor_row(8, 0), 9),
-            lines: vec![Line::from(
+        let overlay = Overlay::plain(
+            overlay_anchor_clamped(overlay_anchor_row(8, 0), 9),
+            vec![Line::from(
                 "unterminated quote: it's — talk to the assistant? [y/N]",
             )],
-            reasoning_row: None,
-        };
+            None,
+        );
         let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
         Paragraph::new(&overlay.lines[..area.height as usize]).render(area, &mut buf);
         let mut text = String::new();
@@ -16849,11 +16868,11 @@ mod tests {
     /// anchor and the bottom of the grid, so it can never paint past it.
     #[test]
     fn overlay_area_clamps_lines_to_the_grid_bottom() {
-        let overlay = Overlay {
-            anchor_row: 5,
-            lines: (0..20).map(|i| Line::from(format!("line {i}"))).collect(),
-            reasoning_row: None,
-        };
+        let overlay = Overlay::plain(
+            5,
+            (0..20).map(|i| Line::from(format!("line {i}"))).collect(),
+            None,
+        );
         let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
         assert_eq!(area.y, 6); // grid_area.y + anchor
         assert_eq!(area.height, 4); // rows 5..=8
@@ -16863,11 +16882,7 @@ mod tests {
     #[test]
     fn overlay_area_draws_nothing_for_an_out_of_range_anchor() {
         for anchor in [9usize, 10, 100] {
-            let overlay = Overlay {
-                anchor_row: anchor,
-                lines: vec![Line::from("x")],
-                reasoning_row: None,
-            };
+            let overlay = Overlay::plain(anchor, vec![Line::from("x")], None);
             assert!(
                 overlay_area(&overlay, grid_area_60x10()).is_none(),
                 "anchor {anchor} must draw nothing"
@@ -16956,13 +16971,13 @@ mod tests {
         assert_eq!(answer, "a sequence from 1 to 5");
 
         // …and a long transcript clamps to the grid's bottom.
-        let overlay = Overlay {
-            anchor_row: 8,
-            lines: (0..30)
+        let overlay = Overlay::plain(
+            8,
+            (0..30)
                 .map(|i| Line::from(format!("transcript {i}")))
                 .collect(),
-            reasoning_row: None,
-        };
+            None,
+        );
         let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
         assert_eq!(area.y + area.height, 10, "never past the grid's bottom");
     }
@@ -17387,11 +17402,11 @@ mod tests {
     #[test]
     fn clamped_overlay_renders_into_a_small_buffer_without_panicking() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 60, 10));
-        let overlay = Overlay {
-            anchor_row: 5,
-            lines: (0..20).map(|i| Line::from(format!("answer {i}"))).collect(),
-            reasoning_row: None,
-        };
+        let overlay = Overlay::plain(
+            5,
+            (0..20).map(|i| Line::from(format!("answer {i}"))).collect(),
+            None,
+        );
         let area = overlay_area(&overlay, grid_area_60x10()).expect("in range");
         // `compose_overlay` tail-caps to the capacity before drawing:
         let skip = overlay.lines.len() - area.height as usize;
