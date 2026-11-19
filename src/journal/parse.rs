@@ -1,12 +1,18 @@
 //! Heuristic command-line analysis for snapshot tracking (task card 013;
-//! statement splitting and in-place editors: task card 076, DC-065).
+//! statement splitting and in-place editors: task card 076, DC-065;
+//! transparent wrappers and the remaining write classes: task card 077,
+//! DC-103).
 //!
 //! v1 is a *heuristic by command class*: a quote-aware tokenizer extracts
 //! the arguments of a small set of destructive command classes (rm, mv,
-//! cp, truncate, shred, `ln -sf`, nano/vim/vi/joe/micro/`emacs -nw`, the
-//! in-place editors `sed -i` / `perl -i` / `ex`, and `patch`) plus the
-//! `>` / `>>` redirect targets. Nothing is ever executed to figure out what
-//! a command does.
+//! cp, truncate, shred, tee, `ln -sf`, nano/vim/vi/joe/micro/`emacs -nw`,
+//! the in-place editors `sed -i` / `perl -i` / `ex`, and `patch`) plus the
+//! `>` / `>>` redirect targets and `dd`'s `of=` operands. Command wrappers
+//! are seen through (task 077): `sudo rm f`, `env FOO=1 rm f`,
+//! `timeout 5 rm f` and `sh -c 'rm f'` are analyzed as the command each
+//! wraps. Nothing is ever executed to figure out what a command does — the
+//! one exception is the *bounded* read of a `patch` diff file for the names
+//! it carries (the single sanctioned filesystem read, DC-103).
 //!
 //! Honesty rules (documented, not failures):
 //! - The line is first cut into **statements** at every unquoted `;`, `&`,
@@ -19,6 +25,16 @@
 //!   when the body is a shell script full of `;` and `|`.
 //! - Leading shell **keywords** (`then`, `do`, `{`, `time`, …) are stepped
 //!   over, so `if x; then rm f; fi` still tracks `f`.
+//! - **Command wrappers are transparent** (task 077, DC-103): `sudo`,
+//!   `env`, `nice`, `ionice`, `nohup`, `timeout`, `stdbuf`, `command`,
+//!   `builtin`, `exec`, `doas`, `runuser`, `su`, `systemd-run`,
+//!   `docker exec` and `flatpak run` step over their own options and their
+//!   leading positionals, then recurse into the command they wrap
+//!   (`sudo -u alice rm f` tracks `f`). `command -v`/`-V` is a query, not a
+//!   run, so nothing is recursed into.
+//! - **A `-c`/`eval` string is re-planned** exactly as the shell would run
+//!   it (`sh -c 'rm f'`, `bash -c "rm $f"`, `eval 'rm f'`), with the same
+//!   expansion rules; the recursion is depth-bounded.
 //! - Unquoted glob characters (`* ? [`) in a path token make that token
 //!   untracked.
 //! - `$VARS` are expanded from the process environment only when *every*
@@ -26,15 +42,27 @@
 //!   makes the token untracked.
 //! - `~` expands to the platform home directory (`$HOME` on unix,
 //!   `USERPROFILE` on Windows); `~user` is untracked.
-//! - [`Plan::untracked`] means the line could not be cut into statements at
-//!   all — an unterminated quote, or a heredoc whose delimiter never
-//!   appears — not "the line used a pipe". Such a line is still journaled,
-//!   with nothing tracked.
+//! - [`Plan::untracked`] is the **honesty flag**: true when the line is not
+//!   fully understood — it could not be cut into statements at all (an
+//!   unterminated quote or a heredoc whose delimiter never appears, a line
+//!   the shell never runs, for which nothing is claimed), *or* a
+//!   statement's targets cannot be known (`xargs rm`, `rm $(cat list)`,
+//!   `find … -delete`, a `patch` whose diff is on stdin). A **mixed** line
+//!   still snapshots the targets it *can* determine (`rm a.txt; xargs rm`
+//!   snapshots `a.txt`).
+//! - Sinks are never tracked: `/dev/null` and other character/block devices
+//!   are dropped by `Journal::snapshot_tracked` (task 077, DC-103), so
+//!   `echo x > /dev/null` leaves no undo-list noise.
 //!
-//! Known gaps (deliberately not guessed at): a destructive command behind a
-//! wrapper (`sudo rm f`, `sh -c 'rm f'`, `xargs rm`); `tee`/`dd of=` targets;
-//! and the files named *inside* a `patch` diff.
+//! Known gaps (deliberately not guessed at): a **backtick** command
+//! substitution read as an argument (`rm \`cat list\``) — only a `$(…)`
+//! leaves the trailing-`$` remnant this module can see; `env -S '…'` and
+//! `flatpak run --command=…`, whose payload is a string the wrapper does
+//! not hand over with `-c`; and a script *file* run by a shell
+//! (`sh script.sh`), whose contents this module deliberately does not read
+//! (it reports such a run as unknowable instead).
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// A file a command may destroy or overwrite (path resolved against the
@@ -50,20 +78,48 @@ pub struct Tracked {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Plan {
     pub tracked: Vec<Tracked>,
-    /// True when unsafe constructs (pipes, `&&`, subshells, …) made the
-    /// whole line untrackable.
+    /// The honesty flag: true when the line is not fully understood — it
+    /// could not be cut into statements at all, or a statement's targets
+    /// cannot be known (`xargs rm`, `rm $(…)`, `find -delete`, a `patch`
+    /// whose diff is on stdin). No new surface (task 077, DC-103).
     pub untracked: bool,
+    /// Private (task 077, DC-103): the line could not be cut into
+    /// statements at all — an unterminated quote, or a heredoc whose
+    /// delimiter never appears — so the shell never runs it. Only such a
+    /// line claims nothing; the public `untracked` deliberately folds this
+    /// distinction together with "a target is unknowable".
+    unparsable: bool,
+}
+
+impl Plan {
+    /// Whether the plan claims nothing at all, because the shell never runs
+    /// the line (an unparsable one). The internal half of the honesty flag
+    /// that [`Plan::untracked`] keeps out of the public surface (DC-103).
+    #[must_use]
+    pub fn claims_nothing(&self) -> bool {
+        self.unparsable
+    }
 }
 
 /// Analyze `line` (running in `cwd`, if known) and report which files to
 /// snapshot.
 #[must_use]
 pub fn plan(line: &str, cwd: Option<&Path>) -> Plan {
+    plan_depth(line, cwd, 0)
+}
+
+/// [`plan`] with a recursion depth (task 077, DC-103): a wrapper's `-c`
+/// string is re-planned one level deeper, bounded by
+/// [`MAX_ANALYZE_DEPTH`] so `sh -c "sh -c …"` terminates.
+fn plan_depth(line: &str, cwd: Option<&Path>, depth: usize) -> Plan {
     let (statements, unparsable) = split_statements(line);
     let mut tracked: Vec<Tracked> = Vec::new();
+    let mut unknowable = false;
     for statement in statements {
         let (tokens, _) = tokenize(&statement);
-        for hit in analyze(&tokens, cwd) {
+        let analysis = analyze_depth(&tokens, cwd, depth);
+        unknowable = unknowable || analysis.unknowable;
+        for hit in analysis.tracked {
             if !tracked.iter().any(|seen| seen.path == hit.path) {
                 tracked.push(hit);
             }
@@ -71,7 +127,8 @@ pub fn plan(line: &str, cwd: Option<&Path>) -> Plan {
     }
     Plan {
         tracked,
-        untracked: unparsable,
+        untracked: unparsable || unknowable,
+        unparsable,
     }
 }
 
@@ -80,6 +137,15 @@ const SHELL_KEYWORDS: &[&str] = &[
     "if", "then", "else", "elif", "fi", "while", "until", "for", "do", "done", "case", "esac",
     "in", "select", "function", "time", "!", "{", "}",
 ];
+
+/// The recursion bound for wrapper unwrapping and `-c`/`eval` string
+/// re-planning (task 077, DC-103): small, so a self-referential string like
+/// `sh -c "sh -c \"…\""` terminates deterministically.
+const MAX_ANALYZE_DEPTH: usize = 8;
+
+/// The bound on the one sanctioned filesystem read: the bytes of a `patch`
+/// diff file this module will read for the names it carries (DC-103).
+const PATCH_DIFF_MAX_BYTES: u64 = 256 * 1024;
 
 /// What a command's option tokens said.
 #[derive(Debug, Default, Clone, Copy)]
@@ -258,8 +324,22 @@ fn push_statement(out: &mut Vec<String>, current: &mut String) {
     current.clear();
 }
 
-/// One statement's redirect targets and command-class arguments.
-fn analyze(tokens: &[String], cwd: Option<&Path>) -> Vec<Tracked> {
+/// One statement's targets, and whether they could all be determined
+/// (task 077, DC-103).
+#[derive(Default)]
+struct Analysis {
+    tracked: Vec<Tracked>,
+    /// True when a target cannot be known (`xargs rm`, `rm $(…)`,
+    /// `find -delete`, a `patch` whose diff is on stdin, or a wrapped
+    /// command that is itself unknowable).
+    unknowable: bool,
+}
+
+/// One statement's redirect targets and command-class arguments, with a
+/// recursion depth bound for wrappers and `-c`/`eval` strings (DC-103).
+fn analyze_depth(tokens: &[String], cwd: Option<&Path>, depth: usize) -> Analysis {
+    let mut out = Analysis::default();
+
     // `then rm f`, `{ rm f`, `time rm f`: the keyword is not the command.
     let mut first = 0;
     while first < tokens.len() && SHELL_KEYWORDS.contains(&tokens[first].as_str()) {
@@ -267,10 +347,8 @@ fn analyze(tokens: &[String], cwd: Option<&Path>) -> Vec<Tracked> {
     }
     let tokens = &tokens[first..];
     if tokens.is_empty() {
-        return Vec::new();
+        return out;
     }
-
-    let mut out: Vec<Tracked> = Vec::new();
 
     // Redirect targets are tracked regardless of the command class
     // (`echo hi > f.txt` truncates f.txt just like `rm f.txt`).
@@ -280,10 +358,23 @@ fn analyze(tokens: &[String], cwd: Option<&Path>) -> Vec<Tracked> {
                 if next == "<" || next == ">" || next == ">>" {
                     continue;
                 }
+                if is_substitution_remnant(next) {
+                    out.unknowable = true;
+                    continue;
+                }
                 if let Some(expanded) = expand(next) {
-                    out.push(resolve(expanded, cwd));
+                    out.tracked.push(resolve(expanded, cwd));
                 }
             }
+        }
+    }
+
+    // A command wrapper is transparent: recurse into what it runs.
+    if depth < MAX_ANALYZE_DEPTH {
+        if let Some(inner) = unwrap_wrapper(tokens, cwd, depth) {
+            out.tracked.extend(inner.tracked);
+            out.unknowable |= inner.unknowable;
+            return out;
         }
     }
 
@@ -292,6 +383,27 @@ fn analyze(tokens: &[String], cwd: Option<&Path>) -> Vec<Tracked> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
+
+    // `xargs rm` / `find … -delete`: the targets come from elsewhere (stdin
+    // or a tree walk), so the line is honestly flagged unknowable.
+    if streamed_targets_unknowable(command, &tokens[1..]) {
+        out.unknowable = true;
+        return out;
+    }
+
+    // `dd`: only `of=` names a path the command writes (`if=` reads).
+    if command == "dd" {
+        analyze_dd(&tokens[1..], cwd, &mut out);
+        return out;
+    }
+
+    // `patch`: the positional operands are targets *and* the diff names
+    // files — read it (the one sanctioned filesystem read, DC-103).
+    if command == "patch" {
+        analyze_patch(&tokens[1..], cwd, &mut out);
+        return out;
+    }
+
     let mut flags = Flags::default();
     let mut args = Vec::new();
     let mut skip_next = false;
@@ -318,23 +430,6 @@ fn analyze(tokens: &[String], cwd: Option<&Path>) -> Vec<Tracked> {
                 match command {
                     // `truncate -s SIZE file`: the size is not a path.
                     "truncate" if name == "s" => skip_next = true,
-                    // `patch`'s value flags name inputs/outputs, not targets.
-                    "patch"
-                        if matches!(
-                            name,
-                            "i" | "input"
-                                | "o"
-                                | "output"
-                                | "d"
-                                | "directory"
-                                | "r"
-                                | "reject-file"
-                                | "p"
-                                | "strip"
-                        ) =>
-                    {
-                        skip_next = true;
-                    }
                     // `sed -i` writes in place; `-e`/`-f` carry the program,
                     // so the positional arguments are all files.
                     "sed" => {
@@ -374,6 +469,8 @@ fn analyze(tokens: &[String], cwd: Option<&Path>) -> Vec<Tracked> {
     let tracks_args = match command {
         "rm" | "shred" | "mv" | "cp" => true,
         "truncate" => true,
+        // `tee` writes (truncating, unless `-a`) every positional file.
+        "tee" => true,
         // `ln` only when the link is forced (`ln -sf`); a plain `ln` that
         // refuses to overwrite destroys nothing.
         "ln" => flags.force,
@@ -385,9 +482,6 @@ fn analyze(tokens: &[String], cwd: Option<&Path>) -> Vec<Tracked> {
         // in-place flag is present, and then the *file* arguments are the
         // targets — the program text is not a path.
         "sed" | "perl" => flags.in_place,
-        // `patch` writes the files it is given on the command line; the ones
-        // named inside the diff are unknowable from here.
-        "patch" => true,
         _ => false,
     };
 
@@ -407,12 +501,681 @@ fn analyze(tokens: &[String], cwd: Option<&Path>) -> Vec<Tracked> {
             // that the suffix and the program were two tokens.
             continue;
         }
+        if is_substitution_remnant(&tok) {
+            // `rm $(cat list)`: the argument came from a command
+            // substitution, so the targets are unknowable from here.
+            out.unknowable = true;
+            continue;
+        }
         if let Some(expanded) = expand(&tok) {
-            out.push(resolve(expanded, cwd));
+            out.tracked.push(resolve(expanded, cwd));
         }
     }
 
     out
+}
+
+/// How a wrapper hands its payload to the real command (task 077, DC-103).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapperPayload {
+    /// The remaining tokens are the command (`sudo`, `timeout`, …).
+    Remainder,
+    /// The value of a flag in `string_flags` is a shell string to re-plan
+    /// (`sh -c`); a bare operand is a script *file*, whose contents are not
+    /// read — an unknowable run.
+    ShellString,
+    /// `su -c` / `runuser -c`: without the flag the wrapper starts an
+    /// interactive login and runs nothing yet.
+    CommandString,
+    /// `eval`: the whole remaining argument list is one shell string.
+    Joined,
+}
+
+/// One command wrapper the classifier sees through (task 077, DC-103). One
+/// row encodes: the flags whose value is the next token, the flags that
+/// carry the shell string, the flags that turn it into a query, the count
+/// of leading positionals to skip, and how the payload is handed over.
+struct Wrapper {
+    name: &'static str,
+    /// A required second token (`docker exec`, `flatpak run`).
+    subcommand: Option<&'static str>,
+    /// Flags whose value is the next token (`sudo -u alice`).
+    value_flags: &'static [&'static str],
+    /// Flags carrying the shell string to re-plan (`-c`).
+    string_flags: &'static [&'static str],
+    /// Flags that make it a query, not a run (`command -v`).
+    query_flags: &'static [&'static str],
+    /// Leading positional arguments to skip before the command
+    /// (`timeout`'s DURATION, `docker exec`'s CONTAINER, …).
+    skip_positionals: usize,
+    payload: WrapperPayload,
+}
+
+impl Wrapper {
+    /// A transparent wrapper that recurses into the command it runs.
+    const fn transparent(name: &'static str, value_flags: &'static [&'static str]) -> Wrapper {
+        Wrapper {
+            name,
+            subcommand: None,
+            value_flags,
+            string_flags: &[],
+            query_flags: &[],
+            skip_positionals: 0,
+            payload: WrapperPayload::Remainder,
+        }
+    }
+
+    /// A shell (`sh -c '…'`); a script operand is not read.
+    const fn shell(name: &'static str) -> Wrapper {
+        Wrapper {
+            name,
+            subcommand: None,
+            value_flags: &[],
+            string_flags: &["c"],
+            query_flags: &[],
+            skip_positionals: 0,
+            payload: WrapperPayload::ShellString,
+        }
+    }
+
+    /// `su`/`runuser`: a `-c` string, else an interactive login.
+    const fn command_string(name: &'static str) -> Wrapper {
+        Wrapper {
+            name,
+            subcommand: None,
+            value_flags: &[
+                "s",
+                "shell",
+                "g",
+                "group",
+                "G",
+                "supp-group",
+                "u",
+                "user",
+                "w",
+                "whitelist-environment",
+            ],
+            string_flags: &["c", "command"],
+            query_flags: &[],
+            skip_positionals: 0,
+            payload: WrapperPayload::CommandString,
+        }
+    }
+}
+
+/// The exhaustive wrapper policy table (owner decision, 2026-11-19; DC-103).
+const WRAPPERS: &[Wrapper] = &[
+    Wrapper::transparent(
+        "sudo",
+        &[
+            "u",
+            "user",
+            "g",
+            "group",
+            "h",
+            "host",
+            "p",
+            "prompt",
+            "C",
+            "close-from",
+            "T",
+            "command-timeout",
+            "r",
+            "role",
+            "t",
+            "type",
+            "U",
+            "other-user",
+            "a",
+            "auth-type",
+            "D",
+            "chdir",
+            "R",
+            "chroot",
+        ],
+    ),
+    Wrapper::transparent("doas", &["u", "C", "n"]),
+    Wrapper::transparent("env", &["u", "unset", "C", "chdir"]),
+    Wrapper::transparent("nice", &["n", "adjustment"]),
+    Wrapper::transparent("ionice", &["c", "class", "n", "classdata", "p", "pid"]),
+    Wrapper::transparent("nohup", &[]),
+    Wrapper {
+        name: "timeout",
+        subcommand: None,
+        value_flags: &["s", "signal", "k", "kill-after"],
+        string_flags: &[],
+        query_flags: &[],
+        // The first positional is the DURATION, not the command.
+        skip_positionals: 1,
+        payload: WrapperPayload::Remainder,
+    },
+    Wrapper::transparent("stdbuf", &["i", "o", "e", "input", "output", "error"]),
+    Wrapper {
+        name: "command",
+        subcommand: None,
+        value_flags: &[],
+        string_flags: &[],
+        // `command -v`/`-V` ask *where* a command is; they do not run it.
+        query_flags: &["v", "V"],
+        skip_positionals: 0,
+        payload: WrapperPayload::Remainder,
+    },
+    Wrapper::transparent("builtin", &[]),
+    Wrapper::transparent("exec", &["a", "argv0"]),
+    Wrapper::shell("sh"),
+    Wrapper::shell("bash"),
+    Wrapper::shell("zsh"),
+    Wrapper::shell("dash"),
+    Wrapper::shell("ksh"),
+    Wrapper::shell("ash"),
+    Wrapper::shell("fish"),
+    Wrapper::command_string("su"),
+    Wrapper::command_string("runuser"),
+    Wrapper::transparent(
+        "systemd-run",
+        &[
+            "p",
+            "property",
+            "u",
+            "unit",
+            "E",
+            "setenv",
+            "t",
+            "timer-property",
+            "d",
+            "description",
+            "W",
+            "working-directory",
+            "M",
+            "machine",
+            "H",
+            "host",
+            "C",
+            "directory",
+        ],
+    ),
+    Wrapper {
+        name: "docker",
+        subcommand: Some("exec"),
+        value_flags: &[
+            "u",
+            "user",
+            "w",
+            "workdir",
+            "e",
+            "env",
+            "env-file",
+            "l",
+            "label",
+            "cidfile",
+            "detach-keys",
+            "entrypoint",
+            "privileged",
+        ],
+        string_flags: &[],
+        query_flags: &[],
+        // The first positional is the CONTAINER, not the command.
+        skip_positionals: 1,
+        payload: WrapperPayload::Remainder,
+    },
+    Wrapper {
+        name: "flatpak",
+        subcommand: Some("run"),
+        value_flags: &[],
+        string_flags: &[],
+        query_flags: &[],
+        // The first positional is the APP id, not the command.
+        skip_positionals: 1,
+        payload: WrapperPayload::Remainder,
+    },
+    Wrapper {
+        name: "eval",
+        subcommand: None,
+        value_flags: &[],
+        string_flags: &[],
+        query_flags: &[],
+        skip_positionals: 0,
+        payload: WrapperPayload::Joined,
+    },
+];
+
+/// If `tokens` starts with a wrapper, return what the wrapper runs
+/// (task 077, DC-103); `None` when it is not a wrapper.
+fn unwrap_wrapper(tokens: &[String], cwd: Option<&Path>, depth: usize) -> Option<Analysis> {
+    let name = Path::new(&tokens[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let spec = WRAPPERS.iter().find(|w| w.name == name)?;
+    let mut rest = &tokens[1..];
+    if let Some(subcommand) = spec.subcommand {
+        if rest.first().map(String::as_str) != Some(subcommand) {
+            return None;
+        }
+        rest = &rest[1..];
+    }
+
+    let mut out = Analysis::default();
+    match spec.payload {
+        WrapperPayload::Joined => {
+            // `eval`: the whole remaining argument list is one string.
+            replan_into(&rest.join(" "), cwd, depth, &mut out);
+            return Some(out);
+        }
+        WrapperPayload::ShellString | WrapperPayload::CommandString => {
+            if let Some(value) = string_flag_value(rest, spec) {
+                replan_into(&value, cwd, depth, &mut out);
+                return Some(out);
+            }
+            // No `-c`: a shell runs the script operand it was given (whose
+            // contents are not read) — an unknowable run. `su`/`runuser`
+            // falls through instead: a plain operand is an interactive
+            // login, but `runuser -u u -- cmd` runs `cmd` directly.
+            if spec.payload == WrapperPayload::ShellString {
+                if rest
+                    .iter()
+                    .any(|t| !t.starts_with('-') && !is_assignment(t))
+                {
+                    out.unknowable = true;
+                }
+                return Some(out);
+            }
+        }
+        WrapperPayload::Remainder => {}
+    }
+
+    // Walk the wrapper's own options and skipped positionals; the command
+    // is what remains.
+    let mut i = 0;
+    let mut skipped = 0usize;
+    while i < rest.len() {
+        let tok = &rest[i];
+        if tok == "--" {
+            i += 1; // end of options: the next token is the command
+            break;
+        }
+        if is_assignment(tok) {
+            i += 1;
+            continue;
+        }
+        let Some(body) = tok.strip_prefix('-') else {
+            if skipped < spec.skip_positionals {
+                skipped += 1;
+                i += 1;
+                continue;
+            }
+            break;
+        };
+        if body.is_empty() {
+            break; // a lone `-` is an operand (e.g. `su -`)
+        }
+        let head = body.trim_start_matches('-');
+        let (flag, inline) = match head.split_once('=') {
+            Some((f, _)) => (f, true),
+            None => (head, false),
+        };
+        if spec.query_flags.contains(&flag) {
+            // `command -v NAME` is a query, not a run.
+            return Some(Analysis::default());
+        }
+        if !inline && spec.value_flags.contains(&flag) {
+            i += 2; // the flag and its value
+            continue;
+        }
+        i += 1;
+    }
+
+    if i >= rest.len() {
+        // No wrapped command (e.g. `sudo -v`): nothing to recurse into.
+        return Some(out);
+    }
+    let inner = analyze_depth(&rest[i..], cwd, depth + 1);
+    out.tracked.extend(inner.tracked);
+    out.unknowable |= inner.unknowable;
+    Some(out)
+}
+
+/// The value of a shell-string flag (`-c`/`--command`) among a wrapper's
+/// leading options, if present.
+fn string_flag_value(rest: &[String], spec: &Wrapper) -> Option<String> {
+    let mut i = 0;
+    while i < rest.len() {
+        let tok = &rest[i];
+        let Some(body) = tok.strip_prefix('-') else {
+            return None;
+        };
+        if body.is_empty() {
+            return None;
+        }
+        let head = body.trim_start_matches('-');
+        let (flag, inline) = match head.split_once('=') {
+            Some((f, value)) => (f, Some(value.to_owned())),
+            None => (head, None),
+        };
+        if spec.string_flags.contains(&flag) {
+            return Some(match inline {
+                Some(value) => value,
+                None => rest.get(i + 1).cloned()?,
+            });
+        }
+        if inline.is_none() && spec.value_flags.contains(&flag) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Re-plan a wrapper's `-c`/`eval` string and merge its targets. A string
+/// the shell would never run (unparsable) claims nothing; an unknowable
+/// string keeps the flag (task 077, DC-103).
+fn replan_into(string: &str, cwd: Option<&Path>, depth: usize, out: &mut Analysis) {
+    let inner = plan_depth(string, cwd, depth + 1);
+    if inner.unparsable {
+        return;
+    }
+    out.tracked.extend(inner.tracked);
+    out.unknowable |= inner.untracked;
+}
+
+/// A leading `NAME=value` operand (`env FOO=1 rm f`): an assignment, never
+/// a command name, so a wrapper steps over it.
+fn is_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A statement cut at `$(` leaves the `$` on the token before the cut: that
+/// token is a command substitution's remnant, and the command's targets are
+/// unknowable from here (task 077, DC-103).
+fn is_substitution_remnant(token: &str) -> bool {
+    token == "$" || token.ends_with('$')
+}
+
+/// `dd`: `of=VALUE` is the write target; `if=` and every other `key=value`
+/// operand is not a path (task 077, DC-103).
+fn analyze_dd(args: &[String], cwd: Option<&Path>, out: &mut Analysis) {
+    for tok in args {
+        if tok == ">" || tok == ">>" || tok == "<" {
+            continue; // redirects are handled by the caller
+        }
+        let Some(value) = tok.strip_prefix("of=") else {
+            continue;
+        };
+        if is_substitution_remnant(value) {
+            out.unknowable = true;
+            continue;
+        }
+        if let Some(expanded) = expand(value) {
+            out.tracked.push(resolve(expanded, cwd));
+        }
+    }
+}
+
+/// `patch`: its positional operands are the files it writes, *and* the diff
+/// names files too. The diff file (`-i`/`--input`, else the second
+/// positional) is the one sanctioned read (task 077, DC-103); a diff on
+/// stdin leaves its targets unknowable.
+fn analyze_patch(args: &[String], cwd: Option<&Path>, out: &mut Analysis) {
+    let mut strip: Option<usize> = None;
+    let mut input: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        // Redirects: `<` reads its target, `>`/`>>` are handled by the
+        // caller — skip the marker and its argument either way.
+        if matches!(tok, "<" | ">" | ">>") {
+            i += 2;
+            continue;
+        }
+        if let Some(body) = tok.strip_prefix("--") {
+            let (flag, inline) = match body.split_once('=') {
+                Some((f, value)) => (f, Some(value.to_owned())),
+                None => (body, None),
+            };
+            match flag {
+                "input" => input = inline.or_else(|| take_value(args, &mut i)),
+                "strip" => {
+                    strip = Some(
+                        inline
+                            .or_else(|| take_value(args, &mut i))
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0),
+                    );
+                }
+                "directory" | "output" | "reject-file" | "basename" => {
+                    let _ = take_value(args, &mut i);
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(body) = tok.strip_prefix('-') {
+            if body.is_empty() {
+                i += 1;
+                continue;
+            }
+            let mut chars = body.chars();
+            let flag = chars.next().unwrap_or(' ');
+            let attached: String = chars.collect();
+            match flag {
+                // `-p1` / `-p 1`: the strip level.
+                'p' => {
+                    let value = if attached.is_empty() {
+                        take_value(args, &mut i)
+                    } else {
+                        Some(attached)
+                    };
+                    strip = Some(value.and_then(|v| v.parse().ok()).unwrap_or(0));
+                }
+                // `-i FILE` / `-iFILE`: the diff file.
+                'i' if attached.is_empty() => {
+                    input = take_value(args, &mut i);
+                }
+                'i' => input = Some(attached),
+                // Short flags that take a separate value.
+                'd' | 'o' | 'r' | 'D' | 'Y' | 'B' | 'V' | 'z' | 'Z' | 'F' | 'T' => {
+                    let _ = take_value(args, &mut i);
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        positionals.push(tok.to_owned());
+        i += 1;
+    }
+
+    // The first positional is the file to patch.
+    if let Some(first) = positionals.first() {
+        if is_substitution_remnant(first) {
+            out.unknowable = true;
+        } else if let Some(expanded) = expand(first) {
+            out.tracked.push(resolve(expanded, cwd));
+        }
+    }
+
+    // The diff: `-i`/`--input`, else the second positional, else stdin.
+    let diff_file = input.or_else(|| positionals.get(1).cloned());
+    let diff_text = diff_file
+        .as_deref()
+        .and_then(expand)
+        .map(|path| resolve_path(path, cwd))
+        .and_then(|path| read_bounded(&path, PATCH_DIFF_MAX_BYTES));
+    match diff_text {
+        Some(text) => {
+            for target in diff_targets(&text, strip.unwrap_or(0)) {
+                if let Some(expanded) = expand(&target) {
+                    out.tracked.push(resolve(expanded, cwd));
+                }
+            }
+        }
+        // The diff is on stdin (or the named file is unreadable): its
+        // targets cannot be known.
+        None => out.unknowable = true,
+    }
+}
+
+/// Take the next argument as a flag's value (advancing `i`), if any.
+fn take_value(args: &[String], i: &mut usize) -> Option<String> {
+    *i += 1;
+    args.get(*i).cloned()
+}
+
+/// Read at most `cap` bytes of `path` — the one sanctioned filesystem read
+/// (task 077, DC-103). `None` when the file cannot be read.
+fn read_bounded(path: &Path, cap: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// The `+++ <path>` targets of a unified diff, with `-pN` stripping and a
+/// `/dev/null` (a deletion) skipped (task 077, DC-103).
+fn diff_targets(diff: &str, strip: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in diff.lines() {
+        let Some(rest) = line.strip_prefix("+++ ") else {
+            continue;
+        };
+        // `+++ b/path/to/file\t<timestamp>`: the path is the first field.
+        let path = rest.split_whitespace().next().unwrap_or("");
+        if path.is_empty() || path == "/dev/null" {
+            continue;
+        }
+        let path = strip_components(path, strip);
+        if !path.is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Strip `n` leading path components (patch's `-pN`). With no `-pN` given
+/// (`n` 0) a git diff's `a/`/`b/` prefix is dropped too, so `+++ b/f` names
+/// the file the patch writes.
+fn strip_components(path: &str, n: usize) -> String {
+    let n = if n == 0 && (path.starts_with("a/") || path.starts_with("b/")) {
+        1
+    } else {
+        n
+    };
+    let mut parts = path.split('/');
+    for _ in 0..n {
+        if parts.next().is_none() {
+            return String::new();
+        }
+    }
+    parts.collect::<Vec<_>>().join("/")
+}
+
+/// `xargs rm` and `find … -delete` destroy targets that come from elsewhere
+/// (stdin / a tree walk): the line is honestly unknowable (task 077,
+/// DC-103).
+fn streamed_targets_unknowable(command: &str, args: &[String]) -> bool {
+    match command {
+        "xargs" => {
+            // The command xargs runs is its first operand (after its own
+            // options, whose values may be attached or separate).
+            let mut i = 0;
+            while i < args.len() {
+                let tok = &args[i];
+                let Some(body) = tok.strip_prefix('-') else {
+                    return is_write_command(&basename(tok));
+                };
+                if body.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                let head = body.trim_start_matches('-');
+                let (flag, inline) = match head.split_once('=') {
+                    Some((f, _)) => (f, true),
+                    None => (head, false),
+                };
+                // A bare `-n`/`--max-args` consumes the next token; an
+                // attached `-n1`/`--max-args=1` does not.
+                let bare = body.len() == 1 || (body.starts_with('-') && !inline);
+                if bare && XARGS_VALUE_FLAGS.contains(&flag) {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            false
+        }
+        // `find … -delete` sweeps the walk; `-exec rm …` runs a writer.
+        "find" => {
+            args.iter().any(|a| a == "-delete")
+                || args
+                    .windows(2)
+                    .any(|w| w[0] == "-exec" && is_write_command(&basename(&w[1])))
+        }
+        _ => false,
+    }
+}
+
+/// `xargs` options whose value is a separate token when written bare.
+const XARGS_VALUE_FLAGS: &[&str] = &[
+    "a",
+    "arg-file",
+    "d",
+    "delimiter",
+    "E",
+    "eof",
+    "I",
+    "i",
+    "L",
+    "l",
+    "n",
+    "max-args",
+    "P",
+    "max-procs",
+    "s",
+    "max-chars",
+];
+
+/// The last path component of a command token (`/bin/rm` → `rm`).
+fn basename(token: &str) -> String {
+    Path::new(token)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// Command names whose targets a streamed invocation (`xargs …`,
+/// `find -exec …`) destroys — conservative, so the line is flagged honestly
+/// (task 077, DC-103).
+fn is_write_command(name: &str) -> bool {
+    matches!(
+        name,
+        "rm" | "shred"
+            | "mv"
+            | "cp"
+            | "truncate"
+            | "ln"
+            | "tee"
+            | "dd"
+            | "sed"
+            | "perl"
+            | "ex"
+            | "patch"
+            | "install"
+            | "chmod"
+            | "chown"
+            | "mkfs"
+    )
 }
 
 /// `perl`'s short option cluster: does it edit in place? `-Mstrict`,
@@ -622,12 +1385,18 @@ fn expand(token: &str) -> Option<String> {
 /// Resolve a (possibly relative) path against the working directory and
 /// classify its privacy.
 fn resolve(expanded: String, cwd: Option<&Path>) -> Tracked {
-    let path = match cwd {
-        Some(dir) if !Path::new(&expanded).is_absolute() => dir.join(&expanded),
-        _ => PathBuf::from(expanded),
-    };
+    let path = resolve_path(expanded, cwd);
     let redact = is_privacy_excluded(&path);
     Tracked { path, redact }
+}
+
+/// Join a (possibly relative) path onto the working directory (when both
+/// are known) — the path form the restore half and the patch diff read use.
+fn resolve_path(expanded: String, cwd: Option<&Path>) -> PathBuf {
+    match cwd {
+        Some(dir) if !Path::new(&expanded).is_absolute() => dir.join(&expanded),
+        _ => PathBuf::from(expanded),
+    }
 }
 
 /// Privacy exclusions (task card 013): the *name* of these files is
@@ -792,9 +1561,16 @@ mod tests {
     /// write that file, and a substitution's inner command still targets one.
     #[test]
     fn compound_lines_track_every_statement() {
+        // `tee` is a write class (task 077): both ends of the pipe count.
         let p = plan("rm a.txt | tee b.txt", Some(cwd().as_path()));
         assert!(!p.untracked);
-        assert_eq!(paths(&p), vec![cwd().join("a.txt").display().to_string()]);
+        assert_eq!(
+            paths(&p),
+            vec![
+                cwd().join("a.txt").display().to_string(),
+                cwd().join("b.txt").display().to_string()
+            ]
+        );
 
         let p = plan("rm a.txt && rm b.txt", Some(cwd().as_path()));
         assert_eq!(
@@ -817,10 +1593,12 @@ mod tests {
         let p = plan("echo $(sed -i 's/a/b/' f.txt)", Some(cwd().as_path()));
         assert_eq!(paths(&p), vec![cwd().join("f.txt").display().to_string()]);
 
-        // Nothing nameable: the substitution's result is unknowable.
+        // Nothing nameable: the substitution's result is unknowable, and
+        // the line says so (task 077, DC-103) rather than being silently
+        // empty.
         let p = plan("rm $(cat list.txt)", Some(cwd().as_path()));
         assert!(p.tracked.is_empty());
-        assert!(!p.untracked);
+        assert!(p.untracked);
     }
 
     /// The owner's report (2026-11-13): an append to `~/.zshrc` through a
@@ -1155,5 +1933,275 @@ mod tests {
             paths(&p),
             vec![cwd().join("my file.txt").display().to_string()]
         );
+    }
+
+    // --- task 077, DC-103: wrappers, `-c` strings, the new classes --------
+
+    /// Every wrapper in the policy table is transparent: the classifier
+    /// steps over the wrapper's own options and leading positionals and
+    /// recurses into the command it wraps.
+    #[test]
+    fn wrappers_are_transparent() {
+        let f = cwd().join("f.txt").display().to_string();
+        for line in [
+            "sudo rm f.txt",
+            "sudo -u alice rm f.txt",
+            "sudo --user=alice rm f.txt",
+            "env FOO=1 rm f.txt",
+            "env -u FOO rm f.txt",
+            "nice -n 10 rm f.txt",
+            "nice --adjustment=10 rm f.txt",
+            "ionice -c 2 -n 7 rm f.txt",
+            "nohup rm f.txt",
+            "timeout 5 rm f.txt",
+            "timeout --signal=KILL 5 rm f.txt",
+            "stdbuf -o0 rm f.txt",
+            "command rm f.txt",
+            "command -p rm f.txt",
+            "builtin rm f.txt",
+            "exec rm f.txt",
+            "exec -a name rm f.txt",
+            "doas rm f.txt",
+            "doas -u alice rm f.txt",
+            "su -c 'rm f.txt'",
+            "runuser -c 'rm f.txt'",
+            "runuser -u alice -- rm f.txt",
+            "systemd-run --user rm f.txt",
+            "docker exec -it container rm f.txt",
+            "docker exec -u root container rm f.txt",
+        ] {
+            let p = plan(line, Some(cwd().as_path()));
+            assert_eq!(paths(&p), vec![f.clone()], "line {line:?}");
+            assert!(!p.untracked, "line {line:?}");
+        }
+
+        // `flatpak run`'s first positional is the APP id, not the command.
+        let p = plan("flatpak run com.example.App", Some(cwd().as_path()));
+        assert!(p.tracked.is_empty());
+        assert!(!p.untracked);
+    }
+
+    /// A wrapper never *reduces* the plain command's tracking: the force
+    /// flag and the privacy exclusion survive unwrapping.
+    #[test]
+    fn wrappers_keep_the_force_flag_and_privacy() {
+        // `ln` only writes when forced — through the wrapper too.
+        assert!(plan("sudo ln a b", Some(cwd().as_path()))
+            .tracked
+            .is_empty());
+        let p = plan("sudo ln -sf target link", Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![
+                cwd().join("target").display().to_string(),
+                cwd().join("link").display().to_string()
+            ]
+        );
+
+        // Privacy exclusions apply after unwrapping.
+        let p = plan("sudo nano ~/.env", Some(cwd().as_path()));
+        assert_eq!(p.tracked.len(), 1);
+        assert!(p.tracked[0].redact);
+        assert!(plan("sudo rm -f .env", Some(cwd().as_path())).tracked[0].redact);
+    }
+
+    /// `command -v`/`-V` ask *where* a command is; they do not run it, so
+    /// nothing is recursed into (task 077).
+    #[test]
+    fn command_v_is_a_query_not_a_run() {
+        for line in ["command -v rm", "command -V rm", "command -p -v rm"] {
+            let p = plan(line, Some(cwd().as_path()));
+            assert!(p.tracked.is_empty(), "line {line:?}");
+            assert!(!p.untracked, "line {line:?}");
+        }
+        // A `-v` that belongs to the wrapped command is not a query.
+        let p = plan("command rm -v f.txt", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("f.txt").display().to_string()]);
+    }
+
+    /// A `-c`/`eval` string is re-planned exactly as the shell would run it.
+    #[test]
+    fn shell_strings_are_replanned() {
+        for (line, file) in [
+            ("sh -c 'rm f.txt'", "f.txt"),
+            ("bash -c 'rm f.txt'", "f.txt"),
+            ("zsh -c 'rm f.txt'", "f.txt"),
+            ("eval 'rm f.txt'", "f.txt"),
+            ("eval rm f.txt", "f.txt"),
+            ("su -c 'rm f.txt'", "f.txt"),
+            ("bash -c 'rm a.txt; rm b.txt'", "a.txt"),
+        ] {
+            let p = plan(line, Some(cwd().as_path()));
+            assert!(
+                paths(&p).contains(&cwd().join(file).display().to_string()),
+                "line {line:?} tracked {:?}",
+                paths(&p)
+            );
+        }
+        // Several statements inside the string are all tracked.
+        let p = plan("sh -c 'rm a.txt; rm b.txt'", Some(cwd().as_path()));
+        assert_eq!(paths(&p).len(), 2);
+        // Nested strings recurse.
+        let p = plan(r#"sh -c 'sh -c "rm two.txt"'"#, Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("two.txt").display().to_string()]);
+
+        // A shell with no `-c` runs the script operand: not read → unknowable.
+        let p = plan("bash script.sh", Some(cwd().as_path()));
+        assert!(p.tracked.is_empty());
+        assert!(p.untracked);
+        // `bash` alone is an interactive shell, not an unknowable run.
+        let p = plan("bash", Some(cwd().as_path()));
+        assert!(!p.untracked);
+    }
+
+    /// `$VARS` inside a `-c` string expand with the same rules.
+    #[test]
+    fn shell_string_expands_variables() {
+        std::env::set_var("BASHER_WRAP_FILE", "wrapped_target.txt");
+        let p = plan(r#"bash -c "rm $BASHER_WRAP_FILE""#, Some(cwd().as_path()));
+        assert_eq!(
+            paths(&p),
+            vec![cwd().join("wrapped_target.txt").display().to_string()]
+        );
+        std::env::remove_var("BASHER_WRAP_FILE");
+    }
+
+    /// The recursion is depth-bounded, so a self-referential chain
+    /// terminates (the test completing is the proof) and the target beyond
+    /// the bound is simply not claimed.
+    #[test]
+    fn shell_string_recursion_is_depth_bounded() {
+        let mut line = String::from("rm deep.txt");
+        for _ in 0..50 {
+            line = format!("eval {line}");
+        }
+        let p = plan(&line, Some(cwd().as_path()));
+        assert!(
+            p.tracked.is_empty(),
+            "past the depth bound nothing is claimed"
+        );
+    }
+
+    /// `tee` writes (truncating unless `-a`) every positional file.
+    #[test]
+    fn tee_tracks_its_positional_files() {
+        assert_eq!(
+            paths(&plan("tee out.txt", Some(cwd().as_path()))),
+            vec![cwd().join("out.txt").display().to_string()]
+        );
+        assert_eq!(
+            paths(&plan("tee -a log.txt", Some(cwd().as_path()))),
+            vec![cwd().join("log.txt").display().to_string()]
+        );
+        let p = plan("tee a.txt b.txt", Some(cwd().as_path()));
+        assert_eq!(paths(&p).len(), 2);
+        // No positional → stdout: nothing to track.
+        assert!(plan("tee", Some(cwd().as_path())).tracked.is_empty());
+    }
+
+    /// `dd`: `of=` is the write target; `if=` and other operands are not.
+    #[test]
+    fn dd_tracks_only_the_of_target() {
+        assert_eq!(
+            paths(&plan(
+                "dd if=/dev/zero of=f.img bs=1M",
+                Some(cwd().as_path())
+            )),
+            vec![cwd().join("f.img").display().to_string()]
+        );
+        assert_eq!(
+            paths(&plan("dd if=in.bin of=out.bin", Some(cwd().as_path()))),
+            vec![cwd().join("out.bin").display().to_string()]
+        );
+        assert_eq!(
+            paths(&plan("dd of=f.img", Some(cwd().as_path()))),
+            vec![cwd().join("f.img").display().to_string()]
+        );
+        // An input alone writes nothing.
+        assert!(plan("dd if=input.img", Some(cwd().as_path()))
+            .tracked
+            .is_empty());
+    }
+
+    /// `patch` reads the diff it is given (the one sanctioned filesystem
+    /// read) and tracks the `+++ ` targets, honouring `-pN` and skipping
+    /// `/dev/null`.
+    #[test]
+    fn patch_reads_the_named_diff_for_its_targets() {
+        let dir = std::env::temp_dir().join(format!("basher-parse-patch-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let diff = dir.join("d.diff");
+        std::fs::write(
+            &diff,
+            "--- a/src/f.rs\n+++ b/src/f.rs\n@@ -1 +1 @@\n-old\n+new\n\
+             --- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n",
+        )
+        .unwrap();
+        let d = diff.display().to_string();
+
+        // `-i` names the diff; `-p1` strips the git `a/`/`b/` prefix.
+        let p = plan(&format!("patch -p1 -i {d}"), None);
+        assert_eq!(paths(&p), vec!["src/f.rs".to_owned()]);
+        assert!(!p.untracked);
+
+        // With no `-pN` a leading `b/` is dropped anyway.
+        let p = plan(&format!("patch --input={d}"), None);
+        assert_eq!(paths(&p), vec!["src/f.rs".to_owned()]);
+
+        // The diff named as the second positional (after the target file).
+        let p = plan(&format!("patch target.rs {d}"), None);
+        assert!(paths(&p).contains(&"target.rs".to_owned()));
+        assert!(paths(&p).contains(&"src/f.rs".to_owned()));
+
+        // A diff on stdin has no file to read: unknowable.
+        let p = plan("patch -p1 < d.diff", None);
+        assert!(p.tracked.is_empty());
+        assert!(p.untracked);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `xargs rm` and `find -delete` destroy targets that come from
+    /// elsewhere: the line is honestly flagged unknowable, while a mixed
+    /// line still snapshots the targets it *can* determine.
+    #[test]
+    fn streamed_targets_are_unknowable() {
+        for line in [
+            "xargs rm",
+            "xargs -0 rm",
+            "xargs -n1 rm",
+            "xargs -I{} rm {}",
+            "find . -name '*.tmp' -delete",
+            "find . -name x -exec rm {} +",
+        ] {
+            let p = plan(line, Some(cwd().as_path()));
+            assert!(p.untracked, "line {line:?}");
+        }
+        // A read-only stream is not unknowable.
+        for line in ["xargs echo", "xargs -n1 grep foo", "find . -name x"] {
+            let p = plan(line, Some(cwd().as_path()));
+            assert!(!p.untracked, "line {line:?}");
+        }
+
+        // A mixed line keeps what it can see.
+        let p = plan("rm a.txt; xargs rm", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("a.txt").display().to_string()]);
+        assert!(p.untracked);
+        let p = plan("rm a.txt; find . -delete", Some(cwd().as_path()));
+        assert_eq!(paths(&p), vec![cwd().join("a.txt").display().to_string()]);
+        assert!(p.untracked);
+    }
+
+    /// The honesty rules hold through a wrapper.
+    #[test]
+    fn honesty_rules_survive_a_wrapper() {
+        // A glob through a wrapper is still a glob (token untracked, line fine).
+        let p = plan("sudo rm *", Some(cwd().as_path()));
+        assert!(p.tracked.is_empty());
+        assert!(!p.untracked);
+        // A command substitution through a wrapper is unknowable.
+        let p = plan("sudo rm $(cat list.txt)", Some(cwd().as_path()));
+        assert!(p.tracked.is_empty());
+        assert!(p.untracked);
     }
 }

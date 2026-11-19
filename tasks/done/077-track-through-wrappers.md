@@ -45,9 +45,10 @@ Acceptance criteria (implemented later, not now):
    planning the string** (which is exactly what the shell will run), and the
    result is unioned like any statement.
 3. `tee` and `dd of=` are write classes; `dd if=` stays a read.
-4. `xargs` (and anything else whose targets genuinely come from stdin) is
-   honestly reported as *uncertain* rather than silently empty — see the open
-   question about the surface below.
+4. Lines whose targets genuinely cannot be known (`xargs rm`, `rm $(cat
+   list)`, `find -delete`) are honestly reported by reusing `Plan.untracked`
+   (owner decision, 2026-11-19) — no new surface — and a mixed line still
+   snapshots the targets it *can* determine.
 5. `/dev/null` (and character/block devices generally) are never tracked as
    files: a sink is not something to restore. Today `echo x > /dev/null` puts
    `/dev/null` in the record's `tracked` list with **no blob** (a char device
@@ -69,11 +70,13 @@ Acceptance criteria (implemented later, not now):
   `wrapper_values` (skip-next) rather than ad-hoc `matches!` arms.
 - Depth limit: the recursion must be bounded (a self-referential string like
   `sh -c "sh -c \"…\""` must terminate). A small depth constant is enough.
-- Alternative to consider at implementation time: a `Plan.uncertain: bool`
-  distinct from `untracked`, so "some of this line's targets are unknowable"
-  can be *recorded* — but see the open question: 076 deliberately dropped the
-  extra list surface at the owner's request, so this needs a decision, and it
-  may belong in a DC-067 rather than in this card.
+- Uncertainty (owner decision, 2026-11-19): reuse `Plan.untracked` as the
+  single "not fully tracked" flag — no new `uncertain` field or list surface
+  (076 dropped that at the owner's request). The *behaviour* to preserve:
+  a mixed line (`rm a.txt; xargs rm`) still snapshots `a.txt`, while an
+  unterminated-quote line (`rm f; echo 'oops`) still claims nothing, because
+  the shell never runs it. Represent the two reasons however is cleanest; the
+  new DC records the choice.
 
 ## Requirements
 
@@ -105,35 +108,33 @@ Acceptance criteria (implemented later, not now):
    snapshotting — decide whether the filter lives in `plan` (path-shaped, pure)
    or in `Journal::snapshot_tracked` (it already calls `std::fs::metadata`; a
    device check there is cheaper and keeps `plan` pure).
-5. **Uncertainty**: decide the `untracked` vs `uncertain` question (open
-   question 1), then make `xargs`-like shapes report honestly.
-6. Docs: amend `DC-065` (or add DC-067) with the wrapper policy table, update
-   the module header's known-gaps list, CHANGELOG `### Fixed`.
+5. **Uncertainty**: reuse `Plan.untracked` (owner decision, 2026-11-19), then
+   make `xargs`-like shapes and `find -delete` report honestly while mixed
+   lines keep their known targets.
+6. **`patch` diff-reader** (in scope, owner decision 2026-11-19): read the
+   diff file named on the line (positional, or `-i`/`--input`), pull the
+   `+++ <path>` targets, honour `-pN` stripping and skip `/dev/null`. This is
+   the one sanctioned filesystem read (requirement 1's exception); bound it and
+   note it prominently.
+7. Docs: write a new DC (next free after DC-102 — DC-103) with the wrapper
+   policy table, update the module header's known-gaps list, CHANGELOG
+   `### Fixed`/`### Added`.
 
-Explicitly deferred (its own card if wanted): reading a `patch` **diff** to find
-`+++ b/file` paths, which needs the input file's bytes at plan time and turns the
-classifier into a filesystem reader for that one case.
+## Resolved (owner, 2026-11-19)
 
-## Open questions
+1. **Unknowable lines** — reuse `Plan.untracked`; no new `uncertain` surface.
+   A mixed line still snapshots the targets it can determine.
+2. **`$VARS` inside `sh -c`/`eval`** — recurse with the same expansion rules
+   (over-approximate); keeps `bash -c "rm $f"`.
+3. **Deferred list is empty** — `xargs`/`find -delete` are `untracked` honesty
+   cases; the `patch` diff-reader is **in scope**.
+4. **Wrapper list is exhaustive** — the ten named plus `doas`, `runuser`, `su`,
+   `systemd-run`, `docker exec`, `flatpak run`, in one data table that encodes
+   flag-with-value skips, "skip N positionals" (timeout's duration, docker's
+   container, flatpak's app id) and a `-c`/string holder.
 
-1. **What do we do with a genuinely unknowable line** (`xargs rm`, `rm $(cat
-   list)`)? Options: (a) leave it silently empty as today; (b) record
-   `uncertain: true` in the record and let `undo list` mention it (this is the
-   surface the owner declined in 076 — "skippa 3"); (c) refuse to snapshot
-   anything and set `untracked` so the journal says "could not track". Owner
-   input needed before implementing step 5.
-2. **`sh -c` recursion and `$VARS`:** the string is expanded by the child shell,
-   so a variable in it may resolve differently than our process environment
-   would. Do we recurse with the same expansion rules (over-approximate) or
-   skip variables inside a `-c` string? Recommendation: same rules — the
-   alternative drops the common `bash -c "rm $f"` case.
-3. **`xargs` with `-I{}`/`-0`** and `find … -delete` are popular enough to
-   deserve their own treatment (`find -delete` deletes what it finds — the
-   targets are the find expression's results, unknowable without running it).
-   Confirm the deferred list.
-4. **Where does the wrapper list stop?** `doas`, `runuser`, `su`, `systemd-run`,
-   `flatpak run`, `docker exec` share the shape; the transparent set should be
-   a data table in the module (easy to extend) rather than one-off arms.
+Also decided: the sink filter lives in `Journal::snapshot_tracked` (skip
+non-regular char/block devices, unix-gated), keeping `plan()` pure.
 
 ## Definition of done
 

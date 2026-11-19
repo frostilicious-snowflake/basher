@@ -1009,6 +1009,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Task 077 (DC-103): one op per new family is *listed* (a tracked file
+    /// with a stored blob) **and** restorable. `sudo rm` (a wrapper),
+    /// `sh -c 'rm …'` (a re-planned string), `tee` and `dd of=` (new write
+    /// classes), and a `patch` whose target comes from the diff it read.
+    #[test]
+    fn the_wrapper_and_new_class_families_are_undoable() {
+        let (journal, base, work) = setup("families");
+
+        // 1. A destructive command behind a wrapper.
+        let wrapped = work.join("wrapped.txt");
+        std::fs::write(&wrapped, b"wrapped v1").unwrap();
+        journal.process("sudo rm wrapped.txt", Some(work.clone()), Author::Ai);
+        std::fs::remove_file(&wrapped).unwrap();
+
+        // 2. A `-c` string.
+        let shelled = work.join("shelled.txt");
+        std::fs::write(&shelled, b"shelled v1").unwrap();
+        journal.process("sh -c 'rm shelled.txt'", Some(work.clone()), Author::Ai);
+        std::fs::remove_file(&shelled).unwrap();
+
+        // 3. `tee` and `dd of=` modify in place.
+        let teed = work.join("teed.txt");
+        std::fs::write(&teed, b"teed v1").unwrap();
+        journal.process("echo v2 | tee teed.txt", Some(work.clone()), Author::Ai);
+        std::fs::write(&teed, b"teed v2\n").unwrap();
+        let imaged = work.join("image.img");
+        std::fs::write(&imaged, b"image v1").unwrap();
+        journal.process(
+            "dd if=/dev/zero of=image.img bs=1",
+            Some(work.clone()),
+            Author::Ai,
+        );
+        std::fs::write(&imaged, b"image v2").unwrap();
+
+        // 4. `patch` reads its diff for the file it writes.
+        let patched = work.join("patched.txt");
+        std::fs::write(&patched, b"patched v1\n").unwrap();
+        std::fs::write(
+            work.join("d.diff"),
+            "--- patched.txt\n+++ patched.txt\n@@ -1 +1 @@\n-patched v1\n+patched v2\n",
+        )
+        .unwrap();
+        journal.process("patch -i d.diff", Some(work.clone()), Author::Ai);
+        std::fs::write(&patched, b"patched v2\n").unwrap();
+
+        // Every family is listed with a stored blob...
+        let records = load_records(journal.journal_dir());
+        let ops = build_ops(&records, 10);
+        assert_eq!(
+            ops.len(),
+            5,
+            "five ops: {:?}",
+            ops.iter().map(|o| &o.line).collect::<Vec<_>>()
+        );
+        assert!(ops.iter().all(Op::has_snapshot), "each op carries a blob");
+        assert!(
+            ops.iter().any(|o| o.line == "sudo rm wrapped.txt"),
+            "the wrapped rm is listed"
+        );
+
+        // ...and restores the pre-change content for each.
+        for (line, path, before) in [
+            ("patch -i d.diff", &patched, b"patched v1\n".as_slice()),
+            ("sudo rm wrapped.txt", &wrapped, b"wrapped v1".as_slice()),
+            ("sh -c 'rm shelled.txt'", &shelled, b"shelled v1".as_slice()),
+            ("echo v2 | tee teed.txt", &teed, b"teed v1".as_slice()),
+            (
+                "dd if=/dev/zero of=image.img bs=1",
+                &imaged,
+                b"image v1".as_slice(),
+            ),
+        ] {
+            let op = ops
+                .iter()
+                .find(|o| o.line == line)
+                .unwrap_or_else(|| panic!("op {line:?} missing"));
+            let report = restore(&journal, op, Author::Human).unwrap();
+            assert!(report.ok(), "{line}: {}", report.summary());
+            assert_eq!(std::fs::read(path).unwrap(), before, "line {line:?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn restore_reverts_a_modified_file_and_undoes_itself() {
         let (journal, base, work) = setup("revert");

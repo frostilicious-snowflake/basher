@@ -9,6 +9,31 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.22.0 — the undo classifier sees through command wrappers, and
+  knows the remaining write classes.** `:undo` offered nothing for the shapes
+  an agent reaches for most often: a destructive command behind a wrapper
+  (`sudo rm -rf build`, `env FOO=1 rm f`, `timeout 5 rm f`) had its target
+  hidden, and `sh -c 'rm f'` / `bash -c "rm $f"` / `eval 'rm f'` put the
+  command inside a quoted string the classifier could not read — each ran,
+  journalled, with `tracked: []`, so the op never reached the undo list (the
+  076 report, one wrapper further out). The classifier now steps over
+  `sudo`, `env`, `nice`, `ionice`, `nohup`, `timeout`, `stdbuf`, `command`,
+  `builtin`, `exec`, `doas`, `runuser`, `su`, `systemd-run`, `docker exec`
+  and `flatpak run` (skipping each one's flags, flag values and leading
+  positionals — `timeout`'s duration, `docker exec`'s container) and
+  re-plans a `-c`/`eval` string exactly as the shell would run it, to a
+  bounded depth. `dd of=` and `tee` join the write classes, and the file
+  names inside a `patch` diff are read (bounded) from the diff named by
+  `-i`/`--input` or positionally — the one sanctioned filesystem read.
+  Lines whose targets genuinely cannot be known (`xargs rm`, `rm $(…)`,
+  `find -delete`) are honestly flagged through the existing `untracked`
+  signal (no new surface), and a mixed line still snapshots what it *can*
+  see (`rm a.txt; xargs rm` keeps `a.txt`). `/dev/null` and other
+  character/block devices are never tracked as files: undoing `echo x >
+  /dev/null` no longer shows "(no snapshot)" noise. Every existing honesty
+  rule and `-f` detection holds through a wrapper (`sudo rm -f f` is still
+  force; `sudo nano ~/.env` still redacts). No new setting or surface.
+
 - **Basher 0.21.2 — the live `> you: …` line is loud.** While a turn ran, the
   human lane's live line (`> you: …`) carried the submitted prompt's cyan accent,
   so it blended into the transcript and was easy to glance past. It is now bold

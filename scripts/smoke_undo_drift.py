@@ -27,6 +27,14 @@ B. External edit *before* the observation: the same command, then the
 C. Clean path: no external edit at all → a single `r` restores the
    pre-state, no warning.
 
+D. The in-place edit (task 076): `sed -i '' 's/v1/v2/' f.txt` is undoable
+   and restores the pre-edit content.
+
+E. A command behind a wrapper (task 077): `env FOO=1 rm f.txt` deletes the
+   file and the op reaches the undo list, restoring the content.
+
+F. A command in a `-c` string (task 077): `sh -c 'rm f.txt'` likewise.
+
 Protocol notes (learned the hard way): the splash plays out with NO keys
 (a skip key would be forwarded as type-ahead); each typed character is
 followed by a master read (an undrained PTY drops input); ratatui only
@@ -344,11 +352,14 @@ def main():
 
     # --- Scenario D: the in-place edit (the owner's report, task 076) ---
     # `sed -i` writes without a redirect, so the classifier used to track
-    # nothing and the op never reached the undo list.
+    # nothing and the op never reached the undo list. (`-i.bak` is the
+    # portable in-place form: BSD sed's `-i ''` is a no-op under GNU sed,
+    # which reads the empty '' as the *script* — the classification of the
+    # BSD form is covered by a unit test.)
     print("=== D: sed -i is undoable ===")
     d = Session("sed")
     d.seed_file("v1\n")
-    d.run_line("sed -i '' 's/v1/v2/' f.txt")
+    d.run_line("sed -i.bak 's/v1/v2/' f.txt")
     checks["D: the sed edit landed"] = d.read_file() == "v2\n"
     listing = phase_text(d.open_undo())
     checks["D: the undo list shows the sed op"] = "sed -i" in listing
@@ -357,8 +368,36 @@ def main():
     checks["D: restore notice"] = "restored" in restored
     codes.append(d.close())
 
-    with open("/tmp/opencode/undo_drift_raw.bin", "wb") as f:
-        f.write(all_data)
+    # --- Scenario E: a command behind a wrapper (task 077, DC-103) ------
+    # `env FOO=1 rm f.txt` used to track nothing (the wrapper hid the
+    # command), so the op never reached the undo list.
+    print("=== E: a wrapped rm is undoable ===")
+    e = Session("wrapper")
+    e.seed_file("v1\n")
+    e.run_line("env FOO=1 rm f.txt")
+    checks["E: the wrapped rm deleted the file"] = not os.path.exists(e.file())
+    listing = phase_text(e.open_undo())
+    checks["E: the undo list shows the wrapped op"] = "rm f.txt" in listing
+    restored = phase_text(type_slow(e.master, "r") + wait_for(e.master, "restored"))
+    checks["E: r restores the deleted file"] = e.read_file() == "v1\n"
+    checks["E: restore notice"] = "restored" in restored
+    codes.append(e.close())
+
+    # --- Scenario F: a command in a `-c` string (task 077, DC-103) ------
+    print("=== F: sh -c 'rm …' is undoable ===")
+    f = Session("shellc")
+    f.seed_file("v1\n")
+    f.run_line("sh -c 'rm f.txt'")
+    checks["F: the sh -c rm deleted the file"] = not os.path.exists(f.file())
+    listing = phase_text(f.open_undo())
+    checks["F: the undo list shows the sh -c op"] = "sh -c" in listing
+    restored = phase_text(type_slow(f.master, "r") + wait_for(f.master, "restored"))
+    checks["F: r restores the deleted file"] = f.read_file() == "v1\n"
+    checks["F: restore notice"] = "restored" in restored
+    codes.append(f.close())
+
+    with open("/tmp/opencode/undo_drift_raw.bin", "wb") as fh:
+        fh.write(all_data)
 
     ok = True
     for name, passed in checks.items():

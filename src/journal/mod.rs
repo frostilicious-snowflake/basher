@@ -285,7 +285,7 @@ impl Journal {
         let plan = parse::plan(line, cwd);
         let mut snap = TrackedSnapshot::default();
 
-        if !plan.untracked {
+        if !plan.claims_nothing() {
             for t in plan.tracked {
                 if t.redact {
                     // Privacy exclusion: the name is journaled, zero bytes
@@ -300,9 +300,11 @@ impl Journal {
                 }
                 // The sync path is bounded: a file larger than the cap is
                 // omitted (its pre-change state is not stored) so the
-                // keystroke path stays fast.
+                // keystroke path stays fast. A character/block device
+                // (`/dev/null`) is a sink, not something to restore, and is
+                // dropped whole (task 077, DC-103).
                 if let Ok(meta) = std::fs::metadata(&t.path) {
-                    if meta.len() > snapshots::SYNC_SNAPSHOT_MAX_BYTES {
+                    if meta.len() > snapshots::SYNC_SNAPSHOT_MAX_BYTES || is_device(&meta) {
                         continue;
                     }
                 }
@@ -506,6 +508,23 @@ fn set_dir_mode(dir: &Path) {
     #[cfg(not(unix))]
     {
         let _ = dir;
+    }
+}
+
+/// Whether `meta` is a character or block device — a sink like `/dev/null`
+/// that is never tracked (task 077, DC-103). Unix-only; always false
+/// elsewhere.
+fn is_device(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let kind = meta.file_type();
+        kind.is_char_device() || kind.is_block_device()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
     }
 }
 
@@ -1034,6 +1053,27 @@ mod tests {
             snap.tracked.is_empty(),
             "over-cap file is omitted: {snap:?}"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Task 077 (DC-103): a device sink (`/dev/null`) is never tracked — it
+    /// is not a file to restore — while a regular file still is.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_sink_is_never_tracked() {
+        let (journal, base, _) = open_journal("sink");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let snap = journal.snapshot_tracked("echo x > /dev/null", Some(&cwd));
+        assert!(
+            snap.tracked.is_empty(),
+            "a char device is a sink, not a target: {snap:?}"
+        );
+
+        std::fs::write(cwd.join("f.txt"), b"keep").unwrap();
+        let snap = journal.snapshot_tracked("echo x > f.txt", Some(&cwd));
+        assert_eq!(snap.tracked.len(), 1);
         let _ = std::fs::remove_dir_all(&base);
     }
 
