@@ -197,11 +197,12 @@ class Session:
 
 def focused_label(session):
     """The label of the focused panel row (the renderer marks it with `>` at
-    column 2; the label starts at column 4). `""` when a bottom button holds
-    the focus (buttons carry no row marker)."""
+    column 3 — one in from the panel's frame border; the label starts at
+    column 5). `""` when a bottom button holds the focus (buttons carry no
+    row marker)."""
     for row in session.screen.display:
-        if len(row) > 4 and row[2] == ">" and row[4:].strip():
-            return row[4:].strip()
+        if len(row) > 5 and row[3] == ">" and row[5:].strip():
+            return row[5:].strip()
     return ""
 
 

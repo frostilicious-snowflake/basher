@@ -2607,12 +2607,12 @@ fn overlay_reasoning_screen_row(overlay: &Overlay, area_y: u16) -> Option<u16> {
 }
 
 /// The absolute screen row of the panel's `> Reasoning…` marker (DC-060):
-/// the panel's top row, plus the header row, plus the marker's row within
-/// the visible body window. `None` when the panel is closed or the marker is
-/// outside the window.
+/// the panel's top row, plus the frame's top border, plus the header row,
+/// plus the marker's row within the visible body window. `None` when the
+/// panel is closed or the marker is outside the window.
 #[must_use]
 fn panel_reasoning_screen_row(reasoning_row: Option<usize>, area_y: u16) -> Option<u16> {
-    reasoning_row.map(|row| area_y.saturating_add(1).saturating_add(row as u16))
+    reasoning_row.map(|row| area_y.saturating_add(2).saturating_add(row as u16))
 }
 
 /// A command the turn started that is still running (task 111, DC-094).
@@ -3138,7 +3138,8 @@ struct PanelView {
     /// The prompt editor rows (`> …` with the reverse-video caret), bottom
     /// aligned in the panel.
     input: Vec<Line<'static>>,
-    /// The caret's `(column, row)` relative to the panel area.
+    /// The caret's `(column, row)` relative to the panel's inner area (the
+    /// frame's border excluded).
     cursor: (u16, u16),
     /// The row (within `body`, 0-based) of the live turn's `> Reasoning…`
     /// marker, when it is visible in the window — the left-click target for
@@ -5856,7 +5857,8 @@ impl App {
     /// 090, DC-077). A release copies only after a real drag, so a click that
     /// merely focuses the panel never clobbers the clipboard.
     fn handle_panel_selection_mouse(&mut self, mouse: &MouseEvent, area: Rect) {
-        let body_height = usize::from(area.height.saturating_sub(2));
+        // The frame's two border rows and the header row are not body.
+        let body_height = usize::from(area.height.saturating_sub(3));
         let lines_len = self.panel_lines().len();
         let window = panel_body_window(
             lines_len,
@@ -6752,6 +6754,10 @@ impl App {
     ///    just unlikely (DC-091).
     fn compose_panel_view(&mut self, area: Rect) -> PanelView {
         let focused = self.panel_focus == PaneFocus::Panel;
+        // The panel's frame (the picker's box) consumes one column and one
+        // row on each side: the content composes to the block's inner rect,
+        // so every line fits the inner width and the rows fill the inner
+        // height (header, body, prompt).
         let width = usize::from(area.width.saturating_sub(2)).max(1);
         let title_style = if focused {
             Style::default()
@@ -6763,8 +6769,9 @@ impl App {
 
         // The prompt grows up to three rows (defect D); the body shrinks by
         // exactly the rows it uses and the prompt never paints over the
-        // header (defect H).
-        let total = usize::from(area.height);
+        // header (defect H). `total` is the frame's inner height: the border
+        // consumes one row on top and one on the bottom.
+        let total = usize::from(area.height.saturating_sub(2));
         let (mut input, cursor_rel) = panel_input_line(
             self.panel_editor.buffer(),
             self.panel_editor.cursor(),
@@ -9747,7 +9754,9 @@ fn panel_body_window(
 }
 
 /// The body `(line, column)` a pointer position inside the panel points at
-/// (task 090), or `None` when it is outside the body rows.
+/// (task 090), or `None` when it is outside the body rows. The frame's
+/// border and the header row keep the body clear of the panel's top edge:
+/// one column in from the left, two rows down from the top.
 #[must_use]
 fn panel_body_point(
     area: Rect,
@@ -9756,7 +9765,7 @@ fn panel_body_point(
 ) -> Option<(usize, usize)> {
     let (start, count) = window;
     let body_x = area.x.saturating_add(1);
-    let body_y = area.y.saturating_add(1);
+    let body_y = area.y.saturating_add(2);
     if mouse.row < body_y || mouse.column < body_x {
         return None;
     }
@@ -10061,39 +10070,42 @@ fn panel_input_line(
 
 /// Paint the side panel (task 058): a Basher-owned surface in the chrome
 /// background (DC-046), a header row, the transcript, and the prompt rows.
-/// One column of padding on each side keeps the text off the edges; while
-/// the panel has focus the hardware cursor sits on its caret.
+/// The panel wears the pickers' frame — a `bar_bg` fill behind an all-sides
+/// border — so the app pane's content can never bleed through its gaps; the
+/// header, body and prompt lay out in the block's inner rect, and while the
+/// panel has focus the hardware cursor sits on its caret.
 ///
-/// The rows are partitioned explicitly — header (row one), body, prompt (the
-/// bottom rows) — so a degenerate height can never paint a body row over the
-/// prompt row or the prompt over the header (defect H): the prompt takes at
-/// most `total - 1` rows and the body gets exactly what is left.
+/// The rows are partitioned explicitly inside that rect — header (row one),
+/// body, prompt (the bottom rows) — so a degenerate height can never paint a
+/// body row over the prompt row or the prompt over the header (defect H):
+/// the prompt takes at most `total - 1` rows and the body gets exactly what
+/// is left.
 fn paint_panel(f: &mut ratatui::Frame, area: Rect, view: PanelView, focused: bool) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let panel_bg = Style::default().bg(theme::bar_bg());
-    f.buffer_mut().set_style(area, panel_bg);
-    if area.width < 3 {
+    let surface = Style::default().bg(theme::bar_bg()).fg(theme::fg());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::ansi(8)).bg(theme::bar_bg()))
+        .style(surface);
+    let inner = block.inner(area);
+    f.buffer_mut().set_style(area, surface);
+    f.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let inner = Rect::new(
-        area.x.saturating_add(1),
-        area.y,
-        area.width.saturating_sub(2),
-        area.height,
-    );
-    let total = usize::from(area.height);
+    let total = usize::from(inner.height);
     let prompt_rows = view.input.len().min(total.saturating_sub(1));
     let body_rows = view.body.len().min(total.saturating_sub(1 + prompt_rows));
     f.render_widget(
-        Paragraph::new(view.header).style(panel_bg),
+        Paragraph::new(view.header).style(surface),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
     if body_rows > 0 {
         let body: Vec<Line<'static>> = view.body.into_iter().take(body_rows).collect();
         f.render_widget(
-            Paragraph::new(body).style(panel_bg),
+            Paragraph::new(body).style(surface),
             Rect::new(
                 inner.x,
                 inner.y.saturating_add(1),
@@ -10105,11 +10117,12 @@ fn paint_panel(f: &mut ratatui::Frame, area: Rect, view: PanelView, focused: boo
     if prompt_rows > 0 {
         let input: Vec<Line<'static>> = view.input.into_iter().take(prompt_rows).collect();
         f.render_widget(
-            Paragraph::new(input).style(panel_bg),
+            Paragraph::new(input).style(surface),
             Rect::new(
                 inner.x,
-                area.y
-                    .saturating_add(area.height.saturating_sub(prompt_rows as u16)),
+                inner
+                    .y
+                    .saturating_add(inner.height.saturating_sub(prompt_rows as u16)),
                 inner.width,
                 prompt_rows as u16,
             ),
@@ -10119,11 +10132,11 @@ fn paint_panel(f: &mut ratatui::Frame, area: Rect, view: PanelView, focused: boo
         let x = inner
             .x
             .saturating_add(view.cursor.0)
-            .min(area.x + area.width.saturating_sub(1));
-        let y = area
+            .min(inner.x + inner.width.saturating_sub(1));
+        let y = inner
             .y
             .saturating_add(view.cursor.1)
-            .min(area.y + area.height.saturating_sub(1));
+            .min(inner.y + inner.height.saturating_sub(1));
         f.set_cursor_position(ratatui::layout::Position { x, y });
     }
 }
@@ -14451,12 +14464,12 @@ mod tests {
     }
 
     /// Task 106, defect H: at a degenerate panel height the paint draws only
-    /// rows that exist — never a body row over the prompt row, never a prompt
-    /// over the header.
+    /// rows that exist inside the frame — never a body row over the prompt
+    /// row, never a prompt over the header, and never content over a border.
     #[test]
     fn the_panel_paint_never_overlaps_at_a_degenerate_height() {
         use ratatui::backend::TestBackend;
-        for height in 1u16..=4 {
+        for height in 1u16..=5 {
             let area = Rect::new(0, 0, 32, height);
             let backend = TestBackend::new(32, height);
             let mut terminal = Terminal::new(backend).expect("terminal");
@@ -14482,21 +14495,31 @@ mod tests {
                     .map(|x| buf[(x, y)].symbol().to_owned())
                     .collect::<String>()
             };
-            assert!(row(0).starts_with(" H"), "header row: {:?}", row(0));
-            if height == 1 {
-                assert_eq!(row(0).trim(), "H", "only the header fits at height 1");
-            } else {
-                assert_eq!(
-                    row(height - 1).trim(),
-                    "> p",
-                    "the prompt owns the last row at height {height}"
+            // The frame's border rows are always drawn and never carry
+            // content (a one-row panel shows only the top border).
+            assert!(row(0).starts_with('┌'), "top border: {:?}", row(0));
+            if height >= 2 {
+                assert!(
+                    row(height - 1).starts_with('└'),
+                    "bottom border: {:?}",
+                    row(height - 1)
                 );
             }
-            if height >= 3 {
-                assert!(row(1).contains("b0"), "the body row: {:?}", row(1));
-            } else {
+            let inner_h = height.saturating_sub(2);
+            if inner_h >= 1 {
+                assert!(row(1).contains('H'), "the header row: {:?}", row(1));
+            }
+            if inner_h >= 3 {
+                assert!(row(2).contains("b0"), "the body row: {:?}", row(2));
+            }
+            if inner_h >= 2 {
                 assert!(
-                    !row(height - 1).contains('b'),
+                    row(height - 2).starts_with("│> p"),
+                    "the prompt owns the last inner row at height {height}: {:?}",
+                    row(height - 2)
+                );
+                assert!(
+                    !row(height - 2).contains('b'),
                     "no body row over the prompt at height {height}"
                 );
             }
@@ -14708,29 +14731,34 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         };
-        // The body starts one column and one row inside the panel's frame and
-        // holds `height - 2` rows.
-        assert_eq!(panel_body_point(area, &at(75, 3), (0, 26)), Some((0, 0)));
-        assert_eq!(panel_body_point(area, &at(80, 5), (0, 26)), Some((2, 5)));
+        // The body starts one column and two rows inside the panel's frame
+        // (the border, then the header row) and holds `height - 3` rows.
+        assert_eq!(panel_body_point(area, &at(75, 4), (0, 25)), Some((0, 0)));
+        assert_eq!(panel_body_point(area, &at(80, 5), (0, 25)), Some((1, 5)));
         assert_eq!(
-            panel_body_point(area, &at(80, 5), (6, 26)),
-            Some((8, 5)),
+            panel_body_point(area, &at(80, 5), (6, 25)),
+            Some((7, 5)),
             "the window's start shifts the body line"
         );
         assert_eq!(
-            panel_body_point(area, &at(74, 5), (0, 26)),
+            panel_body_point(area, &at(74, 5), (0, 25)),
             None,
             "the border"
         );
         assert_eq!(
-            panel_body_point(area, &at(80, 2), (0, 26)),
+            panel_body_point(area, &at(80, 2), (0, 25)),
+            None,
+            "the top border"
+        );
+        assert_eq!(
+            panel_body_point(area, &at(80, 3), (0, 25)),
             None,
             "the header"
         );
         assert_eq!(
-            panel_body_point(area, &at(80, 29), (0, 26)),
+            panel_body_point(area, &at(80, 29), (0, 25)),
             None,
-            "past the body rows"
+            "the bottom border"
         );
     }
 
@@ -15796,11 +15824,12 @@ mod tests {
         assert_eq!(overlay_reasoning_screen_row(&no_marker, 2), None);
     }
 
-    /// DC-060: the panel's marker row — the panel's top plus the header row
-    /// plus the marker's row within the visible body.
+    /// DC-060: the panel's marker row — the panel's top plus the frame's top
+    /// border, plus the header row, plus the marker's row within the visible
+    /// body.
     #[test]
     fn panel_reasoning_screen_row_maps_the_body_row() {
-        assert_eq!(panel_reasoning_screen_row(Some(3), 4), Some(8));
+        assert_eq!(panel_reasoning_screen_row(Some(3), 4), Some(9));
         assert_eq!(panel_reasoning_screen_row(None, 4), None);
     }
 

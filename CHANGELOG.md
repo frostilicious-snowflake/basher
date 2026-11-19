@@ -58,6 +58,31 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.1 — the AI side panel and the settings page wear the pickers'
+  frame.** The two surfaces that sat outside the in-grid pickers' look — the
+  `Ctrl+Alt+B` side panel and the `:settings` panel — now carry the same box
+  the palette, `:undo`, `Ctrl+R`, `:resume` and the reply overlay paint: a
+  `bar_bg` fill behind an all-sides border in the theme's dim border color.
+  The panel's header, transcript and prompt lay out inside that frame (the
+  split keeps its width; the content composes to the inner rect, so the
+  render invariant holds and the transcript's mouse mapping — selection, the
+  `> Reasoning…` toggle — follows the border), and the settings page lays its
+  title, rows, buttons and sub-flows out inside the same frame, with the
+  mouse hit-tests translated into the inner coordinates so focus, clicks and
+  the paint agree. The `?` help box is restyled to match. No behavior change:
+  scrolling, selection, focus, the resize collapse and every settings action
+  are as before.
+
+  Notes on the run: `cargo test` green (1549), `cargo fmt --check` clean.
+  `scripts/smoke_split_panel.py` (29/30) and
+  `scripts/smoke_settings_parity.py` (14/15) each fail exactly one check, and
+  both fail identically on the clean tree (pre-existing on this machine: the
+  panel `:copy` after a stale-mirror submit, and the General section heading
+  that no longer fits a 30-row terminal).
+  `scripts/smoke_app_mode.py`'s last three checks fail on the clean tree too
+  (pre-existing). The parity harness's `focused_label` now reads the row
+  marker one column in, behind the frame.
+
 - **Basher 0.22.0 — the undo classifier sees through command wrappers, and
   knows the remaining write classes.** `:undo` offered nothing for the shapes
   an agent reaches for most often: a destructive command behind a wrapper

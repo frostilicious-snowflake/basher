@@ -501,13 +501,17 @@ fn fetch_hint_line(phase: &fetch::Phase) -> String {
 }
 
 /// Paint the sub-flow. The line model and the layout are the single source
-/// of geometry (same pattern as the main panel).
+/// of geometry (same pattern as the main panel). `ox`/`oy` are the panel
+/// frame's inner origin: the layout is computed for the inner rect, so every
+/// draw is offset by them.
 pub fn render_subflow(
     f: &mut Frame,
     subflow: &Subflow,
     lines: &[SubflowLine],
     layout: &SubflowLayout,
     hovered: Option<usize>,
+    ox: u16,
+    oy: u16,
 ) {
     let title = Style::default().fg(theme::ansi(15)).bold();
     let (title_text, is_success, focused_option, skip_label) = match subflow {
@@ -530,7 +534,7 @@ pub fn render_subflow(
             t("settings-sub-skip-fetch"),
         ),
     };
-    draw(f, 2, 0, &title_text, title);
+    draw(f, 2 + ox, oy, &title_text, title);
 
     for (i, line) in lines.iter().enumerate() {
         let Some(y) = layout.line_y[i] else {
@@ -538,7 +542,13 @@ pub fn render_subflow(
         };
         match line {
             SubflowLine::Header(text) => {
-                draw(f, 2, y, text, Style::default().fg(theme::ansi(15)).bold());
+                draw(
+                    f,
+                    2 + ox,
+                    y + oy,
+                    text,
+                    Style::default().fg(theme::ansi(15)).bold(),
+                );
             }
             SubflowLine::Option { index, label, note } => {
                 let selected = focused_option == Some(*index);
@@ -548,12 +558,18 @@ pub fn render_subflow(
                 } else {
                     Style::default().fg(theme::fg())
                 };
-                draw(f, 2, y, &format!("{marker} {label}"), base);
+                draw(f, 2 + ox, y + oy, &format!("{marker} {label}"), base);
                 // Task 071: the note owns the row below the label — clipped
                 // at the viewport's bottom so it never lands on the next
                 // line's row (or the button's).
                 if !note.is_empty() && y + 1 < layout.viewport_bottom {
-                    draw(f, 6, y + 1, note, Style::default().fg(theme::ansi(8)));
+                    draw(
+                        f,
+                        6 + ox,
+                        y + 1 + oy,
+                        note,
+                        Style::default().fg(theme::ansi(8)),
+                    );
                 }
             }
             SubflowLine::Field {
@@ -569,22 +585,34 @@ pub fn render_subflow(
                     Style::default().fg(theme::fg())
                 };
                 let cursor = if *focused { "▏" } else { "" };
-                draw(f, 2, y, &format!("{marker} {label}: {value}{cursor}"), base);
+                draw(
+                    f,
+                    2 + ox,
+                    y + oy,
+                    &format!("{marker} {label}: {value}{cursor}"),
+                    base,
+                );
             }
             SubflowLine::Meta(text) => {
-                draw(f, 4, y, text, Style::default().fg(theme::ansi(8)));
+                draw(f, 4 + ox, y + oy, text, Style::default().fg(theme::ansi(8)));
             }
             SubflowLine::Command(text) => {
                 draw(
                     f,
-                    4,
-                    y,
+                    4 + ox,
+                    y + oy,
                     &format!("$ {text}"),
                     Style::default().fg(theme::ansi(8)),
                 );
             }
             SubflowLine::Skip => {
-                draw(f, 2, y, &skip_label, Style::default().fg(theme::fg()));
+                draw(
+                    f,
+                    2 + ox,
+                    y + oy,
+                    &skip_label,
+                    Style::default().fg(theme::fg()),
+                );
             }
             SubflowLine::Status { text, kind } => {
                 let style = match kind {
@@ -592,7 +620,7 @@ pub fn render_subflow(
                     StatusKind::Ok => Style::default().fg(theme::ansi(2)).bold(),
                     StatusKind::Err => Style::default().fg(theme::ansi(1)),
                 };
-                draw(f, 2, y, text, style);
+                draw(f, 2 + ox, y + oy, text, style);
             }
         }
     }
@@ -605,15 +633,15 @@ pub fn render_subflow(
     };
     draw(
         f,
-        layout.cancel_rect.x,
-        layout.cancel_rect.y,
+        layout.cancel_rect.x + ox,
+        layout.cancel_rect.y + oy,
         &label,
         Style::default().fg(theme::ansi(15)).bold(),
     );
     draw(
         f,
-        2,
-        layout.hint_y,
+        2 + ox,
+        layout.hint_y + oy,
         &hint_line(subflow),
         Style::default().fg(theme::ansi(8)),
     );

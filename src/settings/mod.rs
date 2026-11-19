@@ -33,6 +33,7 @@ use crossterm::event::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use ratatui::widgets::{Block, Borders};
 use ratatui::Frame;
 use ratatui::Terminal;
 
@@ -2165,6 +2166,11 @@ impl SettingsPanel {
         }
         let model = self.model();
         let lay = layout::layout(self.size.0, self.size.1, &model, self.scroll);
+        // The layout is computed for the frame's inner rect (the border takes
+        // one column and one row on each side), so the pointer is translated
+        // into inner coordinates first.
+        let x = event.column.saturating_sub(1);
+        let y = event.row.saturating_sub(1);
         match event.kind {
             MouseEventKind::ScrollUp => {
                 self.scroll = self.scroll.saturating_sub(3);
@@ -2175,7 +2181,7 @@ impl SettingsPanel {
                 MouseResult::Changed
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                match lay.hit_test(event.column, event.row) {
+                match lay.hit_test(x, y) {
                     HitTarget::Test(r) => {
                         self.run_row_test(r);
                         MouseResult::Changed
@@ -2195,7 +2201,7 @@ impl SettingsPanel {
                 }
             }
             MouseEventKind::Moved => {
-                let hovered = lay.hover(event.column, event.row);
+                let hovered = lay.hover(x, y);
                 if hovered != self.hovered {
                     self.hovered = hovered;
                     MouseResult::Changed
@@ -2215,6 +2221,10 @@ impl SettingsPanel {
         };
         let lines = subflow::build_lines(subflow);
         let lay = subflow::layout_subflow(self.size.0, self.size.1, &lines, self.subflow_scroll);
+        // The sub-flow lays out in the frame's inner rect too (the border
+        // takes one column and one row on each side).
+        let x = event.column.saturating_sub(1);
+        let y = event.row.saturating_sub(1);
         match event.kind {
             MouseEventKind::ScrollUp => {
                 self.subflow_scroll = self.subflow_scroll.saturating_sub(2);
@@ -2225,7 +2235,7 @@ impl SettingsPanel {
                 MouseResult::Changed
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                match lay.hit_test(&lines, event.column, event.row) {
+                match lay.hit_test(&lines, x, y) {
                     subflow::SubflowHit::Cancel => {
                         self.close_subflow();
                         MouseResult::Changed
@@ -2251,7 +2261,7 @@ impl SettingsPanel {
                 }
             }
             MouseEventKind::Moved => {
-                let hit = lay.hit_test(&lines, event.column, event.row);
+                let hit = lay.hit_test(&lines, x, y);
                 let hovered = match hit {
                     subflow::SubflowHit::Option(i) => Some(i),
                     _ => None,
@@ -2368,25 +2378,42 @@ impl SettingsPanel {
     }
 
     /// Paint the panel (the main view, or the open sub-flow).
+    ///
+    /// The panel wears the pickers' frame — an all-sides border in the
+    /// picker's style — and every line lays out inside it: the layout model
+    /// is computed for the frame's inner rect, and each draw is offset by
+    /// the inner origin (the mouse hit-tests subtract the same origin, so
+    /// focus, clicks and the paint always agree).
     pub fn render(&mut self, f: &mut Frame) {
         let area = f.area();
-        self.size = (area.width, area.height);
         paint_background(f);
+        let (block, inner) = panel_frame(area);
+        f.render_widget(block, area);
+        self.size = (inner.width, inner.height);
 
         if let Some(subflow) = &self.subflow {
             let lines = subflow::build_lines(subflow);
-            let lay = subflow::layout_subflow(area.width, area.height, &lines, self.subflow_scroll);
-            subflow::render_subflow(f, subflow, &lines, &lay, self.subflow_hovered);
+            let lay =
+                subflow::layout_subflow(inner.width, inner.height, &lines, self.subflow_scroll);
+            subflow::render_subflow(
+                f,
+                subflow,
+                &lines,
+                &lay,
+                self.subflow_hovered,
+                inner.x,
+                inner.y,
+            );
             return;
         }
 
         let model = self.model();
         let rows = model.flat_rows();
-        let lay = layout::layout(area.width, area.height, &model, self.scroll);
+        let lay = layout::layout(inner.width, inner.height, &model, self.scroll);
         draw(
             f,
-            2,
-            0,
+            inner.x.saturating_add(2),
+            inner.y,
             &t("settings-title"),
             Style::default().fg(theme::ansi(15)).bold(),
         );
@@ -2394,8 +2421,11 @@ impl SettingsPanel {
             let marker = t("settings-unsaved");
             draw(
                 f,
-                area.width.saturating_sub(marker.chars().count() as u16 + 2),
-                0,
+                inner.x
+                    + inner
+                        .width
+                        .saturating_sub(marker.chars().count() as u16 + 2),
+                inner.y,
                 &marker,
                 Style::default().fg(theme::ansi(3)).bold(),
             );
@@ -2419,10 +2449,18 @@ impl SettingsPanel {
                         ),
                         None => title.clone(),
                     };
-                    draw(f, 2, y, &text, Style::default().fg(theme::ansi(15)).bold());
+                    draw(
+                        f,
+                        inner.x.saturating_add(2),
+                        y + inner.y,
+                        &text,
+                        Style::default().fg(theme::ansi(15)).bold(),
+                    );
                 }
                 ContentItem::Gap => {}
-                ContentItem::Row(r) => self.render_row(f, &rows, &lay, *r, y),
+                ContentItem::Row(r) => {
+                    self.render_row(f, &rows, &lay, *r, y, inner.x, inner.y, inner.width)
+                }
             }
         }
         // The model picker, drawn as an overlay under the Model row while the
@@ -2434,11 +2472,11 @@ impl SettingsPanel {
             {
                 if let Some(rect) = lay.row_rects.get(r).copied().flatten() {
                     let visible = self.models.len().min(8) as u16;
-                    let x = rect.x.saturating_add(4);
-                    let width = area.width.saturating_sub(x).max(10);
+                    let x = rect.x.saturating_add(4) + inner.x;
+                    let width = inner.width.saturating_sub(rect.x.saturating_add(4)).max(10);
                     self.model_box.render(
                         f,
-                        Rect::new(x, rect.y.saturating_add(1), width, 1 + visible),
+                        Rect::new(x, rect.y.saturating_add(1) + inner.y, width, 1 + visible),
                     );
                 }
             }
@@ -2456,15 +2494,15 @@ impl SettingsPanel {
             };
             draw(
                 f,
-                lay.save_rect.x,
-                lay.save_rect.y,
+                lay.save_rect.x + inner.x,
+                lay.save_rect.y + inner.y,
                 &t("settings-save-button"),
                 save_style,
             );
             draw(
                 f,
-                lay.cancel_rect.x,
-                lay.cancel_rect.y,
+                lay.cancel_rect.x + inner.x,
+                lay.cancel_rect.y + inner.y,
                 &t("settings-cancel-button"),
                 cancel_style,
             );
@@ -2472,21 +2510,27 @@ impl SettingsPanel {
         if self.filter_open {
             draw(
                 f,
-                2,
-                lay.hint_y,
+                inner.x.saturating_add(2),
+                lay.hint_y + inner.y,
                 &ta("settings-filter-open", &[("text", self.filter.clone())]),
                 Style::default().fg(theme::ansi(15)),
             );
         } else if !self.filter.is_empty() {
             draw(
                 f,
-                2,
-                lay.hint_y,
+                inner.x.saturating_add(2),
+                lay.hint_y + inner.y,
                 &ta("settings-filter-closed", &[("text", self.filter.clone())]),
                 Style::default().fg(theme::ansi(15)),
             );
         } else {
-            draw(f, 2, lay.hint_y, &self.footer_hint(), dim_style());
+            draw(
+                f,
+                inner.x.saturating_add(2),
+                lay.hint_y + inner.y,
+                &self.footer_hint(),
+                dim_style(),
+            );
         }
         if self.help {
             render_help(f);
@@ -2494,8 +2538,19 @@ impl SettingsPanel {
     }
 
     /// Paint one row of the main view (the layout model is the single source
-    /// of geometry).
-    fn render_row(&self, f: &mut Frame, rows: &[SettingsRow], lay: &PanelLayout, r: usize, y: u16) {
+    /// of geometry). `x0`/`y0` are the frame's inner origin: the layout model
+    /// is computed for the inner rect, so every draw is offset by them.
+    fn render_row(
+        &self,
+        f: &mut Frame,
+        rows: &[SettingsRow],
+        lay: &PanelLayout,
+        r: usize,
+        y: u16,
+        x0: u16,
+        y0: u16,
+        inner_width: u16,
+    ) {
         let row = &rows[r];
         let focused = self.focus == r;
         let is_hovered = self.hovered == Some(r);
@@ -2507,16 +2562,23 @@ impl SettingsPanel {
         } else {
             plain_style()
         };
-        draw(f, 2, y, if focused { ">" } else { " " }, base);
+        draw(
+            f,
+            x0.saturating_add(2),
+            y + y0,
+            if focused { ">" } else { " " },
+            base,
+        );
         // Clip the label to its column so a long label never runs into the
         // value/hint column (task 059 added wider labels).
         let label_max = lay.value_x.saturating_sub(5) as usize;
-        draw_clipped(f, 4, y, &row.label, label_max, base);
+        draw_clipped(f, x0.saturating_add(4), y + y0, &row.label, label_max, base);
         // A row with a `[Test]` button ends at its left edge: the value and the
-        // hint must stop short of it, or the two collide (task 075).
+        // hint must stop short of it, or the two collide (task 075). The edge
+        // is the frame's inner right when the row carries no button.
         let text_right = lay
             .test_rect(r)
-            .map_or(f.area().width, |rect| rect.x.saturating_sub(2));
+            .map_or(inner_width, |rect| rect.x.saturating_sub(2));
         match row.kind {
             RowKind::Toggle => {
                 let chip = if row.on {
@@ -2532,30 +2594,30 @@ impl SettingsPanel {
                 if focused || is_hovered {
                     chip_style = chip_style.add_modifier(Modifier::REVERSED);
                 }
-                draw(f, lay.value_x, y, &chip, chip_style);
+                draw(f, lay.value_x + x0, y + y0, &chip, chip_style);
                 let mut value_end = lay.value_x + 8;
                 if !row.value.is_empty() {
                     let max = text_right.saturating_sub(value_end) as usize;
-                    draw_clipped(f, value_end, y, &row.value, max, base);
+                    draw_clipped(f, value_end + x0, y + y0, &row.value, max, base);
                     value_end += row.value.chars().count() as u16;
                 }
                 if let Some(hint) = &row.hint {
                     let x = value_end.saturating_add(2);
                     let max = text_right.saturating_sub(x) as usize;
-                    draw_clipped(f, x, y, hint, max, dim_style());
+                    draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
                 }
             }
             RowKind::Text => {
                 let max = text_right.saturating_sub(lay.value_x) as usize;
-                draw_clipped(f, lay.value_x, y, &row.value, max, base);
+                draw_clipped(f, lay.value_x + x0, y + y0, &row.value, max, base);
                 let value_end = lay.value_x + row.value.chars().count() as u16;
                 if self.editing_row(r) && value_end < text_right {
-                    draw(f, value_end, y, "▏", base);
+                    draw(f, value_end + x0, y + y0, "▏", base);
                 }
                 if let Some(hint) = &row.hint {
                     let x = value_end.saturating_add(2);
                     let max = text_right.saturating_sub(x) as usize;
-                    draw_clipped(f, x, y, hint, max, dim_style());
+                    draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
                 }
             }
             RowKind::Action => {
@@ -2564,24 +2626,24 @@ impl SettingsPanel {
                 // splash row showed only its static hint, DC-058).
                 if !row.value.is_empty() {
                     let max = text_right.saturating_sub(lay.value_x) as usize;
-                    draw_clipped(f, lay.value_x, y, &row.value, max, base);
+                    draw_clipped(f, lay.value_x + x0, y + y0, &row.value, max, base);
                 }
                 let value_end = lay.value_x + row.value.chars().count() as u16;
                 if let Some(hint) = &row.hint {
                     let x = value_end.saturating_add(2);
                     let max = text_right.saturating_sub(x) as usize;
-                    draw_clipped(f, x, y, hint, max, dim_style());
+                    draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
                 }
             }
             RowKind::Info => {
                 if !row.value.is_empty() {
                     let max = text_right.saturating_sub(lay.value_x) as usize;
-                    draw_clipped(f, lay.value_x, y, &row.value, max, base);
+                    draw_clipped(f, lay.value_x + x0, y + y0, &row.value, max, base);
                 }
                 if let Some(hint) = &row.hint {
                     let x = lay.value_x + row.value.chars().count() as u16 + 1;
                     let max = text_right.saturating_sub(x) as usize;
-                    draw_clipped(f, x, y, hint, max, dim_style());
+                    draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
                 }
             }
         }
@@ -2590,8 +2652,8 @@ impl SettingsPanel {
         if let Some(rect) = lay.test_rect(r) {
             draw(
                 f,
-                rect.x,
-                rect.y,
+                rect.x + x0,
+                rect.y + y0,
                 &t("settings-test-button"),
                 Style::default().fg(theme::ansi(6)).bold(),
             );
@@ -2691,6 +2753,17 @@ pub fn run_modal(
 
 // ── Small render helpers (the wizard modal's conventions) ──
 
+/// The panel's outer frame: the same box the in-grid pickers wear — a
+/// `bar_bg`-backed all-sides border in the theme's dim border color — plus
+/// the rect the content lays out in (the block's inner area).
+fn panel_frame(area: Rect) -> (Block<'static>, Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::ansi(8)).bg(theme::bar_bg()));
+    let inner = block.inner(area);
+    (block, inner)
+}
+
 /// Fill the whole screen with the background color.
 /// The `?` help overlay: the panel's key legend, centered and boxed.
 fn render_help(f: &mut Frame) {
@@ -2715,9 +2788,11 @@ fn render_help(f: &mut Frame) {
     let x = (area.width - width) / 2;
     let y = (area.height - height) / 2;
     let rect = Rect::new(x, y, width, height);
+    // The picker's box surface: the legend wears the same frame as the panel
+    // itself.
     f.buffer_mut()
-        .set_style(rect, Style::default().bg(theme::bg()));
-    let border = Style::default().fg(theme::ansi(8)).bg(theme::bg());
+        .set_style(rect, Style::default().bg(theme::bar_bg()));
+    let border = Style::default().fg(theme::ansi(8)).bg(theme::bar_bg());
     let rule = "─".repeat(width.saturating_sub(2) as usize);
     draw(f, x, y, &format!("┌{rule}┐"), border);
     draw(f, x, y + height - 1, &format!("└{rule}┘"), border);
@@ -3583,16 +3658,18 @@ mod tests {
         p.size = (80, 24);
         let model = p.model();
         let lay = layout::layout(80, 24, &model, 0);
+        // The layout is in the frame's inner coordinates; the panel's border
+        // adds one column and one row back on.
         let rect = lay.row_rects[0].expect("row visible");
-        let event = mouse_event(MouseEventKind::Moved, rect.x + 3, rect.y);
+        let event = mouse_event(MouseEventKind::Moved, rect.x + 3 + 1, rect.y + 1);
         assert_eq!(p.handle_mouse(&event), MouseResult::Changed);
         // Same target again: no repaint.
         assert_eq!(p.handle_mouse(&event), MouseResult::Unchanged);
         // A click activates (Save button exits the panel).
         let save = mouse_event(
             MouseEventKind::Down(MouseButton::Left),
-            lay.save_rect.x + 1,
-            lay.save_rect.y,
+            lay.save_rect.x + 1 + 1,
+            lay.save_rect.y + 1,
         );
         match p.handle_mouse(&save) {
             MouseResult::Exit(outcome) => {
