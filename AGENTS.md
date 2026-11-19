@@ -18,7 +18,7 @@
 |---|---|
 | `AGENTS.md` | This entry point — reading order, file map, portability, versioning, tokens |
 | `README.md` | Project vision, architecture, features, full configuration reference |
-| `CONVENTIONS.md` | Workflow, hard rules, token tracking, definition of done |
+| `CONVENTIONS.md` | Workflow, hard rules, sprints (a card series on one branch), token tracking, definition of done |
 | `DECISIONS.md` | Binding architectural decisions with steelman reasoning |
 | `CHANGELOG.md` | User-facing changes + session summaries (`[Unreleased]`) |
 | `tasks/NNN-*.md` | Active task cards (sequential numbering) |

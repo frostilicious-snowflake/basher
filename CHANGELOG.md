@@ -78,6 +78,18 @@ and this project adheres to semantic versioning.
   re-noticing; the trigger was card 137's DoD checkboxes sitting unstaged across
   several sessions after its code had shipped. Docs-only: no version bump.
 
+- **Docs — sprints: a card series lands on one branch.** `CONVENTIONS.md` gains a
+  **Sprints** section (and `AGENTS.md`'s file map points at it): a series of cards
+  that shares one plan is worked on a single published branch
+  (`sprint/<slug>`, e.g. `sprint/app-extraction`), one card at a time — commit,
+  push, then **sync `main` into the branch after every card** so conflicts stay
+  small and local instead of arriving in one lump at the end. The series ends with
+  a final push and a frozen branch; the owner compiles and tests it by hand on
+  Windows, macOS and Linux (the only gate that reaches the non-Linux tiers while
+  there is no CI), then it is merged into `main` and the branch deleted for good.
+  Version bumps, CHANGELOG summaries and the card→`tasks/done/` move are unchanged
+  per commit. Docs-only: no version bump.
+
 - **Basher 0.23.1 — the AI side panel and the settings page wear the pickers'
   frame.** The two surfaces that sat outside the in-grid pickers' look — the
   `Ctrl+Alt+B` side panel and the `:settings` panel — now carry the same box

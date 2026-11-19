@@ -21,6 +21,51 @@
    - Always? → append a session summary below in `CHANGELOG.md` under `[Unreleased]`.
 6. **Tokens**: run `python3 scripts/tokens.py` at the end of each session or after each git commit. The script reads opencode's storage and updates `data/tokens.json` (total tokens, per model, local vs. cloud).
 
+## Sprints (a card series that shares one plan)
+
+A **sprint** is how a connected *series* of cards — a plan with a queue, like the
+card-142 extraction set (`plans/readability-audit.md`, cards 143–152) — lands
+without one large conflict at the end. One branch holds the whole series; `main`
+stays releasable, and unrelated work may continue on it.
+
+1. **Open the branch** and publish it at once: `git checkout -b sprint/<slug>`
+   (lowercase-hyphen, named for the plan — `sprint/app-extraction`), then
+   `git push -u origin sprint/<slug>`. A sprint branch is never a local-only
+   experiment.
+2. **One card at a time.** For each card: implement it, verify it (`cargo test`,
+   `cargo fmt --check`, the `scripts/smoke_*.py` harnesses for the touched
+   surfaces), commit, **push the branch**, move the card to `tasks/done/`.
+3. **Sync both ways between cards — after every card, not at the end.** Then:
+   `git fetch origin`, fast-forward local `main` (`git checkout main && git
+   merge --ff-only origin/main`) in case other work has landed, and **merge
+   `main` into the sprint branch** (`git checkout sprint/<slug> && git merge
+   main`), pushing afterwards. Syncing per card keeps each conflict small and
+   next to the card that caused it.
+4. **Finish the series.** When every card is in and green, do the **final push**,
+   then **freeze the branch** — no further commits while the owner tests it.
+5. **The owner verifies across the platforms.** The owner compiles the branch and
+   tests it by hand on Windows, macOS and Linux (tier 1 + tier 2, `AGENTS.md` §
+   Portability Rules). This is a sprint's last gate: while there is no CI it is
+   the only check that reaches the non-Linux tiers, so it may not be skipped.
+6. **Land it on the owner's go-ahead.** `git checkout main`, `git merge --no-ff
+   sprint/<slug>` (so the series is visible as one merge), commit anything the
+   merge itself needs, `git push`, then **delete the branch forever** — locally
+   (`git branch -d sprint/<slug>`) and on the remote (`git push origin --delete
+   sprint/<slug>`).
+7. **Record the sprint in its plan.** The `plans/<name>.md` doc that queued it
+   carries the branch name, the card order and a checkbox per card; the plan is
+   the sprint board, updated as each card lands.
+
+**Nothing is suspended by a sprint.** One version bump per change (`AGENTS.md` §
+Versioning — the branch's individual bumps land together in the final merge), the
+CHANGELOG `[Unreleased]` summary per change, the card → `tasks/done/` move, and
+the clean-working-tree DoD item all still hold for every commit on the branch.
+
+**A parked sprint costs nothing.** If a card blocks or the series must pause,
+leave the branch pushed, record why in the card, and return to `main` for other
+work; resume when the blocker clears. That is the point of holding a series on a
+branch.
+
 ## Hard Rules
 
 - **Large work is scoped**: work affecting multiple files or a roadmap item is documented as a task card in `tasks/`; completed cards move to `tasks/done/`.
