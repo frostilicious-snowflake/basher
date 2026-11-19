@@ -37,12 +37,14 @@ Reasoned from the code (no reproduction steps in the report — "not known yet")
 
 Acceptance criteria:
 
-1. Before a model/runtime download, the app checks ample free disk space for the
-   artifact (plus a margin) and **warns or refuses** when it is short, naming the
-   size needed and the space available.
+1. Before a model/runtime download, the app checks free disk space for the
+   artifact (plus a margin) and **refuses** when it is short, naming the size
+   needed, the space available, and **how much must be freed** (owner decision,
+   2026-11-19).
 2. Before starting `llama.cpp` + the local model, the app checks available
-   RAM (CPU build) or VRAM (GPU build) against the model's requirement and warns
-   or refuses, again naming the numbers.
+   RAM (CPU build) or **detected total VRAM** (GPU build — owner decision: total
+   is the usable signal; free VRAM is unreliable) against the model's requirement
+   and **refuses**, again naming the numbers.
 3. The check is a preflight — it never replaces the existing failure paths, and a
    machine whose platform cannot answer "how much is free" degrades to today's
    behaviour (no false refusal), the same rule as `shell_owns_foreground`
@@ -72,17 +74,23 @@ Acceptance criteria:
    `GetDiskFreeSpaceEx`) returning free bytes for the install root; compare
    against `candidate.download_bytes` (model) or the archive size (runtime) plus
    a margin.
-2. Free RAM/VRAM: a portable seam for available memory (Linux `/proc/meminfo`
-   `MemAvailable`, macOS `sysctl hw.memsize` minus wired/used or `host_statistics64`,
-   Windows `GlobalMemoryStatusEx`) and, where cheap, free VRAM. Compare against
-   the candidate's `ram_bytes_8k` (CPU) / `vram_bytes_128k` (GPU).
-3. Policy: the report says "warn or refuse" — decide per surface (a warning at
-   the download row; a refusal (or a confirmation) before starting the server if
-   the deficit is severe). Keep DC-063's "a note, not a refusal" for *model
-   choice*; the new gate is about *running*.
+2. Free RAM / total VRAM: a portable seam for available memory (Linux
+   `/proc/meminfo` `MemAvailable`, macOS `sysctl hw.memsize` minus wired/used or
+   `host_statistics64`, Windows `GlobalMemoryStatusEx`). For the GPU build the
+   signal is **detected total VRAM** (`gpu::vram_bytes`, today's `policy::choose`
+   input) — not free VRAM. Compare against the candidate's `ram_bytes_8k` (CPU)
+   / `vram_bytes_128k` (GPU).
+3. Policy: **refuse** (owner decision, 2026-11-19) with the exact deficit — no
+   confirmation path in v1. Keep DC-063's "a note, not a refusal" for *model
+   choice*; the new gate is about *running* (and downloading).
 4. All new OS reads live behind the seam (no inline `/proc`, `sysctl`, or
    `Windows API` elsewhere); a host that cannot answer returns "unknown" and does
    not refuse.
+5. GPU capability comes from the platform's own tool (`nvidia-smi`, etc.) —
+   Basher does **not** bundle vendor tools. When the tool is missing or cannot
+   answer, report the honest "unknown" (naming the missing tool where useful,
+   e.g. "nvidia-smi not found") and do **not** refuse (owner decision,
+   2026-11-19).
 
 ## Implementation plan
 
@@ -93,20 +101,25 @@ Acceptance criteria:
    progress line and a settings status line.
 3. Wire the memory check into `ensure_running_inner` before the spawn (and/or at
    the model-selection step that already computes the requirement).
-4. Decide warn vs. refuse per surface and document it; if a threshold is
+4. Refuse (owner decision, 2026-11-19) with the exact deficit: the disk gate
+   says how much to free; the memory gate names the shortfall. If a threshold is
    configurable, add the `:settings` row (DC-050).
 5. Tests: a fixture where free < needed refuses/warns; free ≥ needed proceeds;
    the "cannot answer" host does not refuse.
 
-## Open questions
+## Resolved (owner, 2026-11-19)
 
-- **Warn or refuse?** (owner input wanted). Recommendation: warn at download time
-  (the user may free space), refuse only when the server cannot possibly start.
-- Thresholds and margins (e.g. 10 % headroom; the model's requirement plus the
-  KV cache and the graph) — the figures already in `CuratedModel` are the basis.
-- Free *VRAM* is hard on some backends; is detected total VRAM (today's
-  `policy::choose` input) enough for the memory gate, with free-RAM only on the
-  CPU build? Recommendation: yes for v1.
+- **Refuse, and name the shortfall.** The disk gate refuses and tells the user
+  how much space to free; the memory gate refuses and names the numbers. Not a
+  mere warning.
+- **Total VRAM is the signal** — detected total, not free VRAM (today's
+  `policy::choose` input is enough). Free-RAM only on the CPU build.
+- **Do not bundle vendor detection tools.** GPU capability comes from the
+  platform's own tool (`nvidia-smi`, etc.); when it is missing, report the honest
+  "unknown" (naming the missing tool where useful) and do not refuse.
+
+Still open (implementer decides): margins/headroom and the exact requirement
+figures (the `CuratedModel` numbers plus KV cache + graph are the basis).
 
 ## Definition of done
 
