@@ -7,6 +7,37 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Basher 0.23.0 — what you typed comes back on ↑, and a `:`-command's reply is
+  readable.** Four fixes to the shell surface, all from one session of owner
+  reports (BR-016 … BR-019). **↑/↓ are Basher's own recall** now: one list holds
+  shell commands, `:`-builtins and prose turns, seeded lazily from the journal's
+  human records and appended on every submission, so `:settings` and a question
+  the assistant answered come back the way `ls` always did (↑ walks older, ↓
+  walks newer, and ↓ past the newest restores the line you were typing).
+  **A `:`-command's listing** (`:notes`, `:memory`, `:skills`) opens a
+  **scrollable reply overlay** — one item per line, **all** of them, Esc/q to
+  close, arrows/PageUp/PageDown/Home/End to scroll — instead of a one-line
+  notice, and a **status notice** no longer expires on a 1.5 s timer: it stays
+  until the next key. **Every picker** (the palette, `:undo`, `Ctrl+R`,
+  `:resume`, the reply overlay) now anchors at the **top of the grid** and may
+  use its full height, so `:help` on a nearly-full screen shows the whole list
+  instead of its last line. And a **`:`-line recovered at a stale Enter** (after
+  ↑ history recall, Tab, a yank …) finally runs its built-in instead of leaking
+  `:notes` to bash — the "some commands are flaky" report (the mirror
+  reconcile, task 107, only fed the router).
+
+  Notes on the run: `scripts/smoke_notes.py`, `smoke_memory.py`,
+  `smoke_storage.py`, `smoke_palette.py` and `smoke_human_lane.py` pass;
+  `smoke_memory.py` now reconstructs the screen with `pyte` (a diff-rendered
+  overlay is not a faithful line-by-line byte stream), and the memory/notes/
+  storage harnesses press Esc after a listing, because the overlay owns the
+  keyboard. `smoke_app_mode.py`'s last three checks and `smoke_test.py`'s "AI
+  seam fired" check fail on the clean tree too (the latter because
+  `smoke_test.py` reads the real `~/.config/basher` config, where AI is on, so a
+  nonsense line routes to the assistant and never reaches the 127 seam).
+
 ### Fixed
 
 - **Basher 0.22.1 — a wrapped delete is a `Delete` in `:undo`.** Task 077 taught

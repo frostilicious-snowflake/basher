@@ -371,15 +371,17 @@ def main():
              str([r["tool_outputs"] for r in recall_requests]))
         )
 
-        # ---- `:notes` lists it. ----
+        # ---- `:notes` lists it in the scrollable reply overlay (BR-017). ----
         first.send(":notes\r")
         listed = first.wait_for(
-            lambda s: "#1 [os]" in s.text() and "Debian 13 trixie" in s.text(),
+            lambda s: "#1 [os]" in s.text()
+            and "Debian 13 trixie" in s.text()
+            and "notes (1)" in s.text(),
             timeout=8,
         )
         checks.append(
             (":notes lists the saved note (id, tags, text)",
-             listed and "notes: 1" in first.text(),
+             listed,
              first.text()[-800:])
         )
         checks.append(
@@ -387,6 +389,9 @@ def main():
              "bash: :notes" not in first.text() and ":notes: command not found" not in first.text(),
              first.text()[-300:])
         )
+        # The overlay owns the keyboard: close it before the next line.
+        first.send("\x1b")
+        first.pump(0.5)
 
         # ---- `:note` hand-seeds a note (the human half of the store). ----
         first.send(":note ubuntu machines use snap\r")

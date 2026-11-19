@@ -167,6 +167,11 @@ pub struct LineWatcher {
     /// The line completed by the most recent Enter that reached the shell
     /// (a built-in's Enter is swallowed and never recorded here).
     submitted: Option<Submission>,
+    /// The raw line of the most recent Enter that was swallowed as a built-in
+    /// (BR-016). The Enter never reaches the shell, so this is the only way the
+    /// caller can record a `:`-command for the ↑/↓ recall. Consumed by
+    /// [`LineWatcher::take_builtin_line`].
+    builtin_line: Option<String>,
 }
 
 impl Default for LineWatcher {
@@ -177,6 +182,7 @@ impl Default for LineWatcher {
             cursor: 0,
             confidence: Some(Confidence::Exact),
             submitted: None,
+            builtin_line: None,
         }
     }
 }
@@ -351,6 +357,7 @@ impl LineWatcher {
                 self.line.clear();
                 self.cursor = 0;
                 self.confidence = Some(Confidence::Exact);
+                self.builtin_line = None;
                 // Record the completed line (it is about to reach the shell)
                 // so the app can do its sticky-conversation bookkeeping. A
                 // `Stale` line is recorded too (task 107): the app reconciles
@@ -373,6 +380,7 @@ impl LineWatcher {
                         // A built-in's Enter is swallowed: the line never
                         // reaches the shell, so it is not a submission.
                         self.submitted = None;
+                        self.builtin_line = Some(candidate.clone());
                         return if rest == "settings" {
                             // Case-sensitive match.
                             Some(Builtin::Settings)
@@ -668,6 +676,14 @@ impl LineWatcher {
         self.submitted.take()
     }
 
+    /// The raw line of a built-in Enter that was just swallowed (BR-016),
+    /// consumed (returns `None` the second time, and when the last Enter was
+    /// not a built-in). Used to record `:`-commands for the ↑/↓ recall.
+    #[must_use]
+    pub fn take_builtin_line(&mut self) -> Option<String> {
+        self.builtin_line.take()
+    }
+
     /// The mirrored line (empty when the watcher is disarmed).
     #[must_use]
     pub fn line(&self) -> &str {
@@ -738,6 +754,7 @@ impl LineWatcher {
         self.cursor = 0;
         self.confidence = None;
         self.submitted = None;
+        self.builtin_line = None;
     }
 }
 
@@ -1253,6 +1270,26 @@ mod tests {
             watcher.observe(&press(KeyCode::Enter)),
             Some(Builtin::Settings)
         );
+    }
+
+    #[test]
+    fn a_builtin_enter_exposes_its_line_once_for_recall() {
+        // BR-016: a swallowed built-in's raw line is available once, for the
+        // ↑/↓ recall — the Enter never reaches the shell, so nothing else sees
+        // the line.
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, ":notes");
+        assert!(matches!(
+            watcher.observe(&press(KeyCode::Enter)),
+            Some(Builtin::Notes { rm: None })
+        ));
+        assert_eq!(watcher.take_builtin_line(), Some(":notes".to_owned()));
+        assert_eq!(watcher.take_builtin_line(), None, "consumed once");
+        // A line that reaches the shell is not a built-in and exposes nothing.
+        let mut watcher = LineWatcher::new();
+        type_str(&mut watcher, "ls -la");
+        assert_eq!(watcher.observe(&press(KeyCode::Enter)), None);
+        assert_eq!(watcher.take_builtin_line(), None);
     }
 
     #[test]

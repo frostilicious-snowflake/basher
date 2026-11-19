@@ -49,6 +49,7 @@ app-history-of-tab-scope-enter-insert-alt = historik ({ $arg1 }) — { $arg2 } a
 app-no-history-yet = ingen historik än
 app-sessions-type-to-filter-move-enter-resume = sessioner ({ $arg1 }) — skriv för att filtrera · ↑/↓ flytta · Enter återuppta · Esc stäng
 app-no-matching-sessions = inga matchande sessioner
+app-info-scroll-hint = ↑/↓ rulla · Esc stäng
 app-turns-turn =
     { $arg1 ->
         [s] { $turns } turer
@@ -270,6 +271,7 @@ strip-assistant-spinner-verb-step-part-queue-part = assistent: { $spinner }{ $ve
 strip-queued-2 = { $arg1 } i kö
 strip-tok = { $arg1 } token
 memory-memory-empty-accept-a-ghost-suggestion-and = minne: tomt — acceptera ett förslag med spöktext så kommer det att kommas ihåg här
+memory-header = minne ({ $n })
 memory-stale = ⚠ inaktuell?
 memory-memory = minne: { $arg1 } — { $arg2 }
 memory-more = {" "}· … +{ $arg1 } fler
@@ -339,6 +341,8 @@ notes-hits-hit =
         [s] { $hits } träffar
         *[other] { $hits } träff
     }
+notes-header = anteckningar ({ $n })
+notes-listing-hint = ta bort en med :notes rm <id>
 client-the-open-terminal-sidecar = Open Terminal sidecar
 client-the-open-terminal-sidecar-2 = Open Terminal sidecar
 client-open-terminal-returned-status = Open Terminal returnerade { $status }: { $arg1 }
@@ -428,6 +432,7 @@ skills-missing-required-field-name = saknar obligatoriskt fält 'name'
 skills-missing-required-field-description = saknar obligatoriskt fält 'description'
 skills-missing-required-field-prompt = saknar obligatoriskt fält 'prompt'
 skills-unreadable-err = oläslig: { $err }
+skills-header = skills ({ $n })
 skills-skill-file-file-name-err = skill-fil { $file_name }: { $err }
 tools-starting = startar…
 compaction-context-compacted-tokens = ┆ kontext komprimerad { $arg1 }→{ $arg2 } tokens — "{ $arg3 }"

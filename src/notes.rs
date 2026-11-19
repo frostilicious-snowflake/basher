@@ -887,50 +887,36 @@ pub fn prompt_index_lines(notes: &[Note], cwd: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// The `:notes` listing: one line, creation order, id / tags / text / scope /
-/// age / hits. Capped at five notes.
+/// The `:notes` listing for the scrollable reply overlay (BR-017): a header,
+/// one line per note (creation order, id / tags / text / scope / age / hits),
+/// and a removal hint. One note per line, and **all** of them — the overlay
+/// scrolls, so the cap the one-line notice needed is gone.
 #[must_use]
-pub fn render_listing(notes: &[Note]) -> String {
+pub fn render_lines(notes: &[Note]) -> Vec<String> {
     if notes.is_empty() {
-        return crate::i18n::t("notes-notes-empty-the-ai-saves-durable-facts").to_owned();
+        return vec![crate::i18n::t("notes-notes-empty-the-ai-saves-durable-facts").to_owned()];
     }
     let now = now_ms();
     let mut sorted: Vec<&Note> = notes.iter().collect();
     sorted.sort_by_key(|note| note.id);
-    let items: Vec<String> = sorted
-        .iter()
-        .take(LIST_LIMIT)
-        .map(|note| {
-            format!(
-                "#{}{} {} ({}, {}, {})",
-                note.id,
-                tag_suffix(note),
-                truncate_chars(&note.text, LIST_TEXT_CHARS),
-                scope_label(&note.scope),
-                age_label(now.saturating_sub(touched_ms(note)) / 1000),
-                hit_label(note.hits)
-            )
-        })
-        .collect();
-    let mut line = crate::i18n::ta(
-        "notes-notes",
-        &[
-            ("arg1", format!("{}", sorted.len())),
-            ("arg2", format!("{}", items.join(" · "))),
-        ],
-    );
-    if sorted.len() > LIST_LIMIT {
-        line.push_str(&crate::i18n::ta(
-            "notes-more",
-            &[("arg1", format!("{}", sorted.len() - LIST_LIMIT))],
+    let mut lines = vec![crate::i18n::ta(
+        "notes-header",
+        &[("n", format!("{}", sorted.len()))],
+    )];
+    for note in sorted {
+        lines.push(format!(
+            "#{}{} {} ({}, {}, {})",
+            note.id,
+            tag_suffix(note),
+            truncate_chars(&note.text, LIST_TEXT_CHARS),
+            scope_label(&note.scope),
+            age_label(now.saturating_sub(touched_ms(note)) / 1000),
+            hit_label(note.hits)
         ));
     }
-    line.push_str("  (:notes rm <id>)");
-    line
+    lines.push(crate::i18n::t("notes-listing-hint").to_owned());
+    lines
 }
-
-/// How many notes the `:notes` listing shows inline.
-const LIST_LIMIT: usize = 5;
 
 /// How much of a note's text the `:notes` listing shows.
 const LIST_TEXT_CHARS: usize = 60;
@@ -1611,15 +1597,19 @@ mod tests {
                 &source(),
             )
             .expect("saved");
-        let line = render_listing(&notes.entries());
+        let lines = render_lines(&notes.entries());
+        assert!(lines[0].starts_with("notes (1)"), "{lines:?}");
         assert!(
-            line.starts_with("notes: 1 — #1 [os] apt is the package manager"),
-            "{line}"
+            lines[1].starts_with("#1 [os] apt is the package manager"),
+            "{lines:?}"
         );
-        assert!(line.contains("(machine, "), "{line}");
-        assert!(line.contains("0 hits"), "{line}");
-        assert!(line.contains(":notes rm"), "{line}");
-        assert!(render_listing(&[]).starts_with("notes: empty"));
+        assert!(lines[1].contains("(machine, "), "{lines:?}");
+        assert!(lines[1].contains("0 hits"), "{lines:?}");
+        assert!(
+            lines.last().is_some_and(|l| l.contains(":notes rm")),
+            "{lines:?}"
+        );
+        assert!(render_lines(&[])[0].starts_with("notes: empty"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -94,8 +94,9 @@ const ANIM_FRAME: Duration = Duration::from_millis(16);
 const COMPRESS_KEEP_TURNS: usize = 1;
 /// HUD refresh cadence.
 const HUD_TICK: Duration = Duration::from_millis(1000);
-/// How long a one-line notice (e.g. an unknown `:`-command) stays visible.
-const NOTICE_DURATION: Duration = Duration::from_millis(1500);
+/// The in-memory ↑/↓ recall list's cap (BR-016): the journal is the durable
+/// store, this is only what the arrows walk. Readline's own default is 500–1000.
+const RECALL_MAX: usize = 1000;
 
 /// The line count in one second that the trace marks as a flood (task 108,
 /// DC-093). A screenful is ~30 lines: 200 in a second is a command the user
@@ -852,6 +853,42 @@ impl HistoryView {
     }
 }
 
+/// The open reply overlay (BR-017): a scrollable view of a `:`-command's
+/// listing (`:notes`, `:memory`, `:skills`). Opened instead of a one-line
+/// notice so a long reply is readable in full, stays until the user closes it,
+/// and can be scrolled when it outgrows the screen. It owns the keyboard like
+/// the other pickers; no key of it reaches the shell.
+#[derive(Debug, Clone, Default)]
+struct InfoView {
+    /// The listing text; wrapped to the pane width at compose time (`\n`
+    /// separates sections, so one item per line stays one item per line).
+    text: String,
+    /// Lines scrolled from the top. The upper clamp is applied at compose
+    /// time, where the wrapped line count is known.
+    scroll: usize,
+}
+
+/// Compose the reply overlay's lines (BR-017): a pinned, dim hint row, then
+/// the wrapped listing, scrolled by `view.scroll` and capped to `capacity`.
+/// The hint never scrolls away, so the keys are always on screen.
+fn info_view_lines(view: &InfoView, width: usize, capacity: usize) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if capacity == 0 {
+        return lines;
+    }
+    lines.push(Line::styled(
+        crate::i18n::t("app-info-scroll-hint").to_owned(),
+        Style::default().add_modifier(Modifier::DIM),
+    ));
+    let body_capacity = capacity - 1;
+    let body = wrapped_reasoning_lines(&view.text, width);
+    let scroll = view.scroll.min(body.len().saturating_sub(body_capacity));
+    for text in body.into_iter().skip(scroll).take(body_capacity) {
+        lines.push(Line::styled(text, Style::default()));
+    }
+    lines
+}
+
 /// Compose the command palette's overlay lines (task 046): a header, one row
 /// per matching command (`keys  help`, the selected row highlighted), and a
 /// hint when nothing matches. Rows are truncated, never wrapped.
@@ -1168,6 +1205,62 @@ fn resume_banner(time: &str, messages: usize) -> String {
 fn trim_activity(activity: &mut Vec<ActivityEntry>) {
     while activity.len() > MAX_ACTIVITY {
         activity.remove(0);
+    }
+}
+
+/// Which way an ↑/↓ recall step moves (BR-016).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecallDir {
+    /// ↑: toward older entries.
+    Back,
+    /// ↓: toward newer entries, and back to the stashed line.
+    Forward,
+}
+
+/// Append `line` to a recall list (BR-016), collapsing a consecutive duplicate
+/// and bounding the length to [`RECALL_MAX`] (oldest dropped). Pure, so the
+/// journal seed and the live append cannot drift.
+fn recall_push(list: &mut Vec<String>, line: &str) {
+    if line.is_empty() || list.last().map(String::as_str) == Some(line) {
+        return;
+    }
+    list.push(line.to_owned());
+    if list.len() > RECALL_MAX {
+        list.remove(0);
+    }
+}
+
+/// One ↑/↓ step over the recall list (BR-016). Pure, so the readline-like
+/// behaviour is unit-testable without an `App` or a PTY.
+///
+/// `history` is oldest-first. Returns the new cursor and the line to place in
+/// the shell (`None` = no change: an empty history, or ↑ already at the oldest
+/// entry). On ↑ from `None` the browse begins at the newest entry; on ↓ past
+/// the newest it ends and `stash` — the line that was there when the browse
+/// began — comes back.
+fn recall_step(
+    history: &[String],
+    cursor: Option<usize>,
+    stash: &str,
+    dir: RecallDir,
+) -> (Option<usize>, Option<String>) {
+    if history.is_empty() {
+        return (cursor, None);
+    }
+    match dir {
+        RecallDir::Back => match cursor {
+            None => {
+                let last = history.len() - 1;
+                (Some(last), Some(history[last].clone()))
+            }
+            Some(0) => (Some(0), None),
+            Some(i) => (Some(i - 1), Some(history[i - 1].clone())),
+        },
+        RecallDir::Forward => match cursor {
+            None => (None, None),
+            Some(i) if i + 1 < history.len() => (Some(i + 1), Some(history[i + 1].clone())),
+            Some(_) => (None, Some(stash.to_owned())),
+        },
     }
 }
 
@@ -3034,7 +3127,19 @@ struct App {
     config: Config,
     /// Mirrors the shell's current line to intercept built-in `:`-commands.
     watcher: builtins::LineWatcher,
-    /// A short-lived one-line notice (text + when it was set).
+    /// Basher's own input history for ↑/↓ recall (BR-016): shell commands,
+    /// `:`-builtins and prose turns alike, oldest first. Seeded lazily from the
+    /// journal's human records and appended on every submission.
+    recall: Vec<String>,
+    /// Whether the journal seed has run (lazy: no startup read).
+    recall_loaded: bool,
+    /// The recall position while ↑/↓ browse it (`None` = not browsing).
+    recall_cursor: Option<usize>,
+    /// The line that was in the shell when a browse started; restored on ↓ past
+    /// the newest entry (readline's behaviour).
+    recall_stash: String,
+    /// A one-line notice (text + when it was set). It stays until the next key
+    /// event clears it (BR-017) — no timer expiry.
     notice: Option<(String, Instant)>,
     dirty: bool,
     last_hud: Instant,
@@ -3140,6 +3245,9 @@ struct App {
     /// The open command palette (task 046): every command and key binding,
     /// filterable, `F1` to open.
     palette: Option<crate::input::palette::Palette>,
+    /// The open reply overlay (BR-017): a scrollable listing from a
+    /// `:`-command (`:notes`, `:memory`, `:skills`). `None` = closed.
+    info_view: Option<InfoView>,
     /// The shell's prompt text captured from the grid's cursor row (used to
     /// compose the AI-mode editor row); empty until captured.
     ai_prompt: String,
@@ -3451,6 +3559,10 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         last_exit: None,
         config: config.clone(),
         watcher,
+        recall: Vec::new(),
+        recall_loaded: false,
+        recall_cursor: None,
+        recall_stash: String::new(),
         notice: None,
         dirty: true,
         last_hud: Instant::now(),
@@ -3486,6 +3598,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         ai_mode: false,
         quit_requested: false,
         palette: None,
+        info_view: None,
         ai_prompt: String::new(),
         prompt_capture: PromptCapture::default(),
         ai_prompt_frozen_until: None,
@@ -3788,15 +3901,9 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
             app.dirty = true;
         }
 
-        // A one-line notice stays up for a short while: keep redrawing while
-        // it is visible so it disappears on time, and clear it when expired.
-        match &app.notice {
-            Some((_, set_at)) if set_at.elapsed() < NOTICE_DURATION => {
-                app.dirty = true;
-            }
-            Some(_) => app.notice = None,
-            None => {}
-        }
+        // A one-line notice (BR-017) no longer expires on a timer: the reply
+        // was too short-lived to read. It is cleared by the next key event
+        // (see the `Event::Key` arm), so it stays until the user acts.
 
         // Paint whatever this iteration produced *before* blocking on
         // input: drawing after the poll (the old position) delayed them by
@@ -3904,6 +4011,14 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     app.dirty = true;
                 }
                 Event::Key(key) => {
+                    // BR-017: a notice stays until the next key (or Esc) — it
+                    // is no longer a 1.5 s flash. The key still does its own
+                    // work below; a key that raises a new notice replaces this
+                    // one instead of being swallowed.
+                    if app.notice.is_some() {
+                        app.notice = None;
+                        app.dirty = true;
+                    }
                     // Basher's own keys outrank a program's or an app's
                     // keyboard (task 108, DC-093). One pure policy — scroll,
                     // the bottom key, the ownership escape, a deferred gate —
@@ -3940,6 +4055,11 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // the shell (the line was killed when the picker
                         // opened).
                         app.handle_resume_key(key);
+                    } else if app.info_view.is_some() {
+                        // The reply overlay (BR-017) owns the keyboard:
+                        // Esc/q close, arrows/PageUp/PageDown scroll. Nothing
+                        // reaches the shell.
+                        app.handle_info_key(key);
                     } else if app.exit_choice.is_some() {
                         // The quit confirmation (task 084) owns the keyboard
                         // before everything else, including a running turn:
@@ -4202,6 +4322,11 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             app.cleanup();
                             return Ok(());
                         }
+                    } else if app.recall_key(&key) {
+                        // BR-016: ↑/↓ (and only ↑/↓) recall Basher's own
+                        // history — the shell commands, the `:`-builtins and
+                        // the prose turns alike. Consumed here so the shell's
+                        // readline never sees the key.
                     } else if let Some(action) = app.ghost_key_action(&key) {
                         // Ghost text (task 018): `Esc` dismisses the
                         // suggestion (nothing is written), and `Tab`/`→` at
@@ -4216,6 +4341,12 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             GhostKeyAction::Dismiss => {}
                         }
                     } else if let Some(builtin) = app.watcher.observe(&key) {
+                        // BR-016: the Enter is swallowed, so this is the only
+                        // place the `:`-command can be captured for the ↑/↓
+                        // recall — a built-in was never in the shell's history.
+                        if let Some(line) = app.watcher.take_builtin_line() {
+                            app.record_recall(&line);
+                        }
                         // Built-in `:`-commands (DC-011): swallow the Enter
                         // (it must not reach the shell) and erase the
                         // half-typed command with readline's kill-line.
@@ -4280,64 +4411,96 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             };
                             match route_line {
                                 Some(line) => {
-                                    app.pending.submit(&line);
-                                    // A definition typed at the prompt changes
-                                    // the shell's command set: keep the router
-                                    // in step for the next line (DC-067).
-                                    input::shell_defs::learn(&line, &mut app.known_commands);
-                                    // Intent routing (task 051): decide where
-                                    // the line goes *before* the shell sees
-                                    // it. A phrase never costs a bash round
-                                    // trip (or a `command not found` flash), a
-                                    // command-shaped sentence asks (Enter = the
-                                    // shell), and with the assistant off every
-                                    // line is the shell's, as before.
-                                    let ai_on =
-                                        AiAvailability::from_config(&app.config).is_enabled();
-                                    let route = input::intent::route(
-                                        &line,
-                                        &|word| app.known_commands.contains(word),
-                                        input::intent::Context {
-                                            ai_enabled: ai_on,
-                                            after_ai: app.last_was_ai,
-                                        },
-                                    );
-                                    let enter = match input::from_key(key) {
-                                        InputAction::Raw(bytes) => Some(bytes),
-                                        _ => None,
-                                    };
-                                    match (route, enter) {
-                                        (input::intent::Route::Ai, Some(_)) => {
-                                            // Straight to the assistant: the
-                                            // line never reaches bash, so
-                                            // erase the half-typed text it
-                                            // echoed and start the turn on a
-                                            // clean prompt.
-                                            app.pending.take();
-                                            let _ = app.pty.writer().write(KILL_LINE);
-                                            app.watcher.rearm_at_prompt();
-                                            app.ghost.abort();
-                                            app.dirty = true;
-                                            app.start_turn(line.clone());
-                                            intercepted = true;
+                                    // BR-016: every submitted line (a shell
+                                    // command, a prose turn, or a `:`-line
+                                    // recovered at a stale Enter) joins the ↑/↓
+                                    // recall.
+                                    app.record_recall(&line);
+                                    // BR-019: a `:`-line reconciled from the
+                                    // grid is a built-in exactly as an exact one
+                                    // is, so parse it *before* the router —
+                                    // otherwise `intent::route` hands any
+                                    // `:`-line to bash (`:notes: command not
+                                    // found`), which is what made the built-ins
+                                    // look flaky after an unmodelled key (↑
+                                    // history recall, Tab) degraded the mirror.
+                                    if let Some(builtin) = builtins::parse_line(&line) {
+                                        // The same swallow the exact path does:
+                                        // erase the half-typed line, re-arm the
+                                        // mirror at the now-empty prompt, run it.
+                                        let _ = app.pty.writer().write(KILL_LINE);
+                                        app.ghost.abort();
+                                        app.ghost_input_at = None;
+                                        app.ghost_pending_at = None;
+                                        app.ghost_remembered = false;
+                                        app.ghost_stale = false;
+                                        app.watcher.rearm_at_prompt();
+                                        app.dirty = true;
+                                        if app.run_builtin(builtin) {
+                                            app.cleanup();
+                                            return Ok(());
                                         }
-                                        (input::intent::Route::Ask(reason), Some(enter)) => {
-                                            // The Enter is withheld until the
-                                            // user answers; declining hands it
-                                            // over, so the shell behaviour is
-                                            // one keypress away and never a
-                                            // surprise.
-                                            app.quote_choice = Some(QuoteChoice {
-                                                prompt: input::intent::ask_line(reason, &line),
-                                                line: line.clone(),
-                                                release: enter,
-                                            });
-                                            app.dirty = true;
-                                            intercepted = true;
+                                        intercepted = true;
+                                    } else {
+                                        app.pending.submit(&line);
+                                        // A definition typed at the prompt changes
+                                        // the shell's command set: keep the router
+                                        // in step for the next line (DC-067).
+                                        input::shell_defs::learn(&line, &mut app.known_commands);
+                                        // Intent routing (task 051): decide where
+                                        // the line goes *before* the shell sees
+                                        // it. A phrase never costs a bash round
+                                        // trip (or a `command not found` flash), a
+                                        // command-shaped sentence asks (Enter = the
+                                        // shell), and with the assistant off every
+                                        // line is the shell's, as before.
+                                        let ai_on =
+                                            AiAvailability::from_config(&app.config).is_enabled();
+                                        let route = input::intent::route(
+                                            &line,
+                                            &|word| app.known_commands.contains(word),
+                                            input::intent::Context {
+                                                ai_enabled: ai_on,
+                                                after_ai: app.last_was_ai,
+                                            },
+                                        );
+                                        let enter = match input::from_key(key) {
+                                            InputAction::Raw(bytes) => Some(bytes),
+                                            _ => None,
+                                        };
+                                        match (route, enter) {
+                                            (input::intent::Route::Ai, Some(_)) => {
+                                                // Straight to the assistant: the
+                                                // line never reaches bash, so
+                                                // erase the half-typed text it
+                                                // echoed and start the turn on a
+                                                // clean prompt.
+                                                app.pending.take();
+                                                let _ = app.pty.writer().write(KILL_LINE);
+                                                app.watcher.rearm_at_prompt();
+                                                app.ghost.abort();
+                                                app.dirty = true;
+                                                app.start_turn(line.clone());
+                                                intercepted = true;
+                                            }
+                                            (input::intent::Route::Ask(reason), Some(enter)) => {
+                                                // The Enter is withheld until the
+                                                // user answers; declining hands it
+                                                // over, so the shell behaviour is
+                                                // one keypress away and never a
+                                                // surprise.
+                                                app.quote_choice = Some(QuoteChoice {
+                                                    prompt: input::intent::ask_line(reason, &line),
+                                                    line: line.clone(),
+                                                    release: enter,
+                                                });
+                                                app.dirty = true;
+                                                intercepted = true;
+                                            }
+                                            _ => {}
                                         }
-                                        _ => {}
+                                        submitted = Some(line);
                                     }
-                                    submitted = Some(line);
                                 }
                                 None => {
                                     // The stale line could not be reconciled:
@@ -7995,15 +8158,12 @@ impl App {
                 self.toggle_read_only();
             }
             builtins::Builtin::Skills => {
-                // Human inspection only (DC-023): a listing,
-                // never an invocation. A small directory
-                // read, only when the user asks.
+                // Human inspection only (DC-023): a listing, never an
+                // invocation. A small directory read, only when the user asks.
+                // BR-017: the listing is a scrollable reply overlay, not a
+                // one-line notice that vanishes.
                 let loaded = crate::skills::load_current();
-                self.notice = Some((
-                    crate::skills::render_listing(&loaded.skills),
-                    Instant::now(),
-                ));
-                self.dirty = true;
+                self.open_info(crate::skills::render_lines(&loaded.skills));
             }
             builtins::Builtin::Journal => {
                 // Journal stats (DC-024): one-line notice —
@@ -8041,51 +8201,56 @@ impl App {
                 self.open_resume();
             }
             builtins::Builtin::Memory { rm } => {
-                // NL→command memory (task 023): a one-line
-                // listing notice, or a deletion (journaled
-                // as a tombstone in memory.jsonl).
-                let line = match rm {
-                    Some(target) => match self.memory.remove(&target) {
+                // NL→command memory (task 023). A deletion is a one-line
+                // notice (journaled as a tombstone in memory.jsonl); the bare
+                // listing is a scrollable reply overlay (BR-017). The store is
+                // two things now (task 054): the input memory (its listing
+                // carries a pointer to `:notes`).
+                if let Some(target) = rm {
+                    let line = match self.memory.remove(&target) {
                         Some(entry) => crate::i18n::ta(
                             "app-memory-removed",
                             &[("arg1", format!("{}", entry.phrase))],
                         ),
                         None => crate::i18n::t("app-memory-no-such-entry").to_owned(),
-                    },
-                    // The store is two things now (task 054): the input
-                    // memory (its listing carries a pointer to `:notes`).
-                    None => self.memory.render_listing(),
-                };
-                self.notice = Some((line, Instant::now()));
-                self.dirty = true;
+                    };
+                    self.notice = Some((line, Instant::now()));
+                    self.dirty = true;
+                } else {
+                    self.open_info(self.memory.render_lines());
+                }
             }
             builtins::Builtin::Notes { rm } => {
-                // AI notes (task 054, DC-049): a one-line
-                // listing notice, or a tombstone. A small
-                // file read, only when the user asks.
+                // AI notes (task 054, DC-049). A small file read, only when
+                // the user asks. A removal or the unavailable case is a
+                // one-line notice; the bare listing is a scrollable reply
+                // overlay (BR-017).
                 let notes = crate::notes::load_current();
-                let line = if !notes.is_enabled() {
-                    crate::i18n::t("app-notes-unavailable-no-config-directory").to_owned()
+                if !notes.is_enabled() {
+                    self.notice = Some((
+                        crate::i18n::t("app-notes-unavailable-no-config-directory").to_owned(),
+                        Instant::now(),
+                    ));
+                    self.dirty = true;
+                } else if let Some(target) = rm {
+                    let line = match notes.remove(&target) {
+                        Some(note) => crate::i18n::ta(
+                            "app-notes-removed",
+                            &[
+                                ("arg1", format!("{}", note.id)),
+                                ("arg2", format!("{}", truncate_line(&note.text, 60))),
+                            ],
+                        ),
+                        None => crate::i18n::ta(
+                            "app-notes-no-note-matches-target",
+                            &[("target", format!("{target}"))],
+                        ),
+                    };
+                    self.notice = Some((line, Instant::now()));
+                    self.dirty = true;
                 } else {
-                    match rm {
-                        Some(target) => match notes.remove(&target) {
-                            Some(note) => crate::i18n::ta(
-                                "app-notes-removed",
-                                &[
-                                    ("arg1", format!("{}", note.id)),
-                                    ("arg2", format!("{}", truncate_line(&note.text, 60))),
-                                ],
-                            ),
-                            None => crate::i18n::ta(
-                                "app-notes-no-note-matches-target",
-                                &[("target", format!("{target}"))],
-                            ),
-                        },
-                        None => crate::notes::render_listing(&notes.entries()),
-                    }
-                };
-                self.notice = Some((line, Instant::now()));
-                self.dirty = true;
+                    self.open_info(crate::notes::render_lines(&notes.entries()));
+                }
             }
             builtins::Builtin::Note { text } => {
                 // Hand-seeding (`:note <text>`): the same store
@@ -8595,6 +8760,8 @@ impl App {
     /// echoed the input, then start the turn. The committed transcript lands
     /// directly below it, and the fresh prompt reappears under that.
     fn submit_ai_line(&mut self, line: String) {
+        // BR-016: an AI-mode line joins the ↑/↓ recall like any other.
+        self.record_recall(&line);
         // Task 046: a built-in `:`-command runs in AI mode too. Without this
         // the line went to the model as chat — which is how `:compress`
         // produced "a summary of the conversation" and evicted nothing.
@@ -10779,6 +10946,8 @@ impl App {
             }
             return;
         };
+        // BR-016: a lane line joins the ↑/↓ recall like any other.
+        self.record_recall(&line);
         let ai_on = AiAvailability::from_config(&self.config).is_enabled();
         let destination = lane_submit(
             &line,
@@ -10858,6 +11027,91 @@ impl App {
         self.note_human_command(line);
         self.take_lease();
         self.dirty = true;
+    }
+
+    /// Record a user-typed line for the ↑/↓ recall (BR-016): shell commands,
+    /// `:`-builtins and prose turns all land in the same list, so all three come
+    /// back on ↑. Consecutive duplicates collapse, and the browse position
+    /// resets so the next ↑ starts from the newest.
+    fn record_recall(&mut self, line: &str) {
+        recall_push(&mut self.recall, line.trim());
+        self.recall_cursor = None;
+    }
+
+    /// Seed the recall list from the journal's human records, once (BR-016):
+    /// lazily, so launch pays nothing, and the shell commands from earlier
+    /// sessions still come back on ↑ the way readline's own history does.
+    fn ensure_recall_loaded(&mut self) {
+        if self.recall_loaded {
+            return;
+        }
+        self.recall_loaded = true;
+        let Some(journal) = crate::journal::get() else {
+            return;
+        };
+        let dir = journal.journal_dir().to_path_buf();
+        // Newest first → reverse to oldest first; human lines only (an
+        // AI-authored command was not typed by the user).
+        let mut lines: Vec<String> = crate::history::load(&dir, None)
+            .into_iter()
+            .filter(|entry| !entry.author.is_agent())
+            .map(|entry| entry.line)
+            .collect();
+        lines.reverse();
+        for line in lines {
+            recall_push(&mut self.recall, &line);
+        }
+    }
+
+    /// An ↑/↓ key at the shell prompt: walk Basher's own recall list (BR-016).
+    /// Returns `true` when the key was consumed (the shell never sees it).
+    /// Every other key ends a browse, exactly as readline resets its position on
+    /// an edit; ↑/↓ over the lane or a running turn are left alone.
+    fn recall_key(&mut self, key: &KeyEvent) -> bool {
+        let dir = match (key.modifiers.is_empty(), key.code) {
+            (true, KeyCode::Up) => Some(RecallDir::Back),
+            (true, KeyCode::Down) => Some(RecallDir::Forward),
+            _ => None,
+        };
+        let Some(dir) = dir else {
+            self.recall_cursor = None;
+            return false;
+        };
+        // The lane and a running turn own their own lines (handled earlier): a
+        // shell recall must not be typed into a surface that is not the shell's.
+        if self.lane_active() || self.turn.is_some() {
+            return false;
+        }
+        self.ensure_recall_loaded();
+        if self.recall.is_empty() {
+            return false;
+        }
+        if self.recall_cursor.is_none() && dir == RecallDir::Forward {
+            // ↓ with nothing being browsed is the shell's own (a no-op there).
+            return false;
+        }
+        if self.recall_cursor.is_none() {
+            self.recall_stash = self.watcher.line().to_owned();
+        }
+        let (cursor, entry) =
+            recall_step(&self.recall, self.recall_cursor, &self.recall_stash, dir);
+        self.recall_cursor = cursor;
+        if let Some(text) = entry {
+            // Kill whatever the shell line holds, type the recalled line, and
+            // sync the mirror so the next Enter mirrors it exactly.
+            let mut bytes = Vec::with_capacity(1 + text.len());
+            bytes.extend_from_slice(KILL_LINE);
+            bytes.extend_from_slice(text.as_bytes());
+            let _ = self.pty.writer().write(&bytes);
+            self.watcher.sync(&text);
+            self.ghost.abort();
+            self.ghost_input_at = None;
+            self.ghost_pending_at = None;
+            self.ghost_remembered = false;
+            self.ghost_stale = false;
+            self.dirty = true;
+        }
+        true
     }
 
     /// The bookkeeping a human shell line gets, wherever it was submitted
@@ -12119,6 +12373,7 @@ impl App {
             || self.undo_view.is_some()
             || self.history_view.is_some()
             || self.resume_view.is_some()
+            || self.info_view.is_some()
         {
             overlay.as_ref().and_then(|o| overlay_area(o, main_area))
         } else {
@@ -12415,10 +12670,63 @@ impl App {
         Ok(())
     }
 
+    /// Open the scrollable reply overlay (BR-017) with a `:`-command's listing.
+    /// Replaces the one-line notice for `:notes`/`:memory`/`:skills`: the reply
+    /// stays until Esc and can be scrolled, so a long listing is readable.
+    fn open_info(&mut self, lines: Vec<String>) {
+        self.info_view = Some(InfoView {
+            text: lines.join("\n"),
+            scroll: 0,
+        });
+        self.dirty = true;
+    }
+
+    /// The reply overlay's keys (BR-017): Esc/q close, ↑/↓ (or k/j) scroll a
+    /// line, PageUp/PageDown a page, Home/End jump to the ends. It owns the
+    /// keyboard like the other pickers; nothing reaches the shell.
+    fn handle_info_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.info_view = None;
+                self.dirty = true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.info_scroll_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.info_scroll_by(1),
+            KeyCode::PageUp => self.info_scroll_by(-10),
+            KeyCode::PageDown => self.info_scroll_by(10),
+            KeyCode::Home => {
+                if let Some(view) = self.info_view.as_mut() {
+                    view.scroll = 0;
+                }
+                self.dirty = true;
+            }
+            KeyCode::End => {
+                if let Some(view) = self.info_view.as_mut() {
+                    view.scroll = usize::MAX;
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Scroll the reply overlay by `delta` lines (positive = down). The upper
+    /// clamp is applied at compose time, where the wrapped line count is known.
+    fn info_scroll_by(&mut self, delta: isize) {
+        if let Some(view) = self.info_view.as_mut() {
+            view.scroll = view.scroll.saturating_add_signed(delta);
+        }
+        self.dirty = true;
+    }
+
     /// Open the command palette (task 046). A no-op while another modal
     /// picker owns the overlay (they would fight for the same rows).
     fn open_palette(&mut self) {
-        if self.history_view.is_some() || self.undo_view.is_some() || self.resume_view.is_some() {
+        if self.history_view.is_some()
+            || self.undo_view.is_some()
+            || self.resume_view.is_some()
+            || self.info_view.is_some()
+        {
             return;
         }
         // Task 086 (DC-073): an open approval owns the screen — the palette
@@ -12628,6 +12936,7 @@ impl App {
             && self.history_view.is_none()
             && self.resume_view.is_none()
             && self.palette.is_none()
+            && self.info_view.is_none()
             && !self.compact_open
             && self.compact_note.is_none()
             && !self.human.is_active()
@@ -12649,6 +12958,22 @@ impl App {
         );
         // Rows available between the anchor and the bottom of the terminal area.
         let mut capacity = term_area.height.saturating_sub(anchor_row as u16) as usize;
+
+        // BR-018: a picker (the palette, the undo list, the history and session
+        // pickers) is a modal that owns the keyboard, so it is anchored at the
+        // **top of the grid** and may use its full height. Before this it
+        // anchored one row below the shell cursor and was clamped to the grid
+        // bottom, so `:help` on a nearly-full screen had a single row of room
+        // and only the last line was visible.
+        if self.palette.is_some()
+            || self.undo_view.is_some()
+            || self.history_view.is_some()
+            || self.resume_view.is_some()
+            || self.info_view.is_some()
+        {
+            anchor_row = 0;
+            capacity = term_area.height as usize;
+        }
 
         // The undo list (DC-024): anchored below the shell cursor like the
         // other overlays, clamped to the terminal bottom by the caller.
@@ -12685,6 +13010,16 @@ impl App {
         // The session picker (task 020): the same anchor pattern.
         if let Some(view) = &self.resume_view {
             let lines = resume_view_lines(view, term_area.width as usize, capacity);
+            return Some(Overlay {
+                anchor_row,
+                lines,
+                reasoning_row: None,
+            });
+        }
+
+        // The reply overlay (BR-017): the scrollable listing of a `:`-command.
+        if let Some(view) = &self.info_view {
+            let lines = info_view_lines(view, term_area.width as usize, capacity);
             return Some(Overlay {
                 anchor_row,
                 lines,
@@ -15640,6 +15975,61 @@ mod tests {
             wrapped_reasoning_lines("åäö åäö åäö", 7),
             vec!["åäö åäö", "åäö"]
         );
+    }
+
+    #[test]
+    fn recall_step_walks_back_and_forward_and_restores_the_stash() {
+        // BR-016: the readline-like ↑/↓ walk, pure and unit-tested.
+        let history = vec![
+            "ls".to_owned(),
+            "git status".to_owned(),
+            ":notes".to_owned(),
+        ];
+        // ↑ from no browse lands on the newest.
+        let (cursor, text) = recall_step(&history, None, "half typed", RecallDir::Back);
+        assert_eq!(cursor, Some(2));
+        assert_eq!(text.as_deref(), Some(":notes"));
+        // ↑ again → the middle entry.
+        let (cursor, text) = recall_step(&history, cursor, "half typed", RecallDir::Back);
+        assert_eq!(cursor, Some(1));
+        assert_eq!(text.as_deref(), Some("git status"));
+        // ↓ → back to the newest.
+        let (cursor, text) = recall_step(&history, cursor, "half typed", RecallDir::Forward);
+        assert_eq!(cursor, Some(2));
+        assert_eq!(text.as_deref(), Some(":notes"));
+        // ↓ past the newest restores the stashed line and ends the browse.
+        let (cursor, text) = recall_step(&history, cursor, "half typed", RecallDir::Forward);
+        assert_eq!(cursor, None);
+        assert_eq!(text.as_deref(), Some("half typed"));
+        // ↑ at the oldest stays put with no change.
+        let (cursor, text) = recall_step(&history, Some(0), "", RecallDir::Back);
+        assert_eq!(cursor, Some(0));
+        assert_eq!(text, None);
+        // ↓ with nothing being browsed is a no-op.
+        let (cursor, text) = recall_step(&history, None, "", RecallDir::Forward);
+        assert_eq!(cursor, None);
+        assert_eq!(text, None);
+        // An empty history is a no-op.
+        let (cursor, text) = recall_step(&[], None, "", RecallDir::Back);
+        assert_eq!(cursor, None);
+        assert_eq!(text, None);
+    }
+
+    #[test]
+    fn recall_push_collapses_consecutive_duplicates_and_bounds() {
+        let mut list = Vec::new();
+        recall_push(&mut list, "ls");
+        recall_push(&mut list, "ls");
+        recall_push(&mut list, "pwd");
+        recall_push(&mut list, "");
+        assert_eq!(list, vec!["ls".to_owned(), "pwd".to_owned()]);
+        // The bound drops the oldest.
+        let mut list = Vec::new();
+        for i in 0..(RECALL_MAX + 5) {
+            recall_push(&mut list, &format!("cmd {i}"));
+        }
+        assert_eq!(list.len(), RECALL_MAX);
+        assert_eq!(list.first().map(String::as_str), Some("cmd 5"));
     }
 
     /// The owner's 44-column defect: committed lines must break at word

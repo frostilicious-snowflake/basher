@@ -261,19 +261,22 @@ fn seed_skills(skills: &Path) -> Vec<String> {
     created
 }
 
-/// The one-line `:skills` listing for the notice bar. Skills are
-/// human-inspectable, never invocable (DC-023).
+/// The `:skills` listing for the scrollable reply overlay (BR-017): a header
+/// and one line per skill. Skills are human-inspectable, never invocable
+/// (DC-023).
 #[must_use]
-pub fn render_listing(skills: &[Skill]) -> String {
+pub fn render_lines(skills: &[Skill]) -> Vec<String> {
     if skills.is_empty() {
-        return crate::i18n::t("skills-no-skills-installed-skill-recipes-live-in").to_owned();
+        return vec![crate::i18n::t("skills-no-skills-installed-skill-recipes-live-in").to_owned()];
     }
-    let entries = skills
-        .iter()
-        .map(|s| format!("{} — {}", s.name, s.description))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    format!("skills: {entries}")
+    let mut lines = vec![crate::i18n::ta(
+        "skills-header",
+        &[("n", format!("{}", skills.len()))],
+    )];
+    for skill in skills {
+        lines.push(format!("{} — {}", skill.name, skill.description));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -434,7 +437,7 @@ prompt = "p"
     }
 
     #[test]
-    fn render_listing_joins_name_and_description() {
+    fn render_lines_lists_one_skill_per_line() {
         let skills = vec![
             Skill {
                 name: "explain".to_owned(),
@@ -450,14 +453,18 @@ prompt = "p"
             },
         ];
         assert_eq!(
-            render_listing(&skills),
-            "skills: explain — Explain the last output · commit — Write a commit message"
+            render_lines(&skills),
+            vec![
+                "skills (2)".to_owned(),
+                "explain — Explain the last output".to_owned(),
+                "commit — Write a commit message".to_owned(),
+            ]
         );
     }
 
     #[test]
-    fn render_listing_empty_says_so() {
-        assert!(render_listing(&[]).starts_with("no skills installed"));
+    fn render_lines_empty_says_so() {
+        assert!(render_lines(&[])[0].starts_with("no skills installed"));
     }
 
     #[test]

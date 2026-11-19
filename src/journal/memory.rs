@@ -618,53 +618,42 @@ impl Memory {
         entries
     }
 
-    /// The `:memory` listing: one line, fresh first, with age and a delete
-    /// hint (task 023, req 3/4). Capped at the first five entries. The hint
-    /// also points at `:notes` (task 054): two stores, two names — the phrases
-    /// live here, the AI's durable facts live there.
+    /// The `:memory` listing for the scrollable reply overlay (BR-017): a
+    /// header, one line per entry (fresh first, with age and a drift mark), and
+    /// a delete hint. All entries — the overlay scrolls, so the five-entry cap
+    /// the one-line notice needed is gone. The hint also points at `:notes`
+    /// (task 054): two stores, two names — the phrases live here, the AI's
+    /// durable facts live there.
     #[must_use]
-    pub fn render_listing(&self) -> String {
+    pub fn render_lines(&self) -> Vec<String> {
         let entries = self.entries_sorted();
         if entries.is_empty() {
-            return crate::i18n::t("memory-memory-empty-accept-a-ghost-suggestion-and").to_owned();
+            return vec![
+                crate::i18n::t("memory-memory-empty-accept-a-ghost-suggestion-and").to_owned(),
+            ];
         }
         let now = now_millis();
-        let items: Vec<String> = entries
-            .iter()
-            .take(5)
-            .enumerate()
-            .map(|(i, e)| {
-                // The drift mark (task 028): the pair has drifted from
-                // reality (missing cwd/paths, or a recent failure). The
-                // entry stays listed — the human cleans up with `:memory
-                // rm`; nothing is auto-deleted.
-                let mark = matches!(self.validate(e), Freshness::Fresh)
-                    .then(String::new)
-                    .unwrap_or_else(|| crate::i18n::t("memory-stale").to_owned());
-                format!(
-                    "{}) {} → {} ({}){mark}",
-                    i + 1,
-                    e.phrase,
-                    e.command,
-                    age_label((now / 1000).saturating_sub(e.last_used / 1000))
-                )
-            })
-            .collect();
-        let mut line = crate::i18n::ta(
-            "memory-memory",
-            &[
-                ("arg1", format!("{}", entries.len())),
-                ("arg2", format!("{}", items.join(" · "))),
-            ],
-        );
-        if entries.len() > 5 {
-            line.push_str(&crate::i18n::ta(
-                "memory-more",
-                &[("arg1", format!("{}", entries.len() - 5))],
+        let mut lines = vec![crate::i18n::ta(
+            "memory-header",
+            &[("n", format!("{}", entries.len()))],
+        )];
+        for (i, e) in entries.iter().enumerate() {
+            // The drift mark (task 028): the pair has drifted from reality
+            // (missing cwd/paths, or a recent failure). The entry stays listed
+            // — the human cleans up with `:memory rm`; nothing is auto-deleted.
+            let mark = matches!(self.validate(e), Freshness::Fresh)
+                .then(String::new)
+                .unwrap_or_else(|| crate::i18n::t("memory-stale").to_owned());
+            lines.push(format!(
+                "{}) {} → {} ({}){mark}",
+                i + 1,
+                e.phrase,
+                e.command,
+                age_label((now / 1000).saturating_sub(e.last_used / 1000))
             ));
         }
-        line.push_str(&crate::i18n::t("memory-memory-rm-n-ai-facts-notes"));
-        line
+        lines.push(crate::i18n::t("memory-memory-rm-n-ai-facts-notes").to_owned());
+        lines
     }
 }
 
@@ -1390,27 +1379,39 @@ mod tests {
     }
 
     #[test]
-    fn render_listing_shows_fresh_first_with_age_and_hint() {
+    fn render_lines_shows_fresh_first_with_age_and_hint() {
         let dir = temp_dir("listing");
         let memory = Memory::load(&dir);
         memory.remember("first phrase here", "ls", None);
         memory.remember("second phrase here", "pwd", None);
-        let line = memory.render_listing();
-        assert!(line.starts_with("memory: 2 — "), "{line}");
-        let first_pos = line.find("1) second phrase here → pwd").unwrap();
-        let second_pos = line.find("2) first phrase here → ls").unwrap();
-        assert!(first_pos < second_pos, "freshest first: {line}");
-        assert!(line.contains("memory rm <n>"), "{line}");
-        assert!(line.contains(":notes"), "points at the AI notes: {line}");
-        assert!(!memory.render_listing().contains("empty"));
+        let lines = memory.render_lines();
+        assert_eq!(lines[0], "memory (2)");
+        let first_pos = lines
+            .iter()
+            .position(|l| l.contains("1) second phrase here → pwd"))
+            .unwrap();
+        let second_pos = lines
+            .iter()
+            .position(|l| l.contains("2) first phrase here → ls"))
+            .unwrap();
+        assert!(first_pos < second_pos, "freshest first: {lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("memory rm <n>")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains(":notes")),
+            "points at the AI notes: {lines:?}"
+        );
+        assert!(!memory.render_lines().iter().any(|l| l.contains("empty")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn render_listing_empty() {
+    fn render_lines_empty() {
         let dir = temp_dir("listing-empty");
         let memory = Memory::load(&dir);
-        assert!(memory.render_listing().starts_with("memory: empty"));
+        assert!(memory.render_lines()[0].starts_with("memory: empty"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1783,17 +1784,17 @@ mod tests {
             Some(cwd.clone()),
         );
         memory.remember("healthy phrase here", "ls -la", Some(cwd.clone()));
-        let line = memory.render_listing();
-        assert!(line.contains("drifted phrase here"), "{line}");
-        assert!(line.contains("healthy phrase here"), "{line}");
+        let text = memory.render_lines().join("\n");
+        assert!(text.contains("drifted phrase here"), "{text}");
+        assert!(text.contains("healthy phrase here"), "{text}");
         // Exactly one mark, and it sits on the drifted entry's segment
         // (after its phrase, before the trailing delete hint).
-        assert_eq!(line.matches("⚠ stale?").count(), 1, "{line}");
-        let stale_pos = line.find("⚠ stale?").unwrap();
-        let drifted_pos = line.find("drifted phrase here").unwrap();
-        let hint_pos = line.find("(:memory rm").unwrap();
-        assert!(stale_pos > drifted_pos, "{line}");
-        assert!(stale_pos < hint_pos, "{line}");
+        assert_eq!(text.matches("⚠ stale?").count(), 1, "{text}");
+        let stale_pos = text.find("⚠ stale?").unwrap();
+        let drifted_pos = text.find("drifted phrase here").unwrap();
+        let hint_pos = text.find("(:memory rm").unwrap();
+        assert!(stale_pos > drifted_pos, "{text}");
+        assert!(stale_pos < hint_pos, "{text}");
         let _ = std::fs::remove_dir_all(&cwd);
         let _ = std::fs::remove_dir_all(&dir);
     }

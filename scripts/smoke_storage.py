@@ -309,8 +309,11 @@ def main():
     # `:memory` still lists the compacted live entries. (Ratatui's diff
     # rendering drops unchanged cells, so whole rendered lines are not
     # guaranteed contiguous in the raw stream — assert the stable parts.)
-    memory_phase = drive_until(master, ":memory\r", "memory: 2", total=12.0)
+    memory_phase = drive_until(master, ":memory\r", "memory (2)", total=12.0)
     memory_text = strip_ansi(memory_phase.decode("utf-8", errors="replace"))
+    # BR-017: the listing overlay owns the keyboard — close it before `:undo`.
+    send(master, "\x1b")
+    read_available(master, 0.4)
 
     # `:undo` lists the rm operation, `r` restores the referenced blob.
     send(master, ":undo\r")
@@ -376,7 +379,7 @@ def main():
         "tombstoned phrase dropped": all(
             PHRASE_GONE not in line for line in startup_lines
         ),
-        ":memory reports the two live entries": "memory: 2" in memory_text,
+        ":memory reports the two live entries": "memory (2)" in memory_text,
         ":memory shows the repeat entry's last command": "echo 10049" in memory_text,
         ":memory shows the pwd entry": "pwd" in memory_text,
         ":journal reports the overage": "over budget — referenced by recent history" in journal_text,

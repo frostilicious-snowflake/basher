@@ -43,10 +43,22 @@ import sys
 import tempfile
 import time
 
+import pyte
+
 BIN = os.path.join(os.path.dirname(__file__), "..", "target", "release", "basher")
 
 
 _LIVE_PROCS = []
+
+# The reconstructed screen (BR-017): ratatui diff-renders, so the raw byte
+# stream is not a faithful line-by-line view of an overlay drawn over existing
+# grid content. pyte gives the real terminal state, spaces and all.
+SCREEN = pyte.Screen(160, 40)
+STREAM = pyte.ByteStream(SCREEN)
+
+
+def screen_text():
+    return "\n".join(SCREEN.display[i].rstrip() for i in range(SCREEN.lines))
 
 
 def reap_children():
@@ -108,6 +120,7 @@ def read_available(fd, duration):
                 break
             data += chunk
             all_data.extend(chunk)
+            STREAM.feed(chunk)
     return data
 
 
@@ -304,7 +317,13 @@ def main():
     #    `⚠ stale?` mark, the healthy one does not.
     mark_phase("listing")
     listing = drive_until(master, ":memory\r", "afolder")
-    listing_text = strip_ansi(listing.decode("utf-8", errors="replace"))
+    # BR-017: the listing is a scrollable overlay, reconstructed from the
+    # screen (not the diff-rendered raw stream) so a spaced line reads whole.
+    listing_text = screen_text()
+    # BR-017: the listing is a scrollable overlay that owns the keyboard —
+    # close it before the shell lines below, or `exit 0` is swallowed.
+    send(master, "\x1b")
+    read_available(master, 0.5)
 
     # 6) Exit the shell with status 0, then quit Basher.
     send(master, "exit 0\r")
