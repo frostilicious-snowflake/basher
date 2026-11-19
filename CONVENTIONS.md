@@ -43,6 +43,11 @@
 - [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
 - [ ] ADR written if a decision was made or changed
 - [ ] Task card moved to `tasks/done/`
+- [ ] **Working tree clean** — `git status --short` prints nothing when the
+      session ends (the ignored runtime dirs `data/`, `dist/`, `target/`,
+      `entry/`, `__pycache__/` do not count). A ticked checkbox on an already
+      shipped card, a stray scratch file, a half-staged edit — commit it or
+      delete it now; never leave it for the next session to trip over.
 
 ## File Layout
 

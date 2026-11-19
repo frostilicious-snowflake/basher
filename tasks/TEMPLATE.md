@@ -44,6 +44,8 @@ Step-by-step implementation plan. Each step should be small enough to verify ind
 - [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
 - [ ] ADR written if a decision was made or changed
 - [ ] Task card moved to `tasks/done/`
+- [ ] Working tree clean (`git status --short` empty; ignored runtime dirs
+      excepted)
 
 ## References
 

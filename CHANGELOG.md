@@ -70,6 +70,14 @@ and this project adheres to semantic versioning.
   ≈2 000-production-line ceiling per file (excluding inline tests), **warn-only**
   and enforced by convention. Docs-only: no version bump.
 
+- **Docs — a clean tree is part of done.** `CONVENTIONS.md`'s Definition of Done
+  gains one item: when a session ends, `git status --short` prints nothing
+  (ignored runtime dirs — `data/`, `dist/`, `target/`, `entry/`,
+  `__pycache__/` — excepted), and `tasks/TEMPLATE.md` mirrors it. A dirty tree is
+  now a process violation rather than something the next session has to keep
+  re-noticing; the trigger was card 137's DoD checkboxes sitting unstaged across
+  several sessions after its code had shipped. Docs-only: no version bump.
+
 - **Basher 0.23.1 — the AI side panel and the settings page wear the pickers'
   frame.** The two surfaces that sat outside the in-grid pickers' look — the
   `Ctrl+Alt+B` side panel and the `:settings` panel — now carry the same box
