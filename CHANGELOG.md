@@ -7,6 +7,20 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Basher 0.22.1 — a wrapped delete is a `Delete` in `:undo`.** Task 077 taught
+  the journal to snapshot through command wrappers, so `sudo rm f` and
+  `sh -c 'rm f'` reach the undo list — but the restore classifier still read only
+  the literal first word, so it filed them as *modify*: undoing such an op
+  overwrote a file that changed since the delete instead of reporting the delete
+  conflict it would have. `restore::classify` now asks `parse::is_delete`, which
+  walks the same wrapper table (shared through `unwrap_tokens`) and the same
+  statement split, so a wrapped `sudo rm`, `env FOO=1 rm`, `sh -c 'rm …'`,
+  `eval 'rm …'`, `xargs rm`, `doas rm`, `docker exec … rm` or `find … -delete`
+  is restored as a deletion. Any statement that deletes makes the whole line a
+  deletion. Pure and offline — no new read, no new surface.
+
 ### Changed
 
 - **Basher 0.22.0 — the undo classifier sees through command wrappers, and

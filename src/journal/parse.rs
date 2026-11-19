@@ -739,9 +739,22 @@ const WRAPPERS: &[Wrapper] = &[
     },
 ];
 
-/// If `tokens` starts with a wrapper, return what the wrapper runs
-/// (task 077, DC-103); `None` when it is not a wrapper.
-fn unwrap_wrapper(tokens: &[String], cwd: Option<&Path>, depth: usize) -> Option<Analysis> {
+/// What a wrapper hands to the command it runs (task 077, DC-103): a shell
+/// string to re-plan (`sh -c '…'`), the command tokens themselves
+/// (`sudo rm f`), an unread script operand (`sh script.sh`), or nothing
+/// runnable at all (`sudo -v`, `command -v NAME`).
+enum Wrapped<'a> {
+    String(String),
+    Tokens(&'a [String]),
+    Unknowable,
+    Nothing,
+}
+
+/// If `tokens` starts with a wrapper, say what the wrapper runs (task 077,
+/// DC-103); `None` when it is not a wrapper. One walk, shared by the
+/// snapshot planner ([`unwrap_wrapper`]) and the restore classifier
+/// ([`is_delete`]), so the wrapper policy lives in exactly one place.
+fn unwrap_tokens(tokens: &[String]) -> Option<Wrapped<'_>> {
     let name = Path::new(&tokens[0])
         .file_name()
         .and_then(|n| n.to_str())
@@ -755,30 +768,28 @@ fn unwrap_wrapper(tokens: &[String], cwd: Option<&Path>, depth: usize) -> Option
         rest = &rest[1..];
     }
 
-    let mut out = Analysis::default();
     match spec.payload {
-        WrapperPayload::Joined => {
-            // `eval`: the whole remaining argument list is one string.
-            replan_into(&rest.join(" "), cwd, depth, &mut out);
-            return Some(out);
-        }
+        // `eval`: the whole remaining argument list is one string.
+        WrapperPayload::Joined => return Some(Wrapped::String(rest.join(" "))),
         WrapperPayload::ShellString | WrapperPayload::CommandString => {
             if let Some(value) = string_flag_value(rest, spec) {
-                replan_into(&value, cwd, depth, &mut out);
-                return Some(out);
+                return Some(Wrapped::String(value));
             }
             // No `-c`: a shell runs the script operand it was given (whose
             // contents are not read) — an unknowable run. `su`/`runuser`
             // falls through instead: a plain operand is an interactive
             // login, but `runuser -u u -- cmd` runs `cmd` directly.
             if spec.payload == WrapperPayload::ShellString {
-                if rest
-                    .iter()
-                    .any(|t| !t.starts_with('-') && !is_assignment(t))
-                {
-                    out.unknowable = true;
-                }
-                return Some(out);
+                return Some(
+                    if rest
+                        .iter()
+                        .any(|t| !t.starts_with('-') && !is_assignment(t))
+                    {
+                        Wrapped::Unknowable
+                    } else {
+                        Wrapped::Nothing
+                    },
+                );
             }
         }
         WrapperPayload::Remainder => {}
@@ -816,7 +827,7 @@ fn unwrap_wrapper(tokens: &[String], cwd: Option<&Path>, depth: usize) -> Option
         };
         if spec.query_flags.contains(&flag) {
             // `command -v NAME` is a query, not a run.
-            return Some(Analysis::default());
+            return Some(Wrapped::Nothing);
         }
         if !inline && spec.value_flags.contains(&flag) {
             i += 2; // the flag and its value
@@ -827,11 +838,25 @@ fn unwrap_wrapper(tokens: &[String], cwd: Option<&Path>, depth: usize) -> Option
 
     if i >= rest.len() {
         // No wrapped command (e.g. `sudo -v`): nothing to recurse into.
-        return Some(out);
+        return Some(Wrapped::Nothing);
     }
-    let inner = analyze_depth(&rest[i..], cwd, depth + 1);
-    out.tracked.extend(inner.tracked);
-    out.unknowable |= inner.unknowable;
+    Some(Wrapped::Tokens(&rest[i..]))
+}
+
+/// Analyze the command a wrapper runs ([`unwrap_tokens`]); `None` when
+/// `tokens` is not a wrapper (task 077, DC-103).
+fn unwrap_wrapper(tokens: &[String], cwd: Option<&Path>, depth: usize) -> Option<Analysis> {
+    let mut out = Analysis::default();
+    match unwrap_tokens(tokens)? {
+        Wrapped::String(string) => replan_into(&string, cwd, depth, &mut out),
+        Wrapped::Tokens(inner_tokens) => {
+            let inner = analyze_depth(inner_tokens, cwd, depth + 1);
+            out.tracked.extend(inner.tracked);
+            out.unknowable |= inner.unknowable;
+        }
+        Wrapped::Unknowable => out.unknowable = true,
+        Wrapped::Nothing => {}
+    }
     Some(out)
 }
 
@@ -1080,19 +1105,19 @@ fn strip_components(path: &str, n: usize) -> String {
     parts.collect::<Vec<_>>().join("/")
 }
 
-/// `xargs rm` and `find … -delete` destroy targets that come from elsewhere
-/// (stdin / a tree walk): the line is honestly unknowable (task 077,
-/// DC-103).
-fn streamed_targets_unknowable(command: &str, args: &[String]) -> bool {
+/// The command a streamed invocation runs (`xargs rm` → `rm`,
+/// `find … -exec rm …` → `rm`), after its own options and value flags
+/// (task 077, DC-103). `None` when there is none.
+fn streamed_command(command: &str, args: &[String]) -> Option<String> {
     match command {
+        // The command xargs runs is its first operand (after its own
+        // options, whose values may be attached or separate).
         "xargs" => {
-            // The command xargs runs is its first operand (after its own
-            // options, whose values may be attached or separate).
             let mut i = 0;
             while i < args.len() {
                 let tok = &args[i];
                 let Some(body) = tok.strip_prefix('-') else {
-                    return is_write_command(&basename(tok));
+                    return Some(basename(tok));
                 };
                 if body.is_empty() {
                     i += 1;
@@ -1112,17 +1137,25 @@ fn streamed_targets_unknowable(command: &str, args: &[String]) -> bool {
                 }
                 i += 1;
             }
-            false
+            None
         }
-        // `find … -delete` sweeps the walk; `-exec rm …` runs a writer.
-        "find" => {
-            args.iter().any(|a| a == "-delete")
-                || args
-                    .windows(2)
-                    .any(|w| w[0] == "-exec" && is_write_command(&basename(&w[1])))
-        }
-        _ => false,
+        "find" => args
+            .windows(2)
+            .find(|w| w[0] == "-exec")
+            .map(|w| basename(&w[1])),
+        _ => None,
     }
+}
+
+/// `xargs rm` and `find … -delete` destroy targets that come from elsewhere
+/// (stdin / a tree walk): the line is honestly unknowable (task 077,
+/// DC-103).
+fn streamed_targets_unknowable(command: &str, args: &[String]) -> bool {
+    // `find … -delete` sweeps the walk; `-exec rm …` runs a writer.
+    if command == "find" && args.iter().any(|a| a == "-delete") {
+        return true;
+    }
+    streamed_command(command, args).is_some_and(|name| is_write_command(&name))
 }
 
 /// `xargs` options whose value is a separate token when written bare.
@@ -1176,6 +1209,72 @@ fn is_write_command(name: &str) -> bool {
             | "chown"
             | "mkfs"
     )
+}
+
+/// Command names that remove their targets outright (`rm`, `shred`), so
+/// `:undo` treats them as deletions rather than in-place edits — the delete
+/// half of [`is_write_command`] (task 137, DC-103 residual).
+fn is_delete_command(name: &str) -> bool {
+    matches!(name, "rm" | "shred")
+}
+
+/// Whether one statement's `tokens` are a delete, seeing through the same
+/// wrappers the snapshot planner does (task 137, DC-103).
+fn tokens_delete(tokens: &[String], depth: usize) -> bool {
+    // `then rm f`, `{ rm f`, `time rm f`: the keyword is not the command.
+    let mut first = 0;
+    while first < tokens.len() && SHELL_KEYWORDS.contains(&tokens[first].as_str()) {
+        first += 1;
+    }
+    let tokens = &tokens[first..];
+    if tokens.is_empty() {
+        return false;
+    }
+    // A wrapper is transparent: the delete is in what it runs.
+    if depth < MAX_ANALYZE_DEPTH {
+        if let Some(wrapped) = unwrap_tokens(tokens) {
+            return match wrapped {
+                Wrapped::String(string) => line_deletes_depth(&string, depth + 1),
+                Wrapped::Tokens(inner) => tokens_delete(inner, depth + 1),
+                Wrapped::Unknowable | Wrapped::Nothing => false,
+            };
+        }
+    }
+    let command = basename(&tokens[0]);
+    match command.as_str() {
+        "rm" | "shred" => true,
+        // `xargs rm` / `find … -delete`: the real command deletes, even
+        // though its targets come from elsewhere.
+        "xargs" | "find" => {
+            streamed_command(&command, &tokens[1..]).is_some_and(|name| is_delete_command(&name))
+                || (command == "find" && tokens[1..].iter().any(|a| a == "-delete"))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `line` deletes anything (task 137): **any** statement that
+/// deletes makes the whole line a deletion, matching [`Plan`]'s
+/// union-the-statements model.
+fn line_deletes_depth(line: &str, depth: usize) -> bool {
+    if depth > MAX_ANALYZE_DEPTH {
+        return false;
+    }
+    let (statements, _) = split_statements(line);
+    statements.iter().any(|statement| {
+        let (tokens, _) = tokenize(statement);
+        tokens_delete(&tokens, depth)
+    })
+}
+
+/// Whether `line`, seen through command wrappers, is a deletion — the
+/// restore class [`crate::journal::restore::classify`] needs, so a wrapped
+/// `sudo rm f` is restored as a delete rather than an in-place edit (task
+/// 137, DC-103). Pure and offline: it never reads a file or spawns
+/// anything.
+#[must_use]
+pub fn is_delete(line: &str) -> bool {
+    line_deletes_depth(line, 0)
 }
 
 /// `perl`'s short option cluster: does it edit in place? `-Mstrict`,
@@ -2203,5 +2302,55 @@ mod tests {
         let p = plan("sudo rm $(cat list.txt)", Some(cwd().as_path()));
         assert!(p.tracked.is_empty());
         assert!(p.untracked);
+    }
+
+    /// The restore classifier (task 137, DC-103) sees through the same
+    /// wrappers the planner does.
+    #[test]
+    fn is_delete_sees_through_wrappers() {
+        for line in [
+            "rm f.txt",
+            "shred f.txt",
+            "/bin/rm f.txt",
+            "sudo rm -f f.txt",
+            "sudo -u alice shred f.txt",
+            "env FOO=1 rm f.txt",
+            "nohup rm f.txt",
+            "timeout 5 rm f.txt",
+            "stdbuf -oL rm f.txt",
+            "command rm f.txt",
+            "exec rm f.txt",
+            "doas rm f.txt",
+            "runuser -u root -- rm f.txt",
+            "su -c 'rm f.txt'",
+            "systemd-run rm f.txt",
+            "docker exec ctr rm f.txt",
+            "flatpak run org.x rm f.txt",
+            "sh -c 'rm f.txt'",
+            "bash -c \"rm f.txt\"",
+            "eval 'rm f.txt'",
+            "xargs rm",
+            "find . -delete",
+            "find . -exec rm {} +",
+            "then rm f.txt",
+            "rm a.txt; touch b.txt",
+        ] {
+            assert!(is_delete(line), "{line} should be a delete");
+        }
+        for line in [
+            "mv a b",
+            "cp a b",
+            "nano f.txt",
+            "echo x > f.txt",
+            "command -v rm",
+            "sh script.sh",
+            "sudo -v",
+            "xargs cp",
+            "find . -name x",
+            "find . -exec cp {} dst +",
+            "",
+        ] {
+            assert!(!is_delete(line), "{line} should not be a delete");
+        }
     }
 }

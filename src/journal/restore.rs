@@ -165,18 +165,12 @@ fn tracked_to_op_file(t: &TrackedFile, redacted: &[String]) -> OpFile {
     }
 }
 
-/// The restore class of a command line: `rm` / `shred` delete, everything
-/// else modifies.
+/// The restore class of a command line: `rm` / `shred` — seen through the
+/// command wrappers of task 077 — delete; everything else modifies (task
+/// 137, DC-103 residual).
 #[must_use]
 pub fn classify(line: &str) -> OpClass {
-    let Some(first) = line.split_whitespace().next() else {
-        return OpClass::Modify;
-    };
-    let name = Path::new(first)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    if matches!(name, "rm" | "shred") {
+    if parse::is_delete(line) {
         OpClass::Delete
     } else {
         OpClass::Modify
@@ -935,6 +929,29 @@ mod tests {
         assert_eq!(classify("nano notes.md"), OpClass::Modify);
         assert_eq!(classify("echo x > f.txt"), OpClass::Modify);
         assert_eq!(classify("undo: rm x"), OpClass::Modify);
+    }
+
+    #[test]
+    fn classify_sees_through_wrappers() {
+        // Task 137, DC-103: a wrapped delete is a delete, not an edit.
+        assert_eq!(classify("sudo rm -f f.txt"), OpClass::Delete);
+        assert_eq!(classify("sudo -u alice shred f.txt"), OpClass::Delete);
+        assert_eq!(classify("env FOO=1 rm f.txt"), OpClass::Delete);
+        assert_eq!(classify("nohup rm f.txt"), OpClass::Delete);
+        assert_eq!(classify("timeout 5 rm f.txt"), OpClass::Delete);
+        assert_eq!(classify("sh -c 'rm f.txt'"), OpClass::Delete);
+        assert_eq!(classify("bash -c \"rm f.txt\""), OpClass::Delete);
+        assert_eq!(classify("eval 'rm f.txt'"), OpClass::Delete);
+        assert_eq!(classify("xargs rm"), OpClass::Delete);
+        assert_eq!(classify("doas rm f.txt"), OpClass::Delete);
+        assert_eq!(classify("docker exec ctr rm f.txt"), OpClass::Delete);
+        assert_eq!(classify("rm a.txt; touch b.txt"), OpClass::Delete);
+        // Wrappers around non-deletes stay edits.
+        assert_eq!(classify("sudo nano f.txt"), OpClass::Modify);
+        assert_eq!(classify("env FOO=1 cp a b"), OpClass::Modify);
+        assert_eq!(classify("command -v rm"), OpClass::Modify);
+        assert_eq!(classify("sh script.sh"), OpClass::Modify);
+        assert_eq!(classify("sudo -v"), OpClass::Modify);
     }
 
     #[test]
