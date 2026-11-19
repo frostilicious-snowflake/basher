@@ -1,4 +1,4 @@
-# MALL — Task Card Template
+# TEMPLATE — Task Card Template
 
 > Copy this file for new task cards. Replace all placeholders.
 > Naming: `NNN-short-description.md` (lowercase, hyphens).

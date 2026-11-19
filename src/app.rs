@@ -539,8 +539,8 @@ enum TKind {
     /// An inline loop notice (dim).
     Notice,
     /// The user's own live line in the human lane (`> you: …`, task 110,
-    /// DC-095): the same accent as the prompt, because it is the user's
-    /// words — never the shell's.
+    /// DC-095): loud bold red, because it is the user's words and the one row
+    /// that must not be glanced over while the agent works.
     Lane,
     /// A queued assistant line (`> queued: …`, task 110): the user's words
     /// too, dim because they are waiting their turn.
@@ -2358,9 +2358,14 @@ fn style_for(kind: TKind) -> Style {
         TKind::Notice => Style::default()
             .fg(theme::ansi(8))
             .add_modifier(Modifier::DIM),
-        // The lane is the user's live line: the prompt's accent (it is their
-        // words, and it must never read as the shell's line).
-        TKind::Lane => panel_prompt_style(),
+        // The lane is the user's live line (`> you: …`): loud bold red, so it
+        // can never be glanced over while the agent is still working — it is
+        // the one row the user has to see to know their words landed. The
+        // color is the theme's alert red (tuned per palette for contrast),
+        // never a raw ANSI red that could vanish into a dark background.
+        TKind::Lane => Style::default()
+            .fg(theme::alert())
+            .add_modifier(Modifier::BOLD),
         // A queued line is the user's words waiting their turn: dim, so the
         // live lane stays the brightest of the two.
         TKind::Queue => Style::default()
@@ -15519,6 +15524,11 @@ mod tests {
         assert_eq!(style_for(TKind::ToolFail).fg, Some(theme::ansi(1)));
         assert_eq!(style_for(TKind::Error).fg, Some(theme::ansi(1)));
         assert_eq!(style_for(TKind::Reasoning).fg, Some(theme::ansi(8)));
+        // The live lane is loud: bold and the theme's alert red, so it never
+        // blends into the transcript around it and holds contrast on every
+        // palette (the annoyance fix).
+        assert_eq!(style_for(TKind::Lane).fg, Some(theme::alert()));
+        assert!(style_for(TKind::Lane).add_modifier.contains(Modifier::BOLD));
         assert!(style_for(TKind::Approval)
             .add_modifier
             .contains(Modifier::REVERSED));

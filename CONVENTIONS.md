@@ -54,7 +54,7 @@ basher/
 ├── DECISIONS.md           # Binding architectural decisions (DC-xxx)
 ├── CHANGELOG.md           # User-facing changes + session summaries
 ├── tasks/                 # Active task cards
-│   ├── MALL.md            # Template for new task cards
+│   ├── TEMPLATE.md        # Template for new task cards
 │   └── done/              # Completed cards
 ├── plans/                 # Feature plans for larger work items
 ├── scripts/               # tokens.py + smoke_*.py E2E harnesses

@@ -9,6 +9,16 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.21.2 — the live `> you: …` line is loud.** While a turn ran, the
+  human lane's live line (`> you: …`) carried the submitted prompt's cyan accent,
+  so it blended into the transcript and was easy to glance past. It is now bold
+  and red — the one row the user has to see to know their words landed — distinct
+  from the prompt's accent. The red is a new theme **`alert`** color, hand-tuned
+  per palette to clear a 4.5:1 contrast against its background (a raw ANSI red
+  measured only 2.69:1 on gruvbox-dark and 3.05:1 on nord), so the line stays
+  legible on every theme; a test guards that invariant. The committed
+  transcript is unchanged.
+
 - **Basher 0.21.1 — the live overlay keeps its Markdown context across the tail
   cut.** While a turn streamed, the overlay (and the side panel) parsed only a
   bounded window of the answer's last raw lines, so a construct that opened

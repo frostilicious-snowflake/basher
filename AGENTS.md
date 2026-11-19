@@ -23,7 +23,7 @@
 | `CHANGELOG.md` | User-facing changes + session summaries (`[Unreleased]`) |
 | `tasks/NNN-*.md` | Active task cards (sequential numbering) |
 | `tasks/done/` | Completed task cards |
-| `tasks/MALL.md` | Template for new task cards |
+| `tasks/TEMPLATE.md` | Template for new task cards |
 | `BUG_REPORTS.md` | Bug inbox — capture first, triage into `tasks/`, delete the row |
 | `plans/` | Feature plans for larger work items |
 | `scripts/tokens.py` | Token counter — reads opencode's storage, writes `data/tokens.json` |

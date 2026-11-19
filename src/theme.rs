@@ -36,6 +36,12 @@ pub struct Theme {
     pub bar_bg: UiColor,
     /// Default text color.
     pub fg: UiColor,
+    /// The alarm/attention color: red, but hand-tuned per palette so it keeps
+    /// a strong contrast against this theme's [`Self::bg`] (the live `> you:`
+    /// lane rides on it, and a red that vanishes into a dark background is
+    /// worse than no color at all). Never use the raw [`ansi`] red for a
+    /// line that *must* be seen.
+    pub alert: UiColor,
     /// The 16-color ANSI ramp (0..7 normal, 8..15 bright).
     pub ansi: [UiColor; 16],
 }
@@ -47,6 +53,7 @@ const TOKYO_NIGHT: Theme = Theme {
     bg: UiColor::Rgb(26, 27, 38),
     bar_bg: UiColor::Rgb(36, 38, 54),
     fg: UiColor::Rgb(192, 202, 245),
+    alert: UiColor::Rgb(255, 117, 127),
     ansi: [
         UiColor::Rgb(50, 52, 74),
         UiColor::Rgb(255, 117, 127),
@@ -74,6 +81,7 @@ const GRUVBOX_DARK: Theme = Theme {
     bg: UiColor::Rgb(40, 40, 40),
     bar_bg: UiColor::Rgb(52, 50, 45),
     fg: UiColor::Rgb(235, 219, 178),
+    alert: UiColor::Rgb(255, 110, 92),
     ansi: [
         UiColor::Rgb(60, 56, 54),
         UiColor::Rgb(204, 36, 29),
@@ -101,6 +109,7 @@ const NORD: Theme = Theme {
     bg: UiColor::Rgb(46, 52, 64),
     bar_bg: UiColor::Rgb(59, 66, 82),
     fg: UiColor::Rgb(216, 222, 233),
+    alert: UiColor::Rgb(233, 140, 148),
     ansi: [
         UiColor::Rgb(59, 66, 82),
         UiColor::Rgb(191, 97, 106),
@@ -129,6 +138,7 @@ const SOLARIZED_LIGHT: Theme = Theme {
     bg: UiColor::Rgb(253, 246, 227),
     bar_bg: UiColor::Rgb(238, 232, 213),
     fg: UiColor::Rgb(88, 110, 117),
+    alert: UiColor::Rgb(203, 32, 30),
     ansi: [
         UiColor::Rgb(238, 232, 213),
         UiColor::Rgb(220, 50, 47),
@@ -208,6 +218,13 @@ pub fn bar_bg() -> UiColor {
 #[must_use]
 pub fn fg() -> UiColor {
     current().fg
+}
+
+/// The alarm/attention color (red, tuned per theme for contrast on [`bg`]).
+/// Use it for a line that must not be glanced over.
+#[must_use]
+pub fn alert() -> UiColor {
+    current().alert
 }
 
 /// One entry of the active 16-color ANSI ramp (`index` wraps around 16, so an
@@ -317,6 +334,41 @@ mod tests {
         set_by_name("tokyo-night");
         assert_eq!(ansi(16), ansi(0));
         assert_eq!(ansi(99), ansi(99 % 16));
+    }
+
+    /// The alert color exists so a "must not be missed" line stays legible on
+    /// *every* palette: each theme's alert red must clear WCAG's 4.5:1 for
+    /// normal text against its own background (a raw ANSI red fails this on
+    /// gruvbox-dark and nord — the reason the semantic color exists).
+    #[test]
+    fn every_theme_alert_clears_a_readable_contrast() {
+        fn linear(channel: u8) -> f64 {
+            let c = f64::from(channel) / 255.0;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(color: UiColor) -> f64 {
+            let UiColor::Rgb(r, g, b) = color else {
+                unreachable!("palettes are RGB");
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        for theme in THEMES.iter() {
+            let fg = luminance(theme.alert);
+            let bg = luminance(theme.bg);
+            let (hi, lo) = (fg.max(bg), fg.min(bg));
+            let ratio = (hi + 0.05) / (lo + 0.05);
+            assert!(
+                ratio >= 4.5,
+                "{}: alert {:?} only reaches {ratio:.2}:1 on bg {:?}",
+                theme.name,
+                theme.alert,
+                theme.bg
+            );
+        }
     }
 
     #[test]
