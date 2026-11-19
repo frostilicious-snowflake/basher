@@ -58,6 +58,18 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Docs — the card-142 readability audit, and the rule it recommends.** A
+  measured audit of the tree (2026-11-19: 100 files, 90 448 lines — 55 753
+  production / 34 695 inline test) found exactly one god-module: `src/app.rs` at
+  13 410 production lines, ≈ 24 % of all production code and 2.6× the next
+  largest file. **No production code changed.** `plans/readability-audit.md`
+  records the per-file production/test split, a confirmed `app.rs` cluster map,
+  an explicit *leave-alone* list, and a queue of ten lowest-risk-first extraction
+  cards (`tasks/143`–`tasks/152`, `app/terminal.rs` first, `app/draw.rs` last);
+  the guardrail is **DC-106** — "one concern, one module" plus a soft
+  ≈2 000-production-line ceiling per file (excluding inline tests), **warn-only**
+  and enforced by convention. Docs-only: no version bump.
+
 - **Basher 0.23.1 — the AI side panel and the settings page wear the pickers'
   frame.** The two surfaces that sat outside the in-grid pickers' look — the
   `Ctrl+Alt+B` side panel and the `:settings` panel — now carry the same box

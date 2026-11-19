@@ -23,19 +23,30 @@ hotspot.
 
 ### Measured baseline (2026-11-19)
 
-- `src`: **100 files, 90 482 lines**, of which **~42 % is inline `#[cfg(test)]`**
-  code (37 646 test / 52 836 production).
-- Files that *look* like monsters but are **mostly tests** — **not a problem**:
-  `agent/mod.rs` (50 prod / 2 994 test), `ai/markdown.rs` (165 / 2 657),
-  `input/mod.rs` (922 / 1 148).
-- The genuine outlier: **`src/app.rs` = 18 457 lines, ~13 444 production
-  (≈ 25 % of *all* production code), 494 functions, 12 `impl` blocks.**
+> **Corrected by the audit.** The draft below used a naive "first `#[cfg(test)]`
+> → EOF" split and got two figures wrong; the numbers shown are the audit's
+> re-measured ones (`plans/readability-audit.md` §1). Do not quote the first pass.
+
+- `src`: **100 files, 90 448 lines**, of which **~38 % is inline `#[cfg(test)]`**
+  code (34 695 test / 55 753 production).
+- Files that first *looked* like monsters but are **single cohesive surfaces** —
+  **not a problem**: `agent/mod.rs` (**1 168 prod / 1 876 test**, not 50 / 2 994 —
+  an early `#[cfg(test)]` re-export at line 51 fooled the naive rule),
+  `ai/markdown.rs` (**1 787 / 1 035**, not 165 / 2 657 — a test-only `fn parse`
+  sits at line 166), `input/mod.rs` (922 / 1 148).
+- The genuine outlier: **`src/app.rs` = 18 423 lines, 13 410 production
+  (≈ 24 % of *all* production code), 494 functions, 12 `impl` blocks**, 2.6× the
+  next-largest file.
 - Next largest *production* files (all plausibly cohesive single surfaces):
   `settings/mod.rs` ~2 886, `journal/parse.rs` ~1 541 (a parser — expected),
   `wizard/llm.rs` ~1 495, `tools/open_terminal.rs` ~1 187,
   `sidecar/searxng.rs` ~1 102, `notes.rs` ~1 021.
 
-### Preliminary `app.rs` cluster map (line ranges, to be confirmed)
+### Preliminary `app.rs` cluster map (line ranges, as first guessed)
+
+> **Superseded** by the confirmed map in `plans/readability-audit.md` §2 (a
+> brace-aware depth-0 scan). Only two rows were materially wrong — the
+> `HumanLane` span and the tail test module — both corrected below.
 
 | Range | Concern | App-dependent? |
 |---|---|---|
@@ -46,7 +57,7 @@ hotspot.
 | 1 244–1 337 | recall helpers (`RecallDir`, `recall_push`/`recall_step`), `CompactionNote` | no |
 | 1 338–2 520 | turn rendering: `apply_event_to_turn`, `head_lines`, wrap/width helpers, `TurnHead`, `compose_turn_head`, gate lines, `debug_assert_fit`, `compose_panel_header` | no (pure fns) |
 | 2 653–2 741 | `CancelState` | no |
-| 2 742–5 475 | `impl HumanLane` (**~2 700 lines — needs confirmation**) | partly |
+| 2 742–2 765 | `impl HumanLane` (**24 lines**; the "2 742–5 475" span is really a mix of lane free fns, state types, geometry helpers and `drain_events`) | partly |
 | 5 476–9 010 | `impl App` #1: grid recovery, `submit_panel_line`, `compose_panel_view`, `run_builtin`/`apply_builtin`, `submit_ai_line` | yes |
 | 9 011–10 140 | `PromptCapture`, `AiRow`, `LineSelection`, `LivePanelTurn` | no (render helpers) |
 | 10 140–13 444 | `impl App` #2: `start_turn*`, `handle_turn_key`, `submit_lane_line`, `submit_compaction*`, `draw`, `open_info`/`handle_info_key`, `compose_overlay` | yes |
@@ -113,13 +124,30 @@ Candidate seams implied by the map: `app/terminal.rs` (196–500),
   just a convention?
 - **Delegation**: which model — this is analysis-heavy, no local model needed.
 
+## Outcome (2026-11-19)
+
+Executed as an audit-only pass (delegated; **no production code touched**):
+
+- **Report**: `plans/readability-audit.md` — re-measured baseline (per-file
+  prod/test for all 100 files), the confirmed cluster map, the ranking rationale,
+  the leave-alone list, the queue and the open questions.
+- **Queue**: cards **143–152**, one extraction each, lowest-risk first
+  (`app/terminal.rs` → `…/lane` → `…/overlay` → `…/modal/*` → `…/recovery` →
+  `…/panel` → `…/turn_render` → `…/builtins` → `…/input` → `…/draw`). Universal
+  fallout: moved items become `pub(crate)` with `pub(crate) use` re-exports in
+  `app.rs`; no test edits (the inline module opens with `use super::*;`).
+- **Guardrail**: **DC-106** drafted in `DECISIONS.md` (*Proposal*: "one concern,
+  one module" + a soft ≈2 000-production-line, warn-only ceiling).
+- Two baseline figures from this card's draft were corrected by the audit (see the
+  note above); nothing else moved.
+
 ## Definition of done
 
-- [ ] Audit report written (baseline + map + ranking + leave-alone list)
-- [ ] Extraction queue created as task card(s), lowest-risk first
-- [ ] Guardrail DC drafted
-- [ ] No production code changed by this card
-- [ ] Task card moved to `tasks/done/`
+- [x] Audit report written (baseline + map + ranking + leave-alone list)
+- [x] Extraction queue created as task card(s), lowest-risk first
+- [x] Guardrail DC drafted
+- [x] No production code changed by this card
+- [x] Task card moved to `tasks/done/`
 
 ## References
 
