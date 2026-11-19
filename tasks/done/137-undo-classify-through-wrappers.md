@@ -89,12 +89,12 @@ Acceptance criteria:
 
 ## Definition of done
 
-- [ ] Code written and run; all tests pass; `cargo fmt --check` clean
-- [ ] Single wrapper table (no duplication)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Version bumped (bugfix → `z`)
-- [ ] ADR updated (DC-103 residual closed, or a short DC)
-- [ ] Card moved to `tasks/done/`
+- [x] Code written and run; all tests pass; `cargo fmt --check` clean
+- [x] Single wrapper table (no duplication)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Version bumped (bugfix → `z`)
+- [x] ADR updated (DC-103 residual closed, or a short DC)
+- [x] Card moved to `tasks/done/`
 
 ## References
 
