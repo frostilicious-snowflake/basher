@@ -227,10 +227,16 @@ def main():
     base = f"http://127.0.0.1:{stub.port}"
     session = None
     try:
+        # 100×40: tall enough that all four section headings (AI / Tools /
+        # Appearance / General) are on screen at once. The panel outgrew the
+        # old 30-row fixture (Animations sub-rows, banner, approval policy),
+        # so `General` fell below the fold and A3's simultaneous wait for every
+        # heading timed out — not a broken fixture (task 134: BR-010's framing
+        # was wrong; the headings do carry their state).
         session = Session(
             os.path.join(root, "s"),
             100,
-            30,
+            40,
             {
                 "llm": {"mode": "disabled"},
                 "tools": {"fetch": {"enabled": False}},
@@ -285,9 +291,14 @@ def main():
         # ---- A3: the headings carry the state; the section bar is gone ----
         # (task 075, DC-064 — items 6 and 9 of the owner's report: the bar
         # duplicated the titles and highlighted "General" on an Up press).
+        # The 100×40 fixture shows all four headings at once, so this asserts
+        # their states directly rather than depending on a scroll position
+        # (task 134). Each heading renders as `{title} — {state}` (DC-064); a
+        # heading that lost its state is the bare title and fails here.
         overview = session.wait_for(
             lambda s: "AI — off" in s.text()
             and "Tools —" in s.text()
+            and "Appearance —" in s.text()
             and "General —" in s.text(),
             timeout=8,
         )

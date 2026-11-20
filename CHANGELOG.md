@@ -58,6 +58,18 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **`smoke_settings_parity.py` is green again (15/15) — the fixture was too
+  short, not broken.** Harness-only, no version bump. Check A3 waited for every
+  section heading (`AI — off`, `Tools —`, `General —`) to be on screen at once,
+  but the panel has outgrown the old 100×30 fixture — `General` only appears at
+  ≥ 34 rows — so the wait timed out with the headings themselves perfectly fine
+  (BR-010's "broken fixture" framing was wrong: A2b already proved the mode
+  landed). The fixture is now 100×40 and A3 asserts **all four** headings with
+  their states (`AI —`, `Tools —`, `Appearance —`, `General —`), so it no longer
+  depends on a scroll position and still catches a heading that lost its state.
+  Two consecutive 15/15 runs; made red deliberately by breaking a state and by
+  restoring the 30-row fixture.
+
 - **`smoke_split_panel.py` is green again (30/30) — the setup line now reaches
   the shell.** Harness-only, no version bump. The `:copy` check failed because
   check 11b deliberately probes the platform's *unbound* keys (`F12`,
