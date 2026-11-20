@@ -373,7 +373,7 @@ hides in precedence rather than in a compile error.
 | 5 | 147 | `app/recovery.rs` | Low–medium | `swift` | [x] |
 | 6 | 148 | `app/panel.rs` | Medium | `deepseek-cloud` | [x] |
 | 7 | 149 | `app/turn_render.rs` | Medium | `deepseek-cloud` | [x] |
-| 8 | 150 | `app/builtins.rs` | Medium | `deepseek-cloud` | [ ] |
+| 8 | 150 | `app/builtins.rs` | Medium | `deepseek-cloud` | [x] |
 | 9 | 151 | `app/input.rs` | Medium–high | `deepseek-cloud` | [ ] |
 | 10 | 152 | `app/draw.rs` | Medium–high | `deepseek-cloud` | [ ] |
 

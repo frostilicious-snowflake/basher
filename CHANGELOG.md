@@ -58,6 +58,16 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.9 — built-in dispatch moves to its own module.** Card 150, the
+  first `impl App` pull: `run_builtin`, `apply_builtin` and the fourteen handlers
+  they dispatch to now live in **`src/app/builtins.rs`** (907 lines) as a
+  separate `impl App` block — a Rust inherent impl may live in any module, so no
+  trait, no merge and no `App` restructure was needed. `app.rs` goes 14 768 →
+  13 887 lines. Zero logic change: all 16 bodies are token-identical and only
+  nine needed `pub(crate)` for the callers that stayed behind. `cargo test`
+  1549 passed, `cargo fmt --check` clean, and `smoke_palette`, `smoke_notes`,
+  `smoke_resume` and `smoke_undo_drift` all pass.
+
 - **Basher 0.23.8 — turn-transcript rendering moves to its own module.** Card
   149, the largest pure cluster: `apply_event_to_turn`, the head composer
   (`head_lines`, `compose_turn_head`, `TurnHead`), the ANSI and width helpers,

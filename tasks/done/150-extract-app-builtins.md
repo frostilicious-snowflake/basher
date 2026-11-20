@@ -3,7 +3,7 @@
 - **Type**: refactor (impl move)
 - **Phase**: cross-cutting — maintainability
 - **Origin**: card 142 audit (`plans/readability-audit.md`, queue #8).
-- **Status**: Scoped — ready; first of the three `impl App` pulls.
+- **Status**: Done (0.23.9) — `src/app/builtins.rs`.
 
 ## Description
 
@@ -78,11 +78,25 @@ keep to the table above.
 
 ## Definition of done
 
-- [ ] Code written and run; `cargo test` green, `cargo fmt --check` clean
-- [ ] No behaviour change
-- [ ] Crate version bumped (`z`)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run; `cargo test` green, `cargo fmt --check` clean
+- [x] No behaviour change
+- [x] Crate version bumped (`z`)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (landed 0.23.9)
+
+- `mod builtins` collided with the `crate::input::builtins` import (E0255),
+  resolved as card 143 did: the import lost `builtins` and its 25 remaining uses
+  in `app.rs` are fully qualified.
+- Nine methods widened to `pub(crate)` because their callers stayed in `app.rs`:
+  `apply_builtin`, `run_builtin`, `toggle_ai_mode`, `open_settings`,
+  `toggle_read_only`, `open_history`, `open_compaction`, `open_palette`,
+  `explain_last_output`. The other seven are private to the child module.
+- Pruned from `app.rs`: `format_explain_input` (its test use moved into
+  `mod tests`'s imports) and `use crate::settings;`.
+- All 16 bodies are token-identical to `HEAD:src/app.rs`; `impl App` exists once
+  per module and `app.rs` keeps its original two blocks.
 
 ## References
 
