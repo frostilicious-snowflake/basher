@@ -58,6 +58,19 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.12 — the App's transcript state gets its own module, and the
+  sprint's two nits close.** Card 154 finishes the app-extraction follow-ons: the
+  seven state types `TLine`, `TKind`, `ActivityEntry`, `DescribeState`,
+  `ActiveTurn`, `CompactionNote` and `RunningCommand` leave `src/app.rs` for
+  **`src/app/state.rs`** (232 lines) in a token-identical move (`app.rs`
+  11 696 → 11 482). The 151/152 second opinion's two nits go with it: `draw()`'s
+  doc comment now sits on `draw()` in `src/app/draw.rs` rather than on
+  `modal_transition`, and `modal/{info,undo}.rs` reach the parent as
+  `super::super::` like their siblings. No behaviour change; `cargo test` 1549
+  passed, `cargo fmt --check` clean, the panel/selection/notes smokes green. The
+  loose constants and the recall helpers stayed in `app.rs`, as card 149 left
+  them.
+
 - **`smoke_test.py`'s seam checks now assert a state the harness sets up —
   harness-only, no version bump.** The oldest harness drove the real login shell
   and the developer's `~/.config/basher`, and its seam check waited for

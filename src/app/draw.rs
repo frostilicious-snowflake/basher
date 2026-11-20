@@ -116,10 +116,6 @@ impl App {
         );
         Some(AiRow { row, lines, cursor })
     }
-    /// Draw the terminal grid (below the HUD) plus the HUD row, and position
-    /// the hardware cursor at the shell's cursor. While a turn is running, the
-    /// AI transcript is drawn inline — plain lines directly below the shell's
-    /// cursor (DC-019) — in the same view.
     /// The modal transition this frame (task 102, DC-089). It never fires
     /// for a gate, the transcript or the compact editor — a decision surface
     /// is never animated (DC-073).
@@ -162,6 +158,10 @@ impl App {
             None
         }
     }
+    /// Draw the terminal grid (below the HUD) plus the HUD row, and position
+    /// the hardware cursor at the shell's cursor. While a turn is running, the
+    /// AI transcript is drawn inline — plain lines directly below the shell's
+    /// cursor (DC-019) — in the same view.
     pub(crate) fn draw(&mut self) -> Result<(), AppError> {
         // The tty winsize is the source of truth, and `terminal.draw`
         // auto-resizes its buffers to the *live* backend size before the

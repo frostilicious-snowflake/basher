@@ -4,8 +4,8 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
+use super::super::{style_for, TKind};
 use super::{truncate_keep_tail, truncate_line};
-use crate::app::{style_for, TKind};
 use crate::theme;
 
 /// The most recent ops the undo list (`:undo`, DC-024) shows.

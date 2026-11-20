@@ -5,7 +5,7 @@
 - **Origin**: the app-extraction sprint's 151/152 second opinion (`glm-cloud`,
   2026-11-20 — verdict *ship*, two nits), and `plans/readability-audit.md` §5
   (the optional `app/state.rs` follow-on) and §8 (the sprint outcome).
-- **Status**: Scoped — ready.
+- **Status**: Done (0.23.12) — `src/app/state.rs` + the two nits.
 
 ## Description
 
@@ -66,13 +66,42 @@ behaviour.
 
 ## Definition of done
 
-- [ ] Code written and run; `cargo test` green, `cargo fmt --check` clean
-- [ ] No behaviour change
-- [ ] Crate version bumped (`z`)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Task card moved to `tasks/done/`
-- [ ] Working tree clean (`git status --short` empty; ignored runtime dirs
+- [x] Code written and run; `cargo test` green, `cargo fmt --check` clean
+- [x] No behaviour change
+- [x] Crate version bumped (`z`)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Task card moved to `tasks/done/`
+- [x] Working tree clean (`git status --short` empty; ignored runtime dirs
       excepted)
+
+## Implementation notes (landed 0.23.12)
+
+- The seven types moved token-identically; nothing else dragged in, so the
+  card's stop-and-report clause never triggered. `app.rs` 11 696 → 11 482;
+  `state.rs` 232 lines.
+- Visibility, all compiler-demanded: every field of `ActivityEntry` (5), `TLine`
+  (2), `CompactionNote` (4, plus `CompactionNote::line`), `RunningCommand` (4)
+  and `ActiveTurn` (all 33) → `pub(crate)`. The one non-moved item touched:
+  `CancelState` → `pub(crate)`, to clear a new `private_interfaces` warning on
+  `ActiveTurn.cancel: Option<CancelState>`.
+- Stayed in `app.rs` as card 149 left them: `HEAD_INDENT`, `APPROVAL_INDENT`,
+  `MAX_ACTIVITY`, `SPINNER_FRAMES`, `SPINNER_TICK`, `PROMPT_SETTLE_LIMIT`,
+  `SHELL_EXITED_POLL`, the recall helpers (`RecallDir`, `recall_push`,
+  `recall_step`), `CancelState`, `StopVerb`, `stop_key_verb`, `cancel_kill_plan`.
+- Three intra-doc links in the moved types (`Agent::run`, `SPINNER_FRAMES`,
+  `MAX_ACTIVITY`) no longer resolve from `state.rs`. Importing the constants for
+  them would raise an `unused_imports` warning (doc links are not uses), so the
+  comments were left verbatim; the repo already carries unresolved intra-doc
+  links and `cargo doc` is not part of the DoD.
+- Doc fix: the "Draw the terminal grid…" block moved from above
+  `modal_transition` onto `draw()`; `modal_transition` keeps its own doc.
+- Modal imports: `info.rs` and `undo.rs` now spell the parent
+  `super::super::…` — needed because they are grandchildren of `app` (same items,
+  same resolution).
+- Verified by the reviewer: 9/9 moved items token-identical to `HEAD`; `cargo
+  test` 1549/0/4; `cargo fmt --check` clean; release built (only the pre-existing
+  `Vendor::Apple` warning); `smoke_split_panel` 30/30, `smoke_selection` 10/10,
+  `smoke_notes` 15/15.
 
 ## References
 

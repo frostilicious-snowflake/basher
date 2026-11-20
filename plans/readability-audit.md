@@ -308,6 +308,12 @@ the queue is **one card per extraction** (open question 1). A natural follow-on
 `CompactionNote`) into `app/state.rs` once cards 148/149 exist; until then they
 stay in `app.rs` and are re-exported.
 
+**Landed 0.23.12 (card 154):** the seven types listed above moved to
+`src/app/state.rs`, token-identically (`app.rs` 11 696 → 11 482); the constants,
+the recall helpers and `CancelState` stayed behind. The two 151/152 nits were
+fixed in the same card (the `draw()` doc comment, the `modal/{info,undo}.rs`
+import spelling).
+
 ## 6. Open questions for the owner
 
 1. **Queue shape** — *one card per extraction* (chosen; see §5) vs one umbrella

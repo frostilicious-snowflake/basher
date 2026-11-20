@@ -4,7 +4,7 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
-use crate::app::wrapped_reasoning_lines;
+use super::super::wrapped_reasoning_lines;
 
 /// The open reply overlay (BR-017): a scrollable view of a `:`-command's
 /// listing (`:notes`, `:memory`, `:skills`). Opened instead of a one-line
