@@ -58,6 +58,18 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.2 — the App's terminal lifecycle moves to its own module.** The
+  first card of the readability sprint (`sprint/app-extraction`) and a pure move:
+  raw-mode capture and restore, the alternate-screen teardown sequences, the
+  abnormal-exit and console-control guards and the signal handlers leave
+  `src/app.rs` for **`src/app/terminal.rs`** (323 lines), re-exported so every
+  call site resolves unchanged. `app.rs` goes 18 423 → 18 119 lines and remains a
+  single module file. No behaviour change — the moved block is token-identical to
+  the old one; `cargo test` 1549 passed, `cargo fmt --check` clean,
+  `smoke_palette.py` and `smoke_storage.py` pass. One compiler-forced deviation:
+  `mod terminal` collides with `use crossterm::terminal::{self, …}` (E0255), so
+  that import drops `self` and the two raw-mode calls are fully qualified.
+
 - **Docs — the card-142 readability audit, and the rule it recommends.** A
   measured audit of the tree (2026-11-19: 100 files, 90 448 lines — 55 753
   production / 34 695 inline test) found exactly one god-module: `src/app.rs` at

@@ -4,8 +4,7 @@
 - **Phase**: cross-cutting — maintainability
 - **Origin**: card 142 audit (`plans/readability-audit.md`, queue #1). No
   behaviour change, no user-visible effect.
-- **Status**: Scoped — ready. Implementation deferred to a quiet window (see
-  142, open question 2).
+- **Status**: Done (0.23.2) — `src/app/terminal.rs`.
 
 ## Description
 
@@ -92,11 +91,25 @@ module needs no change beyond the `super::*` re-export.
 
 ## Definition of done
 
-- [ ] Code written and run; `cargo test` green, `cargo fmt --check` clean
-- [ ] No behaviour change (no test edits beyond re-export)
-- [ ] Crate version bumped (`z` — internal refactor; nothing user-visible)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run; `cargo test` green, `cargo fmt --check` clean
+- [x] No behaviour change (no test edits beyond re-export)
+- [x] Crate version bumped (`z` — internal refactor; nothing user-visible)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (landed 0.23.2)
+
+- `mod terminal` collides with `use crossterm::terminal::{self, …}` in `app.rs`
+  (E0255), so the card's "call sites resolve unchanged" could not hold: `self`
+  was dropped from that import and its two remaining uses
+  (`crossterm::terminal::enable_raw_mode` / `disable_raw_mode`) are fully
+  qualified.
+- `crossterm::event::{self, …}` likewise lost `self` — only the moved block used it.
+- `use crossterm::terminal;` inside the new module is `#[cfg(windows)]`; only
+  `restore_terminal`'s windows arm needs it.
+- The moved block is token-identical to the old one (checked independently
+  against `HEAD:src/app.rs`); the only difference is rustfmt wrapping
+  `console_ctrl_handler`'s signature onto three lines.
 
 ## References
 
