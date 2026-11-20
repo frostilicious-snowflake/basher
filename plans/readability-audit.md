@@ -378,3 +378,14 @@ hides in precedence rather than in a compile error.
 | 10 | 152 | `app/draw.rs` | Medium–high | `deepseek-cloud` | [x] |
 
 A card's `Landed` box is ticked in the same commit that pushes it to the branch.
+
+**Status (2026-11-20): code complete, frozen.** All ten cards landed as
+0.23.2–0.23.11 with the series' rules held (one bump each, a card per commit, the
+suite at 1549/0/4 throughout, `main` merged in after every card). `src/app.rs`
+fell **18 457 → 11 696 lines** across twelve new modules. The 151/152 cards'
+second opinion returned **ship**; its two nits are pre-existing and deferred: the
+`draw()` doc comment sits on `modal_transition` in `src/app/draw.rs` (it sat
+there in `app.rs` too), and `modal/{info,undo}.rs` reach the parent by absolute
+path instead of `super::`. The branch is frozen for the owner's three-platform
+compile; merge with `--no-ff` and delete `sprint/app-extraction` only on their
+go-ahead.

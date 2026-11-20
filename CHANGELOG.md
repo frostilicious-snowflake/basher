@@ -308,6 +308,20 @@ and this project adheres to semantic versioning.
   old segment-before-the-colon rule returned `zsh` as the command name
   (BR-015).
 
+### Session — 2026-11-20 (the app-extraction sprint: `src/app.rs` 18 457 → 11 696)
+
+Ten pure-move cards on `sprint/app-extraction`, one branch, one bump each
+(0.23.2–0.23.11): the terminal lifecycle, the human lane, the overlay model and
+geometry, the five picker views, grid recovery, the panel and AI-mode renderers,
+turn-transcript rendering, built-in dispatch, key and mouse routing, and frame
+painting each left `src/app.rs` for a module under `src/app/`. Nothing changed
+behaviour: every card was verified as a token-identical move, the suite stayed at
+1549 passed / 0 failed / 4 ignored, and the smokes for the touched surfaces pass.
+Delegation held — five cards to `swift`, five to `deepseek-cloud`, no fallback
+needed — and the 151/152 second opinion returned *ship* (two pre-existing nits,
+deferred to a next touch). The branch is frozen for the owner's
+Windows/macOS/Linux compile before it is merged into `main`.
+
 ### Added
 
 - **Basher 0.20.8 — Windows support: the assistant's tools.** The Open Terminal
