@@ -58,6 +58,17 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.11 — the frame moves out, and the sprint closes.** Card 152, the
+  last of the readability sprint: `draw`, `modal_transition`, `picker_rect`,
+  `capture_overlay`, `compose_overlay`, `compose_ghost_view`,
+  `compose_ai_row_view` and `show_shell_exited` leave `src/app.rs` for
+  **`src/app/draw.rs`** (903 lines), one inherent `impl App` in the child module.
+  `app.rs` ends the sprint at **11 696 lines** — from 18 457 when it began, a
+  37 % cut. Bodies byte-identical; only `draw`, `capture_overlay` and
+  `show_shell_exited` widened to `pub(crate)` for the callers that stayed in the
+  parent. `cargo test` 1549 passed, `cargo fmt --check` clean, and
+  `smoke_palette` / `smoke_storage` / `smoke_notes` all pass.
+
 - **Basher 0.23.10 — key and mouse routing move to their own module.** Card 151 of
   the readability sprint: the eight free routing helpers (`route_mouse`,
   `key_class`, `grid_point`, `MouseRoute`, `TopbarOutcome`, `GhostKeyAction`, …)
