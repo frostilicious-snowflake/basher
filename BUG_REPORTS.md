@@ -68,23 +68,3 @@ Copy this block, fill it in, and append it under **Open reports**:
 
 ## Open reports
 
-### BR-020 — A command sent as one burst right after unmodelled input is withheld by the stale-Enter gate
-
-- **Captured**: 2026-11-20 · while fixing card 132 (`scripts/smoke_split_panel.py`)
-- **Severity**: unknown
-- **Component**: the grid line recovery (`src/app/recovery.rs`) with the `Enter`
-  handling in `src/app/input.rs`
-- **What happens**: when the line mirror is `Stale` (task 107 — anything
-  unmodelled on the wire, e.g. `F12` or `Ctrl+Shift+B`) and a whole command plus
-  its `Enter` arrive in one burst, the mirror reads the grid back before the shell
-  has echoed the text and recovers `0`–`1` characters, so the line is not
-  forwarded — Basher asks instead.
-- **What should happen**: unclear. The gate's "ask, never forward blind" policy is
-  intentional; the question is whether a bursted line should recover better (wait
-  for the echo) or whether only a human-typed line matters.
-- **Reproduce**: `BASHER_TRACE=1`, send `printf 'x\n'` + `\r` as one write after
-  any unmodelled sequence; the trace shows `Enter at Stale … recovered 0 chars`.
-  Not obviously reachable by a human — a human types the keys before `Enter` —
-  which is why it is captured rather than carded.
-- **Status**: `captured`
-
