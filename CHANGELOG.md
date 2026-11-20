@@ -58,6 +58,120 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.11 — the frame moves out, and the sprint closes.** Card 152, the
+  last of the readability sprint: `draw`, `modal_transition`, `picker_rect`,
+  `capture_overlay`, `compose_overlay`, `compose_ghost_view`,
+  `compose_ai_row_view` and `show_shell_exited` leave `src/app.rs` for
+  **`src/app/draw.rs`** (903 lines), one inherent `impl App` in the child module.
+  `app.rs` ends the sprint at **11 696 lines** — from 18 457 when it began, a
+  37 % cut. Bodies byte-identical; only `draw`, `capture_overlay` and
+  `show_shell_exited` widened to `pub(crate)` for the callers that stayed in the
+  parent. `cargo test` 1549 passed, `cargo fmt --check` clean, and
+  `smoke_palette` / `smoke_storage` / `smoke_notes` all pass.
+
+- **Basher 0.23.10 — key and mouse routing move to their own module.** Card 151 of
+  the readability sprint: the eight free routing helpers (`route_mouse`,
+  `key_class`, `grid_point`, `MouseRoute`, `TopbarOutcome`, `GhostKeyAction`, …)
+  and all 23 `impl App` dispatchers leave `src/app.rs` for
+  **`src/app/input.rs`** (1 359 lines), merged into one inherent impl and
+  re-exported so `run_inner` and the inline tests resolve unchanged. `app.rs`
+  goes 13 887 → 12 571 lines. No behaviour change: all 31 moved items are
+  token-identical, and the DC-093 / DC-097 / DC-104 precedence is untouched. Two
+  forced fallouts: `mod input` collided with `use crate::input::{self, …}`, so
+  `self` was dropped and 63 `input::…` sites fully qualified; `MouseEvent` is now
+  imported by the tests module, which is its only user. `cargo test` 1549 passed,
+  `cargo fmt --check` clean, and `smoke_turn_control` / `smoke_go_mode` /
+  `smoke_gate_ownership` / `smoke_selection` all green.
+
+- **Basher 0.23.9 — built-in dispatch moves to its own module.** Card 150, the
+  first `impl App` pull: `run_builtin`, `apply_builtin` and the fourteen handlers
+  they dispatch to now live in **`src/app/builtins.rs`** (907 lines) as a
+  separate `impl App` block — a Rust inherent impl may live in any module, so no
+  trait, no merge and no `App` restructure was needed. `app.rs` goes 14 768 →
+  13 887 lines. Zero logic change: all 16 bodies are token-identical and only
+  nine needed `pub(crate)` for the callers that stayed behind. `cargo test`
+  1549 passed, `cargo fmt --check` clean, and `smoke_palette`, `smoke_notes`,
+  `smoke_resume` and `smoke_undo_drift` all pass.
+
+- **Basher 0.23.8 — turn-transcript rendering moves to its own module.** Card
+  149, the largest pure cluster: `apply_event_to_turn`, the head composer
+  (`head_lines`, `compose_turn_head`, `TurnHead`), the ANSI and width helpers,
+  the approval and gate lines, and the panel header leave `src/app.rs` for
+  **`src/app/turn_render.rs`** (1 177 lines); `app.rs` goes 15 918 → 14 768. No
+  behaviour change — 45 symbols token-identical apart from two rustfmt signature
+  wraps. `cargo test` 1549 passed, `cargo fmt --check` clean;
+  `smoke_gate_ownership` 22/22, `smoke_ai_output` 5/5, `smoke_turn_control` 7/7,
+  `smoke_go_mode` 24/24. `TurnHead`'s fields and the `ActivityEntry`/
+  `RunningCommand` structs widened to `pub(crate)`; the state types (`TLine`,
+  `TKind`, `ActiveTurn`, …) stay in `app.rs` by design.
+
+- **Basher 0.23.7 — the panel and AI-mode render helpers move to their own
+  module.** Card 148 of the readability sprint: the AI row editor and its paints,
+  the ghost preview, the display-cell line selection, the panel body composer and
+  `paint_panel` leave `src/app.rs` for **`src/app/panel.rs`** (915 lines),
+  re-exported through `app.rs`. `app.rs` goes 16 807 → 15 918 lines. A pure
+  lexical move — all 31 symbols verified token-identical, and none of them was an
+  `impl App` method — so `debug_assert_fit`, DC-105's inner-rect geometry and the
+  wide-character selection maths are untouched. `cargo test` 1549 passed,
+  `cargo fmt --check` clean, `smoke_selection.py` 10/10, `smoke_split_panel.py`
+  29/30 (the one failure is the pre-existing `:copy` case, card 132/BR-007).
+  Visibility fallout: six state types and the three view structs' reached fields
+  widened to `pub(crate)`.
+
+- **Basher 0.23.6 — grid recovery moves to its own module.** Card 147 of the
+  readability sprint: `PromptCapture`, `prompt_capture_plausible`,
+  `RecoveredLine`, `recover_line_from_grid` and `prompt_prefix_len` leave
+  `src/app.rs` for **`src/app/recovery.rs`** (233 lines), re-exported from
+  `app.rs` so `recover_prompt_line` and the inline tests resolve unchanged.
+  `app.rs` goes 17 024 → 16 807 lines. Pure move — the two-draw settle timing,
+  the cursor-plausibility rule and the wrapped-row walk are untouched;
+  `cargo test` 1549 passed, `cargo fmt --check` clean,
+  `smoke_gate_ownership.py` 22/22 and `smoke_terminal_loss.py` pass.
+
+- **Basher 0.23.5 — the five picker views move into an `app/modal/` tree.** Card
+  146 of the readability sprint: the undo, history, info, palette and resume views
+  and their pure line composers leave `src/app.rs` for **`src/app/modal/`** —
+  `mod.rs` with the shared truncate helpers, plus `undo.rs`, `history.rs`,
+  `info.rs`, `palette.rs`, `resume.rs` (677 lines in all), re-exported so the
+  `open_*` methods and the inline tests resolve unchanged. `app.rs` goes
+  17 633 → 17 024 lines. No behaviour change: every moved body is byte-identical
+  apart from three rustfmt signature wraps, and `undo_confirm_press`'s
+  double-press/drift semantics are untouched. `cargo test` 1549 passed,
+  `cargo fmt --check` clean, and the palette, resume and undo-drift smokes pass.
+
+- **Basher 0.23.4 — the overlay model and its geometry move to their own module.**
+  Card 145 of the readability sprint: `Overlay` (with `plain`/`boxed`),
+  `ModalTransition` and the overlay geometry (`draw_overlay`, `overlay_area`, the
+  two anchor helpers and the two screen-row mappers) leave `src/app.rs` for
+  **`src/app/overlay.rs`** (178 lines), re-exported so the call sites and the
+  eight overlay tests resolve unchanged. `app.rs` goes 17 791 → 17 633 lines; no
+  behaviour change, the moved block is token-identical to the old one. DC-089's
+  fade and DC-104's boxed picker are untouched. `cargo test` 1549 passed,
+  `cargo fmt --check` clean, and the palette, memory and notes smokes all pass.
+
+- **Basher 0.23.3 — the human lane moves to its own module.** Card 144 of the
+  readability sprint, another pure move: `HumanLane` and its FIFO queue policy,
+  the lane key and edit policy, the lane composer and the queue-offer line leave
+  `src/app.rs` for **`src/app/lane.rs`** (347 lines), re-exported so the call
+  sites and the eight lane unit tests resolve unchanged. `app.rs` goes
+  18 119 → 17 791 lines. No behaviour change — the moved block is token-identical
+  to the old one; `cargo test` 1549 passed, `cargo fmt --check` clean,
+  `smoke_human_lane.py` 16/16. Visibility fallout: four struct fields and
+  `TLine`/`TKind` widened to `pub(crate)`, because a sibling module cannot see
+  `app`-private items.
+
+- **Basher 0.23.2 — the App's terminal lifecycle moves to its own module.** The
+  first card of the readability sprint (`sprint/app-extraction`) and a pure move:
+  raw-mode capture and restore, the alternate-screen teardown sequences, the
+  abnormal-exit and console-control guards and the signal handlers leave
+  `src/app.rs` for **`src/app/terminal.rs`** (323 lines), re-exported so every
+  call site resolves unchanged. `app.rs` goes 18 423 → 18 119 lines and remains a
+  single module file. No behaviour change — the moved block is token-identical to
+  the old one; `cargo test` 1549 passed, `cargo fmt --check` clean,
+  `smoke_palette.py` and `smoke_storage.py` pass. One compiler-forced deviation:
+  `mod terminal` collides with `use crossterm::terminal::{self, …}` (E0255), so
+  that import drops `self` and the two raw-mode calls are fully qualified.
+
 - **Docs — the card-142 readability audit, and the rule it recommends.** A
   measured audit of the tree (2026-11-19: 100 files, 90 448 lines — 55 753
   production / 34 695 inline test) found exactly one god-module: `src/app.rs` at
@@ -193,6 +307,20 @@ and this project adheres to semantic versioning.
   line the seam fires on, and zsh's name is read from *after* the phrase — the
   old segment-before-the-colon rule returned `zsh` as the command name
   (BR-015).
+
+### Session — 2026-11-20 (the app-extraction sprint: `src/app.rs` 18 457 → 11 696)
+
+Ten pure-move cards on `sprint/app-extraction`, one branch, one bump each
+(0.23.2–0.23.11): the terminal lifecycle, the human lane, the overlay model and
+geometry, the five picker views, grid recovery, the panel and AI-mode renderers,
+turn-transcript rendering, built-in dispatch, key and mouse routing, and frame
+painting each left `src/app.rs` for a module under `src/app/`. Nothing changed
+behaviour: every card was verified as a token-identical move, the suite stayed at
+1549 passed / 0 failed / 4 ignored, and the smokes for the touched surfaces pass.
+Delegation held — five cards to `swift`, five to `deepseek-cloud`, no fallback
+needed — and the 151/152 second opinion returned *ship* (two pre-existing nits,
+deferred to a next touch). The branch is frozen for the owner's
+Windows/macOS/Linux compile before it is merged into `main`.
 
 ### Added
 

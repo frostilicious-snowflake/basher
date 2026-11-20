@@ -227,18 +227,18 @@ and the `use super::*` test module keep compiling untouched — so churn is near
 zero for *every* candidate and does not reorder the queue. The ordering is
 therefore by **coupling**, and the pure, `App`-free clusters come first.
 
-| # | Card | Seam → module | Coupling |
-|---|---|---|---|
-| 1 | 143 | terminal lifecycle + stdin plumbing → `app/terminal.rs` | no app types |
-| 2 | 144 | human lane policy + `HumanLane` → `app/lane.rs` | no `App` |
-| 3 | 145 | `Overlay` + geometry/draw → `app/overlay.rs` | no `App` |
-| 4 | 146 | modal/picker views + composers → `app/modal/` | no `App` |
-| 5 | 147 | grid recovery + `PromptCapture` → `app/recovery.rs` | `TerminalState` |
-| 6 | 148 | panel + AI-mode render helpers → `app/panel.rs` | state types |
-| 7 | 149 | turn transcript rendering → `app/turn_render.rs` | state types |
-| 8 | 150 | built-in dispatch (`impl App`) → `app/builtins.rs` | `impl App` |
-| 9 | 151 | key/mouse routing (`impl App` + free helpers) → `app/input.rs` | `impl App` |
-| 10 | 152 | `draw` + paint (`impl App`) → `app/draw.rs` | `impl App` |
+| # | Card | Seam → module | Coupling | Delegate |
+|---|---|---|---|---|
+| 1 | 143 | terminal lifecycle + stdin plumbing → `app/terminal.rs` | no app types | `swift` |
+| 2 | 144 | human lane policy + `HumanLane` → `app/lane.rs` | no `App` | `swift` |
+| 3 | 145 | `Overlay` + geometry/draw → `app/overlay.rs` | no `App` | `swift` |
+| 4 | 146 | modal/picker views + composers → `app/modal/` | no `App` | `swift` |
+| 5 | 147 | grid recovery + `PromptCapture` → `app/recovery.rs` | `TerminalState` | `swift` |
+| 6 | 148 | panel + AI-mode render helpers → `app/panel.rs` | state types | `deepseek-cloud` |
+| 7 | 149 | turn transcript rendering → `app/turn_render.rs` | state types | `deepseek-cloud` |
+| 8 | 150 | built-in dispatch (`impl App`) → `app/builtins.rs` | `impl App` | `deepseek-cloud` |
+| 9 | 151 | key/mouse routing (`impl App` + free helpers) → `app/input.rs` | `impl App` | `deepseek-cloud` |
+| 10 | 152 | `draw` + paint (`impl App`) → `app/draw.rs` | `impl App` | `deepseek-cloud` |
 
 Cards 1–7 move only free functions, `struct`s and `enum`s (plus the state types
 they own) and add no `impl App`. Cards 8–10 carve methods out of the two
@@ -341,3 +341,51 @@ module* — a new responsibility gets its own file (and, for the shell, its own
 file under `src/app/`), and a production file is expected to stay under a soft
 2000-production-line ceiling; inline `#[cfg(test)]` modules do not count against
 it. Warn-only; the ceiling is a smell detector, not a build gate.
+
+## 8. Sprint board
+
+**Branch**: `sprint/app-extraction`, opened 2026-11-19 off `main` and held per
+`CONVENTIONS.md` § Sprints. One card at a time; commit and push after each; **sync
+`main` into the branch after every card** (fetch, fast-forward `main` from
+`origin/main`, merge `main` into the branch) so each conflict stays next to the
+card that caused it; freeze at the end for the owner's three-platform compile
+(Windows, macOS, Linux); then merge into `main` and delete the branch.
+
+**Delegation** — which model *writes the move*, never who owns the card. The line
+is the queue's own risk boundary: the small `App`-free moves go to **`swift`**
+(local, mechanical, one at a time); the large clusters and the `impl App`
+surgeries go to **`deepseek-cloud`** (volume and judgement).
+
+Every card is verified here regardless of its writer: the symbol inventory before
+versus after, the moved text byte-identical apart from indentation and module
+path, `cargo test`, `cargo fmt --check`, and the `scripts/smoke_*.py` harnesses for
+the touched surfaces. **Card 143 is the pilot** — drift there moves 144–147 to
+`deepseek-cloud` as well. Cards 151/152 take a `glm-cloud` second opinion before
+the freeze, because both are where DC-093 / DC-097 / DC-104 meet and a mis-split
+hides in precedence rather than in a compile error.
+
+| # | Card | Module | Risk | Delegate | Landed |
+|---|---|---|---|---|---|
+| 1 | 143 | `app/terminal.rs` | Low | `swift` | [x] |
+| 2 | 144 | `app/lane.rs` | Low | `swift` | [x] |
+| 3 | 145 | `app/overlay.rs` | Low | `swift` | [x] |
+| 4 | 146 | `app/modal/` | Low–medium | `swift` | [x] |
+| 5 | 147 | `app/recovery.rs` | Low–medium | `swift` | [x] |
+| 6 | 148 | `app/panel.rs` | Medium | `deepseek-cloud` | [x] |
+| 7 | 149 | `app/turn_render.rs` | Medium | `deepseek-cloud` | [x] |
+| 8 | 150 | `app/builtins.rs` | Medium | `deepseek-cloud` | [x] |
+| 9 | 151 | `app/input.rs` | Medium–high | `deepseek-cloud` | [x] |
+| 10 | 152 | `app/draw.rs` | Medium–high | `deepseek-cloud` | [x] |
+
+A card's `Landed` box is ticked in the same commit that pushes it to the branch.
+
+**Status (2026-11-20): code complete, frozen.** All ten cards landed as
+0.23.2–0.23.11 with the series' rules held (one bump each, a card per commit, the
+suite at 1549/0/4 throughout, `main` merged in after every card). `src/app.rs`
+fell **18 457 → 11 696 lines** across twelve new modules. The 151/152 cards'
+second opinion returned **ship**; its two nits are pre-existing and deferred: the
+`draw()` doc comment sits on `modal_transition` in `src/app/draw.rs` (it sat
+there in `app.rs` too), and `modal/{info,undo}.rs` reach the parent by absolute
+path instead of `super::`. The branch is frozen for the owner's three-platform
+compile; merge with `--no-ff` and delete `sprint/app-extraction` only on their
+go-ahead.

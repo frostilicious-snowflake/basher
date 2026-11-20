@@ -21,23 +21,20 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::vte::ansi::CursorShape;
 use crossterm::cursor::Show;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::style::{Attribute, ResetColor, SetAttribute};
-use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
 use ratatui::Terminal;
-use unicode_width::UnicodeWidthChar;
 
 use crate::agent::{
     prompt::{system_prompt, system_prompt_with_skills_and_notes},
@@ -45,25 +42,21 @@ use crate::agent::{
     Agent, AgentConfig, AgentDeps, AgentEvent, AgentThread, AppAction, ApprovalDecision,
     ApprovalPolicy, ChannelGate, ConversationState, FinishReason, LlmTransport,
 };
-use crate::ai::capture::{format_explain_input, OutputCapture};
+use crate::ai::capture::OutputCapture;
 use crate::ai::filter::LineFilter;
 use crate::ai::screen;
 use crate::ai::seam::CommandNotFoundDetector;
 use crate::ai::session::{
     inject_shell_context, input_for_seam, AiAvailability, AiSession, PendingLine, TurnOutcome,
 };
-use crate::ai::trust::{
-    classify_approval_key, describe_messages, sanitize_description, ApprovalKey, TrustRules,
-    DESCRIBE_MAX_TOKENS,
-};
+use crate::ai::trust::{describe_messages, sanitize_description, TrustRules, DESCRIBE_MAX_TOKENS};
 use crate::brand;
 use crate::config::{BannerMode, Config, LlmMode};
 use crate::error::AppError;
 use crate::hud::{self, TopbarAction};
-use crate::input::{self, builtins, editor::AiEditor, ghost, InputAction};
+use crate::input::{editor::AiEditor, ghost, InputAction};
 use crate::journal;
 use crate::llm::{ChatMessage, LlmClient};
-use crate::settings;
 use crate::sidecar::gpu;
 use crate::sidecar::llamacpp::{self, LlamaSidecar};
 use crate::sidecar::searxng::SearxngSidecar;
@@ -77,6 +70,26 @@ use crate::theme;
 use crate::tools::build_default_registry;
 use crate::tools::open_terminal::{OpenTerminalApi, OpenTerminalClient};
 use crate::tools::subagent::SpawnSubagentTool;
+
+mod builtins;
+mod draw;
+mod input;
+mod lane;
+mod modal;
+mod overlay;
+mod panel;
+mod recovery;
+mod terminal;
+mod turn_render;
+
+pub(crate) use input::*;
+pub(crate) use lane::*;
+pub(crate) use modal::*;
+pub(crate) use overlay::*;
+pub(crate) use panel::*;
+pub(crate) use recovery::*;
+pub(crate) use terminal::*;
+pub(crate) use turn_render::*;
 
 /// Idle poll cadence of the main loop: the fallback timeout when neither a key
 /// nor PTY output arrives. Shell output is event-driven now (the wake pipe,
@@ -169,335 +182,11 @@ const HEAD_INDENT: usize = 2;
 /// wrapped approval command's continuations align under, so the command you
 /// are being asked to approve is always fully readable (DC-091).
 const APPROVAL_INDENT: usize = 17;
-/// The visible marker a clipped tail carries, so a silent truncation can
-/// never read as the whole answer (defect F).
-fn truncated_marker() -> String {
-    crate::i18n::t("app-truncated")
-}
-
-/// The outcome of a key the ghost-text feature consumes (task 018): the key
-/// never reaches the shell.
-enum GhostKeyAction {
-    /// Acceptance: write these bytes to the PTY — the suggestion becomes
-    /// real shell input (the remaining suffix, or a kill-line + the full
-    /// suggestion).
-    Accept(Vec<u8>),
-    /// Dismissal: the key is swallowed and nothing is written to the PTY.
-    Dismiss,
-}
-
-/// Consume every crossterm event still queued (non-blocking).
-///
-/// Keystrokes typed while Basher owned the screen — during the splash, the
-/// "shell exited" box, or between frames — sit in the kernel's tty input
-/// queue. If they are not consumed before the terminal is restored, the
-/// parent shell executes them as type-ahead ("doom"). Must always be paired
-/// with [`flush_stdin`] before restoring the terminal.
-fn drain_pending_events() {
-    // Never poll a hung-up tty: crossterm 0.29's Unix event source busy-loops
-    // forever on it (crossterm#793), and a driverless Basher has nothing left
-    // to drain anyway (see [`liveness`]).
-    while !liveness::lost() && event::poll(Duration::ZERO).unwrap_or(false) {
-        if event::read().is_err() {
-            break;
-        }
-    }
-}
-
-/// Discard unread terminal input: drain crossterm events, then flush the
-/// kernel tty queue / console input queue (input that arrived but was not
-/// translated into events).
-fn flush_stdin() {
-    drain_pending_events();
-    #[cfg(unix)]
-    unsafe {
-        libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
-    }
-    // Windows has no `tcflush`; the console's own input buffer is the analogue.
-    // Without this a queued keystroke survives the redraw and is executed by
-    // the parent shell as type-ahead (task 062).
-    #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::System::Console::{
-            FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE,
-        };
-        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
-    }
-}
-
-/// The termios attributes as found at startup, restored by
-/// [`restore_terminal`] on an abnormal exit.
-#[cfg(unix)]
-static ORIGINAL_TERMIOS: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
-
-/// Capture the tty's termios attributes (called before raw mode is enabled).
-#[cfg(unix)]
-fn capture_terminal_state() {
-    // SAFETY: `termios` is a plain C struct; zeroed is a valid initial
-    // state for `tcgetattr` to fill.
-    let mut original: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: fd 0 is the tty; `tcgetattr` fills the struct.
-    if unsafe { libc::tcgetattr(0, &mut original) } == 0 {
-        let _ = ORIGINAL_TERMIOS.set(original);
-    }
-}
-
-/// Windows has no termios to snapshot: the console's mode is not captured at
-/// startup, and the non-unix arm of [`restore_terminal`] releases raw mode and
-/// the alternate screen through crossterm instead (task 062).
-#[cfg(not(unix))]
-fn capture_terminal_state() {}
-
-/// The sequences that put the terminal back the way the user left it: show the
-/// cursor, reset the colors twice (SGR default), release the mouse capture and
-/// leave the alternate screen. Written straight to the terminal by
-/// [`restore_terminal`], byte-for-byte as before task 062.
-const RESTORE_SEQUENCES: &[u8] = b"\x1b[?25h\x1b[0m\x1b[0m\x1b[?1000l\x1b[?1049l";
-
-/// Restore the user's terminal after an abnormal exit (a main-thread panic
-/// or an external SIGINT/SIGTERM — task 010): show the cursor, reset colors,
-/// release the mouse capture, leave the alternate screen, and restore the
-/// original termios attributes (raw mode off).
-///
-/// Best-effort and idempotent: every step ignores errors, the escape bytes
-/// go straight to fd 1 (no stdout lock), and the termios restore uses raw
-/// `tcsetattr` (no crossterm lock — crossterm's `disable_raw_mode` deadlocks
-/// here, because the main thread may hold crossterm's tty lock in
-/// `event::poll` when the signal arrives). Safe to call from a panic hook
-/// or a signal handler. The sequences mirror the normal exit path in
-/// [`run`], so a crash leaves the terminal in the same state a clean quit
-/// does (the parent shell must never paint over Basher's frozen frame).
-fn restore_terminal() {
-    #[cfg(unix)]
-    {
-        let mut offset = 0;
-        while offset < RESTORE_SEQUENCES.len() {
-            // SAFETY: fd 1 is open for the process's lifetime; `write` is
-            // async-signal-safe.
-            let written = unsafe {
-                libc::write(
-                    1,
-                    RESTORE_SEQUENCES[offset..].as_ptr() as *const libc::c_void,
-                    RESTORE_SEQUENCES.len() - offset,
-                )
-            };
-            if written <= 0 {
-                break;
-            }
-            offset += written as usize;
-        }
-        if let Some(original) = ORIGINAL_TERMIOS.get() {
-            // SAFETY: `original` was captured with `tcgetattr` at startup.
-            unsafe {
-                libc::tcsetattr(0, libc::TCSANOW, original);
-            }
-        }
-    }
-    // Windows has no termios to restore (`tcgetattr`/`tcsetattr` are unix-only;
-    // there is nothing captured to put back). The same escape bytes go to the
-    // console through a fresh handle — no Rust stdout lock, so this is safe
-    // from the console control handler's thread — and raw mode is released
-    // through crossterm (task 062).
-    #[cfg(windows)]
-    {
-        write_stdout_bytes(RESTORE_SEQUENCES);
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
-/// Write raw bytes straight to the process's stdout handle (Windows).
-///
-/// A fresh [`std::fs::File`] over the inherited handle writes without taking
-/// the shared Rust stdout lock — the unix arm's `libc::write` analogue — so
-/// the abnormal-exit path cannot deadlock against a frame being painted on the
-/// main thread. Best-effort: every failure is ignored.
-#[cfg(windows)]
-fn write_stdout_bytes(bytes: &[u8]) {
-    use std::io::Write;
-    use std::mem::ManuallyDrop;
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
-
-    // SAFETY: `GetStdHandle` only reads the process's std-handle table.
-    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return;
-    }
-    // SAFETY: `handle` is the process's live stdout handle; `ManuallyDrop`
-    // keeps the temporary `File` from closing it on drop.
-    let mut file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
-    let _ = file.write_all(bytes);
-    let _ = file.flush();
-}
-
-/// Install the abnormal-exit guard (task 010): a main-thread panic or an
-/// external SIGINT/SIGTERM restores the user's terminal (see
-/// [`restore_terminal`]) before the process dies.
-///
-/// Raw mode disables ISIG, so an in-terminal Ctrl+C is a key event, not a
-/// signal — the handlers only see external signals (`kill`, the window
-/// manager, a terminal close).
-fn install_abnormal_exit_guard() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        // Only the main thread's death leaves the terminal broken: a
-        // background thread's (agent, sidecar) panic is caught by its
-        // JoinHandle and the UI keeps running.
-        let is_main = std::thread::current()
-            .name()
-            .is_some_and(|name| name == "main");
-        if is_main {
-            restore_terminal();
-        }
-        default_hook(info);
-        if is_main {
-            // The terminal is already restored; do not continue unwinding
-            // (a `catch_unwind` anywhere would resume a broken UI on an
-            // already-restored terminal).
-            std::process::exit(101);
-        }
-    }));
-    #[cfg(unix)]
-    {
-        install_signal_handler(libc::SIGINT, sigint_handler);
-        install_signal_handler(libc::SIGTERM, sigterm_handler);
-        // Task 088 (DC-075): the two signals a dying terminal actually sends.
-        // The default dispositions terminate; handling them keeps the restore
-        // (cursor, colors, mouse capture, alt screen, termios) on that path
-        // too, so a closed window or `kill -HUP` never leaves the host unable
-        // to select text.
-        install_signal_handler(libc::SIGHUP, sighup_handler);
-        install_signal_handler(libc::SIGQUIT, sigquit_handler);
-    }
-    // Windows has no POSIX signals; the console's control events are the
-    // analogue, and without a handler the process dies without restoring the
-    // console (task 062).
-    #[cfg(windows)]
-    install_console_ctrl_handler();
-}
-
-/// Install the console control handler (Windows): restore the terminal on
-/// Ctrl-C, Ctrl-Break and console close, mirroring the unix signal handlers.
-///
-/// Raw mode turns off `ENABLE_PROCESSED_INPUT`, so an in-terminal Ctrl+C is a
-/// key event, not a control event — `CTRL_C_EVENT` only arrives from outside
-/// (a peer's `GenerateConsoleCtrlEvent`). `CTRL_BREAK_EVENT` is always
-/// delivered by the console, so Ctrl+Break reaches this handler while the TUI
-/// owns the screen.
-#[cfg(windows)]
-fn install_console_ctrl_handler() {
-    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-
-    // SAFETY: `console_ctrl_handler` is a valid `PHANDLER_ROUTINE`; `add = 1`
-    // registers it (the documented call).
-    unsafe {
-        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
-    }
-}
-
-/// The console control handler (Windows): restore the terminal, then end the
-/// process (task 062). The unix handlers' job, without POSIX signals.
-#[cfg(windows)]
-unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> windows_sys::core::BOOL {
-    use windows_sys::Win32::System::Console::{
-        CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
-    };
-
-    match ctrl_type {
-        // Externally-generated interrupts: restore, then die like SIGINT (130).
-        // `_exit` is unavailable here, so `TerminateProcess` on self is the
-        // exact analogue (no at-exit handlers, no lock the main thread holds).
-        CTRL_C_EVENT | CTRL_BREAK_EVENT => {
-            restore_terminal();
-            terminate_process(130);
-        }
-        // The console is going away: restore it, then let the system terminate
-        // us (it does so regardless of the return value).
-        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => {
-            restore_terminal();
-            1
-        }
-        _ => 0,
-    }
-}
-
-/// End the process immediately with `code` (Windows' `_exit` analogue).
-#[cfg(windows)]
-fn terminate_process(code: u32) -> ! {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-
-    // SAFETY: terminating our own process through its pseudo-handle.
-    unsafe {
-        TerminateProcess(GetCurrentProcess(), code);
-    }
-    // `TerminateProcess` on the current process does not return; if it ever
-    // did, fall back to the standard exit.
-    std::process::exit(code as i32);
-}
-
-/// Install a C signal handler (`std::signal` is not available in this
-/// toolchain).
-#[cfg(unix)]
-fn install_signal_handler(signal: i32, handler: extern "C" fn(i32)) {
-    // SAFETY: `handler` is a valid C signal handler; the call is the
-    // standard `signal(2)` wrapper (this libc spells the handler as its
-    // address).
-    unsafe {
-        libc::signal(signal, handler as usize);
-    }
-}
-
-/// SIGINT handler: restore the terminal, then exit with the conventional
-/// 128+SIGINT code. `_exit` (not `exit`): the exit-handler path can block on
-/// a lock held by another thread (the agent/stream threads mid-turn), and a
-/// signal handler must not.
-#[cfg(unix)]
-extern "C" fn sigint_handler(_signal: i32) {
-    restore_terminal();
-    unsafe {
-        libc::_exit(130);
-    }
-}
-
-/// SIGTERM handler: restore the terminal, then exit with the conventional
-/// 128+SIGTERM code (see [`sigint_handler`] for why `_exit`).
-#[cfg(unix)]
-extern "C" fn sigterm_handler(_signal: i32) {
-    restore_terminal();
-    unsafe {
-        libc::_exit(143);
-    }
-}
-
-/// SIGHUP handler (task 088, DC-075): the terminal went away (the window was
-/// closed, `kill -HUP`, a dropped SSH session). Restore the terminal and exit
-/// 128+SIGHUP — without this the host could be left in raw mode with the
-/// mouse capture on, which is what makes "I cannot select text any more"
-/// sticky for the rest of the session (and inside tmux, for the pane).
-#[cfg(unix)]
-extern "C" fn sighup_handler(_signal: i32) {
-    restore_terminal();
-    unsafe {
-        libc::_exit(129);
-    }
-}
-
-/// SIGQUIT handler (task 088, DC-075): the same restore-then-exit as SIGHUP
-/// (128+SIGQUIT). Raw mode disables ISIG, so an in-terminal Ctrl+\ is a key
-/// event, not this signal — only an external `kill -QUIT` reaches it.
-#[cfg(unix)]
-extern "C" fn sigquit_handler(_signal: i32) {
-    restore_terminal();
-    unsafe {
-        libc::_exit(131);
-    }
-}
 
 /// One tool step in the transcript (DC-019): the human summary and the final
 /// status. `call_id` pairs a `ToolStarted` with its `ToolFinished`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ActivityEntry {
+pub(crate) struct ActivityEntry {
     call_id: String,
     /// A short human summary (e.g. `ran: ls -la`, `reading src/main.rs`).
     display: String,
@@ -514,7 +203,7 @@ struct ActivityEntry {
 /// The state of the describe call (`d` at the approval prompt, task 021):
 /// a small model call running in the background (the ghost pattern).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum DescribeState {
+pub(crate) enum DescribeState {
     #[default]
     Idle,
     /// The call is in flight.
@@ -525,7 +214,7 @@ enum DescribeState {
 
 /// The visual role of a transcript line (drives the overlay's styling).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TKind {
+pub(crate) enum TKind {
     /// The user's submitted prompt line, first in the transcript
     /// (accent-styled so it can never be mistaken for the shell prompt).
     Prompt,
@@ -554,689 +243,9 @@ enum TKind {
 
 /// One transcript line: its text plus the visual role that styles it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TLine {
+pub(crate) struct TLine {
     text: String,
     kind: TKind,
-}
-
-/// A composed inline overlay (DC-019): the anchor screen row (one below the
-/// shell cursor) and the visible lines (the tail).
-///
-/// A **picker** (the palette, `:undo`, `Ctrl+R`, `:resume`, the reply overlay)
-/// is drawn as a floating **box** — a bordered, filled panel over the grid, so
-/// the content behind it (the startup banner, shell output) never bleeds
-/// through. The transcript, the choices and the lane are plain lines painted
-/// directly over the grid.
-#[derive(Debug, Clone)]
-struct Overlay {
-    /// The screen row (0-based within the visible screen) where the first
-    /// overlay line is drawn.
-    anchor_row: usize,
-    /// The visible lines (the tail, capped to the space below the cursor).
-    /// Already styled — the model's answer lines carry their markdown spans.
-    lines: Vec<Line<'static>>,
-    /// The index (within `lines`) of the `> Reasoning…` marker line, when a
-    /// turn's transcript is visible and the marker survived the tail cap.
-    /// Left-click target for toggling the streamed reasoning (DC-060).
-    reasoning_row: Option<usize>,
-    /// Whether to draw a floating box (fill + border) around the lines.
-    is_boxed: bool,
-}
-
-impl Overlay {
-    /// A plain overlay (the transcript, a choice, the lane): no frame — the
-    /// lines paint directly over the grid.
-    fn plain(anchor_row: usize, lines: Vec<Line<'static>>, reasoning_row: Option<usize>) -> Self {
-        Self {
-            anchor_row,
-            lines,
-            reasoning_row,
-            is_boxed: false,
-        }
-    }
-
-    /// A boxed picker overlay: a bordered, `bar_bg`-filled floating box.
-    fn boxed(anchor_row: usize, lines: Vec<Line<'static>>) -> Self {
-        Self {
-            anchor_row,
-            lines,
-            reasoning_row: None,
-            is_boxed: true,
-        }
-    }
-}
-
-/// A picker's modal transition (task 102, DC-089), resolved before the draw
-/// and handed to the registry inside it.
-enum ModalTransition {
-    /// A picker just opened: its cells are snapshotted from the composed
-    /// frame *inside* the draw (they exist only after it is composed).
-    Open(Rect),
-    /// A picker just closed: its exit cells are the cached snapshot of its
-    /// last composed frame (ratatui 0.30 exposes no previous-frame buffer,
-    /// and the picker is gone from this one).
-    Close { rect: Rect, cells: Buffer },
-    /// No transition; the picker, if open, keeps displaying.
-    None,
-}
-
-/// The most recent ops the undo list (`:undo`, DC-024) shows.
-const UNDO_LIST_LIMIT: usize = 20;
-
-/// The open `:undo` list (DC-024): recent destructive ops (newest first),
-/// the selected index, an optional bounded before-vs-after preview of the
-/// selected op, and the last restore error (shown under the list — restore
-/// failures never crash, they stay put).
-#[derive(Debug)]
-struct UndoView {
-    /// The ops (newest first).
-    ops: Vec<crate::journal::restore::Op>,
-    /// The selected op's index.
-    selected: usize,
-    /// The composed preview lines for the selected op; `None` = list view.
-    preview: Option<Vec<Line<'static>>>,
-    /// The restore-guard warning (task 029). While this is open the ops
-    /// list is hidden and a second `r` is required to restore.
-    warning: Option<UndoWarning>,
-    /// The last restore error.
-    error: Option<String>,
-}
-
-/// The restore-guard warning (task 029): the op it belongs to and the
-/// composed lines — the hard warning, the drift detail, and the
-/// before-vs-current diff.
-#[derive(Debug)]
-struct UndoWarning {
-    index: usize,
-    lines: Vec<Line<'static>>,
-}
-
-/// A key action for the open undo list.
-enum UndoAction {
-    /// Close the list.
-    Close,
-    /// Move the selection by ±1 (wrapping).
-    Move(i32),
-    /// Toggle the bounded preview of the op at the index.
-    TogglePreview(usize),
-    /// Restore the op at the index.
-    Restore(usize),
-}
-
-/// Style one preview entry as a ratatui line, bounded to `width` cells.
-fn preview_to_lines(
-    preview: &[(crate::journal::restore::PreviewKind, String)],
-    width: usize,
-) -> Vec<Line<'static>> {
-    preview
-        .iter()
-        .map(|(kind, text)| {
-            let style = match kind {
-                crate::journal::restore::PreviewKind::Header => {
-                    Style::default().add_modifier(Modifier::BOLD)
-                }
-                crate::journal::restore::PreviewKind::Removed => {
-                    Style::default().fg(theme::ansi(1))
-                }
-                crate::journal::restore::PreviewKind::Added => Style::default().fg(theme::ansi(2)),
-                crate::journal::restore::PreviewKind::Context
-                | crate::journal::restore::PreviewKind::Note => {
-                    Style::default().add_modifier(Modifier::DIM)
-                }
-                crate::journal::restore::PreviewKind::File => Style::default(),
-            };
-            let text: String = text.chars().take(width).collect();
-            Line::styled(text, style)
-        })
-        .collect()
-}
-
-/// One warning-state header legend.
-fn undo_warning_header() -> String {
-    crate::i18n::t("app-undo-external-change-detected-r-restore-anyway")
-}
-
-/// Truncate `text` to `width` characters (overlay lines do not wrap).
-fn truncate_line(text: &str, width: usize) -> String {
-    text.chars().take(width).collect()
-}
-
-/// Truncate to `width` chars keeping the *tail*, prefixed with an ellipsis.
-///
-/// Used for the undo warning's file lines: a long path (the macOS temp dirs
-/// are routinely over 100 columns) must not push the file name and the reason
-/// off the end, so the head is what gets cut.
-fn truncate_keep_tail(text: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let len = text.chars().count();
-    if len <= width {
-        return text.to_owned();
-    }
-    let keep = width.saturating_sub(1);
-    let mut out = String::with_capacity(width);
-    out.push('…');
-    out.extend(text.chars().skip(len - keep));
-    out
-}
-
-/// The restore-guard warning lines (task 029): the hard warning, one
-/// dim line naming each drifted/deleted file, the confirm hint, and the
-/// before-vs-current diff (task 014's preview — the visibility floor).
-fn undo_warning_lines(
-    op: &crate::journal::restore::Op,
-    drift: &crate::journal::restore::DriftReport,
-    snapshots_dir: &std::path::Path,
-    width: usize,
-) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::styled(
-        truncate_line(&crate::journal::restore::warning_line(op), width),
-        style_for(TKind::Error).add_modifier(Modifier::BOLD),
-    )];
-    for detail in crate::journal::restore::drift_details(drift) {
-        lines.push(Line::styled(
-            truncate_keep_tail(&detail, width),
-            Style::default().add_modifier(Modifier::DIM),
-        ));
-    }
-    lines.push(Line::styled(
-        truncate_line(
-            &crate::i18n::t("app-r-again-to-restore-anyway-esc-cancels"),
-            width,
-        ),
-        Style::default().add_modifier(Modifier::DIM),
-    ));
-    lines.extend(preview_to_lines(
-        &crate::journal::restore::preview(op, snapshots_dir),
-        width,
-    ));
-    lines
-}
-
-/// Apply one `r` press to the undo view through the restore gate
-/// (task 029, DC-024): the common case (current content matches the
-/// post-command fingerprint) proceeds immediately; an observed external
-/// change opens the warning view instead and returns `false` — the
-/// restore must not run until the user presses `r` again on the warning.
-///
-/// Kept free of journal/restore side effects so the double-confirm state
-/// machine is unit-testable.
-fn undo_confirm_press(
-    view: &mut UndoView,
-    verify_external: bool,
-    snapshots_dir: &std::path::Path,
-    width: usize,
-) -> bool {
-    let Some(op) = view.ops.get(view.selected).cloned() else {
-        return false;
-    };
-    // The second explicit confirmation: `r` on the open warning proceeds.
-    if view
-        .warning
-        .as_ref()
-        .is_some_and(|warning| warning.index == view.selected)
-    {
-        return true;
-    }
-    match crate::journal::restore::gate(&op, verify_external) {
-        crate::journal::restore::Gate::Proceed => true,
-        crate::journal::restore::Gate::Warn(drift) => {
-            view.preview = None;
-            view.warning = Some(UndoWarning {
-                index: view.selected,
-                lines: undo_warning_lines(&op, &drift, snapshots_dir, width),
-            });
-            false
-        }
-    }
-}
-
-/// Compose the undo list/preview overlay lines (DC-024): the header (with
-/// the key legend), the op list — or the selected op's preview — and the
-/// error line under the list. Ops without any snapshot are dimmed
-/// "no snapshot" (not restorable); the selected op is reversed. Tail-capped
-/// to `capacity` (the newest lines win).
-fn undo_view_lines(view: &UndoView, capacity: usize) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = vec![Line::styled(
-        if view.warning.is_some() {
-            undo_warning_header()
-        } else {
-            crate::i18n::ta(
-                "app-undo-operation-s-move-enter-preview-r",
-                &[("arg1", format!("{}", view.ops.len()))],
-            )
-        },
-        Style::default().add_modifier(Modifier::DIM),
-    )];
-    if let Some(warning) = &view.warning {
-        lines.extend(warning.lines.iter().cloned());
-    } else if let Some(preview) = &view.preview {
-        lines.extend(preview.iter().cloned());
-    } else {
-        for (i, op) in view.ops.iter().enumerate() {
-            let files = if op.count > 1 {
-                crate::i18n::ta("app-saves", &[("arg1", format!("{}", op.count))])
-            } else {
-                crate::i18n::ta(
-                    "app-file",
-                    &[
-                        ("arg1", format!("{}", op.files.len())),
-                        (
-                            "arg2",
-                            format!("{}", if op.files.len() == 1 { "" } else { "s" }),
-                        ),
-                    ],
-                )
-            };
-            let mut text = format!("{}. {}  {}  ({files})", i + 1, op.line, op.time);
-            if op.author.is_agent() {
-                text.push_str("  ⚙");
-            }
-            if op.partial {
-                text.push_str(&crate::i18n::t("app-partial"));
-            }
-            if !op.has_snapshot() {
-                text.push_str(&crate::i18n::t("app-no-snapshot"));
-            }
-            let style = if i == view.selected {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else if !op.has_snapshot() {
-                Style::default().add_modifier(Modifier::DIM)
-            } else {
-                Style::default()
-            };
-            lines.push(Line::styled(text, style));
-        }
-    }
-    if let Some(err) = &view.error {
-        lines.push(Line::styled(format!("! {err}"), style_for(TKind::Error)));
-    }
-    if lines.len() > capacity {
-        let skip = lines.len() - capacity;
-        lines = lines.split_off(skip);
-    }
-    lines
-}
-
-/// The open fuzzy history picker (`Ctrl+R`, task 019): the journal's
-/// entries (newest first), the typed query, the current scope, and the
-/// selected row.
-#[derive(Debug)]
-struct HistoryView {
-    /// All loaded entries (newest first).
-    all: Vec<crate::history::HistoryEntry>,
-    /// The entries visible after scope + query filtering.
-    entries: Vec<crate::history::HistoryEntry>,
-    /// The typed query (fuzzy).
-    query: String,
-    /// The current scope (Tab cycles it).
-    scope: crate::history::Scope,
-    /// The selected row's index.
-    selected: usize,
-}
-
-impl HistoryView {
-    /// Re-apply the scope + query filter, clamping the selection.
-    fn refilter(&mut self, cwd: Option<&str>, session: &str) {
-        self.entries = crate::history::filter(&self.all, &self.query, self.scope, cwd, session);
-        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
-    }
-}
-
-/// The open reply overlay (BR-017): a scrollable view of a `:`-command's
-/// listing (`:notes`, `:memory`, `:skills`). Opened instead of a one-line
-/// notice so a long reply is readable in full, stays until the user closes it,
-/// and can be scrolled when it outgrows the screen. It owns the keyboard like
-/// the other pickers; no key of it reaches the shell.
-#[derive(Debug, Clone, Default)]
-struct InfoView {
-    /// The listing text; wrapped to the pane width at compose time (`\n`
-    /// separates sections, so one item per line stays one item per line).
-    text: String,
-    /// Lines scrolled from the top. The upper clamp is applied at compose
-    /// time, where the wrapped line count is known.
-    scroll: usize,
-}
-
-/// Compose the reply overlay's lines (BR-017): a pinned, dim hint row, then
-/// the wrapped listing, scrolled by `view.scroll` and capped to `capacity`.
-/// The hint never scrolls away, so the keys are always on screen.
-fn info_view_lines(view: &InfoView, width: usize, capacity: usize) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if capacity == 0 {
-        return lines;
-    }
-    lines.push(Line::styled(
-        crate::i18n::t("app-info-scroll-hint").to_owned(),
-        Style::default().add_modifier(Modifier::DIM),
-    ));
-    let body_capacity = capacity - 1;
-    let body = wrapped_reasoning_lines(&view.text, width);
-    let scroll = view.scroll.min(body.len().saturating_sub(body_capacity));
-    for text in body.into_iter().skip(scroll).take(body_capacity) {
-        lines.push(Line::styled(text, Style::default()));
-    }
-    lines
-}
-
-/// Compose the command palette's overlay lines (task 046): a header, one row
-/// per matching command (`keys  help`, the selected row highlighted), and a
-/// hint when nothing matches. Rows are truncated, never wrapped.
-fn palette_view_lines(
-    palette: &crate::input::palette::Palette,
-    width: usize,
-    capacity: usize,
-) -> Vec<Line<'static>> {
-    use crate::input::palette::ENTRIES;
-
-    let mut lines = Vec::new();
-    let header = if palette.query().is_empty() {
-        crate::i18n::t("palette-header")
-    } else {
-        crate::i18n::ta(
-            "palette-header-filter",
-            &[("query", palette.query().to_owned())],
-        )
-    };
-    lines.push(Line::styled(
-        header,
-        Style::default()
-            .fg(theme::ansi(15))
-            .add_modifier(Modifier::BOLD),
-    ));
-    if palette.is_empty() {
-        lines.push(Line::styled(
-            crate::i18n::ta(
-                "palette-no-match",
-                &[("query", format!("{:?}", palette.query()))],
-            ),
-            Style::default().fg(theme::ansi(1)),
-        ));
-        return lines;
-    }
-    let selected_keys = palette.selected().map(|entry| entry.keys);
-    let selected = palette
-        .matches()
-        .iter()
-        .position(|index| ENTRIES.get(*index).map(|e| e.keys) == selected_keys)
-        .unwrap_or(0);
-    // Keep the selected row visible: a window of `capacity - 2` rows.
-    let window = capacity.saturating_sub(2).max(1);
-    let first = selected
-        .saturating_sub(window / 2)
-        .min(palette.len().saturating_sub(window));
-    for offset in 0..window {
-        let Some(index) = palette.matches().get(first + offset) else {
-            break;
-        };
-        let Some(entry) = ENTRIES.get(*index) else {
-            continue;
-        };
-        let is_selected = first + offset == selected;
-        let text = format!(
-            "{} {:<22} {}",
-            if is_selected { "▸" } else { " " },
-            entry.keys,
-            crate::input::palette::help_text(entry)
-        );
-        let text: String = text.chars().take(width).collect();
-        let style = if is_selected {
-            Style::default()
-                .fg(theme::bg())
-                .bg(theme::ansi(4))
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme::ansi(7))
-        };
-        lines.push(Line::styled(text, style));
-    }
-    lines.push(Line::styled(
-        crate::i18n::t("palette-footer"),
-        Style::default()
-            .fg(theme::ansi(8))
-            .add_modifier(Modifier::DIM),
-    ));
-    // Pad to the previous frame's height so a narrowed list cannot leave the
-    // rows it no longer fills on screen (the overlay paints only what it
-    // returns).
-    while lines.len() < capacity {
-        lines.push(Line::default());
-    }
-    lines
-}
-
-/// Compose the history picker's overlay lines (task 019): the header
-/// (scope + legend), one row per entry — `time  cwd  command` with the
-/// AI-author mark (`⚙`) and the known exit mark (`✓`/`✗`) — and the
-/// "no history yet" notice when the scoped history is empty. Rows are
-/// truncated (no wrap) and head-capped to `capacity` (the newest rows win).
-fn history_view_lines(view: &HistoryView, width: usize, capacity: usize) -> Vec<Line<'static>> {
-    let home = dirs::home_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    let mut lines: Vec<Line<'static>> = vec![Line::styled(
-        crate::i18n::ta(
-            "app-history-of-tab-scope-enter-insert-alt",
-            &[
-                ("arg1", format!("{}", view.scope.label())),
-                ("arg2", format!("{}", view.entries.len())),
-                ("arg3", format!("{}", view.all.len())),
-            ],
-        ),
-        Style::default().add_modifier(Modifier::DIM),
-    )];
-    if view.entries.is_empty() {
-        lines.push(Line::styled(
-            crate::i18n::t("app-no-history-yet"),
-            Style::default().add_modifier(Modifier::DIM),
-        ));
-    } else {
-        for (i, entry) in view.entries.iter().enumerate() {
-            let base = if i == view.selected {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
-            let dim = base.add_modifier(Modifier::DIM);
-            let cwd = entry
-                .cwd
-                .as_deref()
-                .map(|c| crate::history::shorten_cwd(c, &home, 24))
-                .unwrap_or_else(|| "—".to_owned());
-            let marks_len = (entry.author.is_agent()) as usize + entry.exit.is_some() as usize;
-            // Room left for the command: header parts + marks + one cell of
-            // slack. Truncated with an ellipsis (head kept), never wrapped.
-            let room = width.saturating_sub(
-                entry.time.chars().count() + 2 + cwd.chars().count() + 2 + marks_len * 2 + 1,
-            );
-            let cmd = if entry.line.chars().count() > room {
-                let head: String = entry.line.chars().take(room.saturating_sub(1)).collect();
-                format!("{head}…")
-            } else {
-                entry.line.clone()
-            };
-            let mut spans = vec![
-                Span::styled(entry.time.clone(), dim),
-                Span::styled("  ", base),
-                Span::styled(cwd, dim),
-                Span::styled("  ", base),
-                Span::styled(cmd, base),
-            ];
-            if entry.author.is_agent() {
-                spans.push(Span::styled(" ⚙", dim));
-            }
-            match entry.exit {
-                Some(true) => spans.push(Span::styled(" ✓", base.fg(theme::ansi(2)))),
-                Some(false) => spans.push(Span::styled(" ✗", base.fg(theme::ansi(1)))),
-                None => {}
-            }
-            lines.push(Line::from(spans));
-        }
-    }
-    if lines.len() > capacity {
-        lines.truncate(capacity);
-    }
-    lines
-}
-
-/// The open session picker (`:resume`, task 020): the saved conversations
-/// (file mtime, newest first), the typed query, the filtered row indices,
-/// and the selected row.
-#[derive(Debug)]
-struct ResumeView {
-    /// All loaded sessions (newest first).
-    all: Vec<crate::ai::persistence::SessionListItem>,
-    /// The indices into `all` visible after the query filter.
-    entries: Vec<usize>,
-    /// The typed query (fuzzy, against the title and the cwd).
-    query: String,
-    /// The selected row's index into `entries`.
-    selected: usize,
-}
-
-/// The session picker's fuzzy filter (task 020): every session whose
-/// title *or* cwd scores against the query (the history picker's fuzzy
-/// scorer; the better of the two scores wins), sorted by score — ties keep
-/// the mtime order (newest first). An empty query shows everything,
-/// newest first.
-#[must_use]
-fn filter_resume_entries(
-    all: &[crate::ai::persistence::SessionListItem],
-    query: &str,
-) -> Vec<usize> {
-    if query.trim().is_empty() {
-        return (0..all.len()).collect();
-    }
-    let mut scored: Vec<(u32, usize)> = Vec::new();
-    for (i, item) in all.iter().enumerate() {
-        let title = crate::history::score(query, &item.record.title);
-        let cwd = item
-            .record
-            .cwd
-            .as_deref()
-            .and_then(|cwd| crate::history::score(query, cwd));
-        if let Some(score) = Option::max(title, cwd) {
-            scored.push((score, i));
-        }
-    }
-    // Stable: score ties keep the mtime-descending order.
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().map(|(_, i)| i).collect()
-}
-
-/// Compose the session picker's overlay lines (task 020): the header
-/// (count + legend), one row per session — `HH:MM  ~/cwd  "title"  N
-/// turns` plus the read-only mark (`RO`) — truncated (no wrap) and
-/// head-capped to `capacity` (the newest rows win).
-fn resume_view_lines(view: &ResumeView, width: usize, capacity: usize) -> Vec<Line<'static>> {
-    let home = dirs::home_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    let mut lines: Vec<Line<'static>> = vec![Line::styled(
-        crate::i18n::ta(
-            "app-sessions-type-to-filter-move-enter-resume",
-            &[("arg1", format!("{}", view.entries.len()))],
-        ),
-        Style::default().add_modifier(Modifier::DIM),
-    )];
-    if view.entries.is_empty() {
-        lines.push(Line::styled(
-            crate::i18n::t("app-no-matching-sessions"),
-            Style::default().add_modifier(Modifier::DIM),
-        ));
-    } else {
-        for (i, &idx) in view.entries.iter().enumerate() {
-            let record = &view.all[idx].record;
-            let base = if i == view.selected {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
-            let dim = base.add_modifier(Modifier::DIM);
-            let time = view.all[idx]
-                .mtime
-                .map(|t| t.format("%H:%M").to_string())
-                .unwrap_or_else(|| "—".to_owned());
-            let cwd = record
-                .cwd
-                .as_deref()
-                .map(|c| crate::history::shorten_cwd(c, &home, 24))
-                .unwrap_or_else(|| "—".to_owned());
-            // Turns = user messages (each one is a user turn).
-            let turns = record
-                .messages
-                .iter()
-                .filter(|m| m.role == crate::llm::ChatRole::User)
-                .count();
-            let turns_text = crate::i18n::ta(
-                "app-turns-turn",
-                &[
-                    ("turns", format!("{turns}")),
-                    ("arg1", format!("{}", if turns == 1 { "" } else { "s" })),
-                ],
-            );
-            let ro_len = if record.read_only { 3 } else { 0 }; // " RO"
-                                                               // Room left for the quoted title: header parts + marks + one
-                                                               // cell of slack. Truncated with an ellipsis (head kept), never
-                                                               // wrapped.
-            let room = width.saturating_sub(
-                time.chars().count()
-                    + 2
-                    + cwd.chars().count()
-                    + 2
-                    + 2
-                    + turns_text.chars().count()
-                    + 2
-                    + ro_len
-                    + 1,
-            );
-            let quoted = format!("\"{}\"", record.title);
-            let title = if quoted.chars().count() > room {
-                let head: String = quoted.chars().take(room.saturating_sub(1)).collect();
-                format!("{head}…")
-            } else {
-                quoted
-            };
-            let mut spans = vec![
-                Span::styled(time, dim),
-                Span::styled("  ", base),
-                Span::styled(cwd, dim),
-                Span::styled("  ", base),
-                Span::styled(title, base),
-                Span::styled(format!("  {turns_text}"), dim),
-            ];
-            if record.read_only {
-                spans.push(Span::styled(" RO", dim));
-            }
-            lines.push(Line::from(spans));
-        }
-    }
-    if lines.len() > capacity {
-        lines.truncate(capacity);
-    }
-    lines
-}
-
-/// The dim scrollback banner committed when a session is resumed (task
-/// 020).
-#[must_use]
-fn resume_banner(time: &str, messages: usize) -> String {
-    crate::i18n::ta(
-        "app-resumed-session-from-time-messages-messages",
-        &[
-            ("time", format!("{time}")),
-            ("messages", format!("{messages}")),
-        ],
-    )
-}
-
-/// Drop the oldest tool steps so the transcript holds at most
-/// [`MAX_ACTIVITY`] of them.
-fn trim_activity(activity: &mut Vec<ActivityEntry>) {
-    while activity.len() > MAX_ACTIVITY {
-        activity.remove(0);
-    }
 }
 
 /// Which way an ↑/↓ recall step moves (BR-016).
@@ -1300,7 +309,7 @@ fn recall_step(
 /// summary expandable (Tab — the same interaction as the reasoning
 /// collapse).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CompactionNote {
+pub(crate) struct CompactionNote {
     /// The token total before the compaction.
     before: usize,
     /// The token total after the compaction.
@@ -1319,1302 +328,6 @@ impl CompactionNote {
     }
 }
 
-/// Apply one agent event to the running turn's transcript state (the pure
-/// core of the inline overlay and the end-of-turn commit).
-///
-/// A reasoning delta marks the turn as having reasoned (the `> Reasoning…`
-/// marker) and accumulates the streamed text (shown when the marker is
-/// uncollapsed with Tab); a tool start pushes an activity entry; a tool
-/// finish completes it (status); a notice is appended; content deltas extend
-/// the answer — and the answer's block context (task 125), which is what lets
-/// the live overlay's bounded window keep the styling of a construct that
-/// opened above its cut. The context is fed here, on the delta, so the frame
-/// never scans the answer (the performance budget is a hard constraint).
-/// A compaction event (task 022) sets the compaction note. Approval and
-/// `Finished` events are handled on the turn itself, not here.
-// The turn's fields are passed separately so this pure core is unit-testable
-// without an `App` (and without a PTY); the context is one more of them.
-#[allow(clippy::too_many_arguments)]
-fn apply_event_to_turn(
-    answer: &mut String,
-    context: &mut crate::ai::markdown::BlockContext,
-    reasoning: &mut bool,
-    reasoning_text: &mut String,
-    activity: &mut Vec<ActivityEntry>,
-    notes: &mut Vec<String>,
-    compaction: &mut Option<CompactionNote>,
-    event: AgentEvent,
-) {
-    match event {
-        AgentEvent::ReasoningDelta(text) => {
-            *reasoning = true;
-            reasoning_text.push_str(&text);
-        }
-        AgentEvent::ContentDelta(text) => {
-            context.feed(&text);
-            answer.push_str(&text);
-        }
-        AgentEvent::ToolStarted {
-            call_id, display, ..
-        } => {
-            activity.push(ActivityEntry {
-                call_id,
-                display,
-                ok: None,
-                auto: false,
-                afk_auto: false,
-            });
-            trim_activity(activity);
-        }
-        AgentEvent::ToolFinished { call_id, ok, .. } => {
-            // The most recent step with this call id (tool ids are run-unique,
-            // so the first match would do too).
-            if let Some(pos) = activity.iter().rposition(|e| e.call_id == call_id) {
-                activity[pos].ok = Some(ok);
-            }
-        }
-        AgentEvent::Notice(text) => {
-            notes.push(text);
-        }
-        AgentEvent::Compacted {
-            before,
-            after,
-            summary,
-        } => {
-            *compaction = Some(CompactionNote {
-                before,
-                after,
-                summary,
-                expanded: false,
-            });
-        }
-        AgentEvent::ApprovalRequested { .. } | AgentEvent::Finished { .. } => {}
-        // The UI action (task 084) is the turn's, not the transcript's: it is
-        // recorded in `apply_turn_event` and applied in `end_turn`.
-        AgentEvent::AppActionRequested { .. } => {}
-        // A running command (task 111) is the turn's, not the transcript's:
-        // it is recorded on the turn in `apply_turn_event`.
-        AgentEvent::CommandStarted { .. } => {}
-    }
-}
-
-/// The transcript's head lines, in display order: the user's prompt (if
-/// non-empty), the reasoning marker (if any), one line per tool step, one
-/// line per notice. When the step list is at its cap ([`MAX_ACTIVITY`]) a dim
-/// `… (truncated)` marker leads the steps, so a shortened list is never
-/// silent (task 106, defect F). The model's answer is rendered separately as
-/// markdown (see [`crate::ai::markdown`]) and the error line comes after it
-/// (see [`tail_line`]).
-///
-/// The lines are plain text at their natural width; the shared, width-aware
-/// composer [`compose_turn_head`] is what wraps them to a surface's width
-/// (DC-091).
-///
-/// `frame` is the turn's current spinner frame (task 105): while a step is
-/// running, the *last* running step's leading glyph shows
-/// `SPINNER_FRAMES[frame % 10]` instead of the static `>`, and the trailing
-/// `…` mark stays — the glyph is the animation, the mark is the state.
-/// `None` renders every glyph static: the commit path and the committed
-/// panel turns pass it, so the scrollback never carries a stray spinner
-/// frame (a step stopped mid-flight commits as `> …`, deterministic).
-///
-/// `running` (task 111, DC-094): the commands the turn started that are
-/// still running. A step with a matching running command shows its process
-/// id and elapsed time — `> ran: sleep 45 (pid 2026…-e2cdfd, 12s)` — so the
-/// user sees what a stop will cancel.
-#[must_use]
-fn head_lines(
-    prompt: &str,
-    reasoning: bool,
-    activity: &[ActivityEntry],
-    notes: &[String],
-    frame: Option<usize>,
-    running: &[RunningCommand],
-) -> Vec<TLine> {
-    let mut lines = Vec::new();
-    if !prompt.is_empty() {
-        lines.push(TLine {
-            text: format!("> {prompt}"),
-            kind: TKind::Prompt,
-        });
-    }
-    if reasoning {
-        lines.push(TLine {
-            text: crate::i18n::t("app-reasoning").to_owned(),
-            kind: TKind::Reasoning,
-        });
-    }
-    // Only the last running step animates (task 105): the head is
-    // chronological, so two spinners would read as two running commands. An
-    // earlier `ok: None` left behind by a bug still reads as running — its
-    // static `>` glyph keeps the `…` mark — just without the spin.
-    if activity.len() >= MAX_ACTIVITY {
-        // The step list was capped ([`MAX_ACTIVITY`]): older steps were
-        // dropped, so say so rather than showing a silently shortened list
-        // (defect F).
-        lines.push(TLine {
-            text: format!("· {}", truncated_marker()),
-            kind: TKind::Notice,
-        });
-    }
-    let spinning = frame.and_then(|frame| {
-        activity
-            .iter()
-            .rposition(|step| step.ok.is_none())
-            .map(|idx| (idx, frame % SPINNER_FRAMES.len()))
-    });
-    for (idx, step) in activity.iter().enumerate() {
-        let (mark, kind) = match step.ok {
-            Some(true) => ("✓", TKind::ToolOk),
-            Some(false) => ("✗", TKind::ToolFail),
-            None => ("…", TKind::ToolRun),
-        };
-        // One tag at most: the trust auto-approval wins the display slot
-        // (it is the rarer, more noteworthy case).
-        let auto_tag = if step.auto {
-            auto_tag()
-        } else if step.afk_auto {
-            afk_tag()
-        } else {
-            String::new()
-        };
-        let glyph = match spinning {
-            Some((spin_idx, f)) if spin_idx == idx => SPINNER_FRAMES[f],
-            _ => ">",
-        };
-        // A step with a running command shows its id and elapsed time
-        // (task 111): the cancel target, in the line the user reads.
-        let running_tag = running
-            .iter()
-            .find(|command| command.call_id == step.call_id)
-            .map(|command| {
-                format!(
-                    " (pid {}, {}s)",
-                    command.process_id,
-                    command.started_at.elapsed().as_secs()
-                )
-            })
-            .unwrap_or_default();
-        lines.push(TLine {
-            text: format!("{glyph} {} {mark}{auto_tag}{running_tag}", step.display),
-            kind,
-        });
-    }
-    for note in notes {
-        lines.push(TLine {
-            text: format!("· {note}"),
-            kind: TKind::Notice,
-        });
-    }
-    lines
-}
-
-/// Whether the turn's reasoning line should animate the spinner: true while
-/// the turn has produced nothing visible yet — no streamed answer, no tool
-/// step (running or finished), no pending approval, and not finished. The
-/// moment any of those appears it has its own indicator, so the spinner stops.
-#[must_use]
-fn turn_spinner_pending(turn: &ActiveTurn) -> bool {
-    turn.reason.is_none()
-        && turn.answer.is_empty()
-        && turn.approval_pending.is_none()
-        && !turn.activity.iter().any(|step| step.ok.is_none())
-}
-
-/// Whether the turn is waiting on a running command (task 105): true while
-/// at least one tool step is still in flight (`ok == None`). The two
-/// spinner states are disjoint — `turn_spinner_pending` is *waiting on the
-/// model* (nothing visible yet), this is *waiting on a command* (a step has
-/// started and reads as alive). An unanswered approval is not "running"
-/// (it waits for the user), so it counts as neither.
-#[must_use]
-fn turn_step_pending(turn: &ActiveTurn) -> bool {
-    turn.approval_pending.is_none() && turn.activity.iter().any(|step| step.ok.is_none())
-}
-
-/// Whether the shared spinner clock should run for this turn (task 105):
-/// while the reasoning line is animating *or* a command step is running.
-/// One clock ([`SPINNER_TICK`]), two states — the mid-loop tick advances
-/// `spinner_frame` and repaints while this holds, and the loop returns to
-/// `POLL_TIMEOUT` (idle stays idle) the moment both are false.
-#[must_use]
-fn turn_spinner_running(turn: &ActiveTurn) -> bool {
-    turn_spinner_pending(turn) || turn_step_pending(turn)
-}
-
-/// The animated reasoning marker line: `> Reasoning <spinner frame>`. The
-/// frame index cycles modulo [`SPINNER_FRAMES`].
-#[must_use]
-fn reasoning_head_line(frame: usize) -> TLine {
-    TLine {
-        text: crate::i18n::ta(
-            "app-reasoning-2",
-            &[(
-                "arg1",
-                format!("{}", SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]),
-            )],
-        ),
-        kind: TKind::Reasoning,
-    }
-}
-
-/// Greedy word-wrap `text` into lines of at most `width` display characters,
-/// honoring explicit line breaks. Used for the uncollapsed reasoning stream
-/// (Tab during a turn).
-fn wrapped_reasoning_lines(text: &str, width: usize) -> Vec<String> {
-    let max = width.max(1);
-    let mut out = Vec::new();
-    for paragraph in text.split('\n') {
-        let mut current = String::new();
-        let mut current_len = 0usize;
-        for word in paragraph.split_whitespace() {
-            let word_len = word.chars().count();
-            if current_len > 0 && current_len + 1 + word_len > max {
-                out.push(std::mem::take(&mut current));
-                current_len = 0;
-            }
-            if current_len > 0 {
-                current.push(' ');
-                current_len += 1;
-            }
-            current.push_str(word);
-            current_len += word_len;
-        }
-        out.push(current);
-    }
-    out
-}
-
-/// Word-wrap one possibly ANSI-styled line into lines of at most `width`
-/// visible characters, breaking at spaces. Escape sequences count as zero
-/// width and are kept in place; a line that already fits is returned
-/// unchanged (byte-exact). A word longer than the width overflows alone
-/// (the VT hard-wraps it — nothing is lost).
-fn wrap_ansi_line(line: &str, width: usize) -> Vec<String> {
-    let max = width.max(1);
-    if display_len(line) <= max {
-        return vec![line.to_owned()];
-    }
-    let mut out: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut current_len = 0usize;
-    let mut word = String::new();
-    let mut word_len = 0usize;
-    let mut it = line.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\x1b' {
-            // An escape sequence is zero-width and never a word break: keep
-            // it attached to the current word so its styling survives the
-            // wrap. Only SGR/CSI and OSC-shaped sequences are produced by
-            // the markdown renderer; anything else degrades to ESC + one
-            // char, which is harmless in the VT stream.
-            word.push(c);
-            if let Some(seq) = consume_escape(&mut it) {
-                word.push_str(&seq);
-            }
-            continue;
-        }
-        if c == ' ' || c == '\t' {
-            flush_wrapped_word(
-                &mut word,
-                &mut word_len,
-                &mut current,
-                &mut current_len,
-                &mut out,
-                max,
-            );
-        } else {
-            word.push(c);
-            word_len += 1;
-        }
-    }
-    flush_wrapped_word(
-        &mut word,
-        &mut word_len,
-        &mut current,
-        &mut current_len,
-        &mut out,
-        max,
-    );
-    out.push(current);
-    out
-}
-
-/// Remove ANSI escape sequences while preserving non-ASCII text (the
-/// `seam::strip_ansi` helper keeps ASCII bytes only, which would drop
-/// non-ASCII prompt characters).
-fn strip_ansi_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut it = text.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\x1b' {
-            let _ = consume_escape(&mut it);
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// The visible character count of a line (ANSI escapes are zero-width,
-/// non-ASCII characters count once — unlike `seam::strip_ansi`, which keeps
-/// only ASCII bytes).
-fn display_len(line: &str) -> usize {
-    let mut n = 0usize;
-    let mut it = line.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\x1b' {
-            let _ = consume_escape(&mut it);
-        } else {
-            n += 1;
-        }
-    }
-    n
-}
-
-/// Consume one escape sequence (the leading ESC already consumed) and
-/// return its text, or `None` at the end of the line. Handles CSI (`ESC [`,
-/// up to a final byte `@`..=`~`), OSC (`ESC ]`, up to BEL or ST) and any
-/// other one-character escape.
-fn consume_escape(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
-    let mut seq = String::new();
-    match it.next()? {
-        '[' => {
-            seq.push('[');
-            for f in it.by_ref() {
-                seq.push(f);
-                if ('@'..='~').contains(&f) {
-                    break;
-                }
-            }
-        }
-        ']' => {
-            seq.push(']');
-            while let Some(f) = it.next() {
-                seq.push(f);
-                if f == '\x07' {
-                    break;
-                }
-                if f == '\x1b' && it.peek() == Some(&'\\') {
-                    seq.push('\\');
-                    it.next();
-                    break;
-                }
-            }
-        }
-        f => seq.push(f),
-    }
-    Some(seq)
-}
-
-/// Append the pending word to the current wrapped row, starting a new row
-/// when it no longer fits (a single space joins words on a row).
-fn flush_wrapped_word(
-    word: &mut String,
-    word_len: &mut usize,
-    current: &mut String,
-    current_len: &mut usize,
-    out: &mut Vec<String>,
-    max: usize,
-) {
-    if word.is_empty() {
-        return;
-    }
-    if *current_len > 0 && *current_len + 1 + *word_len > max {
-        out.push(std::mem::take(current));
-        *current_len = 0;
-    }
-    if *current_len > 0 {
-        current.push(' ');
-        *current_len += 1;
-    }
-    current.push_str(word);
-    *current_len += *word_len;
-    word.clear();
-    *word_len = 0;
-}
-
-/// The human-readable error message of a failed turn, if the reason is
-/// [`FinishReason::Error`]. The pure derivation shared by the overlay and the
-/// committed transcript, so both always agree on what the error line is.
-#[must_use]
-fn error_of(reason: Option<&FinishReason>) -> Option<&str> {
-    match reason {
-        Some(FinishReason::Error(message)) => Some(message.as_str()),
-        _ => None,
-    }
-}
-
-/// Write `text` to the host clipboard through OSC 52 (task 088, DC-075) — the
-/// same payload `:export clip` has always used, so Basher needs no `pbcopy`
-/// and copy works over SSH and in terminals that only accept the escape.
-///
-/// The escape goes to the app's own stdout (the terminal that owns the
-/// clipboard) — never to the PTY master (that is the shell's stdin). `Err`
-/// carries the reason: an oversized payload, or a failed write.
-fn write_clipboard(text: &str) -> Result<(), String> {
-    let Some(payload) = crate::export::osc52_clipboard(text) else {
-        return Err(crate::i18n::ta(
-            "app-too-large-for-the-clipboard-kb-use",
-            &[("arg1", format!("{}", text.len() / 1024))],
-        ));
-    };
-    use std::io::Write as _;
-    let mut stdout = std::io::stdout();
-    stdout
-        .write_all(payload.as_bytes())
-        .and_then(|_| stdout.flush())
-        .map_err(|err| {
-            crate::i18n::ta(
-                "app-clipboard-write-failed-err",
-                &[("err", format!("{err}"))],
-            )
-        })
-}
-
-/// The last `n` raw lines of `text` (cut at a newline). Wrapping plain text
-/// is line-independent, so the tail of the wrap equals the wrap of the tail —
-/// bounding the per-frame cost of the uncollapsed reasoning view while the
-/// streamed text grows.
-#[must_use]
-fn last_raw_lines(text: &str, n: usize) -> &str {
-    let count = text.bytes().filter(|&b| b == b'\n').count();
-    if count < n {
-        return text;
-    }
-    // Skip past the first `count - n + 1` newlines: `n` lines remain.
-    let skip = count - n + 1;
-    let mut seen = 0usize;
-    for (i, b) in text.bytes().enumerate() {
-        if b == b'\n' {
-            seen += 1;
-            if seen == skip {
-                return &text[i + 1..];
-            }
-        }
-    }
-    text
-}
-
-/// The transcript's tail line: the `> error: …` line of a failed turn (shown
-/// after the model's answer), if any.
-#[must_use]
-fn tail_line(error: Option<&str>) -> Option<TLine> {
-    error.map(|err| TLine {
-        text: crate::i18n::ta("app-error-err", &[("err", format!("{err}"))]),
-        kind: TKind::Error,
-    })
-}
-
-/// The transcript's closing line for a user stop (task 086, DC-073): dim, so a
-/// stopped answer is never mistaken for a finished one. Before this, a stop
-/// left no trace at all — the owner read that as "the AI was aborted".
-#[must_use]
-fn stopped_line(reason: Option<&FinishReason>) -> Option<TLine> {
-    matches!(reason, Some(FinishReason::Stopped)).then(|| TLine {
-        text: crate::i18n::t("app-stopped").to_owned(),
-        kind: TKind::Notice,
-    })
-}
-
-/// The dim tag appended to a step that was auto-approved by a session trust
-/// rule (task 021); the overlay renders it as its own dim span.
-fn auto_tag() -> String {
-    crate::i18n::t("app-auto-approved")
-}
-
-/// The dim tag appended to a read-only command auto-run by AFK mode
-/// (task 025, DC-030); rendered like [`AUTO_TAG`].
-fn afk_tag() -> String {
-    crate::i18n::t("app-auto")
-}
-
-/// The prompt marker's AUTO prefix (task 109, DC-096): the `>` of the prompt
-/// and lane lines is preceded by this, so a turn that runs without prompts is
-/// unmistakable in the transcript itself. Deliberately the same glyph family
-/// as [`AUTO_TAG`]'s `⚙` and the strip's `⚠`.
-const GO_MARKER: &str = "⚡";
-
-/// The dim style of the auto-approval tag (and the describe line).
-#[must_use]
-fn auto_tag_style() -> Style {
-    Style::default()
-        .fg(theme::ansi(8))
-        .add_modifier(Modifier::DIM)
-}
-
-/// Render one transcript head line as an overlay line. A trailing
-/// [`AUTO_TAG`] or [`AFK_TAG`] becomes its own dim span; everything else
-/// keeps the line's base style.
-#[must_use]
-fn head_line_to_line(t: &TLine) -> Line<'static> {
-    // A line carries at most one tag; the trust tag is checked first (it is
-    // the longer of the two, so it can never be a suffix of the AFK one).
-    let tag = t
-        .text
-        .rfind(&auto_tag())
-        .map(|_| auto_tag())
-        .or_else(|| t.text.rfind(&afk_tag()).map(|_| afk_tag()));
-    let Some(tag) = tag else {
-        return Line::styled(t.text.clone(), style_for(t.kind));
-    };
-    let pos = t.text.len() - tag.len();
-    let (head, _) = t.text.split_at(pos);
-    Line::from(vec![
-        Span::styled(head.to_owned(), style_for(t.kind)),
-        Span::styled(tag.to_owned(), auto_tag_style()),
-    ])
-}
-
-/// The approval line's marker while the gate is answerable (DC-028).
-fn approval_marker() -> String {
-    crate::i18n::t("app-allow-y-n-d-a")
-}
-
-/// The approval line's marker while the gate is *deferred* (task 108,
-/// DC-093): a program or a full-screen app owns the tty, so the prompt is
-/// queued — the key set is never advertised where it cannot reach the gate.
-fn approval_deferred_marker() -> String {
-    crate::i18n::t("app-approval-waits-for-the-program-to-exit")
-}
-
-/// The inline approval prompt as styled spans (task 021): the reverse-video
-/// base with the command's dangerous tokens (the [`crate::agent::is_destructive`]
-/// set) in red.
-///
-/// `deferred` (task 108, DC-093) swaps the answerable marker for the queued
-/// one and drops the reverse video: a prompt that cannot be answered must not
-/// look like one that can.
-#[must_use]
-fn approval_line(command: &str, deferred: bool) -> Line<'static> {
-    let base = if deferred {
-        Style::default()
-            .fg(theme::ansi(3))
-            .add_modifier(Modifier::DIM)
-    } else {
-        Style::default()
-            .fg(theme::fg())
-            .add_modifier(Modifier::REVERSED)
-    };
-    let danger = if deferred {
-        base.bold()
-    } else {
-        Style::default()
-            .fg(theme::ansi(1))
-            .add_modifier(Modifier::REVERSED)
-            .bold()
-    };
-    let dangers = crate::agent::danger_tokens(command);
-    let marker = if deferred {
-        approval_deferred_marker()
-    } else {
-        approval_marker()
-    };
-    let mut spans = vec![Span::styled(marker.to_owned(), base)];
-    let mut rest = command;
-    while !rest.is_empty() {
-        let Some(token) = rest.split_whitespace().next() else {
-            break;
-        };
-        let style = if dangers.iter().any(|d| d == token) {
-            danger
-        } else {
-            base
-        };
-        spans.push(Span::styled(token.to_owned(), style));
-        let after = &rest[token.len()..];
-        let ws_len = after.chars().take_while(|c| c.is_whitespace()).count();
-        if ws_len > 0 {
-            spans.push(Span::styled(
-                after.chars().take(ws_len).collect::<String>(),
-                base,
-            ));
-            rest = &after[ws_len..];
-        } else {
-            rest = after;
-        }
-    }
-    Line::from(spans)
-}
-
-// ---------------------------------------------------------------------------
-// The shared, width-aware head composer (task 106, DC-091)
-//
-// One invariant holds the panel's rendering together: **every composed line
-// fits its target width**. Before this, only the answer body was width-aware —
-// every head line (`> {prompt}`, `> ran: {command}`, `· {note}`) and the
-// approval line were emitted at natural width and painted by a `Paragraph`
-// without `.wrap()`, so anything wider than the panel was silently clipped at
-// the right edge. The worst case was the approval prompt: the command you were
-// being asked to approve lost its tail.
-//
-// The fix is structural, not a call site at a time: `compose_turn_head` (the
-// prompt, the reasoning marker, the steps, the notices) and
-// `compose_gate_lines` (the describe row and the approval line) are the *one*
-// composer the inline overlay, the side panel and the commit path share, and
-// they wrap every line with a hanging indent under its marker. Head content is
-// never elided — the owner's decision was wrapping, not ellipsis — so the
-// approval command is fully readable however long it is. A `debug_assert!` in
-// the compose path checks the invariant for every line.
-// ---------------------------------------------------------------------------
-
-/// The display-cell width of one character (East-Asian wide characters and
-/// emoji take two cells, combining marks zero) — the unit every width check
-/// and the panel's selection use (DC-091).
-#[must_use]
-fn cell_width(ch: char) -> usize {
-    UnicodeWidthChar::width(ch).unwrap_or(0)
-}
-
-/// The display-cell width of a plain string.
-#[must_use]
-fn str_cells(text: &str) -> usize {
-    text.chars().map(cell_width).sum()
-}
-
-/// The display-cell width of a transcript line (all its spans, in order).
-#[must_use]
-fn line_display_width(line: &Line<'_>) -> usize {
-    line_chars(line).map(cell_width).sum()
-}
-
-/// A composed line's plain text (all its spans, in order) — the commit path's
-/// view of a head line.
-#[must_use]
-fn line_text(line: &Line<'_>) -> String {
-    line.spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect()
-}
-
-/// Group per-cell `(char, style)` runs into spans, merging neighbours with an
-/// equal style so a wrap does not fragment a styled run per character.
-#[must_use]
-fn cells_to_spans(cells: &[(char, Style)]) -> Vec<Span<'static>> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    for (ch, style) in cells {
-        match spans.last_mut() {
-            Some(last) if last.style == *style => last.content.to_mut().push(*ch),
-            _ => spans.push(Span::styled(ch.to_string(), *style)),
-        }
-    }
-    spans
-}
-
-/// Wrap one composed head/gate line to `width` display cells with a hanging
-/// indent (DC-091): the line's first `indent` cells (its marker) stay on the
-/// first row and every continuation row is prefixed with `indent` spaces, so
-/// the text aligns under the marker and **no cell is ever elided**. Words
-/// break at spaces; a word longer than a row is hard-broken. The marker cells
-/// keep their own style, so the approval line keeps its reverse-video base and
-/// its red danger tokens.
-#[must_use]
-fn wrap_head_line(line: Line<'static>, indent: usize, width: usize) -> Vec<Line<'static>> {
-    let width = width.max(1);
-    // Reserve at least two cells for the body on every row: a hanging indent
-    // wider than that leaves no room for a two-cell glyph, which cannot be
-    // split across rows.
-    let indent = indent.min(width.saturating_sub(2));
-    let cells: Vec<(char, Style)> = line
-        .spans
-        .iter()
-        .flat_map(|span| {
-            let style = span.style;
-            span.content.chars().map(move |ch| (ch, style))
-        })
-        .collect();
-    let split = indent.min(cells.len());
-    let (marker, body) = cells.split_at(split);
-    let body_width = width - indent;
-    let mut rows: Vec<Vec<(char, Style)>> = Vec::new();
-    let mut row: Vec<(char, Style)> = Vec::new();
-    let mut row_width = 0usize;
-    let mut index = 0usize;
-    while index < body.len() {
-        let mut spaces = 0usize;
-        while index < body.len() && body[index].0 == ' ' {
-            spaces += 1;
-            index += 1;
-        }
-        let start = index;
-        while index < body.len() && body[index].0 != ' ' {
-            index += 1;
-        }
-        let word = &body[start..index];
-        if word.is_empty() {
-            // A trailing run of spaces: layout, not content — dropped.
-            break;
-        }
-        let word_width: usize = word.iter().map(|(ch, _)| cell_width(*ch)).sum();
-        if row_width > 0 && row_width + spaces + word_width > body_width {
-            rows.push(std::mem::take(&mut row));
-            row_width = 0;
-        }
-        if row_width > 0 {
-            for _ in 0..spaces {
-                if row_width >= body_width {
-                    break;
-                }
-                row.push((' ', Style::default()));
-                row_width += 1;
-            }
-        }
-        for (ch, style) in word {
-            let w = cell_width(*ch);
-            if row_width > 0 && row_width + w > body_width {
-                rows.push(std::mem::take(&mut row));
-                row_width = 0;
-            }
-            row.push((*ch, *style));
-            row_width += w;
-        }
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    if rows.is_empty() {
-        rows.push(Vec::new());
-    }
-    rows.into_iter()
-        .enumerate()
-        .map(|(i, cells)| {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            if i == 0 {
-                spans.extend(cells_to_spans(marker));
-            } else if indent > 0 {
-                spans.push(Span::raw(" ".repeat(indent)));
-            }
-            spans.extend(cells_to_spans(&cells));
-            Line::from(spans)
-        })
-        .collect()
-}
-
-/// The render-relevant head of a live or committed turn, fed to the one
-/// shared composer (DC-091) so the inline overlay, the side panel and the
-/// commit path cannot drift (DC-045/DC-019).
-struct TurnHead<'a> {
-    /// The user's prompt (`""` when there is none).
-    prompt: &'a str,
-    /// Whether the turn produced reasoning (the `> Reasoning…` marker).
-    reasoning: bool,
-    /// The tool steps, in event order.
-    activity: &'a [ActivityEntry],
-    /// The inline loop notices.
-    notes: &'a [String],
-    /// The live turn's spinner frame (task 105); `None` renders every glyph
-    /// static (the commit path and the committed panel turns).
-    frame: Option<usize>,
-    /// Whether the marker shows its spinner (the turn has produced nothing
-    /// visible yet).
-    spinner_pending: bool,
-    /// The streamed reasoning to show, already cut to the caller's tail bound
-    /// (`""` when the marker is collapsed).
-    reasoning_stream: &'a str,
-    /// The commands the turn started that are still running (task 111,
-    /// DC-094): their steps show `(pid …, …s)`. Empty on the commit path —
-    /// by then every command has finished, been killed, or been reported.
-    running: &'a [RunningCommand],
-    /// The human lane's live line, already display-composed (the cursor mark
-    /// included), or `""` when the lane is empty (task 110, DC-095). It is
-    /// painted directly under the prompt — the user's own words, wrapping
-    /// rather than eliding (requirement 9).
-    lane: &'a str,
-    /// The queued assistant lines, in order (task 110): one `> queued: …`
-    /// row each, directly under the lane.
-    queued: &'a [String],
-    /// AUTO is on (task 109, DC-096): the prompt's `>` marker and the lane's
-    /// `you:` marker become the loud `⚡` form, so a turn that is running
-    /// without prompts is unmistakable in the transcript itself.
-    go: bool,
-}
-
-impl<'a> TurnHead<'a> {
-    /// A static head with no reasoning stream — the commit path and the
-    /// committed panel turns (deterministic, no spinner frame).
-    fn static_head(
-        prompt: &'a str,
-        reasoning: bool,
-        activity: &'a [ActivityEntry],
-        notes: &'a [String],
-    ) -> Self {
-        Self {
-            prompt,
-            reasoning,
-            activity,
-            notes,
-            frame: None,
-            spinner_pending: false,
-            reasoning_stream: "",
-            running: &[],
-            // The commit path never carries the lane (task 110, DC-095): the
-            // lane's text stays in the lane, and the committed transcript is
-            // exactly what it was before the lane existed (requirement 7).
-            lane: "",
-            queued: &[],
-            // The commit path never carries AUTO (task 109, DC-096): the
-            // committed transcript is exactly what it was before the mode
-            // existed, byte for byte.
-            go: false,
-        }
-    }
-}
-
-/// The one width-aware head composer (DC-091): the turn's head lines — the
-/// prompt, the reasoning marker (with its uncollapsed stream), the tool steps
-/// and the notices — wrapped to `width` with a hanging indent under each
-/// marker. Returns the lines and the row of the live `> Reasoning…` marker
-/// within them (the click target, DC-060).
-#[must_use]
-fn compose_turn_head(width: usize, head: &TurnHead<'_>) -> (Vec<Line<'static>>, Option<usize>) {
-    let mut tl = head_lines(
-        head.prompt,
-        head.reasoning,
-        head.activity,
-        head.notes,
-        head.frame,
-        head.running,
-    );
-    // The human lane (task 110, DC-095): the user's own live line and the
-    // queued prompts ride directly under the prompt, so the transcript reads
-    // `> you: git status▌` where the user is typing. Spliced *before* the
-    // marker arithmetic below, so the reasoning row stays correct.
-    if !head.lane.is_empty() || !head.queued.is_empty() {
-        let at = usize::from(tl.first().is_some_and(|line| line.kind == TKind::Prompt));
-        tl.splice(at..at, lane_head_lines(head.lane, head.queued, head.go));
-    }
-    // AUTO (task 109, DC-096): the prompt marker changes while the mode is
-    // on, so a turn running with no prompts says so on its own first line —
-    // in the live overlay, in the side panel, and in the transcript the user
-    // scrolls back through. The glyph rides *after* the two-character `> `
-    // marker, because the wrapper splits the marker off by character count
-    // (a wide glyph in the marker itself would break the fit invariant).
-    if head.go {
-        if let Some(line) = tl.first_mut() {
-            if line.kind == TKind::Prompt {
-                line.text = format!("> {GO_MARKER}{}", &line.text[1..]);
-            }
-        }
-    }
-    let marker_pos = tl.iter().position(|l| l.kind == TKind::Reasoning);
-    if let Some(marker) = tl.iter_mut().find(|l| l.kind == TKind::Reasoning) {
-        if head.spinner_pending {
-            *marker = reasoning_head_line(head.frame.unwrap_or(0));
-        }
-    }
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let mut marker_row: Option<usize> = None;
-    for (i, t) in tl.iter().enumerate() {
-        if Some(i) == marker_pos {
-            marker_row = Some(out.len());
-        }
-        out.extend(wrap_head_line(head_line_to_line(t), HEAD_INDENT, width));
-    }
-    // The uncollapsed reasoning stream rides directly below its marker.
-    if let Some(row) = marker_row {
-        if !head.reasoning_stream.is_empty() {
-            let wrapped: Vec<Line<'static>> = wrapped_reasoning_lines(head.reasoning_stream, width)
-                .into_iter()
-                .map(|text| Line::styled(text, style_for(TKind::Reasoning)))
-                .collect();
-            out.splice(row + 1..row + 1, wrapped);
-        }
-    }
-    debug_assert_fit(width, "head", &out);
-    (out, marker_row)
-}
-
-/// The human lane's head lines (task 110, DC-095): the live line the user is
-/// typing (`> you: …`) and the queued assistant prompts (`> queued: …`), in
-/// that order — the queue is what happens *next*, so it reads below the line
-/// being typed.
-///
-/// The text is the user's own: the shared composer wraps it (never elides —
-/// requirement 9), and the commit path never calls this (an empty lane is
-/// byte-neutral).
-#[must_use]
-fn lane_head_lines(lane: &str, queued: &[String], go: bool) -> Vec<TLine> {
-    // AUTO (task 109, DC-096): the lane's marker changes with the mode, so
-    // the line the user is typing into says what mode it is typing into.
-    // The glyph rides after the `> ` marker for the same reason the prompt
-    // line's does (the wrapper splits the marker by character count).
-    let prefix = if go {
-        format!("> {GO_MARKER} ")
-    } else {
-        "> ".to_owned()
-    };
-    let mut lines = Vec::new();
-    if !lane.is_empty() {
-        lines.push(TLine {
-            text: crate::i18n::ta(
-                "app-prefix-you-lane",
-                &[("prefix", format!("{prefix}")), ("lane", format!("{lane}"))],
-            ),
-            kind: TKind::Lane,
-        });
-    }
-    for line in queued {
-        lines.push(TLine {
-            text: crate::i18n::ta(
-                "app-prefix-queued-line",
-                &[("prefix", format!("{prefix}")), ("line", format!("{line}"))],
-            ),
-            kind: TKind::Queue,
-        });
-    }
-    lines
-}
-
-/// The offer line for a queue that was kept back (task 110, DC-095): a stop,
-/// a denial or an error leaves the queued prompts in the user's hands —
-/// `2 queued — Enter runs the next, Esc drops`.
-#[must_use]
-fn queue_offer_line(queued: usize) -> String {
-    crate::i18n::ta(
-        "app-queued-queued-enter-runs-the-next-esc",
-        &[
-            ("queued", format!("{queued}")),
-            (
-                "arg1",
-                format!("{}", if queued == 1 { "it" } else { "them" }),
-            ),
-        ],
-    )
-}
-
-/// The shared approval-gate rows (DC-091): the describe row (`┆ describing…`
-/// or the ready text) and the `allow? [y/N/d/a] {command}` line, both wrapped
-/// with the hanging indent so the command being approved is fully readable —
-/// the card's acceptance case. One composer for the overlay and the panel.
-#[must_use]
-fn compose_gate_lines(
-    width: usize,
-    approval: &str,
-    describe: &DescribeState,
-    deferred: bool,
-) -> Vec<Line<'static>> {
-    let mut out: Vec<Line<'static>> = Vec::new();
-    match describe {
-        DescribeState::Pending => out.extend(wrap_head_line(
-            Line::styled(
-                crate::i18n::t("app-describing").to_owned(),
-                auto_tag_style(),
-            ),
-            HEAD_INDENT,
-            width,
-        )),
-        DescribeState::Ready(text) => out.extend(wrap_head_line(
-            Line::styled(format!("┆ {text}"), auto_tag_style()),
-            HEAD_INDENT,
-            width,
-        )),
-        DescribeState::Idle => {}
-    }
-    out.extend(wrap_head_line(
-        approval_line(approval, deferred),
-        APPROVAL_INDENT,
-        width,
-    ));
-    debug_assert_fit(width, "gate", &out);
-    out
-}
-
-/// The debug-only guard of the render invariant (DC-091): every composed line
-/// fits its target width, so `paint_panel`'s `Paragraph` (which never wraps)
-/// can never clip. Compiled out of release builds.
-fn debug_assert_fit(width: usize, what: &str, lines: &[Line<'_>]) {
-    // A content width below two cells cannot hold a two-cell glyph at all
-    // (and cannot be split), so the check has nothing to say there.
-    if width < 2 {
-        return;
-    }
-    debug_assert!(
-        lines.iter().all(|line| line_display_width(line) <= width),
-        "{what} line exceeds {width} cells: {:?}",
-        lines.iter().map(line_text).find(|t| str_cells(t) > width)
-    );
-}
-
-/// `text` shortened to at most `width` display cells, ending in a visible `…`
-/// when anything was dropped — a truncation is never silent (defect C).
-#[must_use]
-fn truncate_with_marker(text: &str, width: usize) -> String {
-    if str_cells(text) <= width {
-        return text.to_owned();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let w = cell_width(ch);
-        if used + w + 1 > width {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('…');
-    out
-}
-
-/// A count abbreviated for a narrow header (`1234` → `1.2k`), so the context
-/// label keeps its meaning instead of being clipped (defect C).
-#[must_use]
-fn compact_count(n: usize) -> String {
-    if n < 1_000 {
-        return n.to_string();
-    }
-    if n < 10_000 {
-        let tenths = n / 100;
-        return format!("{}.{}k", tenths / 10, tenths % 10);
-    }
-    format!("{}k", (n + 500) / 1_000)
-}
-
-/// The panel's context label (`screen: N lines`) shortened to fit `budget`
-/// cells: the full form, then without `lines`, then with an abbreviated count
-/// (`screen: 1.2k`), then a truncated form with a visible `…`. An empty string
-/// means there was no room for a label at all (defect C).
-#[must_use]
-fn context_label_for(screen_lines: usize, budget: usize) -> String {
-    if screen_lines == 0 {
-        return truncate_with_marker(&crate::i18n::t("app-no-screen"), budget);
-    }
-    let candidates = [
-        crate::i18n::ta(
-            "app-screen-screen-lines-lines",
-            &[("screen_lines", format!("{screen_lines}"))],
-        ),
-        crate::i18n::ta(
-            "app-screen-screen-lines",
-            &[("screen_lines", format!("{screen_lines}"))],
-        ),
-        crate::i18n::ta(
-            "app-screen",
-            &[("arg1", format!("{}", compact_count(screen_lines)))],
-        ),
-    ];
-    for candidate in &candidates {
-        if str_cells(candidate) <= budget {
-            return candidate.clone();
-        }
-    }
-    truncate_with_marker(&candidates[2], budget)
-}
-
-/// The panel's header row at `width` (defect C, DC-091): the title is never
-/// dropped — the context label is shortened to fit, and dropped when there is
-/// no room — so the header never wraps and the title never loses meaning. When
-/// the transcript has grown below a scrolled-back viewport, a `↓ new`
-/// affordance is appended (defect G) and the label yields the cells to it.
-#[must_use]
-fn compose_panel_header(
-    width: usize,
-    app_mode: bool,
-    screen_lines: usize,
-    new_below: bool,
-    title_style: Style,
-    label_style: Style,
-) -> Line<'static> {
-    let title = if app_mode {
-        crate::i18n::t("app-ai-app-mode")
-    } else {
-        crate::i18n::t("app-ai-side-panel")
-    };
-    let title_cells = str_cells(&title);
-    if width <= title_cells {
-        return Line::styled(truncate_with_marker(&title, width), title_style);
-    }
-    // Two cells separate the title from whatever follows.
-    let mut rest = width.saturating_sub(title_cells).saturating_sub(2);
-    let tail = new_below && rest >= 7;
-    if tail {
-        rest -= 7; // "  ↓ new"
-    }
-    let label = context_label_for(screen_lines, rest);
-    let mut spans: Vec<Span<'static>> = vec![Span::styled(title.to_owned(), title_style)];
-    if !label.is_empty() {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(label, label_style));
-    }
-    if tail {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(crate::i18n::t("app-new"), label_style));
-    }
-    Line::from(spans)
-}
-
-/// The panel's empty-state hints (defect I): the three things a fresh panel
-/// cannot teach by itself — `Esc` returns to the app, the wheel or the arrows
-/// scroll the transcript, and the panel's own chord closes it. The chord text
-/// comes from the platform policy (DC-078), never a hardcoded key.
-#[must_use]
-fn empty_state_lines() -> [String; 3] {
-    [
-        crate::i18n::t("app-ask-about-what-is-on-screen").to_owned(),
-        crate::i18n::t("app-esc-returns-to-the-app-wheel-or").to_owned(),
-        crate::i18n::ta(
-            "app-shift-wheel-over-an-app-scrolls-too",
-            &[("arg1", format!("{}", crate::input::Chord::Panel.label()))],
-        ),
-    ]
-}
-
-/// The overlay style for a transcript line (theme colors, no background
-/// blocks).
-#[must_use]
-fn style_for(kind: TKind) -> Style {
-    match kind {
-        // The prompt line shares the panel's prompt style, so the inline and
-        // panel transcripts render the user's words identically (DC-045).
-        TKind::Prompt => panel_prompt_style(),
-        TKind::Reasoning => Style::default()
-            .fg(theme::ansi(8))
-            .add_modifier(Modifier::DIM),
-        TKind::ToolOk => Style::default().fg(theme::ansi(2)),
-        TKind::ToolFail => Style::default().fg(theme::ansi(1)),
-        TKind::ToolRun => Style::default()
-            .fg(theme::ansi(8))
-            .add_modifier(Modifier::DIM),
-        TKind::Notice => Style::default()
-            .fg(theme::ansi(8))
-            .add_modifier(Modifier::DIM),
-        // The lane is the user's live line (`> you: …`): loud bold red, so it
-        // can never be glanced over while the agent is still working — it is
-        // the one row the user has to see to know their words landed. The
-        // color is the theme's alert red (tuned per palette for contrast),
-        // never a raw ANSI red that could vanish into a dark background.
-        TKind::Lane => Style::default()
-            .fg(theme::alert())
-            .add_modifier(Modifier::BOLD),
-        // A queued line is the user's words waiting their turn: dim, so the
-        // live lane stays the brightest of the two.
-        TKind::Queue => Style::default()
-            .fg(theme::ansi(8))
-            .add_modifier(Modifier::DIM),
-        TKind::Error => Style::default().fg(theme::ansi(1)),
-        TKind::Approval => Style::default()
-            .fg(theme::fg())
-            .add_modifier(Modifier::REVERSED),
-    }
-}
-
-/// The terminal reason to synthesize when the agent thread died without
-/// delivering a `Finished` event, or `None` when the thread is still alive
-/// (or the turn already has a reason). A dead thread would otherwise wedge
-/// the turn forever: the panel keeps owning the keyboard with no way out
-/// (task 010).
-#[must_use]
-fn death_reason(thread_finished: bool, has_reason: bool) -> Option<FinishReason> {
-    (thread_finished && !has_reason).then(|| {
-        FinishReason::Error(
-            crate::i18n::t("app-the-agent-thread-died-before-finishing-the").to_owned(),
-        )
-    })
-}
-
-/// Draw the composed overlay into `f`, starting at the anchor row.
-///
-/// A plain overlay (the transcript, a choice, the lane) paints its lines
-/// directly. A boxed picker paints a floating box first: a `bar_bg` fill
-/// behind an all-sides border, then its lines inside — so the grid content
-/// underneath (a banner, shell output) can never bleed through the box. The
-/// lines are already capped to fit by [`App::compose_overlay`], and
-/// [`overlay_area`] re-clamps the box to the grid's bottom as a defense
-/// (task 010).
-fn draw_overlay(f: &mut ratatui::Frame, overlay: &Overlay, term_area: Rect) {
-    let Some(area) = overlay_area(overlay, term_area) else {
-        return;
-    };
-    if overlay.is_boxed {
-        let surface = Style::default().bg(theme::bar_bg()).fg(theme::fg());
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme::ansi(8)).bg(theme::bar_bg()))
-            .style(surface);
-        let inner = block.inner(area);
-        // Clear the box area first: a Paragraph only writes the cells its text
-        // covers, so without this the grid's own glyphs (a banner, shell
-        // output) would still show through the gaps between a picker's rows.
-        // `Clear` blanks every symbol; `set_style` then fills the box surface.
-        f.render_widget(ratatui::widgets::Clear, area);
-        f.buffer_mut().set_style(area, surface);
-        f.render_widget(block, area);
-        let rows = (inner.height as usize).min(overlay.lines.len());
-        f.render_widget(Paragraph::new(&overlay.lines[..rows]).style(surface), inner);
-    } else {
-        f.render_widget(Paragraph::new(&overlay.lines[..area.height as usize]), area);
-    }
-}
-
-/// The area the overlay renders into, or `None` when nothing should be
-/// drawn: an out-of-range anchor draws nothing, and the lines are capped to
-/// the space between the anchor and the bottom of the grid, so the overlay
-/// can never paint past the grid's bottom (task 010). A boxed overlay reserves
-/// two extra rows for its top and bottom borders.
-#[must_use]
-fn overlay_area(overlay: &Overlay, term_area: Rect) -> Option<Rect> {
-    if overlay.lines.is_empty() {
-        return None;
-    }
-    let border = u16::from(overlay.is_boxed) * 2;
-    let anchor = overlay.anchor_row as u16;
-    let height = term_area.height.checked_sub(anchor)?;
-    if height == 0 {
-        return None;
-    }
-    let height = (overlay.lines.len() as u16 + border).min(height);
-    Some(Rect::new(
-        term_area.x,
-        term_area.y + anchor,
-        term_area.width,
-        height,
-    ))
-}
-
-/// The overlay's anchor screen row (task 011): one row below the shell
-/// cursor, plus the extra rows of a multi-row AI-mode editor so the
-/// transcript starts below the editor, never on top of it.
-#[must_use]
-fn overlay_anchor_row(cursor_row: usize, editor_extra_rows: usize) -> usize {
-    cursor_row.saturating_add(1 + editor_extra_rows)
-}
-
-/// The overlay's anchor clamped to the grid: when there is no room below the
-/// cursor (the prompt sits on the grid's last row), the anchor lands on the
-/// cursor row itself so the overlay's last line stays visible (task 017: the
-/// not-found modal and the live transcript were invisible on a full screen).
-#[must_use]
-fn overlay_anchor_clamped(anchor_row: usize, grid_height: u16) -> usize {
-    anchor_row.min(grid_height.saturating_sub(1) as usize)
-}
-
-/// The absolute screen row of the overlay's `> Reasoning…` marker (DC-060):
-/// the grid's top row plus the anchor plus the marker's index within the
-/// visible lines. `None` when the marker is not on screen (no turn
-/// transcript, or it fell out of the tail cap) — the mouse handler only
-/// toggles on a hit.
-#[must_use]
-fn overlay_reasoning_screen_row(overlay: &Overlay, area_y: u16) -> Option<u16> {
-    overlay.reasoning_row.map(|row| {
-        area_y
-            .saturating_add(overlay.anchor_row as u16)
-            .saturating_add(row as u16)
-    })
-}
-
-/// The absolute screen row of the panel's `> Reasoning…` marker (DC-060):
-/// the panel's top row, plus the frame's top border, plus the header row,
-/// plus the marker's row within the visible body window. `None` when the
-/// panel is closed or the marker is outside the window.
-#[must_use]
-fn panel_reasoning_screen_row(reasoning_row: Option<usize>, area_y: u16) -> Option<u16> {
-    reasoning_row.map(|row| area_y.saturating_add(2).saturating_add(row as u16))
-}
-
 /// A command the turn started that is still running (task 111, DC-094).
 ///
 /// Published by the tool's `CommandStarted` event the moment the process id
@@ -2622,7 +335,7 @@ fn panel_reasoning_screen_row(reasoning_row: Option<usize>, area_y: u16) -> Opti
 /// command is here, `Esc`/`Ctrl+C` cancels it — the UI thread sends the
 /// `kill_process` (the agent thread is blocked in a status poll and cannot).
 #[derive(Debug, Clone)]
-struct RunningCommand {
+pub(crate) struct RunningCommand {
     /// The `run_command` call that started it (pairs with the activity step).
     call_id: String,
     /// The service's process id (`2026…-e2cdfd`) — the `kill_process` target.
@@ -2709,281 +422,9 @@ fn cancel_kill_plan(
         .collect()
 }
 
-/// How many assistant lines the human lane's queue holds (task 110, DC-095):
-/// a cap, not a setting — the queue exists to hold what the user typed while
-/// the agent worked, and five lines is already more than one turn's worth of
-/// follow-ups. Beyond it the lane says so rather than dropping text silently.
-const QUEUE_MAX: usize = 5;
-
-/// How long the lane waits before giving up on a prompt-return signal that
-/// never comes (task 110, DC-095): a shell *builtin* (`cd`, `export`,
-/// `echo`) never yields the tty, so `sync_foreground` never sees a job — the
-/// bounded wait is its fallback, and the agent's own bounded wait is the
-/// second one.
-const HUMAN_LEASE_FALLBACK: Duration = Duration::from_secs(2);
-
-/// The human lane (task 110, DC-095): a Basher-owned line editor painted
-/// under the prompt while a turn runs, plus the FIFO queue of assistant
-/// lines typed there.
-///
-/// The lane is *Basher's* buffer, never raw keystrokes into bash: bash's
-/// line discipline and the turn's commit paint cannot share one row safely
-/// (the commit erases the rows below the cursor and then sends a newline).
-/// The lane owns the text, so the shell's line stays empty and the commit is
-/// exactly as safe as it was before the lane existed.
-#[derive(Debug, Default)]
-struct HumanLane {
-    /// The line being typed (`> you: …`).
-    editor: AiEditor,
-    /// The assistant lines typed in the lane, in the order they arrived.
-    queue: std::collections::VecDeque<String>,
-}
-
-impl HumanLane {
-    /// Whether the lane holds anything at all — the text being typed or a
-    /// queued prompt. An empty lane is invisible and byte-neutral.
-    #[must_use]
-    fn is_active(&self) -> bool {
-        !self.editor.is_empty() || !self.queue.is_empty()
-    }
-
-    /// Queue one assistant line, capped at [`QUEUE_MAX`] (task 110, DC-095).
-    /// Returns `false` when the queue is full: the caller says so — the lane
-    /// never drops the user's text silently.
-    fn push(&mut self, line: String) -> bool {
-        if self.queue.len() >= QUEUE_MAX {
-            return false;
-        }
-        self.queue.push_back(line);
-        true
-    }
-
-    /// The next queued line, in arrival order (FIFO).
-    fn pop(&mut self) -> Option<String> {
-        self.queue.pop_front()
-    }
-}
-
-/// Whether a finished turn hands the next queued prompt over (task 110,
-/// DC-095): a clean end does. A stop, a denial or an error does not — the
-/// queue is kept and offered (`N queued — Enter runs the next, Esc drops`),
-/// so the user decides whether the next prompt is still worth a turn. A turn
-/// already running is never pre-empted, and a quitting app drains nothing.
-#[must_use]
-fn should_drain_queue(failed: bool, queued: usize, quit: bool, turn_running: bool) -> bool {
-    !failed && !quit && !turn_running && queued > 0
-}
-
-/// Where one submitted lane line goes (task 112, amending DC-095's `:`
-/// fall-through): a built-in `:`-command is the lane's own dispatch, because
-/// [`input::intent::route`] assumes that dispatch already happened (its `:`
-/// arm returns `Shell`); everything else keeps the shared router.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LaneSubmit {
-    /// A `:`-command (a known one, or `Unknown`): run it, never the shell and
-    /// never the model.
-    Builtin(builtins::Builtin),
-    /// The assistant's line: queued, or a turn when none is running.
-    Ai,
-    /// The shell's line: run it now. `ask` keeps the trace honest — an ask
-    /// gate's default is the shell, so it is not a separate destination.
-    Shell { ask: bool },
-}
-
-/// Decide where a lane line goes **before** it can touch the PTY (task 112,
-/// BR-009). The built-in check comes first: `intent::route`'s `:` arm is a
-/// documented no-op ("the built-in dispatch runs before this"), and without
-/// it the lane sent `:settings` to bash, whose `command not found` the 127
-/// seam answered with an assistant turn — whose model then opened the
-/// settings panel as a `basher` action, after the reply.
-#[must_use]
-fn lane_submit(
-    line: &str,
-    is_command: &dyn Fn(&str) -> bool,
-    ctx: input::intent::Context,
-) -> LaneSubmit {
-    if let Some(builtin) = builtins::parse_line(line) {
-        return LaneSubmit::Builtin(builtin);
-    }
-    match input::intent::route(line, is_command, ctx) {
-        input::intent::Route::Ai => LaneSubmit::Ai,
-        input::intent::Route::Shell => LaneSubmit::Shell { ask: false },
-        input::intent::Route::Ask(_) => LaneSubmit::Shell { ask: true },
-    }
-}
-
-/// The lease a human shell command holds (task 110, DC-095): set when the
-/// lane submits a shell line, cleared when the shell is back at its prompt.
-/// `run_command` reads the shared flag; this side keeps the bookkeeping that
-/// decides when the flag is honest.
-#[derive(Debug, Clone, Copy)]
-struct HumanLease {
-    /// When the line was submitted (the fallback timer's origin).
-    since: Instant,
-    /// The shell has lost the foreground at least once since — the command
-    /// really started. A builtin never does, and the fallback covers it.
-    seen_job: bool,
-}
-
-/// What one key press does in the human lane (task 110, DC-095) — one pure
-/// policy, so the precedence (the gate's keys, then Enter, then Tab, then
-/// the line editor) is a unit test rather than a chain of `if`s.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LaneKey {
-    /// The lane's editor consumes the key (printable, Backspace, arrows …).
-    Edit,
-    /// `Enter`: submit the lane. It never answers a pending approval.
-    Submit,
-    /// `Tab` on an empty lane: toggle the reasoning (or the compaction note).
-    Toggle,
-    /// Not the lane's key.
-    Pass,
-}
-
-/// The lane's key policy (task 110, DC-095).
-///
-/// - `Enter` always belongs to the lane and **never** resolves a pending
-///   approval (requirement 5): the gate is answered with `y`/`n`/`d`/`a` (or
-///   `Esc`), and the strip says so.
-/// - A pending approval keeps its own answer keys — `y`/`n`/`d`/`a` and `Esc`
-///   — so those are never lane text while it is up.
-/// - `Tab` toggles the reasoning while the lane is empty (requirement 6); a
-///   non-empty lane keeps it, so the user's text is never truncated by it.
-/// - Everything else that can edit a line edits the lane (requirement 1):
-///   no keystroke reaches the PTY while the lane is being edited.
-#[must_use]
-fn lane_key_action(key: &KeyEvent, approval_pending: bool, lane_empty: bool) -> LaneKey {
-    if key.code == KeyCode::Enter {
-        return LaneKey::Submit;
-    }
-    if approval_pending && is_approval_answer_key(key) {
-        return LaneKey::Pass;
-    }
-    if key.code == KeyCode::Tab {
-        return if lane_empty {
-            LaneKey::Toggle
-        } else {
-            LaneKey::Pass
-        };
-    }
-    if is_lane_edit_key(key) {
-        LaneKey::Edit
-    } else {
-        LaneKey::Pass
-    }
-}
-
-/// The approval's own answer keys (task 110, DC-095): the set
-/// [`classify_approval_key`] reads, minus `Enter` — which the lane owns, so
-/// a pending approval can never be declined by submitting the lane.
-#[must_use]
-fn is_approval_answer_key(key: &KeyEvent) -> bool {
-    key.code == KeyCode::Esc
-        || matches!(
-            key.code,
-            KeyCode::Char(c) if matches!(c.to_ascii_lowercase(), 'y' | 'n' | 'd' | 'a')
-        )
-}
-
-/// Whether a key edits a single-line buffer (task 110, DC-095). `Ctrl`/`Alt`
-/// chords are never lane text: they belong to Basher's own bindings
-/// (`Ctrl+C`'s stop, `Ctrl+Q`, the topbar hotkeys) or to readline.
-///
-/// The two exceptions are readline's own line-editing chords (BR-001,
-/// 0.19.0): `Ctrl+A` (home) and `Ctrl+E` (end) are handled by
-/// [`App::edit_lane`], so they must reach it — otherwise the arms exist but
-/// nothing can ever call them.
-#[must_use]
-fn is_lane_edit_key(key: &KeyEvent) -> bool {
-    match key.code {
-        KeyCode::Char('a') | KeyCode::Char('e')
-            if key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            true
-        }
-        KeyCode::Char(_) => !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
-        KeyCode::Backspace
-        | KeyCode::Delete
-        | KeyCode::Left
-        | KeyCode::Right
-        | KeyCode::Home
-        | KeyCode::End => true,
-        _ => false,
-    }
-}
-
-/// What a lane key does to the line editor (task 110, DC-095). Pure, so the
-/// BR-001 chords are testable without an App.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LaneEdit {
-    Home,
-    End,
-    Insert(char),
-    Backspace,
-    Delete,
-    Left,
-    Right,
-}
-
-/// Classify a key as a lane edit (task 110, DC-095). `None` means the key is
-/// not the lane's.
-///
-/// The readline chords `Ctrl+A` (home) and `Ctrl+E` (end) are the two
-/// `Ctrl`+character exceptions (BR-001): they are line editing, not a
-/// Basher binding, and without them the arms below are unreachable.
-#[must_use]
-fn lane_edit(key: &KeyEvent) -> Option<LaneEdit> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    match key.code {
-        KeyCode::Char('a') if ctrl => Some(LaneEdit::Home),
-        KeyCode::Char('e') if ctrl => Some(LaneEdit::End),
-        KeyCode::Char(c)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            Some(LaneEdit::Insert(c))
-        }
-        KeyCode::Backspace => Some(LaneEdit::Backspace),
-        KeyCode::Delete => Some(LaneEdit::Delete),
-        KeyCode::Left => Some(LaneEdit::Left),
-        KeyCode::Right => Some(LaneEdit::Right),
-        KeyCode::Home => Some(LaneEdit::Home),
-        KeyCode::End => Some(LaneEdit::End),
-        _ => None,
-    }
-}
-
-/// The lane's display text with the cursor mark inserted (task 110): the
-/// composer draws `> you: {…▌…}`, and the mark is where the user's cursor is
-/// — the lane is a real editor, so the mark must be honest.
-#[must_use]
-fn lane_display(buffer: &str, cursor: usize) -> String {
-    if buffer.is_empty() {
-        return String::new();
-    }
-    let mut out = String::new();
-    for (index, ch) in buffer.chars().enumerate() {
-        if index == cursor {
-            out.push(LANE_CURSOR);
-        }
-        out.push(ch);
-    }
-    if cursor >= buffer.chars().count() {
-        out.push(LANE_CURSOR);
-    }
-    out
-}
-
-/// The lane's cursor mark (U+258C, the half block every terminal has): the
-/// same glyph the AI-mode editor's prompt uses for the same purpose.
-const LANE_CURSOR: char = '▌';
-
 /// A running agent turn: the thread, its stop flag, and everything the
 /// panel renders from the events received so far.
-struct ActiveTurn {
+pub(crate) struct ActiveTurn {
     /// The line the user submitted, before shell-context injection
     /// (DC-060): shown as the first transcript line so the user's own words
     /// stay visible for the whole turn and in the committed scrollback.
@@ -3107,7 +548,7 @@ enum PaneFocus {
 /// as the inline path so the conversation looks the same wherever it appears
 /// (DC-045's two-target agreement, extended to the panel).
 #[derive(Debug, Clone)]
-struct PanelTurn {
+pub(crate) struct PanelTurn {
     /// The user's panel prompt, as typed.
     input: String,
     /// The streamed answer text (bounded to [`PANEL_TURN_MAX_CHARS`]).
@@ -3130,7 +571,7 @@ struct PanelTurn {
 }
 
 /// The side panel's composed frame for one draw (task 058).
-struct PanelView {
+pub(crate) struct PanelView {
     /// `AI · app mode` plus the screen-context indicator.
     header: Line<'static>,
     /// The transcript (already windowed to the visible tail).
@@ -3183,7 +624,7 @@ struct App {
     /// starting agent turns.
     config: Config,
     /// Mirrors the shell's current line to intercept built-in `:`-commands.
-    watcher: builtins::LineWatcher,
+    watcher: crate::input::builtins::LineWatcher,
     /// Basher's own input history for ↑/↓ recall (BR-016): shell commands,
     /// `:`-builtins and prose turns alike, oldest first. Seeded lazily from the
     /// journal's human records and appended on every submission.
@@ -3499,7 +940,7 @@ pub fn run(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), App
     capture_terminal_state();
     install_abnormal_exit_guard();
     let mut stdout = std::io::stdout();
-    terminal::enable_raw_mode().map_err(AppError::Io)?;
+    crossterm::terminal::enable_raw_mode().map_err(AppError::Io)?;
     execute!(stdout, EnterAlternateScreen, Show, EnableMouseCapture).map_err(AppError::Io)?;
 
     let result = run_inner(typeahead, config);
@@ -3525,7 +966,7 @@ pub fn run(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), App
         DisableMouseCapture,
         LeaveAlternateScreen
     );
-    let _ = terminal::disable_raw_mode();
+    let _ = crossterm::terminal::disable_raw_mode();
 
     result
 }
@@ -3574,7 +1015,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
     // would keep type-ahead alive — except a submitting Enter, which is
     // withheld so the line stays live at the prompt and the user's next Enter
     // is routed.
-    let mut watcher = builtins::LineWatcher::new();
+    let mut watcher = crate::input::builtins::LineWatcher::new();
     let splash_bytes = replay_splash_input(&mut watcher, typeahead);
     if !splash_bytes.is_empty() {
         writer.write(&splash_bytes)?;
@@ -3599,7 +1040,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
     // unset `$SHELL` cannot make the router read bash's rc files while a zsh
     // shell is running.
     let shell = crate::terminal::pty::shell();
-    known_commands.extend(input::shell_defs::names(
+    known_commands.extend(crate::input::shell_defs::names(
         &shell,
         dirs::home_dir().as_deref(),
     ));
@@ -4083,7 +1524,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     // `!shell_foreground` passthrough branches below. The
                     // modals above still own their keys first (the chain's
                     // order is the precedence).
-                    let ownership = input::key_ownership(
+                    let ownership = crate::input::key_ownership(
                         &key,
                         app.gate_pending(),
                         app.tty_owner(),
@@ -4149,7 +1590,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             app.cleanup();
                             return Ok(());
                         }
-                    } else if let input::KeyOwnership::Scroll(gesture) = ownership {
+                    } else if let crate::input::KeyOwnership::Scroll(gesture) = ownership {
                         // Scrolling is Basher's (task 108, DC-093):
                         // `Ctrl+Alt+↑/↓` (macOS `Ctrl+Shift+↑/↓`) scroll the
                         // viewport in every mode — app mode, over a foreground
@@ -4161,12 +1602,12 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // pager. This sits after the panel branch, which keeps
                         // `PageUp`/`PageDown` for its own transcript.
                         match gesture {
-                            input::ScrollGesture::Up(n) => app.scroll_up(n),
-                            input::ScrollGesture::Down(n) => app.scroll_down(n),
-                            input::ScrollGesture::PageUp => app.scroll_page(true),
-                            input::ScrollGesture::PageDown => app.scroll_page(false),
+                            crate::input::ScrollGesture::Up(n) => app.scroll_up(n),
+                            crate::input::ScrollGesture::Down(n) => app.scroll_down(n),
+                            crate::input::ScrollGesture::PageUp => app.scroll_page(true),
+                            crate::input::ScrollGesture::PageDown => app.scroll_page(false),
                         }
-                    } else if matches!(ownership, input::KeyOwnership::Bottom) {
+                    } else if matches!(ownership, crate::input::KeyOwnership::Bottom) {
                         // `End` while the viewport is scrolled back (task 108,
                         // DC-093): return to the live output. At the live
                         // prompt `End` stays readline's end-of-line; over a
@@ -4174,13 +1615,13 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // branch (DC-097), because the alt screen has no
                         // scrollback and the app may bind `End` itself.
                         app.scroll_to_bottom();
-                    } else if matches!(ownership, input::KeyOwnership::Reset) {
+                    } else if matches!(ownership, crate::input::KeyOwnership::Reset) {
                         // The ownership escape (task 108, DC-093):
                         // `Ctrl+Alt+X` is Basher's in every mode — it is the
                         // way out of a stuck alternate screen, so it must
                         // outrank the passthrough branches below.
                         app.reset_terminal();
-                    } else if matches!(ownership, input::KeyOwnership::GateDeferred) {
+                    } else if matches!(ownership, crate::input::KeyOwnership::GateDeferred) {
                         // A Basher gate is pending but a program or an app owns
                         // the tty (task 108, DC-093): the key is an answer, so
                         // it is swallowed rather than confirmed inside that
@@ -4212,12 +1653,12 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // The app's DECCKM bit decides the cursor-key
                         // encoding (BR-012): ncurses apps (`less`, `htop`)
                         // bind only the application form.
-                        match input::app_mode_key_action(&key, app.state.app_cursor_keys()) {
+                        match crate::input::app_mode_key_action(&key, app.state.app_cursor_keys()) {
                             // The one crossing key (task 058): it toggles the
                             // side panel — opening and focusing it, or
                             // closing it and restoring the full-width app.
-                            input::AppKeyAction::PanelToggle => app.toggle_panel()?,
-                            input::AppKeyAction::Forward(bytes) => {
+                            crate::input::AppKeyAction::PanelToggle => app.toggle_panel()?,
+                            crate::input::AppKeyAction::Forward(bytes) => {
                                 crate::trace::log(format!(
                                     "forward: app mode {} ({} bytes)",
                                     key_class(&key),
@@ -4225,7 +1666,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                 ));
                                 writer.write(&bytes)?;
                             }
-                            input::AppKeyAction::None => {}
+                            crate::input::AppKeyAction::None => {}
                         }
                     } else if !app.shell_foreground {
                         // A foreground program — `scp`, `ssh`, `sudo`,
@@ -4242,13 +1683,13 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // app.
                         app.watcher.disarm();
                         app.ghost.abort();
-                        match input::app_mode_key_action(&key, app.state.app_cursor_keys()) {
-                            input::AppKeyAction::PanelToggle => app.toggle_panel()?,
-                            input::AppKeyAction::Forward(bytes) => {
+                        match crate::input::app_mode_key_action(&key, app.state.app_cursor_keys()) {
+                            crate::input::AppKeyAction::PanelToggle => app.toggle_panel()?,
+                            crate::input::AppKeyAction::Forward(bytes) => {
                                 crate::trace::log(format!(
                                     "forward: foreground program {}{} ({} bytes)",
                                     key_class(&key),
-                                    if input::is_interrupt_key(&key) {
+                                    if crate::input::is_interrupt_key(&key) {
                                         " [interrupt]"
                                     } else {
                                         ""
@@ -4257,9 +1698,9 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                 ));
                                 writer.write(&bytes)?;
                             }
-                            input::AppKeyAction::None => {}
+                            crate::input::AppKeyAction::None => {}
                         }
-                    } else if input::is_panel_key(&key) {
+                    } else if crate::input::is_panel_key(&key) {
                         // Task 058 / task 089 (DC-076): the panel chord is
                         // Basher's everywhere Basher's keyboard is — at the
                         // prompt, in AI mode and while a turn runs (so the turn
@@ -4270,7 +1711,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // is not interested in. (In app mode the branch above
                         // already took it, DC-047.)
                         app.toggle_panel()?;
-                    } else if input::is_copy_key(&key) {
+                    } else if crate::input::is_copy_key(&key) {
                         // Task 088 (DC-075): the selection's keyboard path —
                         // the drag already copies on release, but a later click
                         // (or a scroll) can drop the selection, so the key must
@@ -4279,8 +1720,8 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // app owns every key (DC-047), and the mouse covers it.
                         app.copy_selection();
                     } else if app.turn.is_some()
-                        && (input::is_palette_key(&key)
-                            || input::topbar_action(&key) == Some(TopbarAction::Settings))
+                        && (crate::input::is_palette_key(&key)
+                            || crate::input::topbar_action(&key) == Some(TopbarAction::Settings))
                     {
                         // Task 086 (DC-073): the two modal surfaces open during
                         // a turn as well, so the keyboard and the mouse finally
@@ -4291,7 +1732,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // the screen while it is open. `open_settings` refuses
                         // on its own while a turn runs (it takes the whole
                         // terminal), and both refuse while an approval is up.
-                        match input::topbar_action(&key) {
+                        match crate::input::topbar_action(&key) {
                             Some(action) => match app.activate_topbar_action(action)? {
                                 TopbarOutcome::Quit => {
                                     app.cleanup();
@@ -4316,7 +1757,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // expands the full summary, Esc/Enter dismiss.
                         // Display-only: every other key falls through to the
                         // normal routing.
-                    } else if !app.ai_mode && input::is_history_key(&key) {
+                    } else if !app.ai_mode && crate::input::is_history_key(&key) {
                         // Ctrl+R: the fuzzy history picker (task 019) — the
                         // same gate as the topbar hotkeys (no turn, no
                         // modal). In AI mode the key is *reserved* (does
@@ -4325,7 +1766,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // prompt, which AI mode does not show (task 020/023
                         // may revisit it).
                         app.open_history();
-                    } else if let Some(action) = input::topbar_action(&key) {
+                    } else if let Some(action) = crate::input::topbar_action(&key) {
                         // Topbar hotkeys (Alt+S/A/R): the same shared
                         // actions as the clickable segments, only at the
                         // prompt — a running turn or an open choice owns
@@ -4337,27 +1778,28 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             }
                             TopbarOutcome::None => {}
                         }
-                    } else if input::explain_key_gate(&key, app.ai_mode, app.turn.is_some()) {
+                    } else if crate::input::explain_key_gate(&key, app.ai_mode, app.turn.is_some())
+                    {
                         // Ctrl+X: explain the last output (task 017) — the
                         // same gate as the topbar hotkeys (no turn, no
                         // modal), and in AI mode the key does nothing (the
                         // gate excludes it: those users already have the
                         // conversation).
                         app.explain_last_output();
-                    } else if input::compact_key_gate(&key, app.turn.is_some()) {
+                    } else if crate::input::compact_key_gate(&key, app.turn.is_some()) {
                         // Ctrl+K: the compaction steering prompt (task
                         // 022) — only at the prompt (a running turn owns the
                         // keyboard, handled above), in shell mode AND AI
                         // mode alike (both have a conversation to compact;
                         // with none, a notice).
                         app.open_compaction();
-                    } else if input::is_ai_mode_toggle(&key) {
+                    } else if crate::input::is_ai_mode_toggle(&key) {
                         // Ctrl+Space toggles AI mode (DC-021), only at the
                         // prompt: a running turn or an open choice owns the
                         // keyboard (handled above), and the key is a
                         // legitimate shell key otherwise.
                         app.toggle_ai_mode()?;
-                    } else if input::is_palette_key(&key) {
+                    } else if crate::input::is_palette_key(&key) {
                         // F1: the command list, in shell mode and AI mode
                         // alike (and, in app mode, F1 belongs to the app —
                         // the app-mode gate above handles that).
@@ -4442,7 +1884,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             // stale line could not be read back — never a
                             // silent forward (the ask gate below).
                             let route_line: Option<String> = if sub.confidence
-                                == builtins::Confidence::Exact
+                                == crate::input::builtins::Confidence::Exact
                             {
                                 Some(mirrored.clone())
                             } else {
@@ -4481,7 +1923,8 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                     // found`), which is what made the built-ins
                                     // look flaky after an unmodelled key (↑
                                     // history recall, Tab) degraded the mirror.
-                                    if let Some(builtin) = builtins::parse_line(&line) {
+                                    if let Some(builtin) = crate::input::builtins::parse_line(&line)
+                                    {
                                         // The same swallow the exact path does:
                                         // erase the half-typed line, re-arm the
                                         // mirror at the now-empty prompt, run it.
@@ -4503,7 +1946,10 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                         // A definition typed at the prompt changes
                                         // the shell's command set: keep the router
                                         // in step for the next line (DC-067).
-                                        input::shell_defs::learn(&line, &mut app.known_commands);
+                                        crate::input::shell_defs::learn(
+                                            &line,
+                                            &mut app.known_commands,
+                                        );
                                         // Intent routing (task 051): decide where
                                         // the line goes *before* the shell sees
                                         // it. A phrase never costs a bash round
@@ -4513,20 +1959,20 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                         // line is the shell's, as before.
                                         let ai_on =
                                             AiAvailability::from_config(&app.config).is_enabled();
-                                        let route = input::intent::route(
+                                        let route = crate::input::intent::route(
                                             &line,
                                             &|word| app.known_commands.contains(word),
-                                            input::intent::Context {
+                                            crate::input::intent::Context {
                                                 ai_enabled: ai_on,
                                                 after_ai: app.last_was_ai,
                                             },
                                         );
-                                        let enter = match input::from_key(key) {
+                                        let enter = match crate::input::from_key(key) {
                                             InputAction::Raw(bytes) => Some(bytes),
                                             _ => None,
                                         };
                                         match (route, enter) {
-                                            (input::intent::Route::Ai, Some(_)) => {
+                                            (crate::input::intent::Route::Ai, Some(_)) => {
                                                 // Straight to the assistant: the
                                                 // line never reaches bash, so
                                                 // erase the half-typed text it
@@ -4540,14 +1986,19 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                                 app.start_turn(line.clone());
                                                 intercepted = true;
                                             }
-                                            (input::intent::Route::Ask(reason), Some(enter)) => {
+                                            (
+                                                crate::input::intent::Route::Ask(reason),
+                                                Some(enter),
+                                            ) => {
                                                 // The Enter is withheld until the
                                                 // user answers; declining hands it
                                                 // over, so the shell behaviour is
                                                 // one keypress away and never a
                                                 // surprise.
                                                 app.quote_choice = Some(QuoteChoice {
-                                                    prompt: input::intent::ask_line(reason, &line),
+                                                    prompt: crate::input::intent::ask_line(
+                                                        reason, &line,
+                                                    ),
                                                     line: line.clone(),
                                                     release: enter,
                                                 });
@@ -4565,10 +2016,10 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                     // forward it blind (DC-080's gate, task
                                     // 107). The Enter is withheld, exactly as
                                     // the quote stop withholds it.
-                                    if let InputAction::Raw(enter) = input::from_key(key) {
+                                    if let InputAction::Raw(enter) = crate::input::from_key(key) {
                                         app.quote_choice = Some(QuoteChoice {
-                                            prompt: input::intent::ask_line(
-                                                input::intent::AskReason::Unsure,
+                                            prompt: crate::input::intent::ask_line(
+                                                crate::input::intent::AskReason::Unsure,
                                                 &mirrored,
                                             ),
                                             line: mirrored.clone(),
@@ -4593,7 +2044,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                 // the journal (DC-024, `human`).
                                 app.note_human_command(&line);
                             }
-                            match input::from_key(key) {
+                            match crate::input::from_key(key) {
                                 InputAction::Quit => {
                                     app.cleanup();
                                     return Ok(());
@@ -4630,7 +2081,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             // the paste is raw app input, never AI-editor
                             // text — even when AI mode was left on before
                             // the app started. No ghost bookkeeping either.
-                            if let InputAction::Raw(bytes) = input::from_paste(&text) {
+                            if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
                                 writer.write(&bytes)?;
                             }
                         } else if !app.shell_foreground {
@@ -4639,7 +2090,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             // and mirror nothing, so a pasted password can
                             // never reach the assistant (neither the router
                             // nor ghost text).
-                            if let InputAction::Raw(bytes) = input::from_paste(&text) {
+                            if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
                                 writer.write(&bytes)?;
                             }
                         } else if app.ai_mode {
@@ -4647,7 +2098,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             // the shell (newlines collapse to spaces).
                             app.editor.insert_paste(&text);
                             app.dirty = true;
-                        } else if let InputAction::Raw(bytes) = input::from_paste(&text) {
+                        } else if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
                             writer.write(&bytes)?;
                             // A bracketed paste is text the shell's readline
                             // inserts at the cursor: mirror it so the
@@ -4752,7 +2203,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                     return Ok(());
                                 }
                             }
-                            MouseRoute::Viewport => match input::from_mouse(mouse) {
+                            MouseRoute::Viewport => match crate::input::from_mouse(mouse) {
                                 InputAction::ScrollUp(n) => app.scroll_up(n),
                                 InputAction::ScrollDown(n) => app.scroll_down(n),
                                 _ => {}
@@ -4791,7 +2242,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                             .min(main.height.saturating_sub(1));
                                         let sgr = mode.contains(TermMode::SGR_MOUSE);
                                         if let Some(bytes) =
-                                            input::encode_mouse_report(mouse, sgr, (x, y))
+                                            crate::input::encode_mouse_report(mouse, sgr, (x, y))
                                         {
                                             writer.write(&bytes)?;
                                         }
@@ -5145,136 +2596,6 @@ fn split_areas(area: Rect) -> (Rect, Option<Rect>) {
     (main, Some(side))
 }
 
-/// Where a mouse event goes (task 009).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MouseRoute {
-    /// The topbar row: hover/click a segment (basher's own UI — it keeps
-    /// working over full-screen apps).
-    Topbar,
-    /// Scroll basher's own viewport: the wheel when the app does not track
-    /// the mouse, or Shift+wheel over an app that does (the escape hatch).
-    Viewport,
-    /// Encode and forward to the shell app's PTY.
-    Forward,
-    /// Dropped (an event the app did not ask to receive).
-    Ignore,
-}
-
-/// What a topbar action did (the shared mapping of the clickable segments
-/// and the Alt-key hotkeys).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TopbarOutcome {
-    /// Nothing the caller must react to.
-    None,
-    /// The user asked to quit (Ctrl+Q in the settings panel).
-    Quit,
-}
-
-/// Route one mouse event given the shell app's mouse-tracking mode
-/// (task 009).
-///
-/// The topbar row (row 0) always belongs to basher for clicks and hovers,
-/// and the bottom status strip row (`height - 1`, task 016) never
-/// forwards: it is a read-only display. When the app tracks the mouse
-/// (`MOUSE_MODE` bits: click/drag/motion), every other event in the
-/// terminal grid is forwarded to it — except Shift+wheel, which stays
-/// basher's viewport escape hatch. When the app does not track the mouse,
-/// only the wheel scrolls basher's viewport and everything else is dropped
-/// (today's behavior).
-#[must_use]
-fn route_mouse(mode: TermMode, event: &MouseEvent, height: u16) -> MouseRoute {
-    let wheel = matches!(
-        event.kind,
-        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-    );
-    let shift_wheel = wheel && event.modifiers.contains(KeyModifiers::SHIFT);
-    let tracking = mode.intersects(TermMode::MOUSE_MODE);
-    if event.row == height.saturating_sub(1) && height > 1 {
-        // The status strip row: read-only. The wheel keeps scrolling the
-        // viewport; clicks and hovers are dropped.
-        return if wheel {
-            MouseRoute::Viewport
-        } else {
-            MouseRoute::Ignore
-        };
-    }
-    if event.row == 0 {
-        // The HUD row: clicks/hovers are basher's; the wheel is forwarded
-        // over a tracking app (the grid's first row, after clamping) and
-        // scrolls the viewport otherwise.
-        return if wheel && tracking && !shift_wheel {
-            MouseRoute::Forward
-        } else if wheel {
-            MouseRoute::Viewport
-        } else {
-            MouseRoute::Topbar
-        };
-    }
-    if tracking {
-        if shift_wheel {
-            MouseRoute::Viewport
-        } else {
-            MouseRoute::Forward
-        }
-    } else if wheel {
-        MouseRoute::Viewport
-    } else {
-        MouseRoute::Ignore
-    }
-}
-
-/// Whether a pointer event is part of a text-selection gesture (task 088,
-/// DC-075): the left button's press, drag and release.
-#[must_use]
-fn is_selection_gesture(kind: MouseEventKind) -> bool {
-    matches!(
-        kind,
-        MouseEventKind::Down(MouseButton::Left)
-            | MouseEventKind::Drag(MouseButton::Left)
-            | MouseEventKind::Up(MouseButton::Left)
-    )
-}
-
-/// The *viewport* cell a pointer event points at — `(row, column)` inside
-/// `area` — or `None` when the pointer is outside it (task 088, DC-075).
-#[must_use]
-fn grid_point(area: Rect, mouse: &MouseEvent) -> Option<(usize, usize)> {
-    if mouse.column < area.x
-        || mouse.column >= area.x.saturating_add(area.width)
-        || mouse.row < area.y
-        || mouse.row >= area.y.saturating_add(area.height)
-    {
-        return None;
-    }
-    Some((
-        usize::from(mouse.row - area.y),
-        usize::from(mouse.column - area.x),
-    ))
-}
-
-/// Whether this pointer event may still reach the shell app's PTY while a
-/// turn runs (DC-060): only the wheel. A click or a motion event would be a
-/// new way to interfere with the very app the turn is driving, while
-/// scrolling an app is harmless and useful (DC-019: the turn owns the input;
-/// the wheel was already the viewport's escape hatch).
-#[must_use]
-fn forwards_to_a_running_turn(kind: MouseEventKind) -> bool {
-    matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
-}
-
-/// The key *class* for the trace log (task 108, DC-093): the code and the
-/// modifiers, and for a character only the fact that it was one — never the
-/// character itself. A log of what a program received must not become a log of
-/// what the user typed (a password prompt's answer included).
-#[must_use]
-fn key_class(key: &KeyEvent) -> String {
-    let code = match key.code {
-        KeyCode::Char(_) => "Char".to_owned(),
-        other => format!("{other:?}"),
-    };
-    format!("{code}+{:?}", key.modifiers)
-}
-
 /// Apply one agent event to the running turn; returns `true` when the view
 /// should be redrawn. The transcript/answer updates go through the pure
 /// [`apply_event_to_turn`]; only the approval prompt and the terminal reason
@@ -5576,7 +2897,7 @@ impl App {
                 self.notice = Some((
                     crate::i18n::ta(
                         "app-a-full-screen-app-took-the-screen",
-                        &[("arg1", format!("{}", input::Chord::Panel.label()))],
+                        &[("arg1", format!("{}", crate::input::Chord::Panel.label()))],
                     )
                     .to_owned(),
                     Instant::now(),
@@ -5678,50 +2999,6 @@ impl App {
         }
     }
 
-    /// Mouse events on the topbar row: hover highlights a segment (the
-    /// frame is marked dirty only when the hovered segment *changes*, so
-    /// mouse-move events never force idle redraws), and a left click
-    /// activates it. Wheel scrolling is handled by the caller; events on
-    /// the terminal grid are no-ops. Returns `true` when the user asked to
-    /// quit (Ctrl+Q in the settings panel opened from a click).
-    fn handle_topbar_mouse(&mut self, mouse: &MouseEvent) -> bool {
-        if self.exit_choice.is_some()
-            || self.go_choice.is_some()
-            || self.quote_choice.is_some()
-            || self.undo_view.is_some()
-            || self.resume_view.is_some()
-        {
-            // A choice (DC-020, task 084), the undo list (DC-024), or the
-            // session picker (task 020) owns the keyboard; ignore the pointer.
-            return false;
-        }
-        let action = if mouse.row == 0 {
-            let state = self.topbar_state();
-            let width = self.terminal.size().map(|s| s.width).unwrap_or(0);
-            let segs = hud::segments(width as usize, &state);
-            hud::hit(&segs, mouse.column)
-        } else {
-            None
-        };
-        match mouse.kind {
-            MouseEventKind::Moved => {
-                if action != self.hovered {
-                    self.hovered = action;
-                    self.dirty = true;
-                }
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(action) = action {
-                    if let Ok(TopbarOutcome::Quit) = self.activate_topbar_action(action) {
-                        return true;
-                    }
-                }
-            }
-            _ => {}
-        }
-        false
-    }
-
     /// Run a topbar action — the one mapping shared by the clickable
     /// segments and the Alt-key hotkeys.
     fn activate_topbar_action(&mut self, action: TopbarAction) -> Result<TopbarOutcome, AppError> {
@@ -5781,55 +3058,6 @@ impl App {
         }
     }
 
-    /// Begin, extend or finish a grid text selection (task 088, DC-075).
-    ///
-    /// The selection itself lives in the alacritty `Term`, so the same state
-    /// machine that owns the grid also rotates and clears it (new output drops
-    /// it, exactly like a real terminal) — and the highlight and the copied
-    /// text can never disagree. A release copies only after a real drag, so a
-    /// stray click never clobbers the clipboard.
-    fn handle_selection_mouse(&mut self, mouse: &MouseEvent, area: Rect) {
-        let Some((line, column)) = grid_point(area, mouse) else {
-            // Outside the pane: a press clears an old selection (like every
-            // terminal), a release just ends the drag — the selection itself
-            // stays, so the pointer may come back and keep extending it.
-            match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    if self.state.has_selection() {
-                        self.state.clear_selection();
-                        self.dirty = true;
-                    }
-                }
-                MouseEventKind::Up(MouseButton::Left) => self.selection_dragging = false,
-                _ => {}
-            }
-            return;
-        };
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.state.start_selection(line, column);
-                // One selection at a time (task 090): the panel's goes away.
-                self.panel_selection = None;
-                self.selection_dragging = true;
-                self.selection_moved = false;
-                self.dirty = true;
-            }
-            MouseEventKind::Drag(MouseButton::Left) if self.selection_dragging => {
-                self.state.extend_selection(line, column);
-                self.selection_moved = true;
-                self.dirty = true;
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                let dragged = self.selection_dragging && self.selection_moved;
-                self.selection_dragging = false;
-                if dragged {
-                    self.copy_selection();
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// The body width the panel composes at for the current terminal size (task
     /// 090): the same split `draw` uses, so a copy outside the draw loop agrees
     /// with the painted lines.
@@ -5851,53 +3079,6 @@ impl App {
     fn panel_selection_text(&self) -> Option<String> {
         let selection = self.panel_selection?;
         line_selection_text(&self.panel_lines(), selection)
-    }
-
-    /// Begin, extend or finish a transcript selection inside the panel (task
-    /// 090, DC-077). A release copies only after a real drag, so a click that
-    /// merely focuses the panel never clobbers the clipboard.
-    fn handle_panel_selection_mouse(&mut self, mouse: &MouseEvent, area: Rect) {
-        // The frame's two border rows and the header row are not body.
-        let body_height = usize::from(area.height.saturating_sub(3));
-        let lines_len = self.panel_lines().len();
-        let window = panel_body_window(
-            lines_len,
-            body_height,
-            self.panel_scroll,
-            self.panel_scroll_base,
-        );
-        let Some((line, column)) = panel_body_point(area, mouse, window) else {
-            if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
-                self.selection_dragging = false;
-            }
-            return;
-        };
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.panel_selection = Some(LineSelection::new(line, column));
-                self.selection_dragging = true;
-                self.selection_moved = false;
-                // One selection at a time: the grid's goes away, so `:copy`
-                // never has to guess which transcript is meant.
-                self.state.clear_selection();
-                self.dirty = true;
-            }
-            MouseEventKind::Drag(MouseButton::Left) if self.selection_dragging => {
-                if let Some(selection) = self.panel_selection.as_mut() {
-                    selection.drag_to(line, column);
-                }
-                self.selection_moved = true;
-                self.dirty = true;
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                let dragged = self.selection_dragging && self.selection_moved;
-                self.selection_dragging = false;
-                if dragged {
-                    self.copy_selection();
-                }
-            }
-            _ => {}
-        }
     }
 
     /// Copy the current selection (task 088, DC-075; the panel's transcript
@@ -5931,51 +3112,6 @@ impl App {
         self.notice = Some((notice, Instant::now()));
         self.dirty = true;
         true
-    }
-
-    /// Toggle AI mode (DC-021, the Ctrl+Space path). The echo is event-driven
-    /// (task 063), so the caller need not track PTY writes.
-    fn toggle_ai_mode(&mut self) -> Result<(), AppError> {
-        if self.ai_mode {
-            self.ai_mode = false;
-            self.editor.clear();
-            self.dirty = true;
-            return Ok(());
-        }
-        if !AiAvailability::from_config(&self.config).is_enabled() {
-            self.notice = Some((
-                crate::i18n::t("app-ai-is-not-configured").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return Ok(());
-        }
-        // Clear any half-typed shell line so display and shell agree (the
-        // only PTY write AI mode makes).
-        self.pty.writer().write(KILL_LINE)?;
-        // Re-arm the mirror at that empty line (task 110, DC-095): the shell's
-        // line is known-empty, and a mirror still holding the killed line
-        // would make the turn's commit look like it erased live text.
-        self.watcher.rearm_at_prompt();
-        self.ai_mode = true;
-        self.editor.clear();
-        self.ai_prompt.clear();
-        // The toggle writes kill-line, so bash redraws its prompt: recapture
-        // from scratch through the stability gate.
-        self.prompt_capture = PromptCapture::default();
-        self.ai_prompt_frozen_until = None;
-        self.notice = Some((
-            crate::i18n::t("app-ai-mode-on-type-a-message-for").to_owned(),
-            Instant::now(),
-        ));
-        // AI mode owns the prompt row (task 018): cancel any ghost.
-        self.ghost.abort();
-        self.ghost_input_at = None;
-        self.ghost_pending_at = None;
-        self.ghost_remembered = false;
-        self.ghost_stale = false;
-        self.dirty = true;
-        Ok(())
     }
 
     /// Track who owns typed input — the shell, or a foreground program — and
@@ -6036,13 +3172,13 @@ impl App {
     /// Who owns the tty right now (task 108, DC-093): the alternate screen
     /// first (DC-047), then a foreground job (DC-083), then the shell.
     #[must_use]
-    fn tty_owner(&self) -> input::TtyOwner {
+    fn tty_owner(&self) -> crate::input::TtyOwner {
         if self.app_owns_screen {
-            input::TtyOwner::App
+            crate::input::TtyOwner::App
         } else if !self.shell_foreground {
-            input::TtyOwner::Program
+            crate::input::TtyOwner::Program
         } else {
-            input::TtyOwner::Shell
+            crate::input::TtyOwner::Shell
         }
     }
 
@@ -6064,7 +3200,8 @@ impl App {
     /// describes.
     fn sync_gate(&mut self) {
         let owner = self.tty_owner();
-        let deferred = input::gate_state(self.gate_pending(), owner) == input::GateState::Deferred;
+        let deferred = crate::input::gate_state(self.gate_pending(), owner)
+            == crate::input::GateState::Deferred;
         if deferred != self.approval_deferred {
             crate::trace::log(format!(
                 "gate: deferred {} → {} (owner {owner:?}, approval {})",
@@ -6147,7 +3284,7 @@ impl App {
         self.notice = Some((
             crate::i18n::ta(
                 "app-reset-interrupted-the-foreground-job-and-reset",
-                &[("arg1", format!("{}", input::Chord::Reset.label()))],
+                &[("arg1", format!("{}", crate::input::Chord::Reset.label()))],
             ),
             Instant::now(),
         ));
@@ -6491,89 +3628,6 @@ impl App {
         }
     }
 
-    /// The panel's keys (task 058): the classification is the pure
-    /// [`input::panel_key_action`], the effects live here. Returns `true`
-    /// when Basher should quit. No key ever reaches the app's PTY — with the
-    /// panel focused the app receives nothing at all.
-    fn handle_panel_key(&mut self, key: KeyEvent) -> Result<bool, AppError> {
-        let approval_pending = self
-            .turn
-            .as_ref()
-            .and_then(|turn| turn.approval_pending.as_ref())
-            .is_some();
-        match input::panel_key_action(&key, approval_pending) {
-            input::PanelKeyAction::Approval => self.handle_turn_key(key),
-            input::PanelKeyAction::TogglePanel => self.close_panel()?,
-            input::PanelKeyAction::BackToApp => {
-                self.panel_focus = PaneFocus::App;
-                self.dirty = true;
-            }
-            input::PanelKeyAction::Palette => self.open_palette(),
-            input::PanelKeyAction::Submit => self.submit_panel_line(),
-            input::PanelKeyAction::ScrollUp => self.panel_scroll_by(PANEL_SCROLL_STEP as isize),
-            input::PanelKeyAction::ScrollDown => {
-                self.panel_scroll_by(-(PANEL_SCROLL_STEP as isize));
-            }
-            input::PanelKeyAction::Quit => return Ok(true),
-            input::PanelKeyAction::Edit => self.edit_panel_line(key),
-            input::PanelKeyAction::Ignore => {}
-        }
-        // A built-in run from the panel may ask to leave for the settings
-        // surface and back out of Basher (the `:settings` quit path).
-        Ok(std::mem::take(&mut self.quit_requested))
-    }
-
-    /// The panel prompt's editor keys (the AI-mode editor's set, minus the
-    /// keys the panel routing owns: Enter, Esc, F1, Ctrl+Q).
-    fn edit_panel_line(&mut self, key: KeyEvent) {
-        let changed = match key.code {
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.panel_editor.home();
-                true
-            }
-            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.panel_editor.end();
-                true
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.panel_editor.insert(c);
-                true
-            }
-            KeyCode::Backspace => {
-                self.panel_editor.backspace();
-                true
-            }
-            KeyCode::Delete => {
-                self.panel_editor.delete();
-                true
-            }
-            KeyCode::Left => {
-                self.panel_editor.left();
-                true
-            }
-            KeyCode::Right => {
-                self.panel_editor.right();
-                true
-            }
-            KeyCode::Home => {
-                self.panel_editor.home();
-                true
-            }
-            KeyCode::End => {
-                self.panel_editor.end();
-                true
-            }
-            _ => false,
-        };
-        if changed {
-            self.dirty = true;
-        }
-    }
-
     /// Enter in the panel: snapshot the visible grid and start a turn whose
     /// context is the screen the user is looking at (task 058, DC-048).
     ///
@@ -6593,15 +3647,15 @@ impl App {
         let Some(line) = self.panel_editor.take_line() else {
             return;
         };
-        if let Some(builtin) = builtins::parse_line(&line) {
+        if let Some(builtin) = crate::input::builtins::parse_line(&line) {
             // Only Basher-owned surfaces run from the panel (task 058):
             // `:help` and `:settings` never touch the app's PTY. Everything
             // else (undo, resume, explain, export) belongs to the shell
             // prompt — running it here would write into the app or restore a
             // banner behind it, so the panel refuses with a pointer instead.
             match builtin {
-                builtins::Builtin::Help => self.open_palette(),
-                builtins::Builtin::Settings => {
+                crate::input::builtins::Builtin::Help => self.open_palette(),
+                crate::input::builtins::Builtin::Settings => {
                     if self.open_settings() {
                         self.quit_requested = true;
                     }
@@ -6609,14 +3663,14 @@ impl App {
                 // Task 087: `:kill` talks to the terminal service, not to the
                 // app's PTY — killing a command that is stuck behind a
                 // full-screen app without leaving the app is the point.
-                builtins::Builtin::Kill { target, force } => {
+                crate::input::builtins::Builtin::Kill { target, force } => {
                     let line = self.kill_commands(target.as_deref(), force);
                     self.notice = Some((line, Instant::now()));
                 }
                 // Task 088: `:copy` reads the selection and writes the
                 // clipboard — the app pane is exactly where the text to copy
                 // usually is, so the panel must not refuse it.
-                builtins::Builtin::Copy => {
+                crate::input::builtins::Builtin::Copy => {
                     self.copy_selection();
                 }
                 // Task 108 (DC-093): `:reset` is the way out of a stuck
@@ -6624,10 +3678,10 @@ impl App {
                 // when the alt-screen bit is wrong is the panel, so refusing it
                 // here would make the escape unreachable exactly when it is
                 // needed.
-                builtins::Builtin::Reset => {
+                crate::input::builtins::Builtin::Reset => {
                     self.reset_terminal();
                 }
-                builtins::Builtin::Unknown(name) => {
+                crate::input::builtins::Builtin::Unknown(name) => {
                     self.notice = Some((
                         crate::i18n::ta(
                             "app-unknown-built-in-command-name-press-f1",
@@ -6894,58 +3948,6 @@ impl App {
         (lines, marker_index)
     }
 
-    /// The ghost-text key action (task 018), if the key is consumed by the
-    /// ghost: `Esc` dismisses a ready or pending suggestion (the key is
-    /// swallowed, nothing reaches the shell), and `Tab`/`→` at end-of-line
-    /// accepts a ready one — the mirror is armed (no cursor movement since
-    /// the last Enter, so the cursor is at the end of the line). Returns
-    /// `None` for every other key, which falls through to the normal
-    /// routing (where it dismisses the suggestion via
-    /// [`App::ghost_input_changed`]).
-    fn ghost_key_action(&mut self, key: &KeyEvent) -> Option<GhostKeyAction> {
-        if key.kind != KeyEventKind::Press
-            || key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            return None;
-        }
-        match key.code {
-            KeyCode::Esc if self.ghost.is_ready() || self.ghost.is_pending() => {
-                self.ghost.dismiss();
-                self.ghost_remembered = false;
-                self.ghost_stale = false;
-                self.dirty = true;
-                Some(GhostKeyAction::Dismiss)
-            }
-            KeyCode::Tab | KeyCode::Right
-                if self.ghost.is_ready()
-                    && self.watcher.armed()
-                    // The acceptance appends bytes computed from the whole
-                    // line, which readline only does at the end (DC-070).
-                    && self.watcher.cursor_at_end() =>
-            {
-                let typed = self.watcher.line().to_owned();
-                let (new_line, bytes) = self.ghost.take_accept(&typed)?;
-                // The acceptance writes real bytes the key mirror did not
-                // produce: re-sync the mirror to the accepted line.
-                self.watcher.sync(&new_line);
-                // NL→command memory (task 023): an accepted suggestion is
-                // remembered in the same synchronous window as the
-                // acceptance bytes (the file write rides a background
-                // thread; an identical pair only refreshes last_used, so a
-                // remembered pair re-accepted is never stored twice).
-                self.memory.remember(&typed, &new_line, self.pty.cwd());
-                self.ghost_remembered = false;
-                self.ghost_stale = false;
-                self.ghost_input_at = Some(Instant::now());
-                self.dirty = true;
-                Some(GhostKeyAction::Accept(bytes))
-            }
-            _ => None,
-        }
-    }
-
     /// A ghost-relevant keystroke just reached the shell (task 018): any
     /// active suggestion is dismissed and an in-flight request is cancelled
     /// (the generation bump makes a late result stale), and the debounce
@@ -7164,73 +4166,6 @@ impl App {
         )
     }
 
-    /// Open the single-page settings panel on the app's terminal (the
-    /// `:settings` path, no terminal setup/teardown): prefill from a fresh
-    /// config load, falling back to the startup config on error. Returns
-    /// `true` when the user asked to quit (Ctrl+Q in the panel).
-    fn open_settings(&mut self) -> bool {
-        // Task 086 (DC-073): the settings pane takes the whole terminal for as
-        // long as it is open, so a running turn would be invisible behind it
-        // (its transcript, its strip and its stop affordance). Refuse instead
-        // of hiding it; the turn keeps the screen and `Esc` stops it.
-        if self.turn.is_some() {
-            self.notice = Some((
-                crate::i18n::t("app-a-turn-is-running-esc-stops-it-2").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return false;
-        }
-        let prefill = match Config::load() {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                eprintln!("warning: could not reload config for the settings panel: {err}");
-                self.config.clone()
-            }
-        };
-        // The Open Terminal row shows "service running" while the sidecar
-        // is up.
-        let terminal_status = self.sidecar_info.as_ref().map(|info| info.port);
-        match settings::run_modal(
-            &mut self.terminal,
-            &prefill,
-            self.read_only,
-            self.context_usage,
-            terminal_status,
-        ) {
-            Ok(settings::SettingsOutcome::Saved { config, read_only }) => {
-                let saved_ok = config.save().is_ok();
-                // Hot-reload (task 026): the saved config becomes the live
-                // config — the next turn registers its tools, nothing needs
-                // a restart. A disk-save failure still applies the in-memory
-                // draft (with a warning) so the app state never lags the
-                // user's intent.
-                self.apply_config(config);
-                // The read-only toggle lives in the panel, not the config
-                // file: apply it without clobbering the save notice.
-                if read_only != self.read_only {
-                    self.read_only = read_only;
-                    if let Some(session) = &mut self.ai {
-                        session.read_only = self.read_only;
-                    }
-                }
-                if !saved_ok {
-                    eprintln!("warning: failed to save config after the settings panel");
-                }
-            }
-            Ok(settings::SettingsOutcome::Cancelled) => {}
-            Ok(settings::SettingsOutcome::Quit) => {
-                self.dirty = true;
-                return true;
-            }
-            Err(err) => {
-                eprintln!("warning: settings panel failed: {err}");
-            }
-        }
-        self.dirty = true;
-        false
-    }
-
     /// Apply a saved config to the live app (task 026 hot-reload): the next
     /// turn builds its tool registry from the new config, the 127-line
     /// filter mirrors the new AI availability, and the context ring picks
@@ -7306,27 +4241,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// Toggle read-only mode (DC-017, the `:ro` path): applies to new turns
-    /// and the current conversation's next turn; a turn already running
-    /// keeps the mode it started with.
-    fn toggle_read_only(&mut self) {
-        self.read_only = !self.read_only;
-        if let Some(session) = &mut self.ai {
-            session.read_only = self.read_only;
-        }
-        self.notice = Some((
-            crate::i18n::ta(
-                "app-read-only-mode",
-                &[(
-                    "arg1",
-                    format!("{}", if self.read_only { "on" } else { "off" }),
-                )],
-            ),
-            Instant::now(),
-        ));
-        self.dirty = true;
-    }
-
     /// Whether the shell has exited (the PTY reader reached EOF).
     ///
     /// Delegates to [`Pty::exited`], which uses a dedicated one-shot signal
@@ -7377,73 +4291,6 @@ impl App {
         self.start_turn(input);
     }
 
-    /// Resolve the open quote choice with a key press (DC-020): `y` accepts —
-    /// the typed line goes to the AI untouched (bash's readline is cleared,
-    /// since the line is not a shell command anymore) and the turn starts
-    /// with it; `n`/`N`/`Esc`/`Enter` decline — the intercepted Enter is
-    /// handed to the shell (today's PS2 behavior); any other key is swallowed
-    /// while the choice is open.
-    fn handle_quote_choice_key(&mut self, key: KeyEvent) {
-        let Some(choice) = self.quote_choice.take() else {
-            return;
-        };
-        match quote_choice_decision(&key) {
-            ChoiceDecision::Accept => {
-                // The line never reached the shell: it is not "in flight"
-                // anymore, so the pending bookkeeping is consumed.
-                self.pending.take();
-                // Erase the half-typed line from bash's readline: the text is
-                // the AI's now, and the commit's newline must reach a clean
-                // prompt (not PS2).
-                let _ = self.pty.writer().write(KILL_LINE);
-                self.watcher.rearm_at_prompt();
-                self.dirty = true;
-                self.start_turn(choice.line);
-            }
-            ChoiceDecision::Decline => {
-                // The Enter was intercepted and never sent: hand it over,
-                // landing in bash's PS2 continuation exactly as usual.
-                let _ = self.pty.writer().write(&choice.release);
-                // The line now reaches the shell: record it for the AI-mode
-                // context injection (DC-021).
-                self.push_shell_log(choice.line);
-                // A declined ask is a command after all (task 093, DC-080).
-                self.last_was_ai = false;
-                self.dirty = true;
-            }
-            // Keep waiting: the choice stays open.
-            ChoiceDecision::Keep => self.quote_choice = Some(choice),
-        }
-    }
-
-    /// Resolve the open quit confirmation with a key press (task 084): `y`
-    /// accepts — the app asks the event loop to tear down exactly like Ctrl+Q
-    /// (`quit_requested`); `n`/`N`/`Esc`/`Enter` (and anything else that
-    /// declines) cancels with a notice; any other key keeps it waiting.
-    fn handle_exit_choice_key(&mut self, key: KeyEvent) {
-        let Some(choice) = self.exit_choice.take() else {
-            return;
-        };
-        match exit_choice_decision(&key) {
-            ChoiceDecision::Accept => {
-                // The gate is consumed (the `take` above) and the teardown
-                // itself happens in the event loop, which owns the "leave the
-                // loop" decision for every quit source.
-                self.quit_requested = true;
-                self.dirty = true;
-            }
-            ChoiceDecision::Decline => {
-                self.notice = Some((
-                    crate::i18n::t("app-quit-cancelled").to_owned(),
-                    Instant::now(),
-                ));
-                self.dirty = true;
-            }
-            // Keep waiting: the confirmation stays open.
-            ChoiceDecision::Keep => self.exit_choice = Some(choice),
-        }
-    }
-
     /// Raise the quit confirmation (task 084), `source` naming who asked
     /// (`None` = the user's own typed word, `Some("the assistant")` = the
     /// model's `basher` tool). Nothing else about the app changes: quitting
@@ -7464,171 +4311,6 @@ impl App {
             prompt: exit_choice_line(source),
         });
         self.dirty = true;
-    }
-
-    /// Open the undo list (`:undo`, DC-024): the recent destructive ops
-    /// from the journal, newest first. The previous op's post-command
-    /// fingerprint is taken first (task 029) — opening the list is one of
-    /// the observation points, and the restore guard needs it. A notice
-    /// for the degenerate cases (no journal, nothing undoable).
-    fn open_undo(&mut self) {
-        // A turn owns the overlay (task 112): the lane can now reach `:undo`
-        // mid-turn, but the list would fight the live transcript for the same
-        // rows — say so instead, exactly as `:resume` does.
-        if self.turn.is_some() {
-            self.notice = Some((
-                crate::i18n::t("app-a-turn-is-running-undo-is-unavailable").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        let Some(journal) = crate::journal::get() else {
-            self.notice = Some((
-                crate::i18n::t("app-journal-not-initialized-nothing-to-undo").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        };
-        // Task 029: the previous op has finished by the time the list
-        // opens; hash its tracked files so the guard can compare.
-        crate::journal::fingerprint_previous();
-        let records = crate::journal::restore::load_records(journal.journal_dir());
-        let ops = crate::journal::restore::build_ops(&records, UNDO_LIST_LIMIT);
-        if ops.is_empty() {
-            self.notice = Some((
-                crate::i18n::t("app-no-undoable-operations-in-the-journal").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        self.undo_view = Some(UndoView {
-            ops,
-            selected: 0,
-            preview: None,
-            warning: None,
-            error: None,
-        });
-        self.dirty = true;
-    }
-
-    /// Handle one key while the undo list is open (DC-024): the list owns
-    /// the keyboard. Esc/q close (or cancel the warning first), ↑/↓/k/j
-    /// move (wrapping), Enter toggles the bounded before-vs-after preview,
-    /// r restores. With external verification on (task 029) a drifted op
-    /// first opens the warning view; a second r on it restores anyway. The
-    /// fresh safety snapshot always runs first, then the restore, then the
-    /// undo is journaled — the list stays open on a failure, with the
-    /// error line.
-    fn handle_undo_key(&mut self, key: KeyEvent) {
-        if key.kind != KeyEventKind::Press
-            || key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            return;
-        }
-        let Some(view) = self.undo_view.as_ref() else {
-            return;
-        };
-        let action = match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => Some(UndoAction::Close),
-            KeyCode::Char('r') | KeyCode::Char('R') => Some(UndoAction::Restore(view.selected)),
-            KeyCode::Up | KeyCode::Char('k') => Some(UndoAction::Move(-1)),
-            KeyCode::Down | KeyCode::Char('j') => Some(UndoAction::Move(1)),
-            KeyCode::Enter => Some(UndoAction::TogglePreview(view.selected)),
-            _ => None,
-        };
-        let Some(action) = action else {
-            return;
-        };
-        match action {
-            UndoAction::Close => {
-                // Task 029: Esc on the warning cancels the restore intent
-                // and returns to the list; a second Esc closes it.
-                if let Some(view) = self.undo_view.as_mut() {
-                    if view.warning.take().is_some() {
-                        self.dirty = true;
-                        return;
-                    }
-                }
-                self.undo_view = None;
-                self.dirty = true;
-            }
-            UndoAction::Move(delta) => {
-                if let Some(view) = self.undo_view.as_mut() {
-                    if !view.ops.is_empty() {
-                        let len = view.ops.len();
-                        view.selected = if delta > 0 {
-                            (view.selected + 1) % len
-                        } else {
-                            (view.selected + len - 1) % len
-                        };
-                        view.preview = None;
-                        view.warning = None;
-                        self.dirty = true;
-                    }
-                }
-            }
-            UndoAction::TogglePreview(index) => {
-                if let Some(view) = self.undo_view.as_mut() {
-                    if view.preview.is_some() {
-                        view.preview = None;
-                    } else if let (Some(op), Some(journal)) =
-                        (view.ops.get(index), crate::journal::get())
-                    {
-                        let width = self.size.0 as usize;
-                        let verify = self.config.tools.journal.verify_external;
-                        let mut lines: Vec<Line<'static>> = Vec::new();
-                        // Task 029: the preview shows the drift warning too
-                        // (it is the visibility floor) — restoring from it
-                        // still takes two r presses.
-                        if verify {
-                            if let crate::journal::restore::Gate::Warn(drift) =
-                                crate::journal::restore::gate(op, true)
-                            {
-                                lines.push(Line::styled(
-                                    truncate_line(
-                                        &crate::journal::restore::warning_line(op),
-                                        width,
-                                    ),
-                                    style_for(TKind::Error).add_modifier(Modifier::BOLD),
-                                ));
-                                for detail in crate::journal::restore::drift_details(&drift) {
-                                    lines.push(Line::styled(
-                                        truncate_line(&detail, width),
-                                        Style::default().add_modifier(Modifier::DIM),
-                                    ));
-                                }
-                            }
-                        }
-                        let preview = crate::journal::restore::preview(op, journal.snapshots_dir());
-                        lines.extend(preview_to_lines(&preview, width));
-                        view.preview = Some(lines);
-                    }
-                    self.dirty = true;
-                }
-            }
-            UndoAction::Restore(index) => {
-                let Some(journal) = crate::journal::get() else {
-                    self.undo_error(crate::i18n::t("app-journal-not-initialized"));
-                    return;
-                };
-                let verify = self.config.tools.journal.verify_external;
-                let width = self.size.0 as usize;
-                let proceed = match self.undo_view.as_mut() {
-                    Some(view) => undo_confirm_press(view, verify, journal.snapshots_dir(), width),
-                    None => return,
-                };
-                if proceed {
-                    self.undo_restore(index);
-                } else {
-                    self.dirty = true;
-                }
-            }
-        }
     }
 
     /// Restore the op at the index (DC-024): a fresh safety snapshot of the
@@ -7668,38 +4350,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// Open the fuzzy history picker (`Ctrl+R`, task 019): the journal's
-    /// entries (all sessions, newest first), exit marks for AI-run commands
-    /// from the persisted conversations. A notice for the degenerate case
-    /// (no journal). The picker reads the file on open — it is pruned at
-    /// startup (DC-024) and re-opened per keystroke is wasteful.
-    fn open_history(&mut self) {
-        let Some(journal) = crate::journal::get() else {
-            self.notice = Some((
-                crate::i18n::t("app-journal-not-initialized-no-history").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        };
-        let all = crate::history::load(
-            journal.journal_dir(),
-            crate::ai::persistence::sessions_dir().as_deref(),
-        );
-        let session = journal.session().to_owned();
-        let cwd = self.strip_cwd.as_ref().map(|p| p.display().to_string());
-        let mut view = HistoryView {
-            all,
-            entries: Vec::new(),
-            query: String::new(),
-            scope: crate::history::Scope::Global,
-            selected: 0,
-        };
-        view.refilter(cwd.as_deref(), &session);
-        self.history_view = Some(view);
-        self.dirty = true;
-    }
-
     /// Re-apply the open picker's scope + query filter (the cwd and session
     /// come from the live PTY and the journal).
     fn refilter_history(&mut self) {
@@ -7716,94 +4366,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// Handle one key while the history picker is open (task 019): the
-    /// picker owns the keyboard. Esc/q/Ctrl+R close (nothing is forwarded —
-    /// the shell's line is untouched), Tab cycles the scope, ↑/↓/k/j move
-    /// (wrapping), Backspace/chars edit the query, Enter inserts the
-    /// selection **editable** (kill-line + the line's bytes), Alt+Enter
-    /// inserts **and runs** (a trailing CR). Returns `true` when bytes were
-    /// written to the PTY (informational; the echo is event-driven, task 063).
-    fn handle_history_key(&mut self, key: KeyEvent) -> bool {
-        if key.kind != KeyEventKind::Press {
-            return false;
-        }
-        if self.history_view.is_none() {
-            return false;
-        }
-        // Close: Esc, q, or Ctrl+R again.
-        let close = key.code == KeyCode::Esc
-            || (key.modifiers == KeyModifiers::NONE
-                && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')))
-            || (key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R')));
-        if close {
-            self.history_view = None;
-            self.dirty = true;
-            return false;
-        }
-        // Insert: Enter = editable at the prompt, Alt+Enter = run it.
-        if key.code == KeyCode::Enter {
-            let run = key.modifiers.contains(KeyModifiers::ALT);
-            let line = self
-                .history_view
-                .as_ref()
-                .and_then(|view| view.entries.get(view.selected))
-                .map(|entry| entry.line.clone());
-            if let Some(line) = line {
-                self.history_insert(&line, run);
-                return true;
-            }
-            return false;
-        }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            // Every other control/alt key is swallowed (it must not reach
-            // the shell while the picker is open).
-            return false;
-        }
-        match key.code {
-            KeyCode::Tab => {
-                if let Some(view) = self.history_view.as_mut() {
-                    view.scope = view.scope.next();
-                }
-                self.refilter_history();
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if let Some(view) = self.history_view.as_mut() {
-                    if !view.entries.is_empty() {
-                        let len = view.entries.len();
-                        view.selected = (view.selected + len - 1) % len;
-                        self.dirty = true;
-                    }
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(view) = self.history_view.as_mut() {
-                    if !view.entries.is_empty() {
-                        view.selected = (view.selected + 1) % view.entries.len();
-                        self.dirty = true;
-                    }
-                }
-            }
-            KeyCode::Backspace => {
-                if let Some(view) = self.history_view.as_mut() {
-                    view.query.pop();
-                }
-                self.refilter_history();
-            }
-            KeyCode::Char(c) => {
-                if let Some(view) = self.history_view.as_mut() {
-                    view.query.push(c);
-                }
-                self.refilter_history();
-            }
-            _ => {}
-        }
-        false
-    }
-
     /// Insert the picked history line at the shell prompt (task 019):
     /// readline's kill-line wipes the current line, the line's bytes are
     /// written (editable — no CR — or with a CR to run it), and the line
@@ -7818,46 +4380,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// Open the session picker (`:resume`, task 020): the saved
-    /// conversations, newest (file mtime) first. Refused while a turn runs
-    /// (the builtin guard convention — the conversation state is then
-    /// mid-flight on the agent thread), with a notice for the degenerate
-    /// cases (no config dir, no saved sessions).
-    fn open_resume(&mut self) {
-        if self.turn.is_some() {
-            self.notice = Some((
-                crate::i18n::t("app-a-turn-is-running-resume-is-unavailable").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        let Some(dir) = crate::ai::persistence::sessions_dir() else {
-            self.notice = Some((
-                crate::i18n::t("app-no-config-directory-no-saved-sessions").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        };
-        let all = crate::ai::persistence::list_sessions(&dir);
-        if all.is_empty() {
-            self.notice = Some((
-                crate::i18n::t("app-no-saved-sessions-yet").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        self.resume_view = Some(ResumeView {
-            all,
-            entries: Vec::new(),
-            query: String::new(),
-            selected: 0,
-        });
-        self.refilter_resume();
-    }
-
     /// Re-apply the open picker's query filter, clamping the selection.
     fn refilter_resume(&mut self) {
         if let Some(view) = self.resume_view.as_mut() {
@@ -7865,78 +4387,6 @@ impl App {
             view.selected = view.selected.min(view.entries.len().saturating_sub(1));
         }
         self.dirty = true;
-    }
-
-    /// Handle one key while the session picker is open (task 020): the
-    /// picker owns the keyboard. Esc/q close, ↑/↓/k/j move (wrapping),
-    /// Backspace/chars edit the query, Enter resumes the selection. Nothing
-    /// is ever forwarded to the shell.
-    fn handle_resume_key(&mut self, key: KeyEvent) {
-        if key.kind != KeyEventKind::Press {
-            return;
-        }
-        if self.resume_view.is_none() {
-            return;
-        }
-        let close = key.code == KeyCode::Esc
-            || (key.modifiers == KeyModifiers::NONE
-                && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')));
-        if close {
-            self.resume_view = None;
-            self.dirty = true;
-            return;
-        }
-        if key.code == KeyCode::Enter {
-            let index = self
-                .resume_view
-                .as_ref()
-                .and_then(|view| view.entries.get(view.selected))
-                .copied();
-            if let Some(index) = index {
-                self.resume_selected(index);
-            }
-            return;
-        }
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            // Every other control/alt key is swallowed (it must not reach
-            // the shell while the picker is open).
-            return;
-        }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if let Some(view) = self.resume_view.as_mut() {
-                    if !view.entries.is_empty() {
-                        let len = view.entries.len();
-                        view.selected = (view.selected + len - 1) % len;
-                        self.dirty = true;
-                    }
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(view) = self.resume_view.as_mut() {
-                    if !view.entries.is_empty() {
-                        view.selected = (view.selected + 1) % view.entries.len();
-                        self.dirty = true;
-                    }
-                }
-            }
-            KeyCode::Backspace => {
-                if let Some(view) = self.resume_view.as_mut() {
-                    view.query.pop();
-                }
-                self.refilter_resume();
-            }
-            KeyCode::Char(c) => {
-                if let Some(view) = self.resume_view.as_mut() {
-                    view.query.push(c);
-                }
-                self.refilter_resume();
-            }
-            _ => {}
-        }
     }
 
     /// Resume the picked session (task 020): the CURRENT conversation is
@@ -8073,385 +4523,6 @@ impl App {
         // The shell executes the empty line and prints a fresh prompt below
         // the banner.
         let _ = self.pty.writer().write(b"\n");
-    }
-
-    /// Handle a key while AI mode is on (DC-021): the shell must not see it.
-    /// Returns `true` when the app should quit (Ctrl+Q).
-    fn handle_ai_mode_key(&mut self, key: KeyEvent) -> bool {
-        if key.kind != KeyEventKind::Press {
-            return false;
-        }
-        // Ctrl+Q quits and Ctrl+Alt+Up/Down scroll, exactly like the normal
-        // path.
-        match input::from_key(key) {
-            InputAction::Quit => return true,
-            InputAction::ScrollUp(n) => {
-                self.scroll_up(n);
-                return false;
-            }
-            InputAction::ScrollDown(n) => {
-                self.scroll_down(n);
-                return false;
-            }
-            _ => {}
-        }
-        // The toggle key or Esc exits AI mode (the buffer is discarded).
-        if input::is_ai_mode_toggle(&key) || key.code == KeyCode::Esc {
-            self.ai_mode = false;
-            self.editor.clear();
-            self.dirty = true;
-            return false;
-        }
-        // Ctrl+K opens the compaction steering prompt (task 022) — the
-        // prompt then owns the keyboard via the main routing.
-        if input::is_compact_key(&key) {
-            self.open_compaction();
-            return false;
-        }
-        let changed = match key.code {
-            // Enter submits the line to the AI (the PTY never sees it); an
-            // empty buffer submits nothing (no turn, no newline, no PTY
-            // write).
-            KeyCode::Enter => {
-                if self.editor.is_empty() {
-                    false
-                } else {
-                    if let Some(line) = self.editor.take_line() {
-                        self.submit_ai_line(line);
-                    }
-                    true
-                }
-            }
-            // Ctrl+A / Ctrl+E jump to the line's edges.
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.editor.home();
-                true
-            }
-            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.editor.end();
-                true
-            }
-            // Printable characters (SHIFT is fine) extend the buffer.
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.editor.insert(c);
-                true
-            }
-            KeyCode::Backspace => {
-                self.editor.backspace();
-                true
-            }
-            KeyCode::Delete => {
-                self.editor.delete();
-                true
-            }
-            KeyCode::Left => {
-                self.editor.left();
-                true
-            }
-            KeyCode::Right => {
-                self.editor.right();
-                true
-            }
-            KeyCode::Home => {
-                self.editor.home();
-                true
-            }
-            KeyCode::End => {
-                self.editor.end();
-                true
-            }
-            // F-keys, PageUp/Down, other Ctrl+anything: ignored.
-            _ => false,
-        };
-        if changed {
-            self.dirty = true;
-        }
-        // A built-in run from AI mode may ask to leave (task 046): the event
-        // loop performs the teardown when this is set.
-        std::mem::take(&mut self.quit_requested)
-    }
-
-    /// Dispatch one built-in and fold its one-bit "leave" outcome into
-    /// `quit_requested` (task 112): AI mode, the human lane and the palette
-    /// all end here, so the unknown-name notice cannot drift between them.
-    fn apply_builtin(&mut self, builtin: builtins::Builtin) {
-        match builtin {
-            builtins::Builtin::Unknown(name) => {
-                self.notice = Some((
-                    crate::i18n::ta(
-                        "app-unknown-built-in-command-name-press-f1-2",
-                        &[("name", format!("{name}"))],
-                    ),
-                    Instant::now(),
-                ));
-                self.dirty = true;
-            }
-            builtin => {
-                if self.run_builtin(builtin) {
-                    // The built-in asked to leave (the settings panel's quit):
-                    // the event loop takes the teardown.
-                    self.quit_requested = true;
-                }
-            }
-        }
-    }
-
-    /// Run a built-in `:`-command (task 046). One dispatch serves both
-    /// input paths: the shell prompt (a `:`-line intercepted by
-    /// `LineWatcher`, DC-011) and AI mode (where the line would otherwise be
-    /// sent to the model as chat). Returns `true` when the caller must leave
-    /// the event loop to re-enter a modal (the settings panel).
-    fn run_builtin(&mut self, builtin: builtins::Builtin) -> bool {
-        match builtin {
-            builtins::Builtin::Settings => {
-                // The shared `:settings` path (also the
-                // Settings segment / Alt+S).
-                if self.open_settings() {
-                    // The caller performs the teardown.
-                    return true;
-                }
-            }
-            builtins::Builtin::ReadOnly => {
-                // The shared `:ro` path (also the RO
-                // segment / Alt+R).
-                self.toggle_read_only();
-            }
-            builtins::Builtin::Skills => {
-                // Human inspection only (DC-023): a listing, never an
-                // invocation. A small directory read, only when the user asks.
-                // BR-017: the listing is a scrollable reply overlay, not a
-                // one-line notice that vanishes.
-                let loaded = crate::skills::load_current();
-                self.open_info(crate::skills::render_lines(&loaded.skills));
-            }
-            builtins::Builtin::Journal => {
-                // Journal stats (DC-024): one-line notice —
-                // entries, sizes, retention. A small read
-                // (file sizes + a line count), only when
-                // asked.
-                let line = crate::journal::stats_line()
-                    .unwrap_or_else(|| crate::i18n::t("app-journal-not-initialized-3").to_owned());
-                self.notice = Some((line, Instant::now()));
-                self.dirty = true;
-            }
-            builtins::Builtin::Undo => {
-                // The undo list (DC-024): an inline overlay
-                // below the shell cursor (the `:settings`
-                // pattern — the Enter was already swallowed
-                // and the line killed above).
-                self.open_undo();
-            }
-            builtins::Builtin::Explain => {
-                // Explain the last output (task 017): the
-                // `Ctrl+X` path as a typed command.
-                self.explain_last_output();
-            }
-            builtins::Builtin::Export { clip } => {
-                // Transcript export (task 024): a Markdown
-                // file in the home directory, or the
-                // clipboard via OSC 52.
-                self.export_session(clip);
-            }
-            builtins::Builtin::Resume => {
-                // The session picker (task 020): an inline
-                // overlay below the shell cursor (the
-                // `:undo` pattern — the Enter was already
-                // swallowed and the line killed above).
-                self.open_resume();
-            }
-            builtins::Builtin::Memory { rm } => {
-                // NL→command memory (task 023). A deletion is a one-line
-                // notice (journaled as a tombstone in memory.jsonl); the bare
-                // listing is a scrollable reply overlay (BR-017). The store is
-                // two things now (task 054): the input memory (its listing
-                // carries a pointer to `:notes`).
-                if let Some(target) = rm {
-                    let line = match self.memory.remove(&target) {
-                        Some(entry) => crate::i18n::ta(
-                            "app-memory-removed",
-                            &[("arg1", format!("{}", entry.phrase))],
-                        ),
-                        None => crate::i18n::t("app-memory-no-such-entry").to_owned(),
-                    };
-                    self.notice = Some((line, Instant::now()));
-                    self.dirty = true;
-                } else {
-                    self.open_info(self.memory.render_lines());
-                }
-            }
-            builtins::Builtin::Notes { rm } => {
-                // AI notes (task 054, DC-049). A small file read, only when
-                // the user asks. A removal or the unavailable case is a
-                // one-line notice; the bare listing is a scrollable reply
-                // overlay (BR-017).
-                let notes = crate::notes::load_current();
-                if !notes.is_enabled() {
-                    self.notice = Some((
-                        crate::i18n::t("app-notes-unavailable-no-config-directory").to_owned(),
-                        Instant::now(),
-                    ));
-                    self.dirty = true;
-                } else if let Some(target) = rm {
-                    let line = match notes.remove(&target) {
-                        Some(note) => crate::i18n::ta(
-                            "app-notes-removed",
-                            &[
-                                ("arg1", format!("{}", note.id)),
-                                ("arg2", format!("{}", truncate_line(&note.text, 60))),
-                            ],
-                        ),
-                        None => crate::i18n::ta(
-                            "app-notes-no-note-matches-target",
-                            &[("target", format!("{target}"))],
-                        ),
-                    };
-                    self.notice = Some((line, Instant::now()));
-                    self.dirty = true;
-                } else {
-                    self.open_info(crate::notes::render_lines(&notes.entries()));
-                }
-            }
-            builtins::Builtin::Note { text } => {
-                // Hand-seeding (`:note <text>`): the same store
-                // and validation as the model's `remember`
-                // tool, machine-scoped, with the shell's cwd
-                // as provenance.
-                let cwd = self.pty.cwd();
-                let cwd = cwd.as_deref().and_then(std::path::Path::to_str);
-                let notes = crate::notes::load_current();
-                let line = if text.trim().is_empty() {
-                    crate::i18n::t("app-notes-note-text-save-a-fact-by").to_owned()
-                } else {
-                    let source = crate::notes::NoteSource::human(cwd);
-                    match notes.remember(&text, &[], crate::notes::MACHINE_SCOPE, &source) {
-                        Ok(outcome) => crate::i18n::ta(
-                            "app-notes",
-                            &[
-                                (
-                                    "arg1",
-                                    format!(
-                                        "{}",
-                                        if outcome.created { "saved" } else { "updated" }
-                                    ),
-                                ),
-                                ("arg2", format!("{}", outcome.note.id)),
-                                ("arg3", format!("{}", truncate_line(&outcome.note.text, 60))),
-                            ],
-                        ),
-                        Err(err) => crate::i18n::ta("app-notes-err", &[("err", format!("{err}"))]),
-                    }
-                };
-                self.notice = Some((line, Instant::now()));
-                self.dirty = true;
-            }
-            builtins::Builtin::Trust { clear } => {
-                // The session's trust rules (task 021): a
-                // one-line listing notice, or a clear. The
-                // rules live on the turn while one is
-                // running, on the sticky session otherwise.
-                let line = if clear {
-                    match &mut self.turn {
-                        Some(turn) => {
-                            turn.trust.clear();
-                            crate::i18n::t("app-trust-all-rules-cleared").to_owned()
-                        }
-                        _ => match &mut self.ai {
-                            Some(session) => {
-                                session.trust.clear();
-                                crate::i18n::t("app-trust-all-rules-cleared-2").to_owned()
-                            }
-                            None => crate::i18n::t("app-trust-no-rules").to_owned(),
-                        },
-                    }
-                } else {
-                    let rules = self
-                        .turn
-                        .as_ref()
-                        .map(|t| t.trust.clone())
-                        .or_else(|| self.ai.as_ref().map(|s| s.trust.clone()));
-                    let policy = self.policy_label();
-                    let auto = self.go_mode();
-                    rules
-                        .map(|r| r.render_report(&policy, auto))
-                        .unwrap_or_else(|| TrustRules::new().render_report(&policy, auto))
-                };
-                self.notice = Some((line, Instant::now()));
-                self.dirty = true;
-            }
-            builtins::Builtin::Go { off } => {
-                // AUTO (task 109, DC-096): `:go` enables it behind a
-                // confirmation, `:go off` returns to the configured policy.
-                if off {
-                    self.disable_go();
-                } else {
-                    self.request_go();
-                }
-            }
-            builtins::Builtin::Afk => {
-                // AFK mode (task 025, DC-030): an
-                // approval-policy overlay — read-only
-                // commands auto-run, mutating ones still
-                // ask.
-                self.toggle_afk();
-            }
-            builtins::Builtin::New => {
-                // A fresh conversation (task 034, DC-033):
-                // the explicit reset — the current one is
-                // saved, the AI state is cleared.
-                self.start_new_conversation();
-            }
-            builtins::Builtin::Compress { focus } => {
-                // `:compress [focus]` (task 046): compact the
-                // conversation now, keeping only the last
-                // exchange verbatim.
-                self.compress_now(focus);
-            }
-            builtins::Builtin::Help => {
-                // `:help` / `:commands` (task 046): the same list F1 opens.
-                self.open_palette();
-            }
-            builtins::Builtin::Exit => {
-                // `:exit` / `:quit` / `:q` (task 084): ask first. The built-in
-                // path intercepts the Enter (the shell never sees the line),
-                // and the teardown is the same one Ctrl+Q uses — via
-                // `quit_requested` when the confirmation is accepted.
-                self.confirm_exit(None);
-            }
-            builtins::Builtin::Kill { target, force } => {
-                // `:kill` (task 087): the terminal service's running commands
-                // — one line, never a silent no-op.
-                let line = self.kill_commands(target.as_deref(), force);
-                self.notice = Some((line, Instant::now()));
-                self.dirty = true;
-            }
-            builtins::Builtin::Copy => {
-                // `:copy` (task 088, DC-075): the mouse selection, through the
-                // same OSC 52 path the drag's release uses. `copy_selection`
-                // sets its own notice (including "nothing is selected").
-                self.copy_selection();
-            }
-            builtins::Builtin::Reset => {
-                // `:reset` (task 108, DC-093): the `Ctrl+Alt+X` chord as a
-                // typed command — the ownership escape out of a program or a
-                // stuck full-screen app. It sets its own notice.
-                self.reset_terminal();
-            }
-            builtins::Builtin::Unknown(name) => {
-                self.notice = Some((
-                    crate::i18n::ta(
-                        "app-unknown-built-in-command-name-try-settings",
-                        &[("name", format!("{name}"))],
-                    ),
-                    Instant::now(),
-                ));
-                self.dirty = true;
-            }
-        }
-        false
     }
 
     /// `:kill` (task 087): the terminal service's running commands — list
@@ -8830,7 +4901,7 @@ impl App {
         // produced "a summary of the conversation" and evicted nothing.
         // Task 112: the dispatch itself is `apply_builtin`, shared with the
         // human lane, so the two paths cannot drift.
-        if let Some(builtin) = builtins::parse_line(&line) {
+        if let Some(builtin) = crate::input::builtins::parse_line(&line) {
             self.state.feed(format!("{line}\r\n").as_bytes());
             self.apply_builtin(builtin);
             return;
@@ -8907,329 +4978,6 @@ impl App {
     fn recover_prompt_line(&mut self) -> RecoveredLine {
         recover_line_from_grid(&mut self.state, &self.ai_prompt)
     }
-
-    /// The AI-mode editor row (DC-021), composed before the draw: Basher
-    /// paints the prompt row itself — the dim-red `(AI active)` prefix, the
-    /// captured shell prompt, and the editor buffer with the cursor.
-    /// `None` when AI mode is off or a turn / choice owns the view.
-    ///
-    /// Also (re)captures the shell's prompt text from the grid's cursor row:
-    /// the shell receives no input in AI mode, so that row is always the
-    /// clean prompt (transient partial frames self-correct on the next
-    /// draw).
-    fn compose_ai_row_view(&mut self, term_area: Rect) -> Option<AiRow> {
-        // Task 057: while a full-screen app owns the screen its cursor row is
-        // not the shell's prompt — Basher paints nothing over the app.
-        if !self.ai_mode
-            || self.turn.is_some()
-            || self.quote_choice.is_some()
-            || self.exit_choice.is_some()
-            || self.go_choice.is_some()
-            || self.app_owns_screen
-        {
-            // The row is not painted: stop forcing settle frames (the last
-            // settled prompt is kept for when the row returns).
-            self.prompt_capture.pause();
-            return None;
-        }
-        let (row, text) = self.grid_cursor_row();
-        // Normalize the capture: escape bytes cannot survive the grid (this
-        // keeps the mirror clean no matter the source) and the cells after
-        // the prompt are spaces. Non-ASCII prompt text is preserved.
-        let clean = strip_ansi_text(&text);
-        let column = self.state.term().renderable_content().cursor.point.column.0;
-        let frozen = self
-            .ai_prompt_frozen_until
-            .is_some_and(|until| Instant::now() < until);
-        // Stability rule (defect: the capture raced the shell's post-commit
-        // prompt redraw and grabbed a partially erased row): only promote a
-        // capture that ends at the grid cursor and was seen identically on
-        // two consecutive draws. The extra frames are requested by the draw
-        // loop while `settling()` is true.
-        self.prompt_capture
-            .observe(clean.trim_end(), column, frozen);
-        self.ai_prompt = self.prompt_capture.settled.clone();
-        // The editor starts on the shell cursor's row; the wrap is bounded
-        // by the terminal bottom (the rows below the start row).
-        let width = term_area.width as usize;
-        let needed = ai_editor_rows(
-            &self.ai_prompt,
-            self.editor.buffer(),
-            self.editor.cursor(),
-            width,
-        );
-        // Task 043's rule, now for the editor (DC-099): a long sentence grows
-        // downward like real output. With the prompt on the grid's last row
-        // there is only one row below it, so the composer would window the
-        // earlier lines away — the defect: a wrapped sentence showed only its
-        // tail while the screen sat still. Scroll the terminal content (the
-        // prompt included) up by the deficit, so the wrapped rows get real
-        // rows exactly as a shell echo would. Never while the user is
-        // scrolled back through history.
-        let scrolled_back = self.state.term().grid().display_offset() > 0;
-        let delta = if scrolled_back {
-            0
-        } else {
-            editor_scroll_deficit(needed, row, term_area.height)
-        };
-        let row = if delta == 0 {
-            row
-        } else {
-            self.scroll_grid_up(delta);
-            // The cursor follows the scrolled content; read it back rather
-            // than assuming the grid agreed.
-            self.cursor_viewport_row()
-        };
-        let max_rows = term_area.height.saturating_sub(row as u16).max(1) as usize;
-        let (lines, cursor) = compose_ai_rows(
-            &self.ai_prompt,
-            self.editor.buffer(),
-            self.editor.cursor(),
-            width,
-            max_rows,
-        );
-        Some(AiRow { row, lines, cursor })
-    }
-}
-
-/// The prompt-capture stability gate for the AI-mode editor row.
-///
-/// The shell prompt is captured from the grid's cursor row on every draw.
-/// Around a turn commit the shell redraws its prompt, and on a slow link a
-/// draw can land mid-redraw: the captured row then carries an erased cell
-/// (`khas hayar@host:~ $`). Two rules keep that out of [`App::ai_prompt`]:
-/// a capture is plausible only when the grid cursor sits at the trimmed
-/// row's end (a partially redrawn row has old text beyond the cursor), and
-/// only an identical capture at the same cursor column on two consecutive
-/// draws is promoted. The caller also freezes the capture for a short window
-/// right after a commit, when the redraw is known to be in flight.
-#[derive(Debug, Default)]
-struct PromptCapture {
-    /// The trusted prompt text.
-    settled: String,
-    /// The last observed capture `(text, cursor column)`, awaiting a second
-    /// identical observation.
-    candidate: Option<(String, usize)>,
-    /// When the current candidate was first observed (the settle deadline
-    /// clock); `None` while settled or paused.
-    since: Option<Instant>,
-}
-
-impl PromptCapture {
-    /// Observe one draw's capture; returns `true` while another draw is
-    /// needed to settle (the caller keeps redrawing).
-    ///
-    /// `text` is the trimmed prompt row, `column` the grid cursor's column.
-    /// A frozen observation (the post-commit redraw window) and an empty
-    /// capture never change the settled prompt.
-    fn observe(&mut self, text: &str, column: usize, frozen: bool) -> bool {
-        if frozen {
-            self.pause();
-            return false;
-        }
-        if text.is_empty() {
-            return self.settling();
-        }
-        let capture = (text.to_owned(), column);
-        let plausible = prompt_capture_plausible(text, column);
-        let repeated = self.candidate.as_ref() == Some(&capture);
-        let expired = self
-            .since
-            .is_some_and(|since| since.elapsed() >= PROMPT_SETTLE_LIMIT);
-        if (repeated && plausible) || expired {
-            self.settled = text.to_owned();
-            self.candidate = Some(capture);
-            self.since = None;
-            return false;
-        }
-        if !repeated {
-            self.since = Some(Instant::now());
-        }
-        self.candidate = Some(capture);
-        true
-    }
-
-    /// Whether a candidate is waiting for its confirming draw.
-    fn settling(&self) -> bool {
-        self.since.is_some()
-    }
-
-    /// Drop an unconfirmed candidate (the row is not being painted, or the
-    /// capture is frozen). The last settled prompt is kept.
-    fn pause(&mut self) {
-        self.candidate = None;
-        self.since = None;
-    }
-}
-
-/// Whether a captured prompt row lines up with the grid cursor: the cursor
-/// sits at or after the prompt's **display** end.
-///
-/// Display width (not char count) is the comparison that matters: a wide glyph
-/// is two cells, so a char count would report a prompt as ending left of the
-/// cursor. And a prompt may end in any number of trailing spaces, which
-/// `trim_end` removed from `text` but which still sit before the cursor — so
-/// the test is `column >= width`, not an exact match. A partial redraw with
-/// old text *beyond* the cursor still fails (the cursor is left of the trimmed
-/// end), which is the case this guard exists for.
-fn prompt_capture_plausible(text: &str, column: usize) -> bool {
-    let width: usize = text.chars().map(crate::input::editor::char_width).sum();
-    column >= width
-}
-
-/// The composed AI-mode editor (DC-021, task 011): the screen row the
-/// editor starts on, one styled row per visual line (the buffer word-wrapped
-/// across as many rows as fit), and the caret's (row offset, column) within
-/// the layout.
-struct AiRow {
-    row: usize,
-    lines: Vec<Vec<Span<'static>>>,
-    /// The caret's row within `lines` and its column (0-based screen
-    /// column within that row).
-    cursor: (usize, usize),
-}
-
-/// The number of extra screen rows a composed editor occupies beyond its
-/// first row (0 for a single-row editor). The overlay's anchor shifts down
-/// by this much so a multi-row editor never underlaps the transcript.
-impl AiRow {
-    fn extra_rows(&self) -> usize {
-        self.lines.len().saturating_sub(1)
-    }
-}
-
-/// A line read back off the terminal grid at a stale Enter (task 107,
-/// DC-092).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RecoveredLine {
-    /// The recovered line: the grid rows from the prompt anchor to the cursor,
-    /// prompt prefix stripped, wrapped rows joined. Empty when nothing could
-    /// be recovered.
-    text: String,
-    /// Whether a prompt anchor was found at all.
-    anchor_found: bool,
-    /// Whether the anchor came from the settled `ai_prompt` text (`true`) or
-    /// from the shell-prompt-character fallback (`false`).
-    settled_anchor: bool,
-}
-
-/// Read the line the shell is about to run off the terminal grid (task 107,
-/// DC-092).
-///
-/// The grid is the ground truth at a `Stale` Enter: the shell echoed the typed
-/// line there, so the rows from the prompt anchor down to the cursor — joined
-/// in wrap order, prompt prefix stripped, taken up to the cursor — are the
-/// line bash is about to execute. The anchor is the settled `ai_prompt` when
-/// it is known (the AI-mode capture, `settled_prompt`), otherwise the nearest
-/// row at or above the cursor that carries a shell-prompt marker (`$`, `%`,
-/// `>`, `#`).
-///
-/// Nothing here is authoritative when the anchor cannot be found: the caller
-/// must ask rather than forward (`anchor_found == false`, or an empty `text`).
-fn recover_line_from_grid(state: &mut TerminalState, settled_prompt: &str) -> RecoveredLine {
-    let term = state.term();
-    let offset = term.grid().display_offset();
-    // `input_needs_wrap` is readline's wrap-pending bit: with it set the
-    // cursor sits *on* the last printed cell of the row (the next char wraps),
-    // so that cell is part of the line.
-    let wrap_pending = term.grid().cursor.input_needs_wrap;
-    let content = term.renderable_content();
-    let cursor_point = content.cursor.point;
-    let cursor_row = alacritty_terminal::term::point_to_viewport(offset, cursor_point)
-        .map(|viewport| viewport.line)
-        .unwrap_or(0);
-    let cursor_col = cursor_point.column.0;
-    // Build every viewport row as `(cell column, char)` pairs, skipping
-    // wide-char spacer cells (a spacer would shift the column mapping).
-    let mut rows: Vec<Vec<(usize, char)>> = Vec::new();
-    for indexed in content.display_iter {
-        if indexed.cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-            continue;
-        }
-        if let Some(viewport) = alacritty_terminal::term::point_to_viewport(offset, indexed.point) {
-            while rows.len() <= viewport.line {
-                rows.push(Vec::new());
-            }
-            rows[viewport.line].push((indexed.point.column.0, indexed.cell.c));
-        }
-    }
-    if rows.is_empty() {
-        return RecoveredLine {
-            text: String::new(),
-            anchor_found: false,
-            settled_anchor: false,
-        };
-    }
-    let cursor_row = cursor_row.min(rows.len() - 1);
-    let row_text = |row: &[(usize, char)]| -> String { row.iter().map(|(_, c)| *c).collect() };
-    // Primary anchor: the settled prompt text, at the start of some row.
-    let settled = settled_prompt.trim_end();
-    let mut anchor: Option<(usize, usize, bool)> = None;
-    if !settled.is_empty() {
-        for r in (0..=cursor_row).rev() {
-            let row = row_text(&rows[r]);
-            let trimmed = row.trim_start();
-            let indent = row.chars().count() - trimmed.chars().count();
-            if trimmed.starts_with(settled) {
-                anchor = Some((r, indent + settled.chars().count(), true));
-                break;
-            }
-        }
-    }
-    // Fallback anchor: the nearest row at or above the cursor with a shell
-    // prompt marker.
-    if anchor.is_none() {
-        for r in (0..=cursor_row).rev() {
-            if let Some(prefix) = prompt_prefix_len(&row_text(&rows[r])) {
-                anchor = Some((r, prefix, false));
-                break;
-            }
-        }
-    }
-    let Some((anchor_row, prefix_chars, settled_anchor)) = anchor else {
-        return RecoveredLine {
-            text: String::new(),
-            anchor_found: false,
-            settled_anchor: false,
-        };
-    };
-    // Join the rows from the anchor to the cursor, stopping at the cursor's
-    // own cell on the last row.
-    let mut joined: Vec<char> = Vec::new();
-    for r in anchor_row..=cursor_row {
-        for (col, c) in &rows[r] {
-            if r == cursor_row && (*col > cursor_col || (*col == cursor_col && !wrap_pending)) {
-                break;
-            }
-            joined.push(*c);
-        }
-    }
-    let text: String = joined.into_iter().skip(prefix_chars).collect();
-    RecoveredLine {
-        text: text.trim().to_owned(),
-        anchor_found: true,
-        settled_anchor,
-    }
-}
-
-/// The char index just past the shell prompt's marker in `row`, when `row`
-/// carries a prompt (task 107): the first `$`, `%`, `>` or `#` that ends the
-/// trimmed row or is followed by a space. `None` when there is no such marker
-/// (the row is not a prompt row).
-fn prompt_prefix_len(row: &str) -> Option<usize> {
-    let chars: Vec<char> = row.chars().collect();
-    let trimmed_len = row.trim_end().chars().count();
-    for (i, c) in chars.iter().enumerate() {
-        if !matches!(c, '$' | '%' | '>' | '#') {
-            continue;
-        }
-        let at_end = i + 1 == trimmed_len;
-        let followed_by_space = chars.get(i + 1).is_some_and(|next| *next == ' ');
-        if at_end || followed_by_space {
-            return Some(i + 1);
-        }
-    }
-    None
 }
 
 /// Replay the splash's type-ahead into the shell (task 107, DC-092).
@@ -9241,7 +4989,7 @@ fn prompt_prefix_len(row: &str) -> Option<usize> {
 /// prompt and the user's next Enter reaches the normal routing path. Nothing a
 /// user types during the splash is ever executed unrouted.
 fn replay_splash_input(
-    watcher: &mut builtins::LineWatcher,
+    watcher: &mut crate::input::builtins::LineWatcher,
     input: &[splash::SplashInput],
 ) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -9256,13 +5004,13 @@ fn replay_splash_input(
                     continue;
                 }
                 let _ = watcher.observe(key);
-                if let InputAction::Raw(raw) = input::from_key(*key) {
+                if let InputAction::Raw(raw) = crate::input::from_key(*key) {
                     bytes.extend_from_slice(&raw);
                 }
             }
             splash::SplashInput::Paste(text) => {
                 watcher.observe_paste(text);
-                if let InputAction::Raw(raw) = input::from_paste(text) {
+                if let InputAction::Raw(raw) = crate::input::from_paste(text) {
                     bytes.extend_from_slice(&raw);
                 }
             }
@@ -9280,932 +5028,12 @@ fn push_shell_log_entry(log: &mut Vec<String>, line: String) {
     }
 }
 
-/// The dim-red style shared by the AI-mode prefix (editor row) and the HUD
-/// badge.
-fn ai_prefix_style() -> Style {
-    Style::default()
-        .fg(theme::ansi(1))
-        .add_modifier(Modifier::DIM)
-}
-
-/// The reverse-video style of the AI-mode cursor cell.
-fn ai_cursor_style() -> Style {
-    Style::default().add_modifier(Modifier::REVERSED)
-}
-
-/// The dim `(AI active)` marker that opens the editor's first row.
-fn ai_prefix() -> String {
-    crate::i18n::t("app-ai-active")
-}
-
-/// The editor's wrap geometry for a prompt at `width` (DC-021): the prompt as
-/// the first row paints it (ANSI stripped, trailing spaces trimmed, one space
-/// after it) and the buffer's capacity on the first row and on every
-/// continuation row.
-struct AiEditorLayout {
-    prompt_show: String,
-    first_width: usize,
-    cont_width: usize,
-}
-
-/// The geometry [`compose_ai_rows`] wraps into, or `None` when the width
-/// cannot fit the prefix itself (the composer degrades to a single cursor
-/// cell: the user must always see where they are typing).
-///
-/// One function for the composer and [`ai_editor_rows`], so the row count the
-/// grid makes room for is computed with the very widths the editor paints.
-#[must_use]
-fn ai_editor_layout(prompt: &str, width: usize) -> Option<AiEditorLayout> {
-    let prefix_len = ai_prefix().chars().count();
-    // Normalize the mirrored prompt: uniform style, no escape bytes, no
-    // trailing spaces.
-    let cleaned = strip_ansi_text(prompt);
-    let prompt = cleaned.trim_end();
-    let prompt_len = prompt.chars().count();
-    let prompt_show = if prompt_len == 0 {
-        // No prompt captured yet: the prefix's own trailing space is the
-        // only one.
-        String::new()
-    } else if prefix_len + prompt_len + 1 > width {
-        // A prompt wider than the row degrades to `…` (the buffer wraps
-        // below, so only the prompt itself is squeezed).
-        "…".to_owned()
-    } else {
-        format!("{prompt} ")
-    };
-    if width <= prefix_len + 1 {
-        return None;
-    }
-    // The buffer's per-row capacity: the first row loses the prefix and the
-    // prompt, the continuation rows only the prefix (alignment column).
-    let first_width = width
-        .saturating_sub(prefix_len)
-        .saturating_sub(prompt_show.chars().count())
-        .max(1);
-    let cont_width = width.saturating_sub(prefix_len).max(1);
-    Some(AiEditorLayout {
-        prompt_show,
-        first_width,
-        cont_width,
-    })
-}
-
-/// The rows the AI editor's buffer occupies in the **full** wrap (DC-099):
-/// how many rows the grid must provide below the shell prompt row before the
-/// composer's window would start hiding the first lines.
-#[must_use]
-fn ai_editor_rows(prompt: &str, buffer: &str, cursor: usize, width: usize) -> usize {
-    let Some(layout) = ai_editor_layout(prompt, width) else {
-        return 1;
-    };
-    // `usize::MAX` = no window: only the row count is wanted here.
-    crate::input::editor::wrap_buffer(
-        buffer,
-        cursor,
-        layout.first_width,
-        layout.cont_width,
-        usize::MAX,
-    )
-    .total_rows
-    .max(1)
-}
-
-/// How many rows to scroll the grid up so an editor needing `needed` rows fits
-/// below the shell cursor at `row` in a grid `height` rows tall (DC-099).
-///
-/// Zero when the rows already fit. The scroll is capped at `row - 1` so the
-/// prompt keeps one row of context above it — the same bound as the streaming
-/// transcript (task 043).
-#[must_use]
-fn editor_scroll_deficit(needed: usize, row: usize, height: u16) -> usize {
-    let available = usize::from(height).saturating_sub(row).max(1);
-    needed.saturating_sub(available).min(row.saturating_sub(1))
-}
-
-/// Compose the AI-mode editor (DC-021, task 011): the dim-red `(AI active)`
-/// prefix and the captured shell prompt on the first row, and the editor
-/// buffer word-wrapped across as many rows as fit (`max_rows`, bounded by
-/// the terminal bottom). The cursor cell is in reverse video; a trailing
-/// caret (cursor at the buffer's end) adds a reverse space after the last
-/// char.
-///
-/// The first row starts with the prefix + prompt + one space; the wrapped
-/// continuation rows are aligned under the editor's start column (the prefix
-/// width — never column 0).
-///
-/// The prompt is normalized before display: ANSI/SGR/OSC escape bytes are
-/// stripped (the rows render in one uniform default foreground — never the
-/// PS1's own styling) and trailing spaces are trimmed, with exactly one
-/// space re-added between the prompt and the input.
-///
-/// Degenerate widths: when the prefix itself does not fit, the editor degrades
-/// to a single row carrying only the cursor cell (the user must always see
-/// where they are typing).
-#[must_use]
-fn compose_ai_rows(
-    prompt: &str,
-    buffer: &str,
-    cursor: usize,
-    width: usize,
-    max_rows: usize,
-) -> (Vec<Vec<Span<'static>>>, (usize, usize)) {
-    let buf: Vec<char> = buffer.chars().collect();
-    let cursor = cursor.min(buf.len());
-    // The trailing cursor cell (a reverse space) exists only when the
-    // cursor is at the end of the buffer.
-    let trailing = cursor == buf.len();
-
-    // Degenerate widths: never lose the cursor cell.
-    let Some(layout) = ai_editor_layout(prompt, width) else {
-        return (vec![vec![Span::styled(" ", ai_cursor_style())]], (0, 0));
-    };
-    let AiEditorLayout {
-        prompt_show,
-        first_width,
-        cont_width,
-    } = layout;
-    let prompt_show_len = prompt_show.chars().count();
-    let prefix_len = ai_prefix().chars().count();
-
-    let wrapped =
-        crate::input::editor::wrap_buffer(buffer, cursor, first_width, cont_width, max_rows.max(1));
-
-    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
-    for (i, &(start, end)) in wrapped.rows.iter().enumerate() {
-        let mut spans: Vec<Span<'static>> = if i == 0 && wrapped.window_start == 0 {
-            let mut s = Vec::new();
-            s.push(Span::styled(ai_prefix(), ai_prefix_style()));
-            if !prompt_show.is_empty() {
-                s.push(Span::raw(prompt_show.clone()));
-            }
-            s
-        } else {
-            // Continuation rows align under the editor's start column.
-            vec![Span::raw(" ".repeat(prefix_len))]
-        };
-        for (j, ch) in buf[start..end].iter().enumerate() {
-            let is_caret = !trailing && i == wrapped.cursor_row && j == cursor - start;
-            let style = if is_caret {
-                ai_cursor_style()
-            } else {
-                Style::default()
-            };
-            spans.push(Span::styled(ch.to_string(), style));
-        }
-        if trailing && i == wrapped.cursor_row {
-            spans.push(Span::styled(" ", ai_cursor_style()));
-        }
-        lines.push(spans);
-    }
-    // An empty buffer is one (prefix + prompt) row with the trailing caret.
-    if lines.is_empty() {
-        let mut spans = vec![Span::styled(ai_prefix(), ai_prefix_style())];
-        if !prompt_show.is_empty() {
-            spans.push(Span::raw(prompt_show));
-        }
-        spans.push(Span::styled(" ", ai_cursor_style()));
-        lines.push(spans);
-    }
-
-    // The caret's screen column: the buffer content starts after the prefix
-    // (and, on the true first row, after the prompt).
-    let first_content_row = wrapped.window_start == 0 && wrapped.cursor_row == 0;
-    let base = if first_content_row {
-        prefix_len + prompt_show_len
-    } else {
-        prefix_len
-    };
-    let cursor_col = base + wrapped.cursor_col;
-
-    (lines, (wrapped.cursor_row, cursor_col))
-}
-
-/// Paint the AI-mode editor over the grid's cursor row and the rows below it
-/// (DC-021, task 011: a word-wrapped multi-row editor), clearing the rest of
-/// each painted row (leftover shell text).
-fn paint_ai_row(f: &mut ratatui::Frame, row: &AiRow, term_area: Rect) {
-    paint_ai_row_buf(f.buffer_mut(), row, term_area);
-}
-
-/// The buffer-level core of [`paint_ai_row`] (separated so the out-of-range
-/// clamp is unit-testable without a live terminal, task 010). Rows past the
-/// area's bottom are simply not painted (a grid/state desync must never
-/// panic the main thread).
-fn paint_ai_row_buf(buf: &mut Buffer, row: &AiRow, term_area: Rect) {
-    for (i, spans) in row.lines.iter().enumerate() {
-        let y = term_area.y + row.row as u16 + i as u16;
-        if y >= term_area.y + term_area.height {
-            break;
-        }
-        let mut x = 0u16;
-        for span in spans {
-            for ch in span.content.chars() {
-                if x >= term_area.width {
-                    break;
-                }
-                buf[(term_area.x + x, y)].set_char(ch).set_style(span.style);
-                x += 1;
-            }
-        }
-        while x < term_area.width {
-            buf[(term_area.x + x, y)]
-                .set_char(' ')
-                .set_style(Style::default().bg(theme::bg()));
-            x += 1;
-        }
-    }
-}
-
-/// The ghost-text suggestion to paint (task 018): the dim text starts at the
-/// shell cursor's cell, or — while a translation is in flight — a single
-/// spinner glyph sits at the row's end.
-struct GhostView {
-    /// The cursor's viewport row (the shell prompt row).
-    row: usize,
-    /// The cursor's viewport column (the text starts after it).
-    col: usize,
-    /// The dim suggestion text (empty while a spinner is shown).
-    text: String,
-    /// The in-flight spinner glyph (row end); `None` when a suggestion text
-    /// is shown.
-    spinner: Option<String>,
-}
-
-/// Paint the ghost-text suggestion (task 018): the dim text starts at the
-/// shell cursor's cell and is clipped at the row's edge (no wrap); while a
-/// suggestion is in flight a single spinner glyph sits at the row's end.
-/// Display-only — the PTY never receives ghost bytes.
-fn paint_ghost_buf(buf: &mut Buffer, view: &GhostView, term_area: Rect) {
-    let y = term_area.y + view.row as u16;
-    if y >= term_area.y + term_area.height {
-        return;
-    }
-    let style = Style::default()
-        .fg(theme::ansi(8))
-        .add_modifier(Modifier::DIM);
-    if let Some(glyph) = &view.spinner {
-        let x = term_area.x + term_area.width.saturating_sub(1);
-        buf[(x, y)]
-            .set_char(glyph.chars().next().unwrap_or(' '))
-            .set_style(style);
-        return;
-    }
-    for (x, ch) in (view.col as u16..).zip(view.text.chars()) {
-        if x >= term_area.width {
-            break;
-        }
-        buf[(term_area.x + x, y)].set_char(ch).set_style(style);
-    }
-}
-
-/// The style of the panel's user prompt line (`> …`): the topbar accent in
-/// bold, so the conversation's turns are easy to scan.
-fn panel_prompt_style() -> Style {
-    Style::default()
-        .fg(theme::ansi(6))
-        .add_modifier(Modifier::BOLD)
-}
-
-/// Append one finished panel turn to the transcript (task 058): the user's
-/// prompt, the head (reasoning marker, tool steps, notices), the answer as
-/// Markdown (the inline path's renderer), the error line, and a blank spacer.
-/// A text selection inside a Basher-drawn transcript (task 090, DC-077).
-///
-/// Coordinates are *body* lines and a character column within them — the lines
-/// a composer produced, not screen cells — so the selection survives the
-/// panel's scrolling and its streaming window, and the copied text is exactly
-/// what those lines contain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LineSelection {
-    /// Where the drag started.
-    anchor: (usize, usize),
-    /// Where the pointer is now.
-    head: (usize, usize),
-}
-
-impl LineSelection {
-    /// A fresh one-cell selection.
-    fn new(line: usize, column: usize) -> Self {
-        Self {
-            anchor: (line, column),
-            head: (line, column),
-        }
-    }
-
-    /// Move the moving end of the drag.
-    fn drag_to(&mut self, line: usize, column: usize) {
-        self.head = (line, column);
-    }
-
-    /// The selection in reading order, both ends inclusive.
-    fn range(&self) -> ((usize, usize), (usize, usize)) {
-        if self.anchor <= self.head {
-            (self.anchor, self.head)
-        } else {
-            (self.head, self.anchor)
-        }
-    }
-
-    /// The selected characters of `line` as `[from, to)`, or `None` when the
-    /// line is not part of the selection. `len` is the line's character count.
-    fn columns_on(&self, line: usize, len: usize) -> Option<(usize, usize)> {
-        let (start, end) = self.range();
-        if line < start.0 || line > end.0 {
-            return None;
-        }
-        let from = if line == start.0 { start.1 } else { 0 };
-        let to = if line == end.0 {
-            end.1.saturating_add(1)
-        } else {
-            len
-        };
-        let from = from.min(len);
-        let to = to.min(len);
-        (from < to).then_some((from, to))
-    }
-}
-
-/// Every character of a transcript line (its spans, in order).
-fn line_chars<'a>(line: &'a Line<'a>) -> impl Iterator<Item = char> + 'a {
-    line.spans.iter().flat_map(|span| span.content.chars())
-}
-
-/// The character range a display-cell range `[from, to)` covers (defect I,
-/// DC-091): a character is covered when its cells overlap the range, so a drag
-/// over a wide character selects the whole character and a click inside one
-/// selects it rather than nothing.
-#[must_use]
-fn cell_range_to_chars(line: &Line<'_>, from: usize, to: usize) -> (usize, usize) {
-    let mut acc = 0usize;
-    let mut first: Option<usize> = None;
-    let mut last = 0usize;
-    for (index, ch) in line_chars(line).enumerate() {
-        let start = acc;
-        let end = acc + cell_width(ch);
-        acc = end;
-        if end <= from || start >= to {
-            continue;
-        }
-        if first.is_none() {
-            first = Some(index);
-        }
-        last = index + 1;
-    }
-    match first {
-        Some(f) => (f, last),
-        None => (0, 0),
-    }
-}
-
-/// The text a line selection covers (task 090, DC-077), or `None` when it is
-/// empty (or only whitespace). Trailing blanks are trimmed — they are the
-/// renderer's padding, not something the user selected. The selection's
-/// columns are display cells (defect I, DC-091), so a drag over CJK/emoji
-/// maps to the right characters.
-#[must_use]
-fn line_selection_text(lines: &[Line<'_>], selection: LineSelection) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let Some((from, to)) = selection.columns_on(index, line_display_width(line)) else {
-            continue;
-        };
-        let (from_char, to_char) = cell_range_to_chars(line, from, to);
-        let piece: String = line_chars(line)
-            .skip(from_char)
-            .take(to_char.saturating_sub(from_char))
-            .collect();
-        parts.push(piece.trim_end().to_owned());
-    }
-    let text = parts.join("\n");
-    (!text.trim().is_empty()).then_some(text)
-}
-
-/// `line` with the display-cell range `[from, to)` in reverse video (task
-/// 090): the range is mapped to characters (defect I) and the spans are split
-/// at those boundaries, so the highlight covers exactly the selected
-/// characters whatever spans the renderer produced.
-#[must_use]
-fn selected_line(line: &Line<'static>, from: usize, to: usize) -> Line<'static> {
-    let (from, to) = cell_range_to_chars(line, from, to);
-    if from >= to {
-        return line.clone();
-    }
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(line.spans.len() + 2);
-    let mut index = 0usize;
-    for span in &line.spans {
-        let content: &str = span.content.as_ref();
-        let chars = content.chars().count();
-        let span_start = index;
-        let span_end = index + chars;
-        index = span_end;
-        if span_end <= from || span_start >= to {
-            spans.push(span.clone());
-            continue;
-        }
-        let local = |column: usize| column.saturating_sub(span_start).min(chars);
-        let (local_from, local_to) = (local(from), local(to));
-        let slice = |a: usize, b: usize| -> String {
-            content.chars().skip(a).take(b.saturating_sub(a)).collect()
-        };
-        if local_from > 0 {
-            spans.push(Span::styled(slice(0, local_from), span.style));
-        }
-        spans.push(Span::styled(
-            slice(local_from, local_to),
-            span.style.add_modifier(Modifier::REVERSED),
-        ));
-        if local_to < chars {
-            spans.push(Span::styled(slice(local_to, chars), span.style));
-        }
-    }
-    let mut selected = Line::from(spans);
-    selected.style = line.style;
-    selected
-}
-
-/// The visible window of the panel's body (task 090): `(start, count)` into the
-/// body lines for a viewport of `body_height` rows and a scroll offset
-/// (`scroll`, 0 = the newest lines). One function so the composer, the mouse
-/// and the selection agree on which body line a screen row holds.
-///
-/// `base` is the body length when the offset was anchored (`None` = follow the
-/// newest lines): while the user is scrolled back the window counts from that
-/// stable bottom, so output arriving below never drags the viewport (defect G).
-#[must_use]
-fn panel_body_window(
-    lines_len: usize,
-    body_height: usize,
-    scroll: usize,
-    base: Option<usize>,
-) -> (usize, usize) {
-    if body_height == 0 || lines_len == 0 {
-        return (lines_len, 0);
-    }
-    let max_start = lines_len.saturating_sub(body_height);
-    let count = body_height.min(lines_len);
-    let Some(base) = base else {
-        return (max_start, count);
-    };
-    if scroll == 0 {
-        return (max_start, count);
-    }
-    let anchor = base.saturating_sub(body_height).saturating_sub(scroll);
-    (anchor.min(max_start), count)
-}
-
-/// The body `(line, column)` a pointer position inside the panel points at
-/// (task 090), or `None` when it is outside the body rows. The frame's
-/// border and the header row keep the body clear of the panel's top edge:
-/// one column in from the left, two rows down from the top.
-#[must_use]
-fn panel_body_point(
-    area: Rect,
-    mouse: &MouseEvent,
-    window: (usize, usize),
-) -> Option<(usize, usize)> {
-    let (start, count) = window;
-    let body_x = area.x.saturating_add(1);
-    let body_y = area.y.saturating_add(2);
-    if mouse.row < body_y || mouse.column < body_x {
-        return None;
-    }
-    let row = usize::from(mouse.row - body_y);
-    if row >= count {
-        return None;
-    }
-    Some((start + row, usize::from(mouse.column - body_x)))
-}
-
-/// One committed panel turn (task 058, DC-045): the shared head composer, the
-/// answer, and the error/stopped tail — all fitted to `width`.
-fn push_panel_turn(lines: &mut Vec<Line<'static>>, turn: &PanelTurn, width: usize) {
-    // A committed panel turn: no spinner frame (the turn is over).
-    let head = TurnHead::static_head(&turn.input, turn.reasoning, &turn.activity, &turn.notes);
-    lines.extend(compose_turn_head(width, &head).0);
-    if turn.truncated {
-        // The 4 000-character cap dropped the head of this answer: say so
-        // instead of letting the tail read as the whole answer (defect F).
-        lines.extend(truncated_line(width));
-    }
-    push_panel_answer(lines, &turn.answer, width);
-    if let Some(tail) = tail_line(turn.error.as_deref()) {
-        lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
-    } else if turn.stopped {
-        // Task 086 (DC-073): a stopped panel turn says so, like the inline one.
-        lines.extend(wrap_head_line(
-            Line::styled(
-                crate::i18n::t("app-stopped-2").to_owned(),
-                style_for(TKind::Notice),
-            ),
-            HEAD_INDENT,
-            width,
-        ));
-    }
-    lines.push(Line::default());
-}
-
-/// The visible truncation marker line (defect F), dim like a notice.
-#[must_use]
-fn truncated_line(width: usize) -> Vec<Line<'static>> {
-    wrap_head_line(
-        Line::styled(truncated_marker(), auto_tag_style()),
-        HEAD_INDENT,
-        width,
-    )
-}
-
-/// The render-relevant slice of a *live* turn, fed to
-/// [`push_live_panel_turn`] — a plain struct so the live-turn layout (the
-/// compaction note's placement above all, defect B) is unit-testable without
-/// an `App` (which needs a terminal and a PTY).
-struct LivePanelTurn<'a> {
-    head: TurnHead<'a>,
-    /// The streamed answer's bounded window, with the block context its cut
-    /// removed (task 125) — the panel and the inline overlay share it, so the
-    /// panel cannot keep the defect.
-    answer: crate::ai::markdown::OverlayWindow,
-    /// Whether that bound clipped the answer (defect F).
-    answer_truncated: bool,
-    error: Option<&'a str>,
-    stopped: bool,
-    /// The compaction that ran before this turn started.
-    compaction: Option<&'a CompactionNote>,
-    /// The pending approval command, when a gate is up.
-    approval: Option<&'a str>,
-    describe: &'a DescribeState,
-    /// Whether that gate is deferred (task 108, DC-093): a program or a
-    /// full-screen app owns the tty, so the prompt is queued and must not
-    /// advertise its answer keys.
-    deferred: bool,
-}
-
-impl<'a> LivePanelTurn<'a> {
-    /// The panel's view of a running turn: the answer is cut to its last 80
-    /// lines (`PANEL_TURN_MAX_CHARS`-style cost bound) and the reasoning to
-    /// the last 60 raw lines, exactly as the pre-composer code did. The cut
-    /// carries the block/inline context it removed (task 125).
-    fn from_active(
-        turn: &'a ActiveTurn,
-        deferred: bool,
-        lane: &'a str,
-        queued: &'a [String],
-    ) -> Self {
-        let answer = turn.answer_context.overlay_window(&turn.answer, 80);
-        let answer_truncated = answer.clipped;
-        let reasoning_stream = if turn.reasoning_expanded {
-            last_raw_lines(&turn.reasoning_text, 60)
-        } else {
-            ""
-        };
-        Self {
-            head: TurnHead {
-                prompt: &turn.prompt,
-                reasoning: turn.reasoning,
-                activity: &turn.activity,
-                notes: &turn.notes,
-                frame: Some(turn.spinner_frame),
-                spinner_pending: turn_spinner_pending(turn),
-                reasoning_stream,
-                running: &turn.running,
-                lane,
-                queued,
-                go: turn.go,
-            },
-            answer,
-            answer_truncated,
-            error: error_of(turn.reason.as_ref()),
-            stopped: matches!(turn.reason, Some(FinishReason::Stopped)),
-            compaction: turn.compaction.as_ref(),
-            approval: turn
-                .approval_pending
-                .as_ref()
-                .map(|(_, command)| command.as_str()),
-            describe: &turn.describe,
-            deferred,
-        }
-    }
-}
-
-/// The compaction note's rows at `width` (task 022): the one-line marker plus
-/// the wrapped summary when expanded. A separate function so the *placement*
-/// rule (defect B) is visible: the note goes at the top of its own turn's
-/// body, never above all history.
-#[must_use]
-fn compaction_note_lines(note: &CompactionNote, width: usize) -> Vec<Line<'static>> {
-    let mut out = wrap_head_line(
-        Line::styled(note.line(), auto_tag_style()),
-        HEAD_INDENT,
-        width,
-    );
-    if note.expanded {
-        for piece in wrapped_reasoning_lines(&note.summary, width) {
-            out.push(Line::styled(piece, auto_tag_style()));
-        }
-    }
-    out
-}
-
-/// Append a live turn's body to the panel's lines (task 058) and return the
-/// row of its `> Reasoning…` marker within the *whole* body (DC-060). The
-/// compaction note is inserted at the top of **this turn's** body — after the
-/// committed history, before the head — matching `commit_transcript`'s
-/// `body.insert(0, …)` placement rather than splicing above all history
-/// (defect B). The marker arithmetic (`head_start + pos + note_count`) is
-/// preserved: the note still shifts the head down by exactly `note_count`.
-fn push_live_panel_turn(
-    lines: &mut Vec<Line<'static>>,
-    turn: &LivePanelTurn<'_>,
-    width: usize,
-) -> Option<usize> {
-    let head_start = lines.len();
-    let (head_lines, head_marker) = compose_turn_head(width, &turn.head);
-    lines.extend(head_lines);
-    let note_count = turn
-        .compaction
-        .map_or(0, |note| compaction_note_lines(note, width).len());
-    if let Some(note) = turn.compaction {
-        lines.splice(head_start..head_start, compaction_note_lines(note, width));
-    }
-    let marker = head_marker.map(|pos| head_start + pos + note_count);
-    if turn.answer_truncated {
-        lines.extend(truncated_line(width));
-    }
-    push_panel_window(lines, &turn.answer, width);
-    if let Some(tail) = tail_line(turn.error) {
-        lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
-    } else if turn.stopped {
-        lines.extend(wrap_head_line(
-            Line::styled(
-                crate::i18n::t("app-stopped-3").to_owned(),
-                style_for(TKind::Notice),
-            ),
-            HEAD_INDENT,
-            width,
-        ));
-    }
-    if let Some(command) = turn.approval {
-        lines.extend(compose_gate_lines(
-            width,
-            command,
-            turn.describe,
-            turn.deferred,
-        ));
-    }
-    lines.push(Line::default());
-    marker
-}
-
-/// Append an answer's Markdown, indented like the inline transcript (task
-/// 011/052): the same walker, the same width agreement, so a table or a list
-/// lays out identically in the panel and in the scrollback.
-fn push_panel_answer(lines: &mut Vec<Line<'static>>, answer: &str, width: usize) {
-    let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
-    let render_width = width.saturating_sub(indent);
-    // Task 125: the panel's own per-frame answer work, measured like the
-    // overlay's (the panel keeps its own 80-line window).
-    let answer_at = std::time::Instant::now();
-    let md = crate::ai::markdown::parse_with_width(answer, render_width);
-    lines.extend(crate::ai::markdown::indent_ratatui_lines(
-        crate::ai::markdown::to_ratatui_lines(&md, render_width),
-    ));
-    crate::trace::micros("panel answer", answer_at.elapsed());
-}
-
-/// Append a *live* turn's answer window to the panel (task 125): the same
-/// parse as [`push_panel_answer`], but the window carries the block context
-/// its cut removed — so a fence or a table that opened above the cut keeps
-/// its styling in the panel too, and the preamble's own rows are dropped.
-fn push_panel_window(
-    lines: &mut Vec<Line<'static>>,
-    window: &crate::ai::markdown::OverlayWindow,
-    width: usize,
-) {
-    let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
-    let render_width = width.saturating_sub(indent);
-    let answer_at = std::time::Instant::now();
-    let md = crate::ai::markdown::parse_windowed(
-        &window.text,
-        render_width,
-        (!window.table_maxima.is_empty()).then_some(window.table_maxima.as_slice()),
-    );
-    let mut answer_lines = crate::ai::markdown::to_ratatui_lines(&md, render_width);
-    answer_lines.drain(..window.preamble_lines.min(answer_lines.len()));
-    lines.extend(crate::ai::markdown::indent_ratatui_lines(answer_lines));
-    crate::trace::micros("panel answer", answer_at.elapsed());
-}
-
-/// The panel's prompt rows (task 058, defect D): a `> ` prefix, the editor
-/// buffer word-wrapped and windowed around the caret, and a reverse-video
-/// caret cell. Up to `max_rows` rows (`PANEL_PROMPT_MAX_ROWS` = 3) so a long
-/// prompt is readable while it is typed; the caret's row is reported so the
-/// paint can place the hardware cursor. Returns the rows and the caret's
-/// `(column, row)` within them.
-fn panel_input_line(
-    buffer: &str,
-    cursor: usize,
-    width: usize,
-    focused: bool,
-    max_rows: usize,
-) -> (Vec<Line<'static>>, (u16, u16)) {
-    const PROMPT: &str = "> ";
-    let prefix_len = PROMPT.chars().count();
-    if width <= prefix_len {
-        return (
-            vec![Line::from(vec![Span::styled(" ", ai_cursor_style())])],
-            (0, 0),
-        );
-    }
-    let prompt_style = if focused {
-        ai_prefix_style()
-    } else {
-        auto_tag_style()
-    };
-    let buf: Vec<char> = buffer.chars().collect();
-    let cursor = cursor.min(buf.len());
-    let trailing = cursor == buf.len();
-    let wrapped = crate::input::editor::wrap_buffer(
-        buffer,
-        cursor,
-        width - prefix_len,
-        width - prefix_len,
-        max_rows,
-    );
-    let mut rows: Vec<Line<'static>> = Vec::new();
-    for (row_index, &(start, end)) in wrapped.rows.iter().enumerate() {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        // The marker leads the first row; continuations get a hanging indent
-        // so the typed text aligns under itself (defect D).
-        if row_index == 0 {
-            spans.push(Span::styled(PROMPT.to_owned(), prompt_style));
-        } else {
-            spans.push(Span::raw(" ".repeat(prefix_len)));
-        }
-        for (j, ch) in buf[start..end].iter().enumerate() {
-            let is_caret = !trailing && row_index == wrapped.cursor_row && j == cursor - start;
-            spans.push(Span::styled(
-                ch.to_string(),
-                if is_caret {
-                    ai_cursor_style()
-                } else {
-                    Style::default()
-                },
-            ));
-        }
-        if trailing && row_index == wrapped.cursor_row {
-            spans.push(Span::styled(" ", ai_cursor_style()));
-        }
-        rows.push(Line::from(spans));
-    }
-    if rows.is_empty() {
-        // An empty buffer: one row, the marker and the caret cell.
-        rows.push(Line::from(vec![
-            Span::styled(PROMPT.to_owned(), prompt_style),
-            Span::styled(" ", ai_cursor_style()),
-        ]));
-    }
-    let caret_row = wrapped.cursor_row.min(rows.len().saturating_sub(1));
-    let column = (prefix_len + wrapped.cursor_col) as u16;
-    (rows, (column, caret_row as u16))
-}
-
-/// Paint the side panel (task 058): a Basher-owned surface in the chrome
-/// background (DC-046), a header row, the transcript, and the prompt rows.
-/// The panel wears the pickers' frame — a `bar_bg` fill behind an all-sides
-/// border — so the app pane's content can never bleed through its gaps; the
-/// header, body and prompt lay out in the block's inner rect, and while the
-/// panel has focus the hardware cursor sits on its caret.
-///
-/// The rows are partitioned explicitly inside that rect — header (row one),
-/// body, prompt (the bottom rows) — so a degenerate height can never paint a
-/// body row over the prompt row or the prompt over the header (defect H):
-/// the prompt takes at most `total - 1` rows and the body gets exactly what
-/// is left.
-fn paint_panel(f: &mut ratatui::Frame, area: Rect, view: PanelView, focused: bool) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let surface = Style::default().bg(theme::bar_bg()).fg(theme::fg());
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme::ansi(8)).bg(theme::bar_bg()))
-        .style(surface);
-    let inner = block.inner(area);
-    f.buffer_mut().set_style(area, surface);
-    f.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-    let total = usize::from(inner.height);
-    let prompt_rows = view.input.len().min(total.saturating_sub(1));
-    let body_rows = view.body.len().min(total.saturating_sub(1 + prompt_rows));
-    f.render_widget(
-        Paragraph::new(view.header).style(surface),
-        Rect::new(inner.x, inner.y, inner.width, 1),
-    );
-    if body_rows > 0 {
-        let body: Vec<Line<'static>> = view.body.into_iter().take(body_rows).collect();
-        f.render_widget(
-            Paragraph::new(body).style(surface),
-            Rect::new(
-                inner.x,
-                inner.y.saturating_add(1),
-                inner.width,
-                body_rows as u16,
-            ),
-        );
-    }
-    if prompt_rows > 0 {
-        let input: Vec<Line<'static>> = view.input.into_iter().take(prompt_rows).collect();
-        f.render_widget(
-            Paragraph::new(input).style(surface),
-            Rect::new(
-                inner.x,
-                inner
-                    .y
-                    .saturating_add(inner.height.saturating_sub(prompt_rows as u16)),
-                inner.width,
-                prompt_rows as u16,
-            ),
-        );
-    }
-    if focused {
-        let x = inner
-            .x
-            .saturating_add(view.cursor.0)
-            .min(inner.x + inner.width.saturating_sub(1));
-        let y = inner
-            .y
-            .saturating_add(view.cursor.1)
-            .min(inner.y + inner.height.saturating_sub(1));
-        f.set_cursor_position(ratatui::layout::Position { x, y });
-    }
-}
-
-/// The context ring's `(used, total)` for a conversation: the last assembled
-/// view's token count against the conversation's context size. `None` when no
-/// context size is configured (0 = unset) — the strip then renders no gauge
-/// at all (the ring lives only in the strip, owner decision).
-fn context_usage(session: &AiSession) -> Option<(usize, usize)> {
-    let total = session.state.context_size as usize;
-    (total > 0).then_some((session.state.last_view_tokens, total))
-}
-
 impl App {
     /// The context ring's `(used, total)` for the current sticky
     /// conversation. `None` when there is no conversation or no context size
     /// is configured.
     fn context_usage_of(&self) -> Option<(usize, usize)> {
         self.ai.as_ref().and_then(context_usage)
-    }
-
-    /// Start the "explain the last output" turn (task 017): the rolling
-    /// capture (what the user saw — 127 lines excluded), the cwd, and the
-    /// last known exit code (127, when the seam knows it) ride along in the
-    /// input itself. `Ctrl+X` and `:explain` share this path.
-    fn explain_last_output(&mut self) {
-        if self.turn.is_some() {
-            // A running turn owns the keyboard (the routing gate already
-            // excludes this; the guard keeps the method safe standalone and
-            // now speaks — the lane can reach `:explain` mid-turn, task 112).
-            self.notice = Some((
-                crate::i18n::t("app-a-turn-is-running-esc-stops-it-4").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        // Task 057: the rolling capture is a byte stream and cannot represent
-        // a cursor-addressed full-screen app. Ctrl+X is unreachable in app
-        // mode, but the command palette (the interim `Ctrl+Alt+B` menu) can
-        // still select `:explain`; refuse here so no turn can attach the
-        // misleading capture. Task 058 will replace this with a grid snapshot.
-        if self.app_owns_screen {
-            self.notice = Some((
-                crate::i18n::t("app-explain-is-unavailable-while-a-full-screen").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        if !AiAvailability::from_config(&self.config).is_enabled() {
-            self.notice = Some((
-                crate::i18n::t("app-ai-is-not-configured-3").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        if self.capture.is_empty() {
-            self.notice = Some((
-                crate::i18n::t("app-nothing-to-explain-run-a-command-first").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        let lines = self.capture.take_all();
-        let input = format_explain_input(&lines, self.pty.cwd().as_deref(), self.last_exit);
-        self.start_turn(input);
     }
 
     /// Start an agent turn for `input`, moving the sticky conversation into
@@ -10242,7 +5070,7 @@ impl App {
             self.notice = Some((
                 crate::i18n::ta(
                     "app-a-full-screen-app-owns-the-screen",
-                    &[("arg1", format!("{}", input::Chord::Panel.label()))],
+                    &[("arg1", format!("{}", crate::input::Chord::Panel.label()))],
                 )
                 .to_owned(),
                 Instant::now(),
@@ -10808,166 +5636,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// Handle a key while a turn is running: the PTY must not see it.
-    ///
-    /// With the approval prompt up (task 021), `y`/`Y` allows,
-    /// `n`/`N`/Enter/Esc deny (Enter defaults to no), `d`/`D` asks a small
-    /// model call to describe the command (the prompt stays up), and
-    /// `a`/`A` trusts the command's prefix for the rest of the session and
-    /// allows — except for dangerous commands, where `a` is refused and the
-    /// prompt stays up. Without the prompt, Esc stops the run, Tab toggles
-    /// the streamed reasoning text (collapsed by default), and every other
-    /// key is ignored.
-    fn handle_turn_key(&mut self, key: KeyEvent) {
-        if key.kind != KeyEventKind::Press {
-            return;
-        }
-        let approval_pending = self
-            .turn
-            .as_ref()
-            .is_some_and(|turn| turn.approval_pending.is_some());
-        let lane_empty = self.human.editor.is_empty();
-        // The human lane's keys come first (task 110, DC-095): typing during a
-        // turn edits the lane and never reaches the PTY (requirement 1), Enter
-        // submits it and never answers a pending approval (requirement 5), and
-        // Tab still toggles the reasoning while the lane is empty
-        // (requirement 6). The gate's own answer keys (`y`/`n`/`d`/`a`, `Esc`)
-        // are left to the approval branch below — the approval stays the only
-        // key consumer for them.
-        match lane_key_action(&key, approval_pending, lane_empty) {
-            LaneKey::Submit => {
-                self.submit_lane_line();
-                return;
-            }
-            LaneKey::Edit => {
-                self.edit_lane(key);
-                return;
-            }
-            LaneKey::Toggle => {
-                if let Some(turn) = &mut self.turn {
-                    if let Some(note) = &mut turn.compaction {
-                        note.expanded = !note.expanded;
-                    } else {
-                        turn.reasoning_expanded = !turn.reasoning_expanded;
-                    }
-                    self.dirty = true;
-                }
-                return;
-            }
-            LaneKey::Pass => {}
-        }
-        let Some(command) = self
-            .turn
-            .as_ref()
-            .and_then(|t| t.approval_pending.as_ref())
-            .map(|(_, c)| c.clone())
-        else {
-            // No prompt: Esc and Ctrl+C stop the run — and with a command
-            // running they cancel it too (task 111, DC-094): the key sets
-            // the flag and the UI thread sends the `kill_process`, because
-            // the tool is blocked in a status poll. Every other key was
-            // either the lane's (above) or is ignored. The stop keys never
-            // touch a command the *user* typed in the lane: `turn.running`
-            // holds the agent's own commands only (requirement 6).
-            if let Some(turn) = &mut self.turn {
-                if key.code == KeyCode::Esc
-                    || (key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL))
-                {
-                    let (running, force) = (!turn.running.is_empty(), turn.cancel.is_some());
-                    match stop_key_verb(running, force) {
-                        StopVerb::Stop => {
-                            if let Some(turn) = self.turn.as_mut() {
-                                turn.stop.store(true, Ordering::Relaxed);
-                            }
-                            self.dirty = true;
-                        }
-                        StopVerb::Cancel { force } => self.cancel_running_commands(force),
-                    }
-                }
-            }
-            return;
-        };
-        match classify_approval_key(key, &command) {
-            ApprovalKey::Allow => self.resolve_approval(ApprovalDecision::Allow),
-            ApprovalKey::Deny => self.resolve_approval(ApprovalDecision::Deny),
-            ApprovalKey::Describe => self.request_description(&command),
-            ApprovalKey::Trust {
-                trusted: true,
-                explicit: false,
-            } => {
-                let rule = self.turn.as_mut().and_then(|t| t.trust.add(&command));
-                // The step this allows carries the head's `auto` mark: a
-                // command the user trusted at the prompt ran without one
-                // (task 021's tag, kept honest).
-                if let Some(turn) = self.turn.as_mut() {
-                    turn.auto_approved.push(command.clone());
-                }
-                self.notice = Some((
-                    rule.map(|r| {
-                        crate::i18n::ta(
-                            "app-trust-r-is-now-auto-approved-this",
-                            &[("r", format!("{r}"))],
-                        )
-                    })
-                    .unwrap_or_else(|| crate::i18n::t("app-trust-nothing-to-add").to_owned()),
-                    Instant::now(),
-                ));
-                self.dirty = true;
-                self.resolve_approval(ApprovalDecision::Allow);
-            }
-            // `A` (task 109, DC-096): the exact command, this session. The
-            // user read the precise text, so this overrides the danger rule
-            // — the notice names both the command and the scope.
-            ApprovalKey::Trust {
-                trusted: true,
-                explicit: true,
-            } => {
-                let added = self
-                    .turn
-                    .as_mut()
-                    .and_then(|t| t.trust.add_explicit(&command));
-                if let Some(turn) = self.turn.as_mut() {
-                    turn.auto_approved.push(command.clone());
-                }
-                self.notice = Some((
-                    added.map_or_else(
-                        || crate::i18n::t("app-trust-nothing-to-add-2").to_owned(),
-                        |text| {
-                            crate::i18n::ta(
-                                "app-explicit-trust-text-is-allowed-for-this",
-                                &[("text", format!("{text}"))],
-                            )
-                        },
-                    ),
-                    Instant::now(),
-                ));
-                self.dirty = true;
-                self.resolve_approval(ApprovalDecision::Allow);
-            }
-            ApprovalKey::Trust {
-                trusted: false,
-                explicit: false,
-            } => {
-                // Hard deny (DC-028): `a` never silently trusts a dangerous
-                // command — and it names the two real escapes instead of
-                // dead-ending (task 109, DC-096, requirement 6).
-                self.notice = Some((
-                    crate::i18n::t("app-dangerous-commands-can-t-be-trusted-with").to_owned(),
-                    Instant::now(),
-                ));
-                self.dirty = true;
-            }
-            // Unreachable today (`A` is always trusted, `a` is the only
-            // explicit:false producer); kept so the pair stays exhaustive.
-            ApprovalKey::Trust {
-                trusted: false,
-                explicit: true,
-            } => {}
-            ApprovalKey::Ignore => {}
-        }
-    }
-
     /// Whether the human lane holds anything (task 110, DC-095): the text
     /// being typed or a queued prompt. An inactive lane is invisible and
     /// byte-neutral — the pre-lane behaviour, exactly.
@@ -11021,7 +5689,7 @@ impl App {
         let destination = lane_submit(
             &line,
             &|word| self.known_commands.contains(word),
-            input::intent::Context {
+            crate::input::intent::Context {
                 ai_enabled: ai_on,
                 after_ai: self.last_was_ai,
             },
@@ -11132,57 +5800,6 @@ impl App {
         }
     }
 
-    /// An ↑/↓ key at the shell prompt: walk Basher's own recall list (BR-016).
-    /// Returns `true` when the key was consumed (the shell never sees it).
-    /// Every other key ends a browse, exactly as readline resets its position on
-    /// an edit; ↑/↓ over the lane or a running turn are left alone.
-    fn recall_key(&mut self, key: &KeyEvent) -> bool {
-        let dir = match (key.modifiers.is_empty(), key.code) {
-            (true, KeyCode::Up) => Some(RecallDir::Back),
-            (true, KeyCode::Down) => Some(RecallDir::Forward),
-            _ => None,
-        };
-        let Some(dir) = dir else {
-            self.recall_cursor = None;
-            return false;
-        };
-        // The lane and a running turn own their own lines (handled earlier): a
-        // shell recall must not be typed into a surface that is not the shell's.
-        if self.lane_active() || self.turn.is_some() {
-            return false;
-        }
-        self.ensure_recall_loaded();
-        if self.recall.is_empty() {
-            return false;
-        }
-        if self.recall_cursor.is_none() && dir == RecallDir::Forward {
-            // ↓ with nothing being browsed is the shell's own (a no-op there).
-            return false;
-        }
-        if self.recall_cursor.is_none() {
-            self.recall_stash = self.watcher.line().to_owned();
-        }
-        let (cursor, entry) =
-            recall_step(&self.recall, self.recall_cursor, &self.recall_stash, dir);
-        self.recall_cursor = cursor;
-        if let Some(text) = entry {
-            // Kill whatever the shell line holds, type the recalled line, and
-            // sync the mirror so the next Enter mirrors it exactly.
-            let mut bytes = Vec::with_capacity(1 + text.len());
-            bytes.extend_from_slice(KILL_LINE);
-            bytes.extend_from_slice(text.as_bytes());
-            let _ = self.pty.writer().write(&bytes);
-            self.watcher.sync(&text);
-            self.ghost.abort();
-            self.ghost_input_at = None;
-            self.ghost_pending_at = None;
-            self.ghost_remembered = false;
-            self.ghost_stale = false;
-            self.dirty = true;
-        }
-        true
-    }
-
     /// The bookkeeping a human shell line gets, wherever it was submitted
     /// from (task 110, DC-095): the sticky-conversation flags, the shell log
     /// the next turn's context is built from, the prompt accent, and the
@@ -11247,65 +5864,6 @@ impl App {
             self.dirty = true;
         }
         self.human_lease = None;
-    }
-
-    /// Whether the human lane owns this key at the *shell prompt* (task 110,
-    /// DC-095): the lane is active, no panel or full-screen app owns the
-    /// screen, AI mode is off (its own editor owns the prompt row), and the
-    /// key is one of the lane's — Enter, Esc, or an editing key. `:` is lane
-    /// text too (task 112): the submit path runs the built-in, so
-    /// `:settings` and the command list stay reachable while a queue waits,
-    /// and a line is never split between bash and the lane.
-    #[must_use]
-    fn prompt_lane_owns(&self, key: &KeyEvent) -> bool {
-        if key.kind != KeyEventKind::Press
-            || self.panel_open
-            || self.app_owns_screen
-            || self.ai_mode
-            || !self.lane_active()
-        {
-            return false;
-        }
-        if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
-            return true;
-        }
-        is_lane_edit_key(key)
-    }
-
-    /// The lane's keys at the shell prompt (task 110, DC-095). `Esc` is the
-    /// documented drop: it clears the line being typed first, then the queue
-    /// — most-local first, one step per press.
-    fn handle_prompt_lane_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Enter => self.submit_lane_line(),
-            KeyCode::Esc => self.lane_escape(),
-            _ => self.edit_lane(key),
-        }
-    }
-
-    /// `Esc` on an active lane at the prompt (task 110, DC-095): clear the
-    /// line being typed, or — when it is already empty — drop the queue. The
-    /// queue is only ever dropped explicitly, and the offer line names this
-    /// key.
-    fn lane_escape(&mut self) {
-        if !self.human.editor.is_empty() {
-            self.human.editor.clear();
-            self.dirty = true;
-            return;
-        }
-        let dropped = self.human.queue.len();
-        if dropped > 0 {
-            self.human.queue.clear();
-            crate::trace::log(format!("human lane: dropped {dropped} queued prompt(s)"));
-            self.notice = Some((
-                crate::i18n::ta(
-                    "app-dropped-dropped-queued-prompt-s",
-                    &[("dropped", format!("{dropped}"))],
-                ),
-                Instant::now(),
-            ));
-            self.dirty = true;
-        }
     }
 
     /// Run the next queued assistant prompt (task 110, DC-095): the offer's
@@ -11421,88 +5979,6 @@ impl App {
         ai_exists && !turn_running
     }
 
-    /// Ctrl+K (task 022): open the compaction steering prompt
-    /// `compact ▸ …`. A running turn owns the keyboard (a no-op); with no
-    /// conversation there is nothing to compact (a notice).
-    fn open_compaction(&mut self) {
-        // A running turn owns the keyboard: a no-op.
-        if self.turn.is_some() {
-            return;
-        }
-        if !Self::can_compact(self.ai.is_some(), self.turn.is_some()) {
-            self.notice = Some((
-                crate::i18n::t("app-no-conversation-to-compact-start-an-ai").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        self.compact_open = true;
-        self.compact_editor.clear();
-        self.dirty = true;
-    }
-
-    /// The keys of the compaction steering prompt (task 022): Enter
-    /// submits (an empty steering text means the default summary), Esc
-    /// cancels, the editor keys edit the line. Returns `true` when the key
-    /// was consumed (the shell never sees it while the prompt is open).
-    fn handle_compact_key(&mut self, key: KeyEvent) -> bool {
-        if key.kind != KeyEventKind::Press {
-            return false;
-        }
-        match key.code {
-            KeyCode::Enter => {
-                self.submit_compaction();
-                true
-            }
-            KeyCode::Esc => {
-                self.cancel_compaction();
-                true
-            }
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.compact_editor.home();
-                true
-            }
-            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.compact_editor.end();
-                true
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.compact_editor.insert(c);
-                true
-            }
-            KeyCode::Backspace => {
-                self.compact_editor.backspace();
-                true
-            }
-            KeyCode::Delete => {
-                self.compact_editor.delete();
-                true
-            }
-            KeyCode::Left => {
-                self.compact_editor.left();
-                true
-            }
-            KeyCode::Right => {
-                self.compact_editor.right();
-                true
-            }
-            KeyCode::Home => {
-                self.compact_editor.home();
-                true
-            }
-            KeyCode::End => {
-                self.compact_editor.end();
-                true
-            }
-            _ => false,
-        }
-    }
-
     fn cancel_compaction(&mut self) {
         self.compact_open = false;
         self.compact_editor.clear();
@@ -11523,41 +5999,6 @@ impl App {
             Some(steering)
         };
         self.submit_compaction_with(crate::agent::compaction::DEFAULT_KEEP_TURNS, steering);
-    }
-
-    /// `:compress [focus]` (task 046): compact the conversation on demand.
-    /// Unlike Ctrl+K this keeps only the last exchange verbatim — the
-    /// strongest "replace the context with a summary" form, which is what
-    /// `:compress` is for. The full transcript stays in the session's
-    /// sidecar, so nothing is lost.
-    fn compress_now(&mut self, focus: Option<String>) {
-        if self.turn.is_some() {
-            self.notice = Some((
-                crate::i18n::t("app-a-turn-is-running-wait-for-it").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        if self.ai.is_none() {
-            self.notice = Some((
-                crate::i18n::t("app-no-conversation-to-compress-start-an-ai").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        // A context size is what the engine divides by; without it there is
-        // nothing to measure (and the summary call would still cost a call).
-        if crate::agent::compaction::auto_threshold(self.config.llm.context_size).is_none() {
-            self.notice = Some((
-                crate::i18n::t("app-compaction-needs-a-context-size-set-one").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        self.submit_compaction_with(COMPRESS_KEEP_TURNS, focus);
     }
 
     /// The compaction engine's submit path (task 022, shared by Ctrl+K and
@@ -11641,31 +6082,6 @@ impl App {
                 }
             }
             self.dirty = true;
-        }
-    }
-
-    /// The keys of the compacted-context note (task 022): Tab toggles the
-    /// full summary (the reasoning-collapse interaction), Esc/Enter
-    /// dismiss the line. Other keys fall through to the normal routing —
-    /// the note is display-only. Returns `true` when the key was consumed.
-    fn handle_compact_note_key(&mut self, key: &KeyEvent) -> bool {
-        if key.kind != KeyEventKind::Press {
-            return false;
-        }
-        match key.code {
-            KeyCode::Tab => {
-                if let Some(note) = &mut self.compact_note {
-                    note.expanded = !note.expanded;
-                    self.dirty = true;
-                }
-                true
-            }
-            KeyCode::Esc | KeyCode::Enter => {
-                self.compact_note = None;
-                self.dirty = true;
-                true
-            }
-            _ => false,
         }
     }
 
@@ -12188,701 +6604,6 @@ impl App {
         }
     }
 
-    /// Resolve the open `:go` confirmation with a key press (task 109,
-    /// DC-096): `y` accepts, `n`/`N`/`Esc` cancels with a notice. Returns
-    /// whether the key was the gate's — a `false` means the caller must let
-    /// the key through, which is what lets a repeat `:go` confirm.
-    fn handle_go_choice_key(&mut self, key: KeyEvent) -> bool {
-        let Some(choice) = self.go_choice.clone() else {
-            return false;
-        };
-        match go_choice_decision(&key) {
-            Some(ChoiceDecision::Accept) => {
-                self.enable_go();
-                true
-            }
-            Some(ChoiceDecision::Decline) => {
-                self.go_choice = None;
-                self.notice = Some((
-                    crate::i18n::t("app-auto-not-enabled").to_owned(),
-                    Instant::now(),
-                ));
-                self.dirty = true;
-                true
-            }
-            // Not the gate's key: the prompt line stays up and the key goes
-            // on to the normal dispatch (`:go` again, in particular).
-            _ => {
-                self.go_choice = Some(choice);
-                false
-            }
-        }
-    }
-
-    /// Toggle AFK mode (task 025, DC-030) via `:afk`.    ///
-    /// AFK is an approval-policy overlay: while it is on, read-only commands
-    /// auto-run and every other command is gated (the trust prefixes still
-    /// auto-approve; the hard-deny set always asks). It never changes the
-    /// conversation's semantics (DC-021), never overrides read-only mode
-    /// (DC-017), and never touches the AI-off shell path.
-    ///
-    /// Semantics:
-    /// - AI disabled → a notice, the flag is untouched.
-    /// - A running turn owns the flag: `:afk` mid-turn is refused — the
-    ///   turn's end (natural, Esc, or error) always exits AFK, so Esc is
-    ///   the early-exit path.
-    /// - Toggling opens (or closes) an AFK window on the sticky session;
-    ///   with no conversation the flag is armed and inert until the first
-    ///   turn starts (the window then opens at turn start).
-    fn toggle_afk(&mut self) {
-        if !AiAvailability::from_config(&self.config).is_enabled() {
-            self.notice = Some((
-                crate::i18n::t("app-ai-is-not-configured-afk-needs-it").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        if self.turn.is_some() {
-            self.notice = Some((
-                crate::i18n::t("app-afk-rides-the-running-turn-press-esc").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        self.afk = !self.afk;
-        if let Some(session) = &mut self.ai {
-            session.afk = self.afk;
-            if self.afk {
-                session.afk_windows.push(crate::ai::session::AfkWindow {
-                    entered: now,
-                    exited: None,
-                });
-            } else if let Some(open) = session
-                .afk_windows
-                .iter_mut()
-                .rev()
-                .find(|window| window.exited.is_none())
-            {
-                open.exited = Some(now);
-            }
-        }
-        self.notice = Some((
-            if self.afk {
-                crate::i18n::t("app-afk-on-read-only-commands-auto-run").to_owned()
-            } else {
-                crate::i18n::t("app-afk-off").to_owned()
-            },
-            Instant::now(),
-        ));
-        self.dirty = true;
-    }
-
-    /// Start a fresh conversation (task 034, DC-033) via `:new`: the
-    /// explicit reset that replaces the real-command expiry DC-016 had.
-    ///
-    /// Semantics:
-    /// - AI disabled → a notice, nothing to reset.
-    /// - A running turn owns the keyboard: `:new` mid-turn is refused —
-    ///   Esc stops the turn, then `:new` works.
-    /// - With a conversation: it is persisted first (so `:resume` can find
-    ///   it), then the sticky session, its context gauge, the pending line,
-    ///   and the shell log are cleared — the next turn starts fresh.
-    /// - Without one: a notice that there is nothing to clear.
-    fn start_new_conversation(&mut self) {
-        if !AiAvailability::from_config(&self.config).is_enabled() {
-            self.notice = Some((
-                crate::i18n::t("app-ai-is-not-configured-new-needs-it").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        if self.turn.is_some() {
-            self.notice = Some((
-                crate::i18n::t("app-a-turn-is-running-press-esc-to").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        if self.ai.is_none() {
-            self.notice = Some((
-                crate::i18n::t("app-no-conversation-to-clear-the-next-turn").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        self.persist_conversation();
-        self.ai = None;
-        self.context_usage = None;
-        self.pending = PendingLine::new();
-        self.shell_log.clear();
-        self.notice = Some((
-            crate::i18n::t("app-new-conversation-started-the-old-one-is").to_owned(),
-            Instant::now(),
-        ));
-        self.dirty = true;
-    }
-
-    /// Render the current session as a Markdown transcript (task 024) and
-    /// write it to `~/basher-session-<timestamp>.md` (`clip == false`) or
-    /// to the clipboard via an OSC 52 escape on the app's own stdout
-    /// (`clip == true`). The live conversation is exported when one is
-    /// active, otherwise the most recent persisted record; the journal
-    /// lines of this launch are interleaved chronologically (with it). The
-    /// export never carries privacy-redacted contents (DC-024). The result
-    /// is reported as a notice.
-    fn export_session(&mut self, clip: bool) {
-        let source = match &self.ai {
-            Some(session) => Some(crate::export::ExportSource::from_state(
-                &session.state,
-                &session.started_at,
-                &self.config.llm.model,
-                session.read_only,
-            )),
-            None => crate::ai::persistence::sessions_dir()
-                .and_then(|dir| crate::ai::persistence::load_latest(&dir))
-                .map(|record| crate::export::ExportSource::from_record(&record)),
-        };
-        let Some(source) = source else {
-            self.notice = Some((
-                crate::i18n::t("app-no-session-to-export-start-an-ai").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        };
-
-        // The journal of this launch: the human shell lines that interleave
-        // with the transcript (empty when journaling is off — the export is
-        // then the AI turns only).
-        let journal = crate::journal::get()
-            .map(|j| j.read_records_for(j.session()))
-            .unwrap_or_default();
-
-        let markdown = crate::export::transcript_markdown(&source, &journal);
-
-        if clip {
-            self.notice = Some((
-                match write_clipboard(&markdown) {
-                    Ok(()) => crate::i18n::ta(
-                        "app-exported-line-s-to-the-clipboard",
-                        &[("arg1", format!("{}", markdown.lines().count()))],
-                    ),
-                    Err(err) => err,
-                },
-                Instant::now(),
-            ));
-        } else {
-            let Some(path) = crate::export::export_path(chrono::Local::now()) else {
-                self.notice = Some((
-                    crate::i18n::t("app-export-failed-no-home-directory").to_owned(),
-                    Instant::now(),
-                ));
-                self.dirty = true;
-                return;
-            };
-            self.notice = Some((
-                match crate::export::write_file(&path, &markdown) {
-                    Ok(()) => crate::i18n::ta(
-                        "app-exported-to",
-                        &[("arg1", format!("{}", path.display()))],
-                    ),
-                    Err(err) => {
-                        crate::i18n::ta("app-export-failed-err", &[("err", format!("{err}"))])
-                    }
-                },
-                Instant::now(),
-            ));
-        }
-        self.dirty = true;
-    }
-
-    /// Draw the terminal grid (below the HUD) plus the HUD row, and position
-    /// the hardware cursor at the shell's cursor. While a turn is running, the
-    /// AI transcript is drawn inline — plain lines directly below the shell's
-    /// cursor (DC-019) — in the same view.
-    /// The modal transition this frame (task 102, DC-089). It never fires
-    /// for a gate, the transcript or the compact editor — a decision surface
-    /// is never animated (DC-073).
-    fn modal_transition(&mut self, picker: Option<Rect>) -> ModalTransition {
-        let transition = match (self.modal_rect, picker) {
-            (None, Some(rect)) => ModalTransition::Open(rect),
-            (Some(rect), None) => {
-                // The exit's cells are the picker's last composed frame,
-                // cached while it was on screen (ratatui 0.30 exposes no
-                // previous-frame buffer). A missing cache (it cannot happen
-                // — the cache is set on the open frame) degrades to blank
-                // cells: the exit is then invisible, which is the same as
-                // no animation at all.
-                let cells = self
-                    .modal_cells
-                    .take()
-                    .unwrap_or_else(|| Buffer::empty(rect));
-                ModalTransition::Close { rect, cells }
-            }
-            // Two pickers never coexist (opening one is a no-op while
-            // another owns the overlay), so a swap cannot happen here.
-            _ => ModalTransition::None,
-        };
-        self.modal_rect = picker;
-        transition
-    }
-
-    /// The in-grid picker that owns the overlay right now, and where it
-    /// will be drawn (task 102): `None` when no picker is open. The rect
-    /// comes from [`overlay_area`] — the same geometry the overlay is
-    /// actually drawn with.
-    fn picker_rect(&self, overlay: &Option<Overlay>, main_area: Rect) -> Option<Rect> {
-        if self.palette.is_some()
-            || self.undo_view.is_some()
-            || self.history_view.is_some()
-            || self.resume_view.is_some()
-            || self.info_view.is_some()
-        {
-            overlay.as_ref().and_then(|o| overlay_area(o, main_area))
-        } else {
-            None
-        }
-    }
-
-    fn draw(&mut self) -> Result<(), AppError> {
-        // The tty winsize is the source of truth, and `terminal.draw`
-        // auto-resizes its buffers to the *live* backend size before the
-        // render callback runs. The layout and the state machine must
-        // therefore converge to that same size first: a resize that changed
-        // the tty between event polls would otherwise desync the buffer (new
-        // size) from the grid (old size), and an out-of-bounds `Buffer`
-        // index panics the main thread (task 010).
-        let size = self.terminal.size().map_err(AppError::Io)?;
-        let (width, height) = (size.width, size.height);
-        if (width, height) != self.size {
-            self.size = (width, height);
-            // Task 058: the grid and the PTY follow the *layout* — the app
-            // pane while the panel is open, the full width otherwise.
-            self.apply_layout()?;
-        }
-        let full_rect = Rect::new(0, 0, width, height);
-        // Top HUD row, the shell grid, and the bottom status strip (task
-        // 016). Both reserved rows are painted every frame from the first
-        // one, so the grid never shifts mid-session.
-        // Task 053: one row of *terminal* background separates each bar from
-        // the grid. The bars themselves take the theme's bar surface (a subtle
-        // step from the terminal background), so they read as Basher's chrome
-        // while the spacing reads as the terminal.
-        let chunks = Layout::vertical([
-            Constraint::Length(1), // topbar
-            Constraint::Length(1), // gap: terminal background
-            Constraint::Min(0),    // the terminal grid
-            Constraint::Length(1), // gap: terminal background
-            Constraint::Length(1), // status strip
-        ]);
-        let areas = chunks.split(full_rect);
-        let hud_area: Rect = areas[0];
-        let top_gap: Rect = areas[1];
-        let term_area: Rect = areas[2];
-        let bottom_gap: Rect = areas[3];
-        let strip_area: Rect = areas[4];
-
-        // Task 058: the split layout. The app pane keeps the grid; the side
-        // panel is Basher's own surface to its right, one column of terminal
-        // background away. With the panel closed both are the full area, so
-        // the unsplit path stays byte-identical to DC-046's layout.
-        let (main_area, panel_area) = if self.panel_open {
-            split_areas(term_area)
-        } else {
-            (term_area, None)
-        };
-        let panel_view = panel_area.map(|area| self.compose_panel_view(area));
-        // The gap column between the panes (and the panel's own background)
-        // is painted inside the frame.
-
-        // The AI-mode editor (DC-021, task 011): Basher paints the prompt
-        // row itself while AI mode is on (and no turn / choice owns the
-        // view). Composed *before* the overlay so the anchor below can shift
-        // past a multi-row editor, and before the draw call so the closure
-        // never borrows `self` (the grid's `&mut` state borrow would conflict
-        // with it).
-        let ai_row = self.compose_ai_row_view(main_area);
-        let editor_extra_rows = ai_row.as_ref().map_or(0, AiRow::extra_rows);
-
-        // Ghost text (task 018): the dim suggestion on the shell cursor's
-        // row, composed *before* the draw call (as above). Display-only —
-        // the PTY never receives ghost bytes.
-        let ghost_view = self.compose_ghost_view(main_area);
-
-        // The inline transcript overlay (a turn is running), composed
-        // *before* the draw call (as above).
-        let overlay = self.compose_overlay(main_area, editor_extra_rows);
-
-        // The modal entrance/exit (task 102, DC-089): when a picker just
-        // opened or closed between the last draw and this one, resolve its
-        // transition. An open snapshots the picker's cells inside the draw
-        // (they exist only once the frame is composed); a close uses the
-        // cached snapshot of the picker's last composed frame. Gates, the
-        // transcript and the compact editor never transition — a decision
-        // surface is never animated (DC-073).
-        let picker = self.picker_rect(&overlay, main_area);
-        let modal_transition = self.modal_transition(picker);
-
-        // The `> Reasoning…` markers' absolute screen rows (DC-060): stored
-        // here, between the compose and the draw, so the mouse handler can
-        // hit-test them without recomposing the overlay (the same pattern as
-        // the topbar's `hovered`).
-        self.overlay_reasoning_row = overlay
-            .as_ref()
-            .map(|o| overlay_reasoning_screen_row(o, main_area.y))
-            .flatten();
-        self.panel_reasoning_row = panel_view
-            .as_ref()
-            .map(|v| {
-                panel_reasoning_screen_row(v.reasoning_row, panel_area.map(|a| a.y).unwrap_or(0))
-            })
-            .flatten();
-
-        // The topbar's state and hover highlight, composed *before* the
-        // draw call so the closure never borrows `self` (as above). Task 086
-        // (DC-073): a running turn does *not* disable the hover — the click
-        // works during a turn (the modal surfaces stay reachable), so the
-        // affordance has to say so. Only a modal/gate that owns the screen
-        // (which already ignores the pointer) stops the highlight.
-        let topbar_state = self.topbar_state();
-        let topbar_hover = if self.quote_choice.is_none()
-            && self.exit_choice.is_none()
-            && self.go_choice.is_none()
-            && self.undo_view.is_none()
-            && self.history_view.is_none()
-        {
-            self.hovered
-        } else {
-            None
-        };
-
-        // The status strip's state, composed *before* the draw call (as
-        // above).
-        let strip_state = self.strip_state();
-        // Focus is read before the draw closure (the grid's `&mut` borrow
-        // must be the only mutable access while it runs).
-        let panel_focused = self.panel_focus == PaneFocus::Panel;
-        // The animation clock (task 097): one instant for every effect's
-        // post-pass this frame, read before the closure borrows `self`.
-        let anim_now = Instant::now();
-
-        self.terminal
-            .draw(|f| {
-                // Reset the buffer so stale cells from the previous frame do
-                // not persist (we redraw the full grid every frame).
-                f.buffer_mut().reset();
-
-                // The gaps keep the terminal's own background (task 053): the
-                // space between a bar and the grid must not look like a
-                // stretched bar.
-                let terminal_bg = Style::default().bg(theme::bg());
-                f.buffer_mut().set_style(top_gap, terminal_bg);
-                f.buffer_mut().set_style(bottom_gap, terminal_bg);
-                // Task 058: the column between the app pane and the panel is
-                // terminal background — the vertical twin of DC-046's gaps.
-                if let Some(panel) = panel_area {
-                    f.buffer_mut().set_style(
-                        Rect::new(
-                            panel.x.saturating_sub(PANEL_GAP_COLS),
-                            panel.y,
-                            PANEL_GAP_COLS,
-                            panel.height,
-                        ),
-                        terminal_bg,
-                    );
-                }
-
-                // The terminal grid (always rendered, into the app pane).
-                let term = self.state.term();
-                render::draw(f.buffer_mut(), term, main_area);
-
-                // Position the hardware cursor: at the AI-mode editor cursor
-                // (the row is painted below), else at the shell's cursor.
-                // Every position is clamped to the area: an out-of-range
-                // cursor (a grid/state desync) must never panic the main
-                // thread (task 010).
-                let content = term.renderable_content();
-                let offset = term.grid().display_offset();
-                if let Some(row) = &ai_row {
-                    paint_ai_row(f, row, main_area);
-                    // The caret's screen row: the editor's start row plus its
-                    // offset within the wrapped layout.
-                    let caret_row = row.row.saturating_add(row.cursor.0);
-                    if caret_row < main_area.height as usize {
-                        let x = main_area.x
-                            + (row.cursor.1 as u16).min(main_area.width.saturating_sub(1));
-                        f.set_cursor_position(ratatui::layout::Position {
-                            x,
-                            y: main_area.y + caret_row as u16,
-                        });
-                    }
-                } else if content.cursor.shape != CursorShape::Hidden {
-                    if let Some(viewport) =
-                        alacritty_terminal::term::point_to_viewport(offset, content.cursor.point)
-                    {
-                        if viewport.line < main_area.height as usize
-                            && viewport.column.0 < main_area.width as usize
-                        {
-                            let x = main_area.x + viewport.column.0 as u16;
-                            let y = main_area.y + viewport.line as u16;
-                            f.set_cursor_position(ratatui::layout::Position { x, y });
-                        }
-                    }
-                }
-
-                // Ghost text (task 018): the dim suggestion after the shell
-                // cursor, clipped at the row's edge (display-only).
-                if let Some(gv) = &ghost_view {
-                    paint_ghost_buf(f.buffer_mut(), gv, main_area);
-                }
-
-                // The inline transcript overlay (plain lines below the cursor).
-                if let Some(ov) = &overlay {
-                    draw_overlay(f, ov, main_area);
-                }
-
-                // The side panel (task 058): Basher-owned surface beside the
-                // app. The hardware cursor moves into its prompt row only
-                // while the panel has focus, so the app's caret and the
-                // panel's caret can never be visible at once.
-                if let (Some(area), Some(view)) = (panel_area, panel_view) {
-                    paint_panel(f, area, view, panel_focused);
-                }
-
-                // Topbar row on top: clickable segments (left) + system
-                // info (right), with the `(AI active)` badge while a turn
-                // runs or AI mode is on. The context ring is deliberately not
-                // here: it lives in the bottom strip only (one gauge, one
-                // percentage).
-                hud::draw(f, hud_area, &topbar_state, topbar_hover);
-
-                // The bottom status strip (task 016): a read-only summary
-                // of mode, context, usage and cwd.
-                hud::strip::draw(f, strip_area, &strip_state);
-
-                // Short-lived one-line notice, bottom-left (e.g. an unknown
-                // built-in `:`-command).
-                if let Some((msg, _)) = &self.notice {
-                    let text_width = msg.chars().count() as u16;
-                    let width = (text_width + 2).min(main_area.width);
-                    let y = main_area.y + main_area.height.saturating_sub(1);
-                    let area = Rect::new(main_area.x, y, width, 1);
-                    let style = Style::default()
-                        .fg(theme::ansi(1))
-                        .bg(theme::bg())
-                        .add_modifier(Modifier::DIM);
-                    // Left/right borders only: a one-row box has no room for
-                    // top/bottom borders.
-                    let block = Block::default()
-                        .borders(Borders::LEFT | Borders::RIGHT)
-                        .style(style);
-                    let inner = block.inner(area);
-                    f.render_widget(block, area);
-                    f.render_widget(ratatui::widgets::Paragraph::new(msg.as_str()), inner);
-                }
-
-                // Animations (task 097, DC-084): the last pass over the
-                // composed frame, so an effect can mask or overdraw any
-                // surface. Nothing running → no buffer work at all.
-                let frame_area = f.area();
-                // The modal entrance/exit (task 102, DC-089): the effect
-                // starts with the picker's own cells. `buffer_mut` is the
-                // only buffer access `Frame` exposes — read-only use, taken
-                // after the frame is fully composed.
-                match modal_transition {
-                    ModalTransition::Open(rect) => {
-                        let cells = crate::anim::snapshot(f.buffer_mut(), rect);
-                        // Keep the exit's source fresh from the first frame
-                        // on (the exit must show the picker as it was last
-                        // composed).
-                        self.modal_cells = Some(cells.clone());
-                        self.animations.start(
-                            crate::anim::EffectId::Modal,
-                            crate::anim::Goal::Modal {
-                                rect,
-                                open: true,
-                                cells,
-                            },
-                            anim_now,
-                        );
-                    }
-                    ModalTransition::Close { rect, cells } => {
-                        self.animations.start(
-                            crate::anim::EffectId::Modal,
-                            crate::anim::Goal::Modal {
-                                rect,
-                                open: false,
-                                cells,
-                            },
-                            anim_now,
-                        );
-                    }
-                    ModalTransition::None => {
-                        // No transition, but the picker may be on screen:
-                        // keep the exit's snapshot current every frame
-                        // (ratatui 0.30 exposes no previous-frame buffer).
-                        if let Some(rect) = picker {
-                            self.modal_cells = Some(crate::anim::snapshot(f.buffer_mut(), rect));
-                        }
-                    }
-                }
-                self.animations.paint(f.buffer_mut(), frame_area, anim_now);
-            })
-            .map_err(AppError::Io)?;
-
-        Ok(())
-    }
-
-    /// Open the scrollable reply overlay (BR-017) with a `:`-command's listing.
-    /// Replaces the one-line notice for `:notes`/`:memory`/`:skills`: the reply
-    /// stays until Esc and can be scrolled, so a long listing is readable.
-    fn open_info(&mut self, lines: Vec<String>) {
-        self.info_view = Some(InfoView {
-            text: lines.join("\n"),
-            scroll: 0,
-        });
-        self.dirty = true;
-    }
-
-    /// The reply overlay's keys (BR-017): Esc/q close, ↑/↓ (or k/j) scroll a
-    /// line, PageUp/PageDown a page, Home/End jump to the ends. It owns the
-    /// keyboard like the other pickers; nothing reaches the shell.
-    fn handle_info_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.info_view = None;
-                self.dirty = true;
-            }
-            KeyCode::Up | KeyCode::Char('k') => self.info_scroll_by(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.info_scroll_by(1),
-            KeyCode::PageUp => self.info_scroll_by(-10),
-            KeyCode::PageDown => self.info_scroll_by(10),
-            KeyCode::Home => {
-                if let Some(view) = self.info_view.as_mut() {
-                    view.scroll = 0;
-                }
-                self.dirty = true;
-            }
-            KeyCode::End => {
-                if let Some(view) = self.info_view.as_mut() {
-                    view.scroll = usize::MAX;
-                }
-                self.dirty = true;
-            }
-            _ => {}
-        }
-    }
-
-    /// Scroll the reply overlay by `delta` lines (positive = down). The upper
-    /// clamp is applied at compose time, where the wrapped line count is known.
-    fn info_scroll_by(&mut self, delta: isize) {
-        if let Some(view) = self.info_view.as_mut() {
-            view.scroll = view.scroll.saturating_add_signed(delta);
-        }
-        self.dirty = true;
-    }
-
-    /// Open the command palette (task 046). A no-op while another modal
-    /// picker owns the overlay (they would fight for the same rows).
-    fn open_palette(&mut self) {
-        if self.history_view.is_some()
-            || self.undo_view.is_some()
-            || self.resume_view.is_some()
-            || self.info_view.is_some()
-        {
-            return;
-        }
-        // Task 086 (DC-073): an open approval owns the screen — the palette
-        // paints over the transcript's last rows, where the `y/N` gate and its
-        // command are drawn, and a hidden gate must never be possible. A turn
-        // *without* an approval is fine: the palette opens above it, the turn
-        // keeps running, and the strip keeps saying so.
-        if self
-            .turn
-            .as_ref()
-            .is_some_and(|turn| turn.approval_pending.is_some())
-        {
-            self.notice = Some((
-                crate::i18n::t("app-answer-the-approval-first-y-n-d-2").to_owned(),
-                Instant::now(),
-            ));
-            self.dirty = true;
-            return;
-        }
-        self.palette = Some(crate::input::palette::Palette::new());
-        // Task 089 (DC-076): the palette opens *over* a running turn, so the
-        // turn must not vanish from the screen with it. The turn moves to the
-        // side panel — opened here, but not focused (the palette owns the
-        // keyboard) — and stays there until it finishes (or the user closes
-        // the panel, which pops it back inline). A parked panel is not an
-        // app's split, so `end_turn` keeps the conversation in it.
-        if self.turn.is_some() && !self.panel_open {
-            match self.open_panel() {
-                Ok(()) => {
-                    self.panel_focus = PaneFocus::App;
-                    self.notice = Some((
-                        crate::i18n::ta(
-                            "app-the-turn-moved-to-the-side-panel",
-                            &[("arg1", format!("{}", input::Chord::Panel.label()))],
-                        ),
-                        Instant::now(),
-                    ));
-                }
-                Err(err) => {
-                    eprintln!("warning: could not park the turn in the side panel: {err}");
-                }
-            }
-        }
-        self.dirty = true;
-    }
-
-    /// The palette's keys: type to filter, ↑/↓ (or Tab) to move, Enter runs
-    /// the selected command, Esc closes.
-    fn handle_palette_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
-                self.palette = None;
-                self.dirty = true;
-            }
-            KeyCode::Up => {
-                if let Some(palette) = self.palette.as_mut() {
-                    palette.move_by(-1);
-                }
-                self.dirty = true;
-            }
-            KeyCode::Down | KeyCode::Tab => {
-                if let Some(palette) = self.palette.as_mut() {
-                    palette.move_by(1);
-                }
-                self.dirty = true;
-            }
-            KeyCode::Enter => self.run_palette_selection(),
-            KeyCode::Backspace => {
-                if let Some(palette) = self.palette.as_mut() {
-                    palette.backspace();
-                }
-                self.dirty = true;
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                if let Some(palette) = self.palette.as_mut() {
-                    palette.insert(c);
-                }
-                self.dirty = true;
-            }
-            _ => {}
-        }
-    }
-
     /// Run the palette's selected row: a typed command goes through the same
     /// dispatch the prompt uses. A key binding only closes the palette — the
     /// user presses the key themselves; the palette must never fake input.
@@ -12894,463 +6615,9 @@ impl App {
             .and_then(|e| e.command);
         self.palette = None;
         self.dirty = true;
-        if let Some(builtin) = builtins::parse_line(command.unwrap_or_default()) {
+        if let Some(builtin) = crate::input::builtins::parse_line(command.unwrap_or_default()) {
             self.apply_builtin(builtin);
         }
-    }
-
-    /// Compose the ghost-text view for [`App::draw`] (task 018), or `None`
-    /// when there is nothing to paint: a modal or a turn owns the view, AI
-    /// mode paints its own row, the mirror is disarmed (the shell's line
-    /// editor is out of sync), or the cursor cannot be mapped to a viewport
-    /// cell.
-    fn compose_ghost_view(&mut self, term_area: Rect) -> Option<GhostView> {
-        if self.ai_mode
-            || self.app_owns_screen
-            || self.turn.is_some()
-            || self.quote_choice.is_some()
-            || self.exit_choice.is_some()
-            || self.go_choice.is_some()
-            || self.undo_view.is_some()
-            || self.history_view.is_some()
-            || self.palette.is_some()
-        {
-            return None;
-        }
-        if !self.watcher.armed() {
-            return None;
-        }
-        // The ghost text is appended after the whole line: it is only true at
-        // the end of the line (DC-070).
-        if !self.watcher.cursor_at_end() {
-            return None;
-        }
-        let term = self.state.term();
-        let offset = term.grid().display_offset();
-        let cursor_point = term.renderable_content().cursor.point;
-        let viewport = alacritty_terminal::term::point_to_viewport(offset, cursor_point)?;
-        let (row, col) = (viewport.line, viewport.column.0);
-        if row >= term_area.height as usize || col >= term_area.width as usize {
-            return None;
-        }
-        if let Some(suggestion) = self.ghost.suggestion() {
-            let mut text = ghost::ghost_text(self.watcher.line(), suggestion);
-            if self.ghost_remembered {
-                // The remembered tag (task 023): dim, after the command.
-                text.push_str(&crate::i18n::t("app-remembered"));
-                if self.ghost_stale {
-                    // The drift guard (task 028): the pair has drifted
-                    // from reality (missing paths, or a recent failure).
-                    text.push_str(&crate::i18n::t("app-stale"));
-                }
-            }
-            return Some(GhostView {
-                row,
-                col,
-                text,
-                spinner: None,
-            });
-        }
-        if self.ghost.is_pending() {
-            let started = self.ghost_pending_at?;
-            let frames = started.elapsed().as_millis() / SPINNER_TICK.as_millis();
-            let frame = (frames as usize) % SPINNER_FRAMES.len();
-            return Some(GhostView {
-                row,
-                col,
-                text: String::new(),
-                spinner: Some(SPINNER_FRAMES[frame].to_owned()),
-            });
-        }
-        None
-    }
-
-    /// The inline overlay's styled lines and their screen rect, composed for
-    /// the *current* layout (task 099, DC-087) — captured at the moment the
-    /// conversation's surface switches, because after the switch the overlay
-    /// is no longer composed at all and the frame cannot be its source.
-    /// `None` when there is no overlay.
-    fn capture_overlay(&mut self) -> Option<(Vec<Line<'static>>, Rect)> {
-        let main = self.app_pane();
-        // The same `editor_extra_rows` the draw path derives, so the anchor
-        // lands where the overlay really sat.
-        let editor_extra_rows = self
-            .compose_ai_row_view(main)
-            .map(|row| row.extra_rows())
-            .unwrap_or(0);
-        let overlay = self.compose_overlay(main, editor_extra_rows)?;
-        let height =
-            (overlay.lines.len() as u16).min(main.height.saturating_sub(overlay.anchor_row as u16));
-        let rect = Rect::new(
-            main.x,
-            main.y.saturating_add(overlay.anchor_row as u16),
-            main.width,
-            height,
-        );
-        Some((overlay.lines, rect))
-    }
-
-    /// Compose the inline transcript overlay for the running turn, or `None`
-    /// when no turn is active. The anchor is one screen row below the shell
-    /// cursor, shifted down by the extra rows of a multi-row AI-mode editor
-    /// (`editor_extra_rows`, task 011) so the transcript never underlaps the
-    /// editor; the lines are the transcript's tail, capped to the space
-    /// between the anchor and the bottom of the terminal area.
-    fn compose_overlay(&mut self, term_area: Rect, editor_extra_rows: usize) -> Option<Overlay> {
-        if self.turn.is_none()
-            && self.quote_choice.is_none()
-            && self.exit_choice.is_none()
-            && self.go_choice.is_none()
-            && self.undo_view.is_none()
-            && self.history_view.is_none()
-            && self.resume_view.is_none()
-            && self.palette.is_none()
-            && self.info_view.is_none()
-            && !self.compact_open
-            && self.compact_note.is_none()
-            && !self.human.is_active()
-        {
-            return None;
-        }
-        // The shell cursor's screen row (the same source the cursor-positioning
-        // code uses): the VT cursor point, mapped through the display offset.
-        let term = self.state.term();
-        let offset = term.grid().display_offset();
-        let cursor_point = term.renderable_content().cursor.point;
-        let cursor_row = alacritty_terminal::term::point_to_viewport(offset, cursor_point)
-            .map(|viewport| viewport.line)
-            .unwrap_or(0);
-
-        let mut anchor_row = overlay_anchor_clamped(
-            overlay_anchor_row(cursor_row, editor_extra_rows),
-            term_area.height,
-        );
-        // Rows available between the anchor and the bottom of the terminal area.
-        let mut capacity = term_area.height.saturating_sub(anchor_row as u16) as usize;
-
-        // BR-018 / UX: a picker (the palette, `:undo`, `Ctrl+R`, `:resume`, the
-        // reply overlay) is a modal that owns the keyboard, so it is anchored
-        // at the **top of the grid**, drawn as a floating box, and may use the
-        // full grid — the box's border costs two rows and two columns.
-        if self.palette.is_some()
-            || self.undo_view.is_some()
-            || self.history_view.is_some()
-            || self.resume_view.is_some()
-            || self.info_view.is_some()
-        {
-            anchor_row = 0;
-            capacity = term_area.height.saturating_sub(2) as usize;
-        }
-        // The width a picker's rows may use, inside the box's left/right
-        // borders.
-        let picker_width = term_area.width.saturating_sub(2) as usize;
-
-        // The command palette (task 046): the only overlay that is pure
-        // information, so it wins over everything else.
-        if let Some(palette) = &self.palette {
-            let lines = palette_view_lines(palette, picker_width, capacity);
-            return Some(Overlay::boxed(anchor_row, lines));
-        }
-
-        if let Some(view) = &self.undo_view {
-            let lines = undo_view_lines(view, capacity);
-            return Some(Overlay::boxed(anchor_row, lines));
-        }
-
-        // The history picker (task 019): the same anchor pattern.
-        if let Some(view) = &self.history_view {
-            let lines = history_view_lines(view, picker_width, capacity);
-            return Some(Overlay::boxed(anchor_row, lines));
-        }
-
-        // The session picker (task 020): the same anchor pattern.
-        if let Some(view) = &self.resume_view {
-            let lines = resume_view_lines(view, picker_width, capacity);
-            return Some(Overlay::boxed(anchor_row, lines));
-        }
-
-        // The reply overlay (BR-017): the scrollable listing of a `:`-command.
-        if let Some(view) = &self.info_view {
-            let lines = info_view_lines(view, picker_width, capacity);
-            return Some(Overlay::boxed(anchor_row, lines));
-        }
-
-        // The compaction steering prompt (task 022): one dim line below
-        // the cursor — `compact ▸ <steering text>` (an empty text means
-        // the default summary).
-        if self.compact_open {
-            let line = crate::i18n::ta(
-                "app-compact",
-                &[("arg1", format!("{}", self.compact_editor.buffer()))],
-            );
-            return Some(Overlay::plain(
-                anchor_row,
-                vec![Line::styled(line, auto_tag_style())],
-                None,
-            ));
-        }
-
-        // The compacted-context note (task 022): the one-line marker below
-        // the cursor, the full summary below it when expanded (Tab).
-        if let Some(note) = &self.compact_note {
-            let width = usize::from(self.config.ui.content_width(term_area.width)).max(1);
-            let mut lines = vec![Line::styled(note.line(), auto_tag_style())];
-            if note.expanded {
-                for piece in wrapped_reasoning_lines(&note.summary, width) {
-                    lines.push(Line::styled(piece, auto_tag_style()));
-                }
-            }
-            return Some(Overlay::plain(anchor_row, lines, None));
-        }
-
-        // Task 085 (DC-072): a full-screen app owns the grid. Basher's own
-        // modal surfaces above may still paint over it — they are the user's
-        // deliberate detour (task 046/056/058) — but nothing the *assistant*
-        // produces may: no live transcript, no spinner, no streamed answer, no
-        // choice. A running turn keeps its transcript for the side panel
-        // (`record_panel_turn`) and the strip/notice says where it went.
-        if self.app_owns_screen {
-            return None;
-        }
-
-        // Task 058: while the side panel is open it renders the running turn.
-        // The inline overlay must not paint the same transcript over the
-        // app's grid (the modal surfaces above still may — they are the only
-        // overlay Basher has while the panel is up).
-        if self.panel_open {
-            return None;
-        }
-
-        // No turn running: the overlay is the quote choice alone — the
-        // reverse-video prompt below the fresh prompt (DC-020), wrapped so
-        // the `[y/N]` answer stays visible at narrow widths (~44 cols). The
-        // quit confirmation (task 084) is the same shape and wins the slot
-        // when both are open (it is the one that can end the session). With
-        // neither choice open, the human lane still owns whatever it holds
-        // (task 110, DC-095): the text typed during the last turn and the
-        // queued prompts are painted under the prompt, so a commit can never
-        // erase the user's own words (requirement 7).
-        let Some(turn) = self.turn.as_ref() else {
-            if let Some(prompt) = self
-                .exit_choice
-                .as_ref()
-                .map(|choice| &choice.prompt)
-                .or_else(|| self.go_choice.as_ref().map(|choice| &choice.prompt))
-                .or_else(|| self.quote_choice.as_ref().map(|choice| &choice.prompt))
-            {
-                let lines = wrapped_reasoning_lines(prompt, term_area.width as usize)
-                    .into_iter()
-                    .map(|text| Line::styled(text, style_for(TKind::Approval)))
-                    .collect();
-                return Some(Overlay::plain(anchor_row, lines, None));
-            }
-            if !self.human.is_active() {
-                return None;
-            }
-            let width = usize::from(self.config.ui.content_width(term_area.width)).max(1);
-            let lane_text = lane_display(self.human.editor.buffer(), self.human.editor.cursor());
-            let queued: Vec<String> = self.human.queue.iter().cloned().collect();
-            let mut lines: Vec<Line<'static>> =
-                lane_head_lines(&lane_text, &queued, self.go_mode())
-                    .into_iter()
-                    .flat_map(|line| wrap_head_line(head_line_to_line(&line), HEAD_INDENT, width))
-                    .collect();
-            // The offer (task 110, DC-095): a stop, a denial or an error keeps
-            // the queue in the user's hands, and this line says which keys.
-            if !queued.is_empty() {
-                lines.extend(wrap_head_line(
-                    Line::styled(queue_offer_line(queued.len()), auto_tag_style()),
-                    HEAD_INDENT,
-                    width,
-                ));
-            }
-            debug_assert_fit(width, "lane", &lines);
-            return Some(Overlay::plain(anchor_row, lines, None));
-        };
-
-        // The transcript as ratatui lines: the styled head (reasoning marker,
-        // tool steps, notices), the model's answer rendered as markdown, and —
-        // on a failed turn — the final error line. The head comes from the one
-        // shared width-aware composer (DC-091), so the overlay, the panel and
-        // the commit path agree and nothing in the head is clipped.
-        let width = usize::from(self.config.ui.content_width(term_area.width)).max(1);
-        let error = error_of(turn.reason.as_ref());
-        // DC-060: the user's prompt is the transcript's first line, so the
-        // user's own words stay visible for the whole turn. The live frame
-        // animates the running step's leading glyph (task 105). Only the last
-        // few raw reasoning lines can ever be visible (the overlay shows a
-        // tail), so just those are wrapped — a full re-wrap per frame is
-        // O(text).
-        let reasoning_stream = if turn.reasoning_expanded && !turn.reasoning_text.is_empty() {
-            last_raw_lines(&turn.reasoning_text, capacity.saturating_add(2))
-        } else {
-            ""
-        };
-        // The human lane (task 110, DC-095): the line the user is typing
-        // (with its cursor mark) and the queued assistant prompts. Both are
-        // owned copies, so the borrow of the lane ends here — the grid may be
-        // scrolled below.
-        let lane_text = lane_display(self.human.editor.buffer(), self.human.editor.cursor());
-        let queued: Vec<String> = self.human.queue.iter().cloned().collect();
-        let head = TurnHead {
-            prompt: &turn.prompt,
-            reasoning: turn.reasoning,
-            activity: &turn.activity,
-            notes: &turn.notes,
-            frame: Some(turn.spinner_frame),
-            spinner_pending: turn_spinner_pending(turn),
-            reasoning_stream,
-            running: &turn.running,
-            // The human lane (task 110, DC-095): the user's live line, painted
-            // under the prompt exactly as the design shows it.
-            lane: &lane_text,
-            queued: &queued,
-            // AUTO (task 109, DC-096): the live overlay's prompt marker says
-            // whether this turn is running without prompts.
-            go: self.go_mode(),
-        };
-        let (mut lines, mut reasoning_row) = compose_turn_head(width, &head);
-        // The compaction that ran before this turn (task 022): the one
-        // line at the top of the transcript, the full summary when
-        // expanded (Tab).
-        if let Some(note) = &turn.compaction {
-            let note_lines = compaction_note_lines(note, width);
-            reasoning_row = reasoning_row.map(|i| i + note_lines.len());
-            lines.splice(0..0, note_lines);
-        }
-        // Only the visible tail of the answer is ever shown, so parse a
-        // bounded suffix of it (from a block boundary): a full re-parse of
-        // the whole answer on every draw made the streaming paint lag grow
-        // with the answer size (measured ~100 ms per frame at 150k chars).
-        //
-        // Task 043: the horizon is a whole screenful, not the (pre-scroll)
-        // free rows — the overlay scrolls the terminal to make room while a
-        // turn streams, so anything less would render a transcript too short
-        // to be worth scrolling for. Still bounded by the screen, so the
-        // per-frame cost stays flat no matter how long the answer grows.
-        let horizon = usize::from(term_area.height)
-            .saturating_sub(1)
-            .max(capacity)
-            + 4;
-        // Task 011: the answer block is indented (the head's tool-step and
-        // reasoning markers are not — the indent marks the model's text). The
-        // wrap is done at the reduced width so the indented lines still fit.
-        let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
-        let render_width = width.saturating_sub(indent);
-        // Task 125: the live answer's own per-frame work, measured (the
-        // harness asserts no frame's render work exceeds 5 ms at 150k chars).
-        let answer_at = std::time::Instant::now();
-        // The window carries the block/inline context its cut removed (task
-        // 125): without it a fence, a table or a `**` that opened above the
-        // cut rendered as plain reflowed text until the turn committed. The
-        // context is looked up, not scanned — it was fed by the deltas — so
-        // the per-frame cost stays O(window), never O(answer).
-        let window = turn.answer_context.overlay_window(&turn.answer, horizon);
-        // The same width the commit will use (task 052), so a table is laid
-        // out identically while the answer streams and after it lands; the
-        // maxima are the whole table's, so a cell that scrolled off cannot
-        // narrow a live column.
-        let answer_md = crate::ai::markdown::parse_windowed(
-            &window.text,
-            render_width,
-            (!window.table_maxima.is_empty()).then_some(window.table_maxima.as_slice()),
-        );
-        let mut answer_lines = crate::ai::markdown::to_ratatui_lines(&answer_md, render_width);
-        // The preamble is context, never answer: its rows are dropped, so the
-        // visible tail stays row-for-row the committed one (DC-045).
-        answer_lines.drain(..window.preamble_lines.min(answer_lines.len()));
-        lines.extend(crate::ai::markdown::indent_ratatui_lines(answer_lines));
-        crate::trace::micros("overlay answer", answer_at.elapsed());
-        if let Some(tail) = tail_line(error).or_else(|| stopped_line(turn.reason.as_ref())) {
-            lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
-        }
-        // The inline approval prompt (always visible, at the bottom): the
-        // shared gate composer wraps it so the command is fully readable
-        // (DC-091).
-        if let Some((_, command)) = &turn.approval_pending {
-            lines.extend(compose_gate_lines(
-                width,
-                command,
-                &turn.describe,
-                self.approval_deferred,
-            ));
-        }
-        debug_assert_fit(width, "overlay", &lines);
-        // Task 043: make the streaming transcript behave like real output.
-        // When the text needs more rows than are free below the shell cursor,
-        // scroll the terminal content (the shell prompt included) up instead
-        // of overwriting the last row: the newest line always lands on a
-        // fresh row, exactly as if the output had been printed. Never while
-        // the user is scrolled back through history.
-        if lines.len() > capacity && self.state.term().grid().display_offset() == 0 {
-            let deficit = lines.len() - capacity;
-            // Keep at least one row above the transcript (the prompt's own
-            // row), so the scrolled-away content stays anchored on screen.
-            let delta = deficit.min(anchor_row.saturating_sub(1));
-            if delta > 0 {
-                self.scroll_grid_up(delta);
-                anchor_row = overlay_anchor_clamped(
-                    overlay_anchor_row(self.cursor_viewport_row(), editor_extra_rows),
-                    term_area.height,
-                );
-                capacity = term_area.height.saturating_sub(anchor_row as u16) as usize;
-            }
-        }
-        // Show the tail (newest at the bottom) when there are more lines than
-        // fit.
-        if lines.len() > capacity {
-            let skip = lines.len() - capacity;
-            lines = lines.split_off(skip);
-            reasoning_row = reasoning_row.and_then(|i| i.checked_sub(skip));
-        }
-        Some(Overlay::plain(anchor_row, lines, reasoning_row))
-    }
-
-    /// Render the "shell exited" screen and wait for a key to quit.
-    fn show_shell_exited(&mut self) -> Result<(), AppError> {
-        let drawn = self.terminal.draw(|f| {
-            f.buffer_mut().reset();
-            // Dark background so the message is readable on any parent
-            // terminal profile (the old version could paint white-on-white).
-            let area = f.area();
-            f.buffer_mut()
-                .set_style(area, Style::default().bg(theme::bg()));
-            let msg = Line::styled(
-                crate::i18n::t("app-shell-exited-press-any-key-to-quit"),
-                Style::default().fg(Color::Yellow).bg(theme::bg()).bold(),
-            );
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .style(Style::default().bg(theme::bg()));
-            let inner = block.inner(area);
-            f.render_widget(block, area);
-            f.render_widget(
-                ratatui::widgets::Paragraph::new(msg).alignment(Alignment::Center),
-                inner,
-            );
-        });
-        if let Err(err) = drawn {
-            // The driving terminal can vanish while the box is up: there is
-            // nobody to show it to (and nothing left to draw into).
-            if liveness::lost() {
-                return Ok(());
-            }
-            return Err(AppError::Io(err));
-        }
-
-        // Wait for a key to quit — but only while someone can still press
-        // one. A driverless Basher must not wait here (and crossterm's poll
-        // never returns once the tty is gone: see [`liveness`]).
-        while !liveness::lost() {
-            match liveness::wait(SHELL_EXITED_POLL, None) {
-                Ok(InputWait::Event(_)) | Ok(InputWait::Lost) | Err(_) => break,
-                Ok(InputWait::Timeout) | Ok(InputWait::Wake) => {}
-            }
-        }
-        // Discard anything queued behind that key so it cannot leak into the
-        // parent shell after the terminal is restored.
-        drain_pending_events();
-        Ok(())
     }
 
     /// Tear everything down: stop a running turn, terminate the sidecar,
@@ -13411,7 +6678,10 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::widgets::Widget;
+    use crate::ai::capture::format_explain_input;
+    use crossterm::event::MouseEvent;
+    use ratatui::text::Span;
+    use ratatui::widgets::{Paragraph, Widget};
 
     fn mouse_event(kind: MouseEventKind, row: u16, mods: KeyModifiers) -> MouseEvent {
         MouseEvent {
@@ -15397,22 +8667,22 @@ mod tests {
     #[test]
     fn a_lane_builtin_is_dispatched_before_the_router_br_009() {
         let none = |_: &str| false;
-        let ctx = input::intent::Context {
+        let ctx = crate::input::intent::Context {
             ai_enabled: true,
             after_ai: false,
         };
         assert_eq!(
             lane_submit(":settings", &none, ctx),
-            LaneSubmit::Builtin(builtins::Builtin::Settings)
+            LaneSubmit::Builtin(crate::input::builtins::Builtin::Settings)
         );
         assert_eq!(
             lane_submit("  :ro  ", &none, ctx),
-            LaneSubmit::Builtin(builtins::Builtin::ReadOnly),
+            LaneSubmit::Builtin(crate::input::builtins::Builtin::ReadOnly),
             "the parser trims, exactly as the shell prompt's watcher does"
         );
         assert_eq!(
             lane_submit(":nope", &none, ctx),
-            LaneSubmit::Builtin(builtins::Builtin::Unknown("nope".to_owned())),
+            LaneSubmit::Builtin(crate::input::builtins::Builtin::Unknown("nope".to_owned())),
             "an unknown `:`-line is still Basher's: a notice, never chat"
         );
         // Everything else keeps the shared router exactly as before.
@@ -15430,7 +8700,7 @@ mod tests {
             lane_submit(
                 "explain the widget",
                 &none,
-                input::intent::Context {
+                crate::input::intent::Context {
                     ai_enabled: false,
                     after_ai: false,
                 }
@@ -16355,7 +9625,7 @@ mod tests {
     /// submitted line.
     #[test]
     fn enter_never_submits_a_ghost() {
-        let mut watcher = builtins::LineWatcher::new();
+        let mut watcher = crate::input::builtins::LineWatcher::new();
         let mut ghost = ghost::Ghost::new();
         for c in "what is this".chars() {
             assert!(watcher
@@ -16440,19 +9710,22 @@ mod tests {
         let sentence = "can you search online fo the three most popular powered-up shell \
                         (terminal emulators) and show me a table of features and comparisons?";
         // Type it with a Tab mid-line: the mirror cannot model completion.
-        let mut watcher = builtins::LineWatcher::new();
+        let mut watcher = crate::input::builtins::LineWatcher::new();
         let (head, tail) = sentence.split_at(20);
         for c in head.chars() {
             let _ = watcher.observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
         let _ = watcher.observe(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(watcher.confidence(), Some(builtins::Confidence::Stale));
+        assert_eq!(
+            watcher.confidence(),
+            Some(crate::input::builtins::Confidence::Stale)
+        );
         for c in tail.chars() {
             let _ = watcher.observe(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
         let _ = watcher.observe(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let sub = watcher.take_submitted_line().expect("a submission");
-        assert_eq!(sub.confidence, builtins::Confidence::Stale);
+        assert_eq!(sub.confidence, crate::input::builtins::Confidence::Stale);
         assert_eq!(sub.line, sentence);
         // The grid holds the shell's echo of the line: recover it.
         let mut state = TerminalState::new(24, 80);
@@ -16462,15 +9735,15 @@ mod tests {
         assert_eq!(recovered.text, sentence);
         // …and it routes to the assistant, not the shell.
         assert_eq!(
-            input::intent::route(
+            crate::input::intent::route(
                 &recovered.text,
                 &|_| false,
-                input::intent::Context {
+                crate::input::intent::Context {
                     ai_enabled: true,
                     after_ai: false,
                 },
             ),
-            input::intent::Route::Ai
+            crate::input::intent::Route::Ai
         );
     }
 
@@ -16478,7 +9751,7 @@ mod tests {
     /// Enter is withheld so the line stays live and the next Enter is routed.
     #[test]
     fn splash_typeahead_is_mirrored_and_a_submitting_enter_is_withheld() {
-        let mut watcher = builtins::LineWatcher::new();
+        let mut watcher = crate::input::builtins::LineWatcher::new();
         let mut events: Vec<splash::SplashInput> = "ls -la"
             .chars()
             .map(|c| splash::SplashInput::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
@@ -16503,7 +9776,7 @@ mod tests {
     /// An Enter on an empty splash line is not withheld (nothing to keep live).
     #[test]
     fn splash_enter_on_an_empty_line_is_written() {
-        let mut watcher = builtins::LineWatcher::new();
+        let mut watcher = crate::input::builtins::LineWatcher::new();
         let events = vec![splash::SplashInput::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
@@ -16515,7 +9788,7 @@ mod tests {
     /// A splash paste is mirrored like a paste at the prompt.
     #[test]
     fn splash_paste_is_mirrored() {
-        let mut watcher = builtins::LineWatcher::new();
+        let mut watcher = crate::input::builtins::LineWatcher::new();
         let events = vec![splash::SplashInput::Paste("can you help".to_owned())];
         let bytes = replay_splash_input(&mut watcher, &events);
         assert_eq!(bytes, b"can you help");
@@ -16526,7 +9799,7 @@ mod tests {
     /// the mirror (and the next trigger check) tracks the shell's line.
     #[test]
     fn acceptance_re_syncs_the_line_mirror() {
-        let mut watcher = builtins::LineWatcher::new();
+        let mut watcher = crate::input::builtins::LineWatcher::new();
         let mut ghost = ghost::Ghost::new();
         for c in "what is this".chars() {
             assert!(watcher

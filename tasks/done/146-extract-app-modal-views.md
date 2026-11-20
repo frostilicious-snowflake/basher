@@ -3,7 +3,7 @@
 - **Type**: refactor (pure move)
 - **Phase**: cross-cutting — maintainability
 - **Origin**: card 142 audit (`plans/readability-audit.md`, queue #4).
-- **Status**: Scoped — ready.
+- **Status**: Done (0.23.5) — `src/app/modal/`.
 
 ## Description
 
@@ -79,11 +79,35 @@ and free of `App`; the volume, not the coupling, is the only reason it is not
 
 ## Definition of done
 
-- [ ] Code written and run; `cargo test` green, `cargo fmt --check` clean
-- [ ] No behaviour change
-- [ ] Crate version bumped (`z`)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run; `cargo test` green, `cargo fmt --check` clean
+- [x] No behaviour change
+- [x] Crate version bumped (`z`)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (landed 0.23.5)
+
+Took the card's recommended option: the **tree**, not a single file, matching the
+`settings/` precedent.
+
+| File | Lines | Contents |
+|---|---|---|
+| `modal/mod.rs` | 44 | `truncate_line`, `truncate_keep_tail` (shared — `app.rs` still calls `truncate_line`) + the submodule re-exports |
+| `modal/undo.rs` | 223 | `UNDO_LIST_LIMIT`, `UndoView`, `UndoWarning`, `UndoAction`, `preview_to_lines`, `undo_warning_header`, `undo_warning_lines`, `undo_confirm_press`, `undo_view_lines` |
+| `modal/history.rs` | 110 | `HistoryView` (+ `refilter`), `history_view_lines` |
+| `modal/info.rs` | 47 | `InfoView`, `info_view_lines` |
+| `modal/palette.rs` | 93 | `palette_view_lines` |
+| `modal/resume.rs` | 160 | `ResumeView`, `filter_resume_entries`, `resume_view_lines`, `resume_banner` |
+
+- 18 struct fields + `HistoryView::refilter` widened to `pub(crate)` (`app.rs`
+  and its tests read them): `UndoView` 5, `UndoWarning` 2, `HistoryView` 5,
+  `InfoView` 2, `ResumeView` 4.
+- Descendant privacy did the rest: `undo.rs` reads `crate::app::{style_for,
+  TKind}` and `info.rs` `crate::app::wrapped_reasoning_lines` with no widening.
+- Only deviation: `cargo fmt` re-wrapped the `history_view_lines`,
+  `info_view_lines` and `resume_view_lines` signatures (`pub(crate)` pushed them
+  past 100 columns). Every other body is byte-identical to `HEAD`.
+- No `E0255` collision; no `app.rs` imports pruned.
 
 ## References
 

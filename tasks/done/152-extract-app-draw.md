@@ -3,7 +3,7 @@
 - **Type**: refactor (impl move)
 - **Phase**: cross-cutting — maintainability
 - **Origin**: card 142 audit (`plans/readability-audit.md`, queue #10, last).
-- **Status**: Scoped — ready; last of the three `impl App` pulls.
+- **Status**: Done (0.23.11) — `src/app/draw.rs`.
 
 ## Description
 
@@ -70,11 +70,32 @@ so `draw.rs` calls their modules directly rather than through `app.rs`.
 
 ## Definition of done
 
-- [ ] Code written and run; `cargo test` green, `cargo fmt --check` clean
-- [ ] No behaviour change
-- [ ] Crate version bumped (`z`)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run; `cargo test` green, `cargo fmt --check` clean
+- [x] No behaviour change
+- [x] Crate version bumped (`z`)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (landed 0.23.11)
+
+- `src/app/draw.rs` = 903 lines, one `impl App`; `src/app.rs` 12 571 → 11 696.
+- Widened to `pub(crate)` only the three methods with callers outside `draw.rs`:
+  `draw` → `run_inner`; `show_shell_exited` → `run_inner`;
+  `capture_overlay` → `open_panel`, `collapse_panel`. The other five
+  (`modal_transition`, `picker_rect`, `compose_ghost_view`, `compose_overlay`,
+  `compose_ai_row_view`) stay private to the child module — no inline test calls
+  them.
+- `reset_terminal` and `apply_layout` stayed in `app.rs` (loop/PTY concerns);
+  `draw.rs` calls them as `self.apply_layout()` via descendant access.
+- Pruned from `app.rs`: `CursorShape`, `Alignment`, `Color` and
+  `use ratatui::widgets::{Block, Borders};`.
+- No `E0255` — nothing imports a bare `draw` name.
+- A pre-existing doc-comment anomaly was preserved verbatim: the block that reads
+  like `draw`'s doc sits above `modal_transition` in the old source and keeps the
+  same relative position in `draw.rs`. Fixing it would be a separate change.
+- Reviewer verification: 8/8 method bodies token-identical to `HEAD`, no moved
+  name left in `app.rs`; `cargo test` 1549 passed; `smoke_palette`,
+  `smoke_storage`, `smoke_notes` green.
 
 ## References
 

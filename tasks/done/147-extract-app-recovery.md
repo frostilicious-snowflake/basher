@@ -3,7 +3,7 @@
 - **Type**: refactor (pure move)
 - **Phase**: cross-cutting — maintainability
 - **Origin**: card 142 audit (`plans/readability-audit.md`, queue #5).
-- **Status**: Scoped — ready.
+- **Status**: Done (0.23.6) — `src/app/recovery.rs`.
 
 ## Description
 
@@ -76,11 +76,26 @@ named seam) but not on `App`.
 
 ## Definition of done
 
-- [ ] Code written and run; `cargo test` green, `cargo fmt --check` clean
-- [ ] No behaviour change
-- [ ] Crate version bumped (`z`)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run; `cargo test` green, `cargo fmt --check` clean
+- [x] No behaviour change
+- [x] Crate version bumped (`z`)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (landed 0.23.6)
+
+- `PromptCapture`'s three methods (`observe`, `settling`, `pause`) widened to
+  `pub(crate)`: `app.rs` calls them, and a parent cannot reach a child's private
+  methods (the mirror of the field-widening rule).
+- Fields widened to `pub(crate)`: `PromptCapture::settled`/`since` (read and
+  written by `app.rs` and its tests), `RecoveredLine::text`/`anchor_found`/
+  `settled_anchor` (read by the inline tests).
+- `PROMPT_SETTLE_LIMIT` stays in `app.rs` and is referenced as
+  `super::PROMPT_SETTLE_LIMIT`.
+- `prompt_capture_plausible` imports `char_width` from `crate::input::editor`
+  rather than spelling the path inline; same function, no semantic change.
+- `cargo fmt` wrapped `recover_line_from_grid`'s signature; the bodies are
+  otherwise byte-identical.
 
 ## References
 
