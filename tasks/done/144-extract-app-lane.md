@@ -3,7 +3,7 @@
 - **Type**: refactor (pure move)
 - **Phase**: cross-cutting — maintainability
 - **Origin**: card 142 audit (`plans/readability-audit.md`, queue #2).
-- **Status**: Scoped — ready.
+- **Status**: Done (0.23.3) — `src/app/lane.rs`.
 
 ## Description
 
@@ -90,11 +90,26 @@ the re-export must cover the tests' symbols.
 
 ## Definition of done
 
-- [ ] Code written and run; `cargo test` green, `cargo fmt --check` clean
-- [ ] No behaviour change
-- [ ] Crate version bumped (`z`)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run; `cargo test` green, `cargo fmt --check` clean
+- [x] No behaviour change
+- [x] Crate version bumped (`z`)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (landed 0.23.3)
+
+- Both optional helpers (`lane_head_lines`, `queue_offer_line`) moved too, as
+  recommended; they import `super::{TKind, TLine, GO_MARKER}`.
+- `HumanLane.editor`/`.queue` and `HumanLease.since`/`.seen_job` widened to
+  `pub(crate)`: 26 field accesses remain in `app.rs`, and `app`-private fields
+  are invisible from a sibling module.
+- `TLine`/`TKind` widened to `pub(crate)` in `app.rs` (they stay there) to
+  silence `private_interfaces` on `pub(crate) lane_head_lines -> Vec<TLine>`.
+- No `E0255` collision: nothing in `app.rs` imports a `lane` name.
+- Two rustdoc links in the moved docs (`classify_approval_key`, `App::edit_lane`)
+  no longer resolve from `lane.rs`; they were left verbatim rather than adding
+  import-only symbols, so rustdoc loses those two links (no build/test effect).
+- Token-identical apart from rustfmt wrapping `should_drain_queue`'s signature.
 
 ## References
 

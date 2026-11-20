@@ -367,7 +367,7 @@ hides in precedence rather than in a compile error.
 | # | Card | Module | Risk | Delegate | Landed |
 |---|---|---|---|---|---|
 | 1 | 143 | `app/terminal.rs` | Low | `swift` | [x] |
-| 2 | 144 | `app/lane.rs` | Low | `swift` | [ ] |
+| 2 | 144 | `app/lane.rs` | Low | `swift` | [x] |
 | 3 | 145 | `app/overlay.rs` | Low | `swift` | [ ] |
 | 4 | 146 | `app/modal/` | Low–medium | `swift` | [ ] |
 | 5 | 147 | `app/recovery.rs` | Low–medium | `swift` | [ ] |

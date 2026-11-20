@@ -58,6 +58,17 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.3 — the human lane moves to its own module.** Card 144 of the
+  readability sprint, another pure move: `HumanLane` and its FIFO queue policy,
+  the lane key and edit policy, the lane composer and the queue-offer line leave
+  `src/app.rs` for **`src/app/lane.rs`** (347 lines), re-exported so the call
+  sites and the eight lane unit tests resolve unchanged. `app.rs` goes
+  18 119 → 17 791 lines. No behaviour change — the moved block is token-identical
+  to the old one; `cargo test` 1549 passed, `cargo fmt --check` clean,
+  `smoke_human_lane.py` 16/16. Visibility fallout: four struct fields and
+  `TLine`/`TKind` widened to `pub(crate)`, because a sibling module cannot see
+  `app`-private items.
+
 - **Basher 0.23.2 — the App's terminal lifecycle moves to its own module.** The
   first card of the readability sprint (`sprint/app-extraction`) and a pure move:
   raw-mode capture and restore, the alternate-screen teardown sequences, the
