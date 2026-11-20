@@ -58,6 +58,18 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.8 — turn-transcript rendering moves to its own module.** Card
+  149, the largest pure cluster: `apply_event_to_turn`, the head composer
+  (`head_lines`, `compose_turn_head`, `TurnHead`), the ANSI and width helpers,
+  the approval and gate lines, and the panel header leave `src/app.rs` for
+  **`src/app/turn_render.rs`** (1 177 lines); `app.rs` goes 15 918 → 14 768. No
+  behaviour change — 45 symbols token-identical apart from two rustfmt signature
+  wraps. `cargo test` 1549 passed, `cargo fmt --check` clean;
+  `smoke_gate_ownership` 22/22, `smoke_ai_output` 5/5, `smoke_turn_control` 7/7,
+  `smoke_go_mode` 24/24. `TurnHead`'s fields and the `ActivityEntry`/
+  `RunningCommand` structs widened to `pub(crate)`; the state types (`TLine`,
+  `TKind`, `ActiveTurn`, …) stay in `app.rs` by design.
+
 - **Basher 0.23.7 — the panel and AI-mode render helpers move to their own
   module.** Card 148 of the readability sprint: the AI row editor and its paints,
   the ghost preview, the display-cell line selection, the panel body composer and

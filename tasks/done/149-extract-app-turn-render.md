@@ -3,7 +3,7 @@
 - **Type**: refactor (pure move)
 - **Phase**: cross-cutting — maintainability
 - **Origin**: card 142 audit (`plans/readability-audit.md`, queue #7).
-- **Status**: Scoped — ready.
+- **Status**: Done (0.23.8) — `src/app/turn_render.rs`.
 
 ## Description
 
@@ -97,11 +97,29 @@ that but is not required.
 
 ## Definition of done
 
-- [ ] Code written and run; `cargo test` green, `cargo fmt --check` clean
-- [ ] No behaviour change
-- [ ] Crate version bumped (`z`)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run; `cargo test` green, `cargo fmt --check` clean
+- [x] No behaviour change
+- [x] Crate version bumped (`z`)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (landed 0.23.8)
+
+- The card's `turn_spinner_step_pending` is really `turn_step_pending`; that is
+  the symbol moved.
+- `TurnHead`'s 11 fields widened to `pub(crate)` (struct literals in `app.rs`,
+  `panel.rs` and the tests); the `ActivityEntry` and `RunningCommand` structs
+  widened to `pub(crate)` to clear two new `private_interfaces` warnings.
+- `HEAD_INDENT`, `APPROVAL_INDENT`, `MAX_ACTIVITY`, `SPINNER_FRAMES` were not on
+  the list; they stay in `app.rs` and are imported via `super`.
+- `turn_render.rs` reaches `line_chars`/`panel_prompt_style` (from `panel.rs`)
+  and `lane_head_lines` (from `lane.rs`) through the `app.rs` re-exports, which
+  is why moving `truncated_marker` here did not disturb `panel.rs`'s
+  `super::truncated_marker`.
+- `Span` moved from the module import into `mod tests` (the treatment card 148
+  gave `Paragraph`); the now-unused `UnicodeWidthChar` import left `app.rs`.
+- Two rustfmt signature wraps (`wrap_head_line`, `compose_turn_head`); otherwise
+  the moved code is byte-identical. No `E0255`.
 
 ## References
 
