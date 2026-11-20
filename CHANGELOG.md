@@ -58,6 +58,11 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Windows is marked alpha in the README.** Windows 11 (x64/ARM64) compiles,
+  runs and passes its unit tests, but it is the least-tested platform: the POSIX
+  smokes are re-run there by hand and there is no CI yet (card 117). The
+  Prerequisites list, the Windows build section and the roadmap now say so.
+
 - **Basher 0.23.11 — the frame moves out, and the sprint closes.** Card 152, the
   last of the readability sprint: `draw`, `modal_transition`, `picker_rect`,
   `capture_overlay`, `compose_overlay`, `compose_ghost_view`,

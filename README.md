@@ -266,6 +266,8 @@ llama.json             managed local-model state (pid · port · model · ctx)
 
 ### Prerequisites
 
+- **Platforms**: Linux (tier 1) and macOS (tier 2) are the daily drivers;
+  Windows (x64/ARM64) is **alpha** — see [Windows](#windows)
 - Rust toolchain (latest stable) — on macOS a rustup install (Homebrew or
   rustup.rs) is enough; `./basher.sh` resolves the toolchain even when it is
   not on `PATH`
@@ -310,7 +312,12 @@ procfs (DC-056).
 
 #### Windows
 
-Windows 11 (x64 and ARM64) is a supported target. The build needs the **MSVC
+> **Alpha.** Windows 11 (x64 and ARM64) compiles, runs and passes its unit
+> tests, but it is the least-tested platform: the POSIX smoke suites are re-run
+> there by hand, and there is no CI for it yet (card 117). Expect rough edges,
+> and report what you hit.
+
+The build needs the **MSVC
 toolchain** *and* **LLVM's `clang` on `PATH`** — `ring`'s build script shells
 out to `clang`, so a plain `cargo` without the Visual Studio environment fails
 early with `failed to find tool "clang"`. The supported one-command path is
@@ -482,7 +489,7 @@ Reproduce the slowness for a minute or two, quit, and send that file (plus `unam
 - [x] A gate owns its keys, scrolling is always yours, and `:reset` recovers a stranded full-screen state (DC-093)
 - [x] Work while the agent works: a human lane, a prompt queue, and a lease that keeps the two from racing (DC-095)
 - [x] "Just go": `A` for the exact command and `:go` for the session, with rails that survive both (DC-096)
-- [x] Windows support: PowerShell through ConPTY with the cwd reported over OSC 7, the console restored on every exit path, the RAM badge, `scripts/dist.ps1`, PowerShell profile aliases in the router, the assistant's tools and process-tree teardown (tasks 062/114/115/116/118, DC-025)
+- [x] Windows support (**alpha**): PowerShell through ConPTY with the cwd reported over OSC 7, the console restored on every exit path, the RAM badge, `scripts/dist.ps1`, PowerShell profile aliases in the router, the assistant's tools and process-tree teardown (tasks 062/114/115/116/118, DC-025)
 - [ ] Multi-provider LLM support
 
 ## License
