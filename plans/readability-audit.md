@@ -369,7 +369,7 @@ hides in precedence rather than in a compile error.
 | 1 | 143 | `app/terminal.rs` | Low | `swift` | [x] |
 | 2 | 144 | `app/lane.rs` | Low | `swift` | [x] |
 | 3 | 145 | `app/overlay.rs` | Low | `swift` | [x] |
-| 4 | 146 | `app/modal/` | Low–medium | `swift` | [ ] |
+| 4 | 146 | `app/modal/` | Low–medium | `swift` | [x] |
 | 5 | 147 | `app/recovery.rs` | Low–medium | `swift` | [ ] |
 | 6 | 148 | `app/panel.rs` | Medium | `deepseek-cloud` | [ ] |
 | 7 | 149 | `app/turn_render.rs` | Medium | `deepseek-cloud` | [ ] |

@@ -58,6 +58,17 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.5 — the five picker views move into an `app/modal/` tree.** Card
+  146 of the readability sprint: the undo, history, info, palette and resume views
+  and their pure line composers leave `src/app.rs` for **`src/app/modal/`** —
+  `mod.rs` with the shared truncate helpers, plus `undo.rs`, `history.rs`,
+  `info.rs`, `palette.rs`, `resume.rs` (677 lines in all), re-exported so the
+  `open_*` methods and the inline tests resolve unchanged. `app.rs` goes
+  17 633 → 17 024 lines. No behaviour change: every moved body is byte-identical
+  apart from three rustfmt signature wraps, and `undo_confirm_press`'s
+  double-press/drift semantics are untouched. `cargo test` 1549 passed,
+  `cargo fmt --check` clean, and the palette, resume and undo-drift smokes pass.
+
 - **Basher 0.23.4 — the overlay model and its geometry move to their own module.**
   Card 145 of the readability sprint: `Overlay` (with `plain`/`boxed`),
   `ModalTransition` and the overlay geometry (`draw_overlay`, `overlay_area`, the
