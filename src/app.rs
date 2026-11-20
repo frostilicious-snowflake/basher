@@ -81,11 +81,13 @@ use crate::tools::subagent::SpawnSubagentTool;
 mod lane;
 mod modal;
 mod overlay;
+mod recovery;
 mod terminal;
 
 pub(crate) use lane::*;
 pub(crate) use modal::*;
 pub(crate) use overlay::*;
+pub(crate) use recovery::*;
 pub(crate) use terminal::*;
 
 /// Idle poll cadence of the main loop: the fallback timeout when neither a key
@@ -7593,91 +7595,6 @@ impl App {
     }
 }
 
-/// The prompt-capture stability gate for the AI-mode editor row.
-///
-/// The shell prompt is captured from the grid's cursor row on every draw.
-/// Around a turn commit the shell redraws its prompt, and on a slow link a
-/// draw can land mid-redraw: the captured row then carries an erased cell
-/// (`khas hayar@host:~ $`). Two rules keep that out of [`App::ai_prompt`]:
-/// a capture is plausible only when the grid cursor sits at the trimmed
-/// row's end (a partially redrawn row has old text beyond the cursor), and
-/// only an identical capture at the same cursor column on two consecutive
-/// draws is promoted. The caller also freezes the capture for a short window
-/// right after a commit, when the redraw is known to be in flight.
-#[derive(Debug, Default)]
-struct PromptCapture {
-    /// The trusted prompt text.
-    settled: String,
-    /// The last observed capture `(text, cursor column)`, awaiting a second
-    /// identical observation.
-    candidate: Option<(String, usize)>,
-    /// When the current candidate was first observed (the settle deadline
-    /// clock); `None` while settled or paused.
-    since: Option<Instant>,
-}
-
-impl PromptCapture {
-    /// Observe one draw's capture; returns `true` while another draw is
-    /// needed to settle (the caller keeps redrawing).
-    ///
-    /// `text` is the trimmed prompt row, `column` the grid cursor's column.
-    /// A frozen observation (the post-commit redraw window) and an empty
-    /// capture never change the settled prompt.
-    fn observe(&mut self, text: &str, column: usize, frozen: bool) -> bool {
-        if frozen {
-            self.pause();
-            return false;
-        }
-        if text.is_empty() {
-            return self.settling();
-        }
-        let capture = (text.to_owned(), column);
-        let plausible = prompt_capture_plausible(text, column);
-        let repeated = self.candidate.as_ref() == Some(&capture);
-        let expired = self
-            .since
-            .is_some_and(|since| since.elapsed() >= PROMPT_SETTLE_LIMIT);
-        if (repeated && plausible) || expired {
-            self.settled = text.to_owned();
-            self.candidate = Some(capture);
-            self.since = None;
-            return false;
-        }
-        if !repeated {
-            self.since = Some(Instant::now());
-        }
-        self.candidate = Some(capture);
-        true
-    }
-
-    /// Whether a candidate is waiting for its confirming draw.
-    fn settling(&self) -> bool {
-        self.since.is_some()
-    }
-
-    /// Drop an unconfirmed candidate (the row is not being painted, or the
-    /// capture is frozen). The last settled prompt is kept.
-    fn pause(&mut self) {
-        self.candidate = None;
-        self.since = None;
-    }
-}
-
-/// Whether a captured prompt row lines up with the grid cursor: the cursor
-/// sits at or after the prompt's **display** end.
-///
-/// Display width (not char count) is the comparison that matters: a wide glyph
-/// is two cells, so a char count would report a prompt as ending left of the
-/// cursor. And a prompt may end in any number of trailing spaces, which
-/// `trim_end` removed from `text` but which still sit before the cursor — so
-/// the test is `column >= width`, not an exact match. A partial redraw with
-/// old text *beyond* the cursor still fails (the cursor is left of the trimmed
-/// end), which is the case this guard exists for.
-fn prompt_capture_plausible(text: &str, column: usize) -> bool {
-    let width: usize = text.chars().map(crate::input::editor::char_width).sum();
-    column >= width
-}
-
 /// The composed AI-mode editor (DC-021, task 011): the screen row the
 /// editor starts on, one styled row per visual line (the buffer word-wrapped
 /// across as many rows as fit), and the caret's (row offset, column) within
@@ -7697,140 +7614,6 @@ impl AiRow {
     fn extra_rows(&self) -> usize {
         self.lines.len().saturating_sub(1)
     }
-}
-
-/// A line read back off the terminal grid at a stale Enter (task 107,
-/// DC-092).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RecoveredLine {
-    /// The recovered line: the grid rows from the prompt anchor to the cursor,
-    /// prompt prefix stripped, wrapped rows joined. Empty when nothing could
-    /// be recovered.
-    text: String,
-    /// Whether a prompt anchor was found at all.
-    anchor_found: bool,
-    /// Whether the anchor came from the settled `ai_prompt` text (`true`) or
-    /// from the shell-prompt-character fallback (`false`).
-    settled_anchor: bool,
-}
-
-/// Read the line the shell is about to run off the terminal grid (task 107,
-/// DC-092).
-///
-/// The grid is the ground truth at a `Stale` Enter: the shell echoed the typed
-/// line there, so the rows from the prompt anchor down to the cursor — joined
-/// in wrap order, prompt prefix stripped, taken up to the cursor — are the
-/// line bash is about to execute. The anchor is the settled `ai_prompt` when
-/// it is known (the AI-mode capture, `settled_prompt`), otherwise the nearest
-/// row at or above the cursor that carries a shell-prompt marker (`$`, `%`,
-/// `>`, `#`).
-///
-/// Nothing here is authoritative when the anchor cannot be found: the caller
-/// must ask rather than forward (`anchor_found == false`, or an empty `text`).
-fn recover_line_from_grid(state: &mut TerminalState, settled_prompt: &str) -> RecoveredLine {
-    let term = state.term();
-    let offset = term.grid().display_offset();
-    // `input_needs_wrap` is readline's wrap-pending bit: with it set the
-    // cursor sits *on* the last printed cell of the row (the next char wraps),
-    // so that cell is part of the line.
-    let wrap_pending = term.grid().cursor.input_needs_wrap;
-    let content = term.renderable_content();
-    let cursor_point = content.cursor.point;
-    let cursor_row = alacritty_terminal::term::point_to_viewport(offset, cursor_point)
-        .map(|viewport| viewport.line)
-        .unwrap_or(0);
-    let cursor_col = cursor_point.column.0;
-    // Build every viewport row as `(cell column, char)` pairs, skipping
-    // wide-char spacer cells (a spacer would shift the column mapping).
-    let mut rows: Vec<Vec<(usize, char)>> = Vec::new();
-    for indexed in content.display_iter {
-        if indexed.cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-            continue;
-        }
-        if let Some(viewport) = alacritty_terminal::term::point_to_viewport(offset, indexed.point) {
-            while rows.len() <= viewport.line {
-                rows.push(Vec::new());
-            }
-            rows[viewport.line].push((indexed.point.column.0, indexed.cell.c));
-        }
-    }
-    if rows.is_empty() {
-        return RecoveredLine {
-            text: String::new(),
-            anchor_found: false,
-            settled_anchor: false,
-        };
-    }
-    let cursor_row = cursor_row.min(rows.len() - 1);
-    let row_text = |row: &[(usize, char)]| -> String { row.iter().map(|(_, c)| *c).collect() };
-    // Primary anchor: the settled prompt text, at the start of some row.
-    let settled = settled_prompt.trim_end();
-    let mut anchor: Option<(usize, usize, bool)> = None;
-    if !settled.is_empty() {
-        for r in (0..=cursor_row).rev() {
-            let row = row_text(&rows[r]);
-            let trimmed = row.trim_start();
-            let indent = row.chars().count() - trimmed.chars().count();
-            if trimmed.starts_with(settled) {
-                anchor = Some((r, indent + settled.chars().count(), true));
-                break;
-            }
-        }
-    }
-    // Fallback anchor: the nearest row at or above the cursor with a shell
-    // prompt marker.
-    if anchor.is_none() {
-        for r in (0..=cursor_row).rev() {
-            if let Some(prefix) = prompt_prefix_len(&row_text(&rows[r])) {
-                anchor = Some((r, prefix, false));
-                break;
-            }
-        }
-    }
-    let Some((anchor_row, prefix_chars, settled_anchor)) = anchor else {
-        return RecoveredLine {
-            text: String::new(),
-            anchor_found: false,
-            settled_anchor: false,
-        };
-    };
-    // Join the rows from the anchor to the cursor, stopping at the cursor's
-    // own cell on the last row.
-    let mut joined: Vec<char> = Vec::new();
-    for r in anchor_row..=cursor_row {
-        for (col, c) in &rows[r] {
-            if r == cursor_row && (*col > cursor_col || (*col == cursor_col && !wrap_pending)) {
-                break;
-            }
-            joined.push(*c);
-        }
-    }
-    let text: String = joined.into_iter().skip(prefix_chars).collect();
-    RecoveredLine {
-        text: text.trim().to_owned(),
-        anchor_found: true,
-        settled_anchor,
-    }
-}
-
-/// The char index just past the shell prompt's marker in `row`, when `row`
-/// carries a prompt (task 107): the first `$`, `%`, `>` or `#` that ends the
-/// trimmed row or is followed by a space. `None` when there is no such marker
-/// (the row is not a prompt row).
-fn prompt_prefix_len(row: &str) -> Option<usize> {
-    let chars: Vec<char> = row.chars().collect();
-    let trimmed_len = row.trim_end().chars().count();
-    for (i, c) in chars.iter().enumerate() {
-        if !matches!(c, '$' | '%' | '>' | '#') {
-            continue;
-        }
-        let at_end = i + 1 == trimmed_len;
-        let followed_by_space = chars.get(i + 1).is_some_and(|next| *next == ' ');
-        if at_end || followed_by_space {
-            return Some(i + 1);
-        }
-    }
-    None
 }
 
 /// Replay the splash's type-ahead into the shell (task 107, DC-092).

@@ -58,6 +58,16 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.6 — grid recovery moves to its own module.** Card 147 of the
+  readability sprint: `PromptCapture`, `prompt_capture_plausible`,
+  `RecoveredLine`, `recover_line_from_grid` and `prompt_prefix_len` leave
+  `src/app.rs` for **`src/app/recovery.rs`** (233 lines), re-exported from
+  `app.rs` so `recover_prompt_line` and the inline tests resolve unchanged.
+  `app.rs` goes 17 024 → 16 807 lines. Pure move — the two-draw settle timing,
+  the cursor-plausibility rule and the wrapped-row walk are untouched;
+  `cargo test` 1549 passed, `cargo fmt --check` clean,
+  `smoke_gate_ownership.py` 22/22 and `smoke_terminal_loss.py` pass.
+
 - **Basher 0.23.5 — the five picker views move into an `app/modal/` tree.** Card
   146 of the readability sprint: the undo, history, info, palette and resume views
   and their pure line composers leave `src/app.rs` for **`src/app/modal/`** —
