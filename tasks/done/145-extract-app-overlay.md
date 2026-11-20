@@ -3,7 +3,7 @@
 - **Type**: refactor (pure move)
 - **Phase**: cross-cutting — maintainability
 - **Origin**: card 142 audit (`plans/readability-audit.md`, queue #3).
-- **Status**: Scoped — ready.
+- **Status**: Done (0.23.4) — `src/app/overlay.rs`.
 
 ## Description
 
@@ -81,11 +81,29 @@ which moves with it.
 
 ## Definition of done
 
-- [ ] Code written and run; `cargo test` green, `cargo fmt --check` clean
-- [ ] No behaviour change
-- [ ] Crate version bumped (`z`)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run; `cargo test` green, `cargo fmt --check` clean
+- [x] No behaviour change
+- [x] Crate version bumped (`z`)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (landed 0.23.4)
+
+- Both regions moved — the model near the top and the geometry among the render
+  helpers — so `app.rs` carries a single `mod overlay;` +
+  `pub(crate) use overlay::*;`.
+- `Overlay`'s four fields (`anchor_row`, `lines`, `reasoning_row`, `is_boxed`)
+  and its `plain`/`boxed` methods widened to `pub(crate)`; the parent calls them
+  through the re-export.
+- The card's dependency list over-promised: `crate::anim`, `Frame` and `Clear`
+  are not imported by the moved code (`Frame`/`Clear` are fully qualified in the
+  bodies, `anim` is a caller-side dependency of `App::modal_transition`), so
+  `overlay.rs` imports only what it uses.
+- The `` [`App::compose_overlay`] `` intra-doc link in `draw_overlay`'s doc no
+  longer resolves from the new module (rustdoc-only; the comment was left
+  verbatim).
+- No `E0255` collision.
+- Token-identical apart from rustfmt wrapping `Overlay::plain`'s signature.
 
 ## References
 

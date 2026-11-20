@@ -58,6 +58,16 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.4 — the overlay model and its geometry move to their own module.**
+  Card 145 of the readability sprint: `Overlay` (with `plain`/`boxed`),
+  `ModalTransition` and the overlay geometry (`draw_overlay`, `overlay_area`, the
+  two anchor helpers and the two screen-row mappers) leave `src/app.rs` for
+  **`src/app/overlay.rs`** (178 lines), re-exported so the call sites and the
+  eight overlay tests resolve unchanged. `app.rs` goes 17 791 → 17 633 lines; no
+  behaviour change, the moved block is token-identical to the old one. DC-089's
+  fade and DC-104's boxed picker are untouched. `cargo test` 1549 passed,
+  `cargo fmt --check` clean, and the palette, memory and notes smokes all pass.
+
 - **Basher 0.23.3 — the human lane moves to its own module.** Card 144 of the
   readability sprint, another pure move: `HumanLane` and its FIFO queue policy,
   the lane key and edit policy, the lane composer and the queue-offer line leave
