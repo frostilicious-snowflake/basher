@@ -58,6 +58,19 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **`smoke_split_panel.py` is green again (30/30) — the setup line now reaches
+  the shell.** Harness-only, no version bump. The `:copy` check failed because
+  check 11b deliberately probes the platform's *unbound* keys (`F12`,
+  `Ctrl+Shift+B`) by sending them to the shell, which leaves the line mirror
+  `Stale`; the old check then sent its `printf` setup line and its `Enter` in one
+  burst, so task 107's stale-Enter gate (DC-092) read the grid back before the
+  shell had echoed it, withheld the line, and `:copy` had nothing to copy. A
+  trace run answered the card's real question — `Esc` does hand the keyboard back
+  and AI mode stays off, so this was never a product bug — and the check now
+  proves its precondition instead: the shell prompt is on screen, no turn is
+  running, and the setup line is on the grid before the `Enter`. Two consecutive
+  30/30 runs; no check's meaning changed.
+
 - **`smoke_app_mode.py` is green again (20/20) — the checks now match DC-083.**
   Harness-only, no version bump. The three red checks assumed Basher's keys reach
   the explain gate while a full-screen app is starting; since DC-083 every key in

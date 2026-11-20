@@ -104,13 +104,41 @@ Acceptance criteria:
 
 ## Definition of done
 
-- [ ] Code written and run (the suite is green: 30/30, run twice)
-- [ ] All affected tests pass
-- [ ] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bump only if product behaviour changes (a harness-only fix does
+- [x] Code written and run (the suite is green: 30/30, run twice)
+- [x] All affected tests pass
+- [x] CONVENTIONS.md rules respected
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bump only if product behaviour changes (a harness-only fix does
       not need one — say so explicitly if so)
-- [ ] Task card moved to `tasks/done/`
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (landed — harness-only, no version bump)
+
+**The open question is answered: harness artefact, not a product bug.**
+`BASHER_TRACE=1` on the exact 11b sequence shows `open_panel` focuses the panel
+(by design), `Esc` returns the keyboard (`PanelKeyAction::BackToApp`, now in
+`src/app/input.rs`), and AI mode stays **off** (`ai:OFF` in every capture); a
+close-and-reopen *without* the unbound keys runs the setup line fine. The real
+mechanism is task 107 / DC-092's stale-Enter gate: 11b deliberately sends the
+platform's unbound keys (`F12`, `Ctrl+Shift+B`) into the shell, which leaves the
+line mirror `Stale`; the old check then sent the setup line and its `Enter` in
+one burst, and at a stale Enter Basher reads the line back off the grid *before
+the shell has echoed it* — `recovered 0 chars` — so the line was withheld and
+`:copy` had nothing to copy.
+
+**Fix (12b only, `scripts/smoke_split_panel.py`):** after the `Esc`, assert the
+shell owns the line (`PROMPT>` on screen, no `assistant: working`); send the
+setup line *without* `\r`, wait for it on the grid, then send `Enter` separately;
+assert again that no turn is running before 12c's `:copy`. All 30 checks keep
+their names and meanings — only 12b's precondition is now enforced.
+
+**Verified:** 30 checks / ALL PASSED, twice by the author and twice by the
+reviewer, plus `smoke_app_mode.py` 20/20 to show no cross-dependency.
+
+**Spun off as a captured observation, not a card:** with a stale mirror a bursted
+line + `Enter` recovers 0–1 chars (`BR-020`); the gate's policy is intentional
+and a human typing before `Enter` is unaffected, so it is filed for the owner to
+judge rather than carded here.
 
 ## References
 

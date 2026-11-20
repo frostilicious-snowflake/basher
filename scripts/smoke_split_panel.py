@@ -609,14 +609,35 @@ def main():
             )
 
             # 12b. Task 090 (DC-077): the panel's transcript is selectable too.
-            # Esc first gives the keyboard back to the shell (the panel keeps
-            # its transcript), so the line below is a *shell* command and not a
-            # new panel turn.
+            # Esc gives the keyboard back to the shell (the panel keeps its
+            # transcript); prove it before typing — the shell's own prompt is
+            # on screen and no turn is running — so the setup line below is a
+            # *shell* command and not a new panel turn. (`:copy` at 12c is
+            # refused while a turn runs, so this precondition is what makes
+            # that check sound: it asserts `:copy` with no running turn.)
             session2.send("\x1b")
             session2.pump(0.3)
-            session2.send("printf 'grid copy target\\n'\r")
-            session2.wait_for(lambda s: "grid copy target" in s.text(), timeout=10)
+            assert "PROMPT>" in session2.text(), session2.text()
+            assert "assistant: working" not in session2.text(), session2.text()
+            # Type the line and let the shell echo it into the grid *before*
+            # the Enter. The 11b chord probe deliberately sends the platform's
+            # *unbound* keys (F12 / Ctrl+Shift+B) to the shell, which can leave
+            # the line mirror `Stale`; at a stale Enter Basher reads the line
+            # back off the grid (task 107 / DC-092), so the grid has to already
+            # hold it. Sending the text and its Enter in one burst races that
+            # echo and reads back nothing, which hands the line to the
+            # assistant (a `printf` turn) instead of the shell.
+            session2.send("printf 'grid copy target\\n'")
+            echoed = session2.wait_for(
+                lambda s: "grid copy target" in s.text(), timeout=10
+            )
+            assert echoed, session2.text()
+            session2.send("\r")
             session2.pump(0.5)
+            # The setup line is the shell's now: it must not have started a
+            # turn, or the `:copy` below would be refused by the panel's
+            # "a turn is already running" guard.
+            assert "assistant: working" not in session2.text(), session2.text()
             answer_row = row_of(session2, ANSWER)
             assert answer_row is not None, session2.text()
             answer_col = session2.screen.display[answer_row].index(ANSWER)
@@ -643,8 +664,12 @@ def main():
                 )
             )
 
-            # 12c. `:copy` from the panel's own prompt copies it again.
+            # 12c. `:copy` from the panel's own prompt copies it again. The
+            # panel is focused again by the 12b drag (a mouse event in the
+            # panel takes the keyboard back), the selection above is known, and
+            # 12b proved no turn is running, so this is a plain copy.
             before = payload_count(session2, "PANEL-ANSWER")
+            assert "assistant: working" not in session2.text(), session2.text()
             session2.send(":copy\r")
             session2.pump(1.0)
             checks.append(
