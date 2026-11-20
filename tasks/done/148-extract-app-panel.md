@@ -3,8 +3,7 @@
 - **Type**: refactor (pure move)
 - **Phase**: cross-cutting — maintainability
 - **Origin**: card 142 audit (`plans/readability-audit.md`, queue #6).
-- **Status**: Scoped — ready, but **sequence around cards 130 (panel compose
-  cache) and 132 (`:copy`)** — both rewrite these paths.
+- **Status**: Done (0.23.7) — `src/app/panel.rs`.
 
 ## Description
 
@@ -88,11 +87,39 @@ sequencing note.
 
 ## Definition of done
 
-- [ ] Code written and run; `cargo test` green, `cargo fmt --check` clean
-- [ ] No behaviour change
-- [ ] Crate version bumped (`z`)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run; `cargo test` green, `cargo fmt --check` clean
+- [x] No behaviour change
+- [x] Crate version bumped (`z`)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (landed 0.23.7)
+
+- **The card's central assumption held**: none of the 31 listed symbols is an
+  `impl App` method — the nearest `impl App` block begins after the whole moved
+  region. No method was left behind, and the `impl App` blocks are untouched.
+- Two **non-listed** free functions sit between the moved chunks and stay in
+  `app.rs`: `replay_splash_input` and `push_shell_log_entry`.
+- `truncated_marker` stays in `app.rs` (card 149 owns it; not yet landed) and is
+  imported as `super::truncated_marker`.
+- Struct fields widened: `AiRow` (`row`/`lines`/`cursor`), `GhostView`
+  (`row`/`col`/`text`/`spinner`), `LivePanelTurn` (all 9 — two tests construct it
+  literally). `LineSelection` and `AiEditorLayout` fields stayed private (only
+  their methods cross the seam).
+- Six types still defined in `app.rs` widened to `pub(crate)` because they appear
+  in `pub(crate)` signatures/fields: `DescribeState`, `CompactionNote`,
+  `TurnHead<'a>`, `ActiveTurn`, `PanelTurn`, `PanelView`.
+- `Paragraph` was `paint_panel`'s last production user, so the prod import was
+  pruned; two overlay tests use it unqualified, so it moved into the tests
+  module's import (`#[cfg(test)]`-scoped in effect). No test bodies edited.
+- No `E0255`: `panel.rs` imports `super::{…}` explicitly rather than relying on
+  a glob that would shadow a module name.
+- Drift-free: moved bodies verified byte-identical to `HEAD` after
+  stripping the module header and `pub(crate)` (890 lines), independently
+  re-checked here symbol by symbol (31/31 token-identical).
+- Smokes run by the reviewer, not the mover: `smoke_selection.py` 10/10;
+  `smoke_split_panel.py` 29/30 with only the pre-existing `:copy` failure
+  (card 132/BR-007).
 
 ## References
 

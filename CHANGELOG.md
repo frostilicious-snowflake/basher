@@ -58,6 +58,19 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.7 — the panel and AI-mode render helpers move to their own
+  module.** Card 148 of the readability sprint: the AI row editor and its paints,
+  the ghost preview, the display-cell line selection, the panel body composer and
+  `paint_panel` leave `src/app.rs` for **`src/app/panel.rs`** (915 lines),
+  re-exported through `app.rs`. `app.rs` goes 16 807 → 15 918 lines. A pure
+  lexical move — all 31 symbols verified token-identical, and none of them was an
+  `impl App` method — so `debug_assert_fit`, DC-105's inner-rect geometry and the
+  wide-character selection maths are untouched. `cargo test` 1549 passed,
+  `cargo fmt --check` clean, `smoke_selection.py` 10/10, `smoke_split_panel.py`
+  29/30 (the one failure is the pre-existing `:copy` case, card 132/BR-007).
+  Visibility fallout: six state types and the three view structs' reached fields
+  widened to `pub(crate)`.
+
 - **Basher 0.23.6 — grid recovery moves to its own module.** Card 147 of the
   readability sprint: `PromptCapture`, `prompt_capture_plausible`,
   `RecoveredLine`, `recover_line_from_grid` and `prompt_prefix_len` leave
