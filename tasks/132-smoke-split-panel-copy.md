@@ -7,6 +7,11 @@
 - **Origin**: `BR-007` (2026-11-17, while verifying cards 106-111) —
   "27 of 30 checks pass; the same three fail on the pre-sprint build".
 
+> **Post-sprint note (2026-11-20).** The `src/app.rs` line references below
+> predate the app-extraction sprint (cards 143–152), which split that file into
+> `src/app/*.rs`. The code is all still there — grep by symbol name — but the
+> `src/app.rs:NNNN` numbers no longer point at it.
+
 ## Description
 
 Reproduced in the bug-triage worktree against the 0.21.2 release build, twice:
