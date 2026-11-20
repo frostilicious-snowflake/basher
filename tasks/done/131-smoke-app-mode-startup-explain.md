@@ -5,6 +5,7 @@
 - **Severity**: S3 — a rough edge: the product's invariant holds, but a trusted
   suite reports red, which costs trust and hides real regressions. (Report
   labelled it S2; triage downgrades it because the app is not misbehaving.)
+- **Status**: Done (harness-only — no version bump).
 - **Origin**: `BR-006` (2026-11-17, while verifying cards 106-111) —
   "3 of 20 checks fail today; the same three fail on the pre-sprint build
   (0.14.0)".
@@ -120,13 +121,43 @@ Acceptance criteria:
 
 ## Definition of done
 
-- [ ] Code written and run (the suite is green: 20/20)
-- [ ] All affected tests pass
-- [ ] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bump only if product behaviour changes (a harness-only fix does
+- [x] Code written and run (the suite is green: 20/20)
+- [x] All affected tests pass
+- [x] CONVENTIONS.md rules respected
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bump only if product behaviour changes (a harness-only fix does
       not need one — say so explicitly if so)
-- [ ] Task card moved to `tasks/done/`
+- [x] Task card moved to `tasks/done/`
+- [x] Working tree clean (`git status --short` empty; ignored runtime dirs
+      excepted)
+
+## Implementation notes (landed — harness-only, no version bump)
+
+- Only `scripts/smoke_app_mode.py` changed (+55/−14); no `src/`, no test seam.
+- Check 10 is rebuilt as **`a turn running when the app takes the screen never
+  paints over it`**: a `pause_before_done=14.0` stub holds the turn open; the mock
+  launches with a 7.0 s delay; during that window (a foreground program that owns
+  every key, DC-083) the panel is opened — the one Basher chord DC-083 keeps live
+  — a prose turn is submitted there, and the panel is closed again *before* the
+  app takes the grid. The check asserts `bool(stub2.calls)`, `MOCK-APP-READY` on
+  screen, and neither `ANSWER` nor `Reasoning` painted. Checks 11 and 12 and the
+  two already-green checks are unchanged; the count stays 20.
+- The literal card suggestion (start a shell turn, then launch the mock in the
+  *background*) was tried and rejected: with the shell still at its prompt, the
+  panel open resizes the PTY, the shell repaints its prompt over the app's
+  alternate screen, and `MOCK-APP-READY` is lost — breaking checks 11/12. The
+  panel-started-then-closed turn reproduces the product state the invariant is
+  about (a turn running with no surface on screen when the app takes the grid,
+  exercising the `app_owns_screen → None` path of task 085 / DC-072).
+- Teardown now exits the mock with its own `Ctrl+X` before `quit`, so the suite no
+  longer stalls on the app-mode focus timeout.
+- **DC-083 restated** (the decision the card asked for): a foreground program owns
+  the keyboard byte-for-byte; the only Basher key live in that window is the panel
+  toggle. DC-083 was **not** weakened to make the harness green.
+- Observed, not chased: one intermediate run (under load, other commands running)
+  went red on a **session-1** check — the pre-existing, load-dependent timing
+  sensitivity this suite has always had; session 1 is untouched by this change.
+  Five runs (two by the author, three here) were all 20/20.
 
 ## References
 

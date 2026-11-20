@@ -58,6 +58,17 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **`smoke_app_mode.py` is green again (20/20) — the checks now match DC-083.**
+  Harness-only, no version bump. The three red checks assumed Basher's keys reach
+  the explain gate while a full-screen app is starting; since DC-083 every key in
+  a foreground program's window is the program's (the check's `Ctrl+X` was the
+  mock's own exit key), so no turn ever started. The setup now opens the panel —
+  the one Basher surface DC-083 keeps live over a foreground program — starts the
+  turn there and closes it again before the app takes the grid, so the turn is
+  running with no surface on screen when the app enters the alternate screen. The
+  invariant it proves (task 085 / DC-072: the transcript never paints over the
+  app) is unchanged.
+
 - **Windows is marked alpha in the README.** Windows 11 (x64/ARM64) compiles,
   runs and passes its unit tests, but it is the least-tested platform: the POSIX
   smokes are re-run there by hand and there is no CI yet (card 117). The

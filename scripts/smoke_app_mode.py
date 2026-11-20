@@ -34,8 +34,14 @@ turn's transcript could paint over the app.
      127-output filter must not eat a full-screen app's output.
   9. The app's output starts no assistant turn (zero new LLM calls, no
      `Reasoning`/answer over the app).
- 10. An explain started in the app's startup window — before `ESC[?1049h`
-     arrives — never paints over the app once it takes the screen.
+ 10. A turn that is running when a full-screen app takes the screen never
+     paints over it: a turn is started in the side panel during the app's
+     startup window (the one Basher surface DC-083 keeps live over a
+     foreground program — the shell's `Ctrl+X` explain no longer reaches
+     Basher there, it is the program's key), the panel is closed again, and
+     the app takes the screen with the turn still running; its transcript
+     can then only land in the panel and must never paint over the app
+     (task 085 / DC-072).
  11. The deferred answer is in the side panel (Ctrl+Alt+B), and the app is
      intact when the panel closes.
 
@@ -370,7 +376,7 @@ def main():
         # ---- Task 085 (DC-072): the AI never paints over a full-screen app. ----
         # A fresh session: its own stub, held open (`pause_before_done`) so the
         # turn is still streaming when the app takes the screen.
-        stub2 = CountingStub([ANSWER], pause_before_done=8.0)
+        stub2 = CountingStub([ANSWER], pause_before_done=14.0)
         session2 = Session(
             os.path.join(root, "p2"),
             120,
@@ -422,29 +428,55 @@ def main():
             )
             session2.pump(0.5)
 
-            # (b) The startup window: the app spends `delay` seconds probing
-            # before `ESC[?1049h`, and an explain fired in that window must not
-            # paint over the app once it takes the screen (the owner's report).
-            session2.send("python3 %s 4.0\r" % mock_path)
-            session2.pump(0.7)
-            session2.send(CTRL_X)
-            session2.pump(0.5)
+            # (b) The task-085 invariant (DC-072), set up the one way it can
+            # still happen under DC-083. The app spends `delay` seconds probing
+            # before `ESC[?1049h`; in that window it is a *foreground program*
+            # and owns every key byte-for-byte (DC-083), so a turn cannot be
+            # started at the shell — the old `Ctrl+X` explain never reaches
+            # Basher there, it is forwarded to the program (which is the
+            # mock's own exit key). The one Basher surface that stays live over
+            # a foreground program is the panel (DC-083's reserved chord), so
+            # the turn is started there and the panel is closed again *before*
+            # the app takes the grid: the app then takes the screen with the
+            # turn still running and no panel to hold it, so the transcript has
+            # nowhere to go but the panel — it must never paint over the app.
+            session2.send("python3 %s 7.0\r" % mock_path)
+            session2.pump(0.9)
+            session2.send(CTRL_ALT_B)  # the one Basher chord, per DC-083
+            session2.wait_for(
+                lambda s: "AI · side panel" in s.text()
+                or "AI · app mode" in s.text(),
+                timeout=8,
+            )
+            session2.pump(0.3)
+            session2.send("explain the widget\r")
             started = session2.wait_for(
                 lambda s: "Reasoning" in s.text() or "> explain" in s.text(),
-                timeout=5,
+                timeout=10,
             )
-            # Now the app takes the alternate screen while the turn streams.
+            # Close the panel again: the running turn has no surface on screen
+            # when the app takes the grid.
+            session2.send(CTRL_ALT_B)
+            session2.wait_for(
+                lambda s: "AI · side panel" not in s.text()
+                and "AI · app mode" not in s.text(),
+                timeout=8,
+            )
+            session2.pump(0.5)
+            # The app takes the alternate screen while the turn still streams;
+            # a running turn's transcript must not paint over it.
             session2.wait_for(lambda s: APP_MARKER in s.text(), timeout=20)
             session2.pump(1.5)
             text = session2.text()
             checks.append(
                 (
-                    "an explain started in the app's startup window never paints over the app",
+                    "a turn running when the app takes the screen never paints over it",
                     started
+                    and bool(stub2.calls)
                     and APP_MARKER in text
                     and ANSWER not in text
                     and "Reasoning" not in text,
-                    text[-500:],
+                    f"llm calls: {len(stub2.calls)}; {text[-500:]}",
                 )
             )
 
@@ -472,6 +504,15 @@ def main():
                     APP_MARKER in session2.text(),
                     session2.text()[-300:],
                 )
+            )
+
+            # A clean teardown: `Ctrl+X` is the mock's own exit key (as in
+            # phase (a)), so the app leaves the alternate screen and the shell
+            # is back before `quit` runs.
+            session2.send(CTRL_X)
+            session2.wait_for(
+                lambda s: "PROMPT>" in s.text() and APP_MARKER not in s.text(),
+                timeout=15,
             )
         finally:
             try:
