@@ -58,6 +58,20 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.23.10 — key and mouse routing move to their own module.** Card 151 of
+  the readability sprint: the eight free routing helpers (`route_mouse`,
+  `key_class`, `grid_point`, `MouseRoute`, `TopbarOutcome`, `GhostKeyAction`, …)
+  and all 23 `impl App` dispatchers leave `src/app.rs` for
+  **`src/app/input.rs`** (1 359 lines), merged into one inherent impl and
+  re-exported so `run_inner` and the inline tests resolve unchanged. `app.rs`
+  goes 13 887 → 12 571 lines. No behaviour change: all 31 moved items are
+  token-identical, and the DC-093 / DC-097 / DC-104 precedence is untouched. Two
+  forced fallouts: `mod input` collided with `use crate::input::{self, …}`, so
+  `self` was dropped and 63 `input::…` sites fully qualified; `MouseEvent` is now
+  imported by the tests module, which is its only user. `cargo test` 1549 passed,
+  `cargo fmt --check` clean, and `smoke_turn_control` / `smoke_go_mode` /
+  `smoke_gate_ownership` / `smoke_selection` all green.
+
 - **Basher 0.23.9 — built-in dispatch moves to its own module.** Card 150, the
   first `impl App` pull: `run_builtin`, `apply_builtin` and the fourteen handlers
   they dispatch to now live in **`src/app/builtins.rs`** (907 lines) as a

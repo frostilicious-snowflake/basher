@@ -3,7 +3,7 @@
 - **Type**: refactor (impl + free-fn move)
 - **Phase**: cross-cutting — maintainability
 - **Origin**: card 142 audit (`plans/readability-audit.md`, queue #9).
-- **Status**: Scoped — ready; second of the three `impl App` pulls.
+- **Status**: Done (0.23.10) — `src/app/input.rs`.
 
 ## Description
 
@@ -96,11 +96,31 @@ Mitigated by copying verbatim and by the existing unit tests
 
 ## Definition of done
 
-- [ ] Code written and run; `cargo test` green, `cargo fmt --check` clean
-- [ ] No behaviour change
-- [ ] Crate version bumped (`z`)
-- [ ] CHANGELOG `[Unreleased]` session summary
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run; `cargo test` green, `cargo fmt --check` clean
+- [x] No behaviour change
+- [x] Crate version bumped (`z`)
+- [x] CHANGELOG `[Unreleased]` session summary
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (landed 0.23.10)
+
+- 31 items moved: 8 free helpers, 23 `impl App` methods (pulled from both parent
+  `impl App` blocks and merged into one inherent impl). All token-identical.
+- Widened to `pub(crate)`: the 8 free helpers and 20 methods — every one has a
+  caller in `run_inner` or in the inline tests. Left private to the child module:
+  `edit_panel_line`, `info_scroll_by`, `lane_escape`.
+- `terminal_area`, `grid_rect`, `panel_width`, `split_areas` stayed in `app.rs`
+  (layout, shared with `draw`). `activate_topbar_action` stayed — it is an effect
+  handler, not a router, and holds the only other `TopbarOutcome` uses.
+- E0255: `mod input` collided with `use crate::input::{self, …}`; `self` was
+  dropped and 63 `input::…` occurrences in `app.rs` fully qualified. The 15 bare
+  `input::` uses inside the moved code are unchanged: `input.rs` imports
+  `use crate::input::{self, InputAction}`.
+- `MouseEvent` was pruned from `app.rs`'s crossterm import and added to
+  `mod tests`, which is now its only user — the same pattern as card 150's
+  `format_explain_input`. `classify_approval_key` / `ApprovalKey` pruned too.
+- No `lane.rs` / `panel.rs` reference to `GhostKeyAction` existed, so nothing else
+  needed to change.
 
 ## References
 
