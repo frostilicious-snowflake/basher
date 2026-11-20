@@ -86,15 +86,37 @@ Acceptance criteria:
 
 ## Definition of done
 
-- [ ] The harness is green and machine-independent (run twice)
-- [ ] All affected tests pass
-- [ ] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bump only if product behaviour changes (a harness-only fix does
+- [x] The harness is green and machine-independent (run twice)
+- [x] All affected tests pass
+- [x] CONVENTIONS.md rules respected
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bump only if product behaviour changes (a harness-only fix does
       not need one — say so explicitly if so)
-- [ ] Task card moved to `tasks/done/`
-- [ ] Working tree clean (`git status --short` empty; ignored runtime dirs
+- [x] Task card moved to `tasks/done/`
+- [x] Working tree clean (`git status --short` empty; ignored runtime dirs
       excepted)
+
+## Implementation notes (landed — harness-only, no version bump)
+
+- **The card's premise was wrong, and the fix is better for it.** The seam check
+  was not config-dependent: it asserted `[basher:ai-seam] command not found`, a
+  string deleted from `src/` in `db4ea6a` (task 005 phases E–F) when the seam
+  began starting real turns. `grep -rn "ai-seam" src/` is empty today; the seam is
+  `src/ai/seam.rs`'s `CommandNotFoundDetector` → `App::on_command_not_found`
+  (`src/app.rs`), which starts a turn when AI is on and sends diagnostics to
+  `~/.local/state/basher/basher.log`, never to the PTY.
+- The line is therefore not gated on AI on/off — it is gone in every state. The
+  two seam checks now assert the **streaming turn request the stub server
+  receives**, and that it carries `thiscmddefinitelydoesnotexist123`.
+- A bare nonsense word would be routed to the assistant by the intent router
+  (DC-044) and never reach the seam; the harness keeps it a shell line with
+  `… || true`.
+- Isolation: temp `XDG_CONFIG_HOME`/`XDG_STATE_HOME`/`XDG_DATA_HOME`/`APPDATA`, a
+  clean `bash --noprofile --rcfile` shell, and the `scripts/smoke_notes.py` stub
+  LLM. `MARKER_42` is unchanged.
+- Verified: green twice, and green once with a dirty `HOME` (rc banners, a
+  `DIRTY#$` prompt) — the verdict no longer depends on the machine.
+- `scripts/smoke_test.py` only (186 insertions, 39 deletions).
 
 ## References
 

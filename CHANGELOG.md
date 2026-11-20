@@ -58,6 +58,21 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **`smoke_test.py`'s seam checks now assert a state the harness sets up —
+  harness-only, no version bump.** The oldest harness drove the real login shell
+  and the developer's `~/.config/basher`, and its seam check waited for
+  `[basher:ai-seam] command not found` — a line **no longer emitted anywhere**: it
+  belonged to a phase-003 stub deleted when the seam began starting real turns
+  (`db4ea6a`, task 005 E–F). The seam today is `src/ai/seam.rs`'s
+  `CommandNotFoundDetector` → `App::on_command_not_found`, which starts a turn
+  when AI is on and sends its diagnostics to the log, not the PTY. The harness now
+  builds an isolated world (temp `XDG_CONFIG_HOME`/`STATE`/`DATA`/`APPDATA`, a
+  clean `--noprofile --rcfile` shell, and the stub OpenAI-compatible server the
+  other smokes use) and asserts the **streaming turn the stub receives** carries
+  the nonsense command, kept a shell line (`… || true`) so the intent router
+  (DC-044) does not intercept it. Green twice, and green again under a
+  deliberately dirty `HOME` with rc banners.
+
 - **`smoke_settings_parity.py` is green again (15/15) — the fixture was too
   short, not broken.** Harness-only, no version bump. Check A3 waited for every
   section heading (`AI — off`, `Tools —`, `General —`) to be on screen at once,
