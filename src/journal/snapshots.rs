@@ -111,6 +111,42 @@ pub fn hash_bounded(file: &Path, cap: u64) -> Option<String> {
     hash_prefix(file, meta.len()).ok()
 }
 
+/// The unix permission bits of `meta` (`0o7777`: rwx plus setuid/setgid/
+/// sticky), or `None` where the concept does not exist (Windows).
+///
+/// Stored alongside a snapshot so a restore can put the mode back: content
+/// alone loses the `+x` bit of an executable.
+#[must_use]
+pub fn mode(meta: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Apply stored permission bits to `path`; `None` (and non-unix platforms)
+/// leaves the file's mode alone.
+pub fn set_mode(path: &Path, mode: Option<u32>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(mode) = mode {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+    Ok(())
+}
+
 /// `snapshots/ab/ab12…ef` for a 64-hex-char sha256.
 fn blob_path(snapshots_dir: &Path, hash: &str) -> PathBuf {
     snapshots_dir.join(&hash[..2]).join(&hash[2..])

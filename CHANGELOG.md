@@ -44,6 +44,16 @@ and this project adheres to semantic versioning.
 
 ### Fixed
 
+- **Basher 0.23.13 — `:undo` puts a file's permissions back, not just its
+  content.** Restoring an executable came back non-executable: the snapshot
+  stored the bytes but never the mode, so a recreated `rm` target landed at the
+  umask default (0644) and an overwritten file kept whatever mode the command
+  left behind. `TrackedFile` now carries the unix permission bits captured with
+  the pre-change snapshot (serde-defaulted, so old journal records still load
+  with no mode), and the restore reapplies them after the write — for both the
+  delete and modify classes, and for the undo-of-an-undo safety snapshot too.
+  Windows stores `None` and is unchanged.
+
 - **Basher 0.22.1 — a wrapped delete is a `Delete` in `:undo`.** Task 077 taught
   the journal to snapshot through command wrappers, so `sudo rm f` and
   `sh -c 'rm f'` reach the undo list — but the restore classifier still read only

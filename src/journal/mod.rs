@@ -87,6 +87,10 @@ pub struct TrackedSnapshot {
 /// visibility — never a crash. Semantics (DC-024): "what the file looked
 /// like when we last could observe it", so an edit that landed before the
 /// observation is part of the fingerprint and is not drift.
+///
+/// `mode` is the file's unix permission bits when the snapshot was taken
+/// (`None` on Windows and in records written before BR-020). A restore
+/// reapplies it, so an executable comes back executable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedFile {
     pub path: String,
@@ -94,6 +98,8 @@ pub struct TrackedFile {
     pub hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
 }
 
 /// One journal line (one JSON object per executed command line).
@@ -295,6 +301,7 @@ impl Journal {
                         path: t.path.display().to_string(),
                         hash: None,
                         post_hash: None,
+                        mode: None,
                     });
                     continue;
                 }
@@ -303,10 +310,12 @@ impl Journal {
                 // keystroke path stays fast. A character/block device
                 // (`/dev/null`) is a sink, not something to restore, and is
                 // dropped whole (task 077, DC-103).
+                let mut mode = None;
                 if let Ok(meta) = std::fs::metadata(&t.path) {
                     if meta.len() > snapshots::SYNC_SNAPSHOT_MAX_BYTES || is_device(&meta) {
                         continue;
                     }
+                    mode = snapshots::mode(&meta);
                 }
                 match snapshots::snapshot(
                     &self.inner.snapshots_dir,
@@ -319,6 +328,7 @@ impl Journal {
                             path: t.path.display().to_string(),
                             hash: Some(outcome.hash),
                             post_hash: None,
+                            mode,
                         });
                     }
                     // File absent at snapshot time (e.g. an `rm` target) or
@@ -327,6 +337,7 @@ impl Journal {
                         path: t.path.display().to_string(),
                         hash: None,
                         post_hash: None,
+                        mode,
                     }),
                 }
             }

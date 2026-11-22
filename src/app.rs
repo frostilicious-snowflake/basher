@@ -10076,6 +10076,7 @@ mod tests {
             hash: hash.map(str::to_owned),
             post_hash: None,
             redacted: false,
+            mode: None,
         }
     }
 
@@ -10195,6 +10196,7 @@ mod tests {
                 hash: Some(blob),
                 post_hash: Some(undo_sha(b"v2\n")),
                 redacted: false,
+                mode: None,
             }],
         );
         let snaps = base.join("snapshots");
@@ -10257,6 +10259,7 @@ mod tests {
                 hash: Some(blob),
                 post_hash: Some(undo_sha(b"v2")),
                 redacted: false,
+                mode: None,
             }],
         );
         let snaps = base.join("snapshots");
@@ -10287,6 +10290,7 @@ mod tests {
                 hash: Some(blob),
                 post_hash: None,
                 redacted: false,
+                mode: None,
             }],
         );
         let snaps = base.join("snapshots");
@@ -10317,6 +10321,7 @@ mod tests {
                 hash: Some(blob),
                 post_hash: Some(undo_sha(b"v2")),
                 redacted: false,
+                mode: None,
             }],
         );
         let snaps = base.join("snapshots");

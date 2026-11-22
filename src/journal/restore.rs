@@ -55,6 +55,9 @@ pub struct OpFile {
     /// True when the content was privacy-redacted (the name was journaled,
     /// zero bytes were stored).
     pub redacted: bool,
+    /// The file's unix permission bits at snapshot time (BR-020); `None`
+    /// on Windows and for records written before modes were stored.
+    pub mode: Option<u32>,
 }
 
 /// The restore class of an op.
@@ -162,6 +165,7 @@ fn tracked_to_op_file(t: &TrackedFile, redacted: &[String]) -> OpFile {
         hash: t.hash.clone(),
         post_hash: t.post_hash.clone(),
         redacted: redacted.iter().any(|p| p == &t.path),
+        mode: t.mode,
     }
 }
 
@@ -695,9 +699,13 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
                 path: file.path.clone(),
                 hash: None,
                 post_hash: None,
+                mode: None,
             });
             continue;
         }
+        let mode = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| snapshots::mode(&meta));
         match snapshots::snapshot(snap_dir, &path, cap) {
             Ok(Some(outcome)) => {
                 fresh_partial = fresh_partial || outcome.partial;
@@ -705,6 +713,7 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
                     path: file.path.clone(),
                     hash: Some(outcome.hash),
                     post_hash: None,
+                    mode,
                 });
             }
             // Absent (e.g. an `rm` target that is still gone) or snapshot
@@ -713,6 +722,7 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
                 path: file.path.clone(),
                 hash: None,
                 post_hash: None,
+                mode,
             }),
         }
     }
@@ -755,7 +765,7 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
                     }
                     continue;
                 }
-                match write_with_parents(&path, &content) {
+                match write_with_parents(&path, &content, file.mode) {
                     Ok(()) => report.restored.push(file.path.clone()),
                     Err(err) => report.failed.push((
                         file.path.clone(),
@@ -768,7 +778,7 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
             // back at the old name; a target the `mv` created (no
             // pre-change blob) is deliberately left in place — an undo
             // never deletes a file as a side effect.
-            OpClass::Modify => match write_with_parents(&path, &content) {
+            OpClass::Modify => match write_with_parents(&path, &content, file.mode) {
                 Ok(()) => report.restored.push(file.path.clone()),
                 Err(err) => report.failed.push((
                     file.path.clone(),
@@ -814,14 +824,16 @@ pub fn restore(journal: &Journal, op: &Op, author: Author) -> Result<RestoreRepo
 }
 
 /// Write `content` to `path`, creating parent directories as needed
-/// (`rm` of a file in a since-deleted directory still restores).
-fn write_with_parents(path: &Path, content: &[u8]) -> std::io::Result<()> {
+/// (`rm` of a file in a since-deleted directory still restores), then put
+/// the snapshot's permission bits back (BR-020: content alone loses `+x`).
+fn write_with_parents(path: &Path, content: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::write(path, content)
+    std::fs::write(path, content)?;
+    snapshots::set_mode(path, mode)
 }
 
 #[cfg(test)]
@@ -866,6 +878,7 @@ mod tests {
                     path: (*path).to_owned(),
                     hash: hash.map(str::to_owned),
                     post_hash: None,
+                    mode: None,
                 })
                 .collect(),
             partial: false,
@@ -952,6 +965,50 @@ mod tests {
         assert_eq!(classify("command -v rm"), OpClass::Modify);
         assert_eq!(classify("sh script.sh"), OpClass::Modify);
         assert_eq!(classify("sudo -v"), OpClass::Modify);
+    }
+
+    /// BR-020: an executable restored with `:undo` comes back executable.
+    /// Content alone loses the mode, so the snapshot stores the permission
+    /// bits and the restore reapplies them — for a recreated `rm` target
+    /// and for an overwritten file alike.
+    #[cfg(unix)]
+    #[test]
+    fn restore_puts_back_the_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn mode_of(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+        }
+
+        let (journal, base, work) = setup("mode");
+        let exe = work.join("run.sh");
+        std::fs::write(&exe, b"#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. `rm` deletes the file; the recreate must not fall back to the
+        //    umask default (0644).
+        journal.process("rm run.sh", Some(work.clone()), Author::Human);
+        std::fs::remove_file(&exe).unwrap();
+        let records = load_records(journal.journal_dir());
+        let ops = build_ops(&records, 10);
+        let report = restore(&journal, &ops[0], Author::Human).unwrap();
+        assert!(report.ok(), "report: {}", report.summary());
+        assert_eq!(mode_of(&exe), 0o755);
+
+        // 2. A command that replaces the content *and* the mode (`cp`-like);
+        //    the undo puts both back.
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o600)).unwrap();
+        journal.process("cp fresh.sh run.sh", Some(work.clone()), Author::Human);
+        std::fs::write(&exe, b"fresh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let records = load_records(journal.journal_dir());
+        let ops = build_ops(&records, 10);
+        let report = restore(&journal, &ops[0], Author::Human).unwrap();
+        assert!(report.ok(), "report: {}", report.summary());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho hi\n");
+        assert_eq!(mode_of(&exe), 0o600);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1246,6 +1303,7 @@ mod tests {
                 hash: Some("00".repeat(32)),
                 post_hash: None,
                 redacted: false,
+                mode: None,
             }],
             partial: false,
             class: OpClass::Delete,
@@ -1292,6 +1350,7 @@ mod tests {
                 hash: Some("h".to_owned()),
                 post_hash: None,
                 redacted: false,
+                mode: None,
             }],
             partial: false,
             class: OpClass::Delete,
@@ -1330,6 +1389,7 @@ mod tests {
                 hash: Some(outcome.hash),
                 post_hash: None,
                 redacted: false,
+                mode: None,
             }],
             partial: false,
             class: OpClass::Modify,
@@ -1380,6 +1440,7 @@ mod tests {
                 hash: Some(outcome.hash),
                 post_hash: None,
                 redacted: false,
+                mode: None,
             }],
             partial: false,
             class: OpClass::Modify,
@@ -1417,6 +1478,7 @@ mod tests {
                 path: "x".to_owned(),
                 hash: Some("h".to_owned()),
                 post_hash: None,
+                mode: None,
             }],
             partial: false,
             redacted: Vec::new(),
@@ -1465,6 +1527,7 @@ mod tests {
                 hash: Some("blob".to_owned()),
                 post_hash,
                 redacted: false,
+                mode: None,
             }],
             partial: false,
             class: OpClass::Modify,
