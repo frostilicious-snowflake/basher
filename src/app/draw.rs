@@ -786,6 +786,10 @@ impl App {
         // wrap is done at the reduced width so the indented lines still fit.
         let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
         let render_width = width.saturating_sub(indent);
+        // Task 156 (B): tables use the terminal width, not the `ui.text_width`
+        // cap the prose keeps (their rows are preformatted, so they survive the
+        // renderer and are never re-wrapped).
+        let table_width = usize::from(term_area.width).saturating_sub(indent);
         // Task 125: the live answer's own per-frame work, measured (the
         // harness asserts no frame's render work exceeds 5 ms at 150k chars).
         let answer_at = std::time::Instant::now();
@@ -801,7 +805,7 @@ impl App {
         // narrow a live column.
         let answer_md = crate::ai::markdown::parse_windowed(
             &window.text,
-            render_width,
+            table_width,
             (!window.table_maxima.is_empty()).then_some(window.table_maxima.as_slice()),
         );
         let mut answer_lines = crate::ai::markdown::to_ratatui_lines(&answer_md, render_width);
@@ -824,7 +828,10 @@ impl App {
                 self.approval_deferred,
             ));
         }
-        debug_assert_fit(width, "overlay", &lines);
+        // Task 156: a table row may be as wide as the terminal (minus the
+        // indent), so the honest bound here is the terminal width, not the
+        // `ui.text_width` cap the prose keeps.
+        debug_assert_fit(usize::from(term_area.width), "overlay", &lines);
         // Task 043: make the streaming transcript behave like real output.
         // When the text needs more rows than are free below the shell cursor,
         // scroll the terminal content (the shell prompt included) up instead

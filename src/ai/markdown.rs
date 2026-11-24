@@ -63,18 +63,6 @@ fn cut_index(text: &str, room: usize) -> usize {
     }
 }
 
-/// `text` limited to `width` columns, with a trailing `…` when something was
-/// cut. Returns the text and whether it was cut.
-fn truncate_display(text: &str, width: usize) -> (String, bool) {
-    if display_width(text) <= width {
-        return (text.to_owned(), false);
-    }
-    let cut = cut_index(text, width.saturating_sub(1));
-    let mut out = text[..cut].to_owned();
-    out.push('…');
-    (out, true)
-}
-
 /// The block/role that colours a span. Inline emphasis (bold, italic, …) is
 /// tracked separately and layered on top of this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +114,12 @@ pub struct MdLine {
     /// The indent (columns) continuation rows get when this line wraps: the
     /// first row's indent plus its marker's width. `0` for prose.
     hang: usize,
+    /// Whether the line is already laid out to its final columns (a table row
+    /// or its dashed rule): the renderers must **not** re-wrap it. A table is
+    /// measured against the terminal width, so a fixed line may be wider than
+    /// the prose wrap width — re-wrapping it would shatter the alignment
+    /// (task 156, DC-045's amendment).
+    fixed: bool,
 }
 
 /// A line with no hanging indent (prose, headings' text is handled by the
@@ -137,6 +131,18 @@ impl MdLine {
             spans,
             indent: 0,
             hang: 0,
+            fixed: false,
+        }
+    }
+
+    /// A line of `spans` already laid out to its final columns (a table row):
+    /// the renderers emit it verbatim, never re-wrapping it.
+    fn preformatted(spans: Vec<MdSpan>) -> Self {
+        Self {
+            spans,
+            indent: 0,
+            hang: 0,
+            fixed: true,
         }
     }
 
@@ -147,6 +153,7 @@ impl MdLine {
             spans,
             indent,
             hang,
+            fixed: false,
         }
     }
 
@@ -171,6 +178,12 @@ pub fn parse(markdown: &str) -> Vec<MdLine> {
 
 /// Parse `markdown`, laying tables out to fit `width` columns (`0` = no
 /// constraint).
+///
+/// `width` is the **table** width — the columns are fitted to it — and it is
+/// independent of the width the lines are later wrapped to ([`to_ratatui_lines`]
+/// / [`to_ansi_lines_wrapped`]): task 156 lays a table out to the terminal
+/// width while prose keeps the narrower `ui.text_width`, and emits the rows as
+/// [`MdLine::preformatted`] so the renderer never re-wraps them.
 #[must_use]
 pub fn parse_with_width(markdown: &str, width: usize) -> Vec<MdLine> {
     parse_windowed(markdown, width, None)
@@ -469,9 +482,8 @@ pub struct OverlayWindow {
     /// The live renderer drops exactly these — the preamble is context, never
     /// answer, so the visible rows stay row-for-row the committed ones.
     pub preamble_lines: usize,
-    /// The open table's per-column maxima (display columns, `CELL_CAP`-capped),
-    /// so a cell that scrolled off the window's top cannot narrow the live
-    /// table.
+    /// The open table's per-column maxima (in display columns), so a cell that
+    /// scrolled off the window's top cannot narrow the live table.
     pub table_maxima: Vec<usize>,
     /// Whether the window is a strict suffix of the answer.
     pub clipped: bool,
@@ -919,7 +931,33 @@ fn cell_width(cell: &str) -> usize {
             }
         }
     }
-    display_width(&text).min(CELL_CAP)
+    display_width(&text)
+}
+
+/// Wrap a table cell's plain text to `width` columns (task 156, C), reusing the
+/// renderer's word-wrap rules: break at spaces, hard-break a word longer than
+/// the column, and never pad. Returns at least one row, so an empty cell still
+/// occupies its line beside its neighbours.
+fn wrap_cell(cell: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    if cell.is_empty() {
+        return vec![String::new()];
+    }
+    let style = MdSpan {
+        text: cell.to_owned(),
+        color: MdColor::Default,
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+    };
+    let rows = wrap_line(&MdLine::flat(vec![style]), width);
+    if rows.is_empty() {
+        return vec![String::new()];
+    }
+    rows.into_iter()
+        .map(|row| row.iter().map(|span| span.text.as_str()).collect())
+        .collect()
 }
 
 /// Whether two spans carry the same style (so they can merge).
@@ -1071,13 +1109,23 @@ fn wrap_line(mline: &MdLine, width: usize) -> Vec<Vec<MdSpan>> {
 }
 
 /// Render the parsed form to ratatui lines, word-wrapped to `width`. Used by
-/// the live overlay.
+/// the live overlay. A [`MdLine::preformatted`] line (a table row) is emitted
+/// verbatim — it is already laid out, and may be wider than `width`.
 #[must_use]
 pub fn to_ratatui_lines(md: &[MdLine], width: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     for mline in md {
         if mline.spans.is_empty() {
             out.push(Line::default());
+            continue;
+        }
+        if mline.fixed {
+            let spans: Vec<Span<'static>> = mline
+                .spans
+                .iter()
+                .map(|span| Span::styled(span.text.clone(), style_for_span(span)))
+                .collect();
+            out.push(Line::from(spans));
             continue;
         }
         for row in wrap_line(mline, width) {
@@ -1115,13 +1163,18 @@ fn ansi_row(row: &[MdSpan]) -> String {
 /// Render the parsed form to ANSI/SGR lines wrapped to `width`, with the same
 /// hanging indents as [`to_ratatui_lines`]. The commit path uses this so the
 /// scrollback copy matches the overlay exactly (a wrapped list item indents
-/// the same way in both).
+/// the same way in both). A [`MdLine::preformatted`] line (a table row) is
+/// emitted verbatim.
 #[must_use]
 pub fn to_ansi_lines_wrapped(md: &[MdLine], width: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for mline in md {
         if mline.spans.is_empty() {
             out.push(String::new());
+            continue;
+        }
+        if mline.fixed {
+            out.push(ansi_row(&mline.spans));
             continue;
         }
         for row in wrap_line(mline, width) {
@@ -1255,11 +1308,8 @@ fn sgr_for_span(span: &MdSpan) -> String {
     codes.join(";")
 }
 
-/// One table cell's width is never grown past this: a paragraph pasted into a
-/// cell must not push every other column off the row.
-const CELL_CAP: usize = 40;
-
-/// A table column is never shrunk below this either.
+/// A table column is never shrunk below this (task 156): below the floor the
+/// cells wrap, so the floor is a readability bound, not a truncation bound.
 const MIN_COLUMN: usize = 6;
 
 /// A nested list's state (its numbering and kind).
@@ -1682,17 +1732,27 @@ impl<'a> Builder<'a> {
     }
 
     /// Emit a collected table as aligned, two-space-separated columns with a
-    /// dashed rule under its header rows. No box glyphs: `│`/`┼` are
-    /// East-Asian-width ambiguous and would misalign on some terminals.
-    /// Emit a collected table as aligned columns with a dashed rule under its
-    /// header rows.
+    /// dashed rule under its header rows.
     ///
     /// Everything here is measured in **screen columns**: a cell's padding
-    /// uses [`display_width`] (a CJK glyph or an emoji is two), and when the
-    /// natural layout is wider than the rendering width the widest columns are
-    /// shrunk (down to [`MIN_COLUMN`]) and their cells cut with an ellipsis.
-    /// A table that did not fit would be wrapped by the renderer, which is
-    /// exactly how a table turns into the garbled block the owner saw.
+    /// uses [`display_width`] (a CJK glyph or an emoji is two). Task 156
+    /// (DC-045's amendment):
+    ///
+    /// - **A** — a column is as wide as its widest cell needs, with no fixed
+    ///   per-cell cap (the old `CELL_CAP` cut every long cell at 40 columns
+    ///   even when the row had room to spare);
+    /// - **B** — the table is laid out to the width it is given, which the app
+    ///   passes as the **terminal** width minus the answer indent, *not* the
+    ///   `ui.text_width` cap: a table is structured data, and capping it at
+    ///   100 columns on a wide terminal wasted half the row;
+    /// - **C** — when the columns still do not fit, the widest are shrunk
+    ///   (fair, down to [`MIN_COLUMN`]) and their cells **wrap** onto
+    ///   continuation rows instead of being cut with an ellipsis. Every cell is
+    ///   shown in full; a table is never truncated.
+    ///
+    /// The rows are emitted as [`MdLine::preformatted`] so the renderer never
+    /// re-wraps them (which would shatter the columns): a table may be wider
+    /// than the prose block beside it.
     ///
     /// No box glyphs: `│`/`┼` are East-Asian-width ambiguous and would
     /// misalign on some terminals. Two spaces separate the columns.
@@ -1704,10 +1764,11 @@ impl<'a> Builder<'a> {
         if columns == 0 {
             return;
         }
+        // A: the natural width of every column, with no per-cell cap.
         let mut widths = vec![0usize; columns];
         for row in &table.rows {
             for (index, cell) in row.iter().enumerate() {
-                widths[index] = widths[index].max(display_width(cell).min(CELL_CAP));
+                widths[index] = widths[index].max(display_width(cell));
             }
         }
         // The live overlay's window may have lost the widest cells above its
@@ -1716,11 +1777,12 @@ impl<'a> Builder<'a> {
         // the first table in the parse consumes them (the preamble's table).
         if let Some(maxima) = self.table_maxima.take() {
             for (index, width) in widths.iter_mut().enumerate() {
-                *width = (*width).max(maxima.get(index).copied().unwrap_or(0).min(CELL_CAP));
+                *width = (*width).max(maxima.get(index).copied().unwrap_or(0));
             }
         }
         // Fit the available width by shrinking the widest column, one cell at
-        // a time (fair: the widest gives first).
+        // a time (fair: the widest gives first). A shrunk column's cells wrap
+        // (C) rather than being cut; the floor keeps it readable.
         let separators = 2 * columns.saturating_sub(1);
         let available = if self.width == 0 {
             usize::MAX
@@ -1737,31 +1799,47 @@ impl<'a> Builder<'a> {
             match widest {
                 Some(index) => widths[index] -= 1,
                 // Every column is at the floor: a pathological table (more
-                // columns than the row can hold) keeps its natural width and
-                // the renderer wraps it.
+                // columns than the row can hold) cannot be made to fit. Its
+                // rows are still emitted preformatted and may overrun the row.
                 None => break,
             }
         }
         for (row_index, row) in table.rows.iter().enumerate() {
-            let mut spans: Vec<MdSpan> = Vec::new();
-            for (index, column) in widths.iter().enumerate() {
-                let cell = row.get(index).map(String::as_str).unwrap_or("");
-                let (mut text, _cut) = truncate_display(cell, *column);
-                if index + 1 < columns {
-                    let pad = column.saturating_sub(display_width(&text));
-                    text.push_str(&" ".repeat(pad + 2));
+            // C: wrap each cell to its column width (word-aware, hard-breaking
+            // a word longer than the column), then emit as many physical rows
+            // as the tallest cell needs — the shorter cells padded blank
+            // beside it.
+            let cells: Vec<Vec<String>> = (0..columns)
+                .map(|index| {
+                    let cell = row.get(index).map(String::as_str).unwrap_or("");
+                    wrap_cell(cell, widths[index])
+                })
+                .collect();
+            let height = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            for line_index in 0..height {
+                let mut spans: Vec<MdSpan> = Vec::new();
+                for (index, column) in widths.iter().enumerate() {
+                    let piece = cells[index]
+                        .get(line_index)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let mut text = piece.to_owned();
+                    if index + 1 < columns {
+                        let pad = column.saturating_sub(display_width(piece));
+                        text.push_str(&" ".repeat(pad + 2));
+                    }
+                    let style = MdSpan {
+                        text: String::new(),
+                        color: MdColor::Default,
+                        bold: row_index < table.head_rows,
+                        italic: false,
+                        underline: false,
+                        strike: false,
+                    };
+                    push_run(&mut spans, &text, &style);
                 }
-                let style = MdSpan {
-                    text: String::new(),
-                    color: MdColor::Default,
-                    bold: row_index < table.head_rows,
-                    italic: false,
-                    underline: false,
-                    strike: false,
-                };
-                push_run(&mut spans, &text, &style);
+                self.lines.push(MdLine::preformatted(spans));
             }
-            self.lines.push(MdLine::flat(spans));
             if row_index + 1 == table.head_rows {
                 // The header rule.
                 let mut rule = String::new();
@@ -1771,7 +1849,8 @@ impl<'a> Builder<'a> {
                         rule.push_str("  ");
                     }
                 }
-                self.lines.push(MdLine::flat(vec![Self::marker(rule)]));
+                self.lines
+                    .push(MdLine::preformatted(vec![Self::marker(rule)]));
             }
         }
         self.blank();
@@ -1995,13 +2074,18 @@ mod tests {
     }
 
     #[test]
-    fn truncation_marks_what_it_cuts() {
-        assert_eq!(truncate_display("abcdef", 6), ("abcdef".to_owned(), false));
-        assert_eq!(truncate_display("abcdef", 4), ("abc…".to_owned(), true));
-        // Wide glyphs: one CJK char plus the ellipsis fits in four columns.
-        let (cut, was_cut) = truncate_display("日本語", 4);
-        assert_eq!(cut, "日…");
-        assert!(was_cut);
+    fn a_cell_wraps_at_spaces_and_hard_breaks_a_long_word() {
+        // Breaks at the space; the pieces fit the width.
+        assert_eq!(wrap_cell("hello world", 6), vec!["hello", "world"]);
+        // A word longer than the column is hard-broken.
+        assert_eq!(wrap_cell("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        // An empty cell still occupies one row (so it lines up beside its
+        // neighbours).
+        assert_eq!(wrap_cell("", 6), vec![String::new()]);
+        // Every piece fits the column.
+        for piece in wrap_cell("a bb ccc dddd", 5) {
+            assert!(display_width(&piece) <= 5, "piece too wide: {piece:?}");
+        }
     }
 
     #[test]
@@ -2041,7 +2125,7 @@ mod tests {
     }
 
     #[test]
-    fn a_table_wider_than_the_width_is_shrunk_to_fit() {
+    fn a_table_wider_than_the_width_wraps_its_cells() {
         let long = "a note long enough that it cannot possibly fit beside the other columns";
         let md = parse_with_width(
             &format!("| one | two | three |\n| --- | --- | --- |\n| a | b | {long} |\n"),
@@ -2055,12 +2139,64 @@ mod tests {
                 display_width(&whole)
             );
         }
-        // The cut is visible rather than silent.
+        // Task 156: the long cell is *wrapped* onto continuation rows, never
+        // cut with an ellipsis — the whole table is shown.
         let all: String = md
             .iter()
             .flat_map(|line| line.spans.iter().map(|s| s.text.clone()))
             .collect();
-        assert!(all.contains('…'), "{all:?}");
+        assert!(!all.contains('…'), "a table is never truncated: {all:?}");
+        for word in long.split(' ') {
+            assert!(all.contains(word), "lost {word:?} in {all:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_cell_is_not_cut_when_the_row_has_room() {
+        // Task 156 (A): no fixed per-cell cap — a cell that fits the table's
+        // width is shown in full, however long.
+        let cell = "x".repeat(60);
+        let md = parse_with_width(&format!("| a | b |\n| --- | --- |\n| {cell} | y |\n"), 200);
+        let all: String = md
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|s| s.text.clone()))
+            .collect();
+        assert!(all.contains(&cell), "the long cell was cut: {all:?}");
+        assert!(!all.contains('…'), "{all:?}");
+    }
+
+    #[test]
+    fn a_table_row_is_not_re_wrapped_by_the_renderer() {
+        // Task 156 (B): a table is laid out to the terminal width while prose
+        // keeps `ui.text_width`; the renderer must emit a table row verbatim,
+        // even when it is wider than the wrap width it is given.
+        let md = parse_with_width(
+            "| aaaaaaaaaaaaaaaaaaaa | b |\n| --- | --- |\n| one two three | x |\n",
+            60,
+        );
+        let ansi = to_ansi_lines_wrapped(&md, 20);
+        let row = ansi
+            .iter()
+            .find(|line| line.contains("one two three"))
+            .expect("the row");
+        assert!(
+            row.trim_end().ends_with('x'),
+            "the row was re-wrapped: {row:?}"
+        );
+        let ui_row = to_ratatui_lines(&md, 20)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .find(|text| text.contains("one two three"))
+            .expect("the ui row");
+        assert!(
+            ui_row.trim_end().ends_with('x'),
+            "the ui row was re-wrapped: {ui_row:?}"
+        );
     }
 
     #[test]

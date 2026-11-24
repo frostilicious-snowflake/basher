@@ -1,6 +1,6 @@
 [package]
 name = "basher"
-version = "0.23.13"
+version = "0.24.0"
 edition = "2021"
 description = "A modern, AI-powered terminal that looks and feels like bash"
 license = "MIT"

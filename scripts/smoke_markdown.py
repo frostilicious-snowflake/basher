@@ -175,11 +175,15 @@ def main():
              header_at > 0 and header_at == body_at and survived,
              f"header col {header_at}, body col {body_at}, survived: {survived}")
         )
-        cut = [r for r in rows if "note long enough" in r]
+        # Task 156 (C): an over-long cell is *wrapped* onto continuation rows,
+        # never cut — the whole cell is shown.
+        wrapped = [r for r in rows if "note long enough" in r]
+        tail_visible = "must be cut" in body
         checks.append(
-            ("an over-long cell is cut with a visible ellipsis",
-             bool(cut) and "…" in cut[0],
-             cut[0] if cut else body[-300:])
+            ("an over-long cell wraps instead of being cut",
+             bool(wrapped) and "…" not in body and tail_visible,
+             ("\n".join(wrapped) if wrapped else body[-300:])
+             + f" | tail_visible={tail_visible} | ellipsis={'…' in body}")
         )
     finally:
         session.quit()

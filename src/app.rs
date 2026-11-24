@@ -6090,11 +6090,9 @@ impl App {
         // reasoning marker, tool steps, notices — DC-060), the model's answer
         // rendered as markdown (ANSI/SGR bytes the grid themes automatically),
         // and — on a failed turn — the final error line.
-        let width = usize::from(
-            self.config
-                .ui
-                .content_width(self.terminal.size().map(|s| s.width).unwrap_or(80)),
-        );
+        let term_width_u16 = self.terminal.size().map(|s| s.width).unwrap_or(80);
+        let term_width = usize::from(term_width_u16);
+        let width = usize::from(self.config.ui.content_width(term_width_u16));
         // No spinner frame: the turn is over, so the committed head is
         // deterministic (a step stopped mid-flight stays `> …`, never a
         // stray frame — task 105). The shared composer wraps the head with
@@ -6123,9 +6121,12 @@ impl App {
         // the overlay keeps.
         let indent = crate::ai::markdown::ANSWER_INDENT.chars().count();
         let render_width = width.saturating_sub(indent);
-        // The table layout needs the width it will be rendered at (task 052):
-        // a table wider than the terminal must be shrunk, not wrapped.
-        let answer_md = crate::ai::markdown::parse_with_width(&turn.answer, render_width);
+        // Task 156 (B): a table is measured against the **terminal** width, not
+        // the `ui.text_width` cap — structured data should not waste half a
+        // wide terminal. Its rows are emitted preformatted, so the wider layout
+        // survives the renderer (and the final wrap below).
+        let table_width = term_width.saturating_sub(indent);
+        let answer_md = crate::ai::markdown::parse_with_width(&turn.answer, table_width);
         // Task 052: the wrapping (with hanging indents for list items, code
         // lines and quotes) happens inside the renderer, so the scrollback copy
         // matches the live overlay row for row.
@@ -6141,10 +6142,11 @@ impl App {
         // owner saw as `your home dire / ctory).` at ~44 columns. Only the
         // injected transcript is wrapped — shell output keeps its own
         // natural hard wrap. The final pass is a no-op for the answer lines
-        // (already fitted above).
+        // (already fitted above, table rows at the terminal width and prose at
+        // `ui.text_width`).
         let body: Vec<String> = body
             .into_iter()
-            .flat_map(|line| wrap_ansi_line(&line, width))
+            .flat_map(|line| wrap_ansi_line(&line, term_width))
             .collect();
 
         // Skip the shell's blank line(s) and the extra prompt printed while

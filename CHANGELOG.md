@@ -68,6 +68,18 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.24.0 — a table uses the whole width and never cuts a cell.** The
+  owner's screenshot (BR-022) showed a table's last column ending in `…` around
+  column 80 of a 198-column terminal while half the row sat empty. Two caps
+  caused it: a fixed 40-column per-cell cap (`CELL_CAP`) that truncated every
+  long cell even when the row had room, and `ui.text_width` (default 100) that
+  capped the whole answer block. Now a column is as wide as its widest cell
+  needs, a table is measured against the **terminal** width rather than
+  `ui.text_width`, and when the columns still do not fit the widest shrink and
+  their cells **wrap** onto continuation rows (the other columns aligned beside
+  them) — the whole cell is always shown, never with `…`. A table row is emitted
+  preformatted so the renderer never re-wraps it. (DC-107, card 156.)
+
 - **Basher 0.23.12 — the App's transcript state gets its own module, and the
   sprint's two nits close.** Card 154 finishes the app-extraction follow-ons: the
   seven state types `TLine`, `TKind`, `ActivityEntry`, `DescribeState`,
