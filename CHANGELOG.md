@@ -68,6 +68,22 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.25.0 — `Ctrl+X` explains the command you actually ran, and ghost
+  text has a switch.** The owner's screenshot (BR-023): after typing
+  `sudo lsof -nP …`, deleting `sudo` and pressing Enter (so the shell ran
+  `lsof -nP …`), `Ctrl+X` answered as if the command had been `ssudo lsof …` —
+  the *deleted* text, mangled. The explain block was a byte-stream capture of
+  the display, and a byte stream cannot carry a line edit: zsh echoes a typed
+  line as `<first char>` + a backspace + the whole line, and the capture kept
+  the raw backspace (`s\x08sudo …` reads as `ssudo …`), while zsh's in-place
+  delete (`ESC[P`) was stripped, so the pre-edit line — the deleted `sudo` —
+  survived. The block is now a **grid snapshot** (`ai::screen`, the same source
+  the side panel uses): the rows the terminal resolved, with no echo artifacts.
+  The byte-stream capture is gone. Separately, the ghost-text suggestion is now
+  a setting: **`ui.ghost`** (default on), a **Ghost text** row in `:settings` →
+  **AI**, so it can be turned off — and with it off, `Tab`/`→` stay the shell's.
+  (DC-108, card 157.)
+
 - **Basher 0.24.0 — a table uses the whole width and never cuts a cell.** The
   owner's screenshot (BR-022) showed a table's last column ending in `…` around
   column 80 of a 198-column terminal while half the row sat empty. Two caps

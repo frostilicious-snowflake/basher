@@ -27,6 +27,7 @@ settings-context-window = Kontextfönster
 settings-endpoint-url = Endpoint-URL
 settings-api-key = API-nyckel
 settings-model = Modell
+settings-ghost = Spöktext
 settings-web-search = Websökning
 settings-page-fetching = Sidhämtning
 settings-journal = Journal
@@ -56,6 +57,7 @@ settings-memory-hint = kom ihåg minne endast i nuvarande katalog
 settings-splash-hint = logotypen vid startup
 settings-banner-hint = logotypen ovanför första prompten
 settings-text-width-hint = 0 = full bredd
+settings-ghost-hint = föreslå ett kommando medan du skriver naturligt språk
 settings-read-only-hint = AI svarar, men kör aldrig ett kommando
 settings-approval-policy-hint = fråga före destruktiva kommandon
 settings-approval-policy-auto-hint = ⚠ AUTO: kör kommandon utan prompt — hårdspärrlistan och skrivskyddat läge nekar fortfarande

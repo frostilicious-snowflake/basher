@@ -368,11 +368,17 @@ impl SuggestionCache {
 }
 
 /// The ghost guards (task requirement 4): a suggestion is allowed only when
-/// AI is enabled, no turn is running, AI mode is off, and no modal or
-/// choice is open.
+/// AI is enabled, the `ui.ghost` switch is on, no turn is running, AI mode is
+/// off, and no modal or choice is open.
 #[must_use]
-pub fn allowed(ai_enabled: bool, turn_running: bool, ai_mode: bool, modal_open: bool) -> bool {
-    ai_enabled && !turn_running && !ai_mode && !modal_open
+pub fn allowed(
+    ai_enabled: bool,
+    ghost_enabled: bool,
+    turn_running: bool,
+    ai_mode: bool,
+    modal_open: bool,
+) -> bool {
+    ai_enabled && ghost_enabled && !turn_running && !ai_mode && !modal_open
 }
 
 #[cfg(test)]
@@ -689,10 +695,11 @@ mod tests {
 
     #[test]
     fn the_guard_truth_table() {
-        assert!(allowed(true, false, false, false));
-        assert!(!allowed(false, false, false, false)); // AI off
-        assert!(!allowed(true, true, false, false)); // turn running
-        assert!(!allowed(true, false, true, false)); // AI mode
-        assert!(!allowed(true, false, false, true)); // modal open
+        assert!(allowed(true, true, false, false, false));
+        assert!(!allowed(false, true, false, false, false)); // AI off
+        assert!(!allowed(true, false, false, false, false)); // ui.ghost off
+        assert!(!allowed(true, true, true, false, false)); // turn running
+        assert!(!allowed(true, true, false, true, false)); // AI mode
+        assert!(!allowed(true, true, false, false, true)); // modal open
     }
 }

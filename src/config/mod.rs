@@ -401,6 +401,15 @@ pub struct UiConfig {
     /// One field per registered effect; the `:settings` rows are built from
     /// the registry, so the panel and the config always agree.
     pub animation: AnimationConfig,
+    /// Whether the ghost-text suggestion runs (task 018): type a natural-
+    /// language line at the shell prompt and Basher paints a suggested command
+    /// as a dim suffix. On by default; off means no suggestion is ever
+    /// requested, painted or accepted (the `Tab`/`→` acceptance is inert).
+    ///
+    /// It is a *UI* switch rather than an `llm` one because it governs what the
+    /// prompt shows and accepts, not which model answers a turn.
+    #[serde(default = "ghost_default")]
+    pub ghost: bool,
 }
 
 /// The serde/`Default` value of `ui.animations`: on unless turned off — the
@@ -412,6 +421,13 @@ pub const fn animations_default() -> bool {
 
 /// The default maximum AI-text width (columns); see [`UiConfig::text_width`].
 pub const DEFAULT_TEXT_WIDTH: u16 = 100;
+
+/// The serde/`Default` value of `ui.ghost`: on unless turned off (task 018's
+/// suggestion is opt-out, not opt-in).
+#[must_use]
+pub const fn ghost_default() -> bool {
+    true
+}
 
 /// The serde/`Default` value of `ui.language`: follow the system locale.
 #[must_use]
@@ -463,6 +479,7 @@ impl Default for UiConfig {
             text_width: DEFAULT_TEXT_WIDTH,
             animations: animations_default(),
             animation: AnimationConfig::default(),
+            ghost: ghost_default(),
         }
     }
 }

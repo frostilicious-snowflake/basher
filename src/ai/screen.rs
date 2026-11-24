@@ -1,12 +1,14 @@
 //! Visible-grid snapshot (task 058, DC-048): the context the side panel
-//! attaches to a prompt while a full-screen app owns the screen.
+//! attaches to a prompt while a full-screen app owns the screen — and, since
+//! BR-023, the block the `Ctrl+X` / `:explain` turn attaches.
 //!
-//! This deliberately does *not* reuse [`crate::ai::capture::OutputCapture`].
-//! That capture is a byte stream split on `\n`/`\r`, and an alternate-screen
-//! app paints with cursor addressing and almost no line breaks — the capture
-//! would be a flattened, misleading transcript (the same defect that made the
-//! `Ctrl+X` turn in task 057 hallucinate). The grid, by contrast, holds what
-//! the user actually sees.
+//! The grid holds what the user actually sees. A byte-stream capture — split
+//! on `\n`/`\r` — cannot: an alternate-screen app paints with cursor
+//! addressing and almost no line breaks (a flattened, misleading transcript,
+//! the defect that made the `Ctrl+X` turn in task 057 hallucinate), and even a
+//! plain shell line carries line-editing artifacts (zsh's `s\x08sudo …`,
+//! BR-023). The grid has neither problem: the terminal already resolved the
+//! edits, so the rows are the final text.
 //!
 //! The module is pure (no I/O) and fully unit-testable: it walks the
 //! alacritty `Term`'s renderable cells and returns one string per viewport
@@ -16,8 +18,7 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::Term;
 
-/// The most viewport rows attached to a prompt (the tail is kept). The same
-/// order of magnitude as [`crate::ai::capture::CAPTURE_LINES`].
+/// The most viewport rows attached to a prompt (the tail is kept).
 pub const MAX_LINES: usize = 40;
 
 /// The character budget of the attached rows (~2k tokens), counted from the

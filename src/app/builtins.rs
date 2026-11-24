@@ -10,7 +10,7 @@ use super::{
     truncate_line, write_clipboard, App, HistoryView, InfoView, PaneFocus, PromptCapture,
     ResumeView, UndoView, COMPRESS_KEEP_TURNS, KILL_LINE, UNDO_LIST_LIMIT,
 };
-use crate::ai::capture::format_explain_input;
+use crate::ai::explain::format_explain_input;
 use crate::ai::session::{AiAvailability, PendingLine};
 use crate::ai::trust::TrustRules;
 use crate::config::Config;
@@ -875,7 +875,7 @@ impl App {
         // a cursor-addressed full-screen app. Ctrl+X is unreachable in app
         // mode, but the command palette (the interim `Ctrl+Alt+B` menu) can
         // still select `:explain`; refuse here so no turn can attach the
-        // misleading capture. Task 058 will replace this with a grid snapshot.
+        // misleading capture.
         if self.app_owns_screen {
             self.notice = Some((
                 crate::i18n::t("app-explain-is-unavailable-while-a-full-screen").to_owned(),
@@ -892,7 +892,13 @@ impl App {
             self.dirty = true;
             return;
         }
-        if self.capture.is_empty() {
+        // BR-023: the block is the **grid** — what the screen actually shows —
+        // not a byte-stream capture. The capture kept the shell's raw echo,
+        // whose line-editing artifacts (zsh's `s\x08sudo …`, an in-place delete
+        // the escape stripper dropped) could tell the model the user ran a
+        // command they never ran.
+        let lines = crate::ai::screen::snapshot(self.state.term());
+        if lines.is_empty() {
             self.notice = Some((
                 crate::i18n::t("app-nothing-to-explain-run-a-command-first").to_owned(),
                 Instant::now(),
@@ -900,7 +906,6 @@ impl App {
             self.dirty = true;
             return;
         }
-        let lines = self.capture.take_all();
         let input = format_explain_input(&lines, self.pty.cwd().as_deref(), self.last_exit);
         self.start_turn(input);
     }

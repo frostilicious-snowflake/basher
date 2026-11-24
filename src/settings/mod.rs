@@ -460,6 +460,19 @@ impl SettingsPanel {
             // and how to undo it.
             LlmMode::Disabled => {}
         }
+        // Ghost text (task 018) is an assistant feature, so its switch lives
+        // in this section and only while the assistant is on (the `ai_on`
+        // pattern the section already uses).
+        if ai_on {
+            ai_rows.push(SettingsRow::new(
+                t("settings-ghost"),
+                RowKind::Toggle,
+                Some(RowAction::ToggleGhost),
+                "",
+                Some(t("settings-ghost-hint")),
+                self.draft.ui.ghost,
+            ));
+        }
         if self.llm_status_visible() {
             ai_rows.push(SettingsRow::new(
                 "",
@@ -806,6 +819,7 @@ impl SettingsPanel {
             Some(RowAction::ToggleSplash)
             | Some(RowAction::ToggleAnimations)
             | Some(RowAction::ToggleAnimation(_))
+            | Some(RowAction::ToggleGhost)
             | Some(RowAction::ToggleJournal)
             | Some(RowAction::ToggleNotes)
             | Some(RowAction::ToggleMemory)
@@ -1254,6 +1268,10 @@ impl SettingsPanel {
                 self.draft.ui.animations = !self.draft.ui.animations;
                 None
             }
+            Some(RowAction::ToggleGhost) => {
+                self.draft.ui.ghost = !self.draft.ui.ghost;
+                None
+            }
             Some(RowAction::ToggleAnimation(key)) => {
                 self.draft.ui.animation.toggle(key);
                 None
@@ -1474,6 +1492,9 @@ impl SettingsPanel {
             }
             Some(RowAction::ToggleAnimations) => {
                 self.draft.ui.animations = !self.draft.ui.animations;
+            }
+            Some(RowAction::ToggleGhost) => {
+                self.draft.ui.ghost = !self.draft.ui.ghost;
             }
             Some(RowAction::ToggleAnimation(key)) => {
                 self.draft.ui.animation.toggle(key);
@@ -3533,6 +3554,7 @@ mod tests {
             ("ui.theme", RowAction::CycleTheme),
             ("ui.splash", RowAction::ToggleSplash),
             ("ui.text_width", RowAction::EditTextWidth),
+            ("ui.ghost", RowAction::ToggleGhost),
             ("agent.approval_policy", RowAction::CycleApprovalPolicy),
         ] {
             assert!(

@@ -65,6 +65,9 @@ pub enum RowAction {
     /// Flip the animation master switch (task 097, DC-084): every effect, or
     /// none.
     ToggleAnimations,
+    /// Flip the ghost-text suggestion (`ui.ghost`, task 018): suggest a shell
+    /// command as a dim suffix while typing natural language, or not at all.
+    ToggleGhost,
     /// Flip one effect's switch (task 097). The string is the effect's
     /// registry key (`ui.animation.<key>`), so the row is built from the
     /// registry and adding an effect adds no code here.

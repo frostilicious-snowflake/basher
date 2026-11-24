@@ -27,6 +27,7 @@ settings-context-window = Context window
 settings-endpoint-url = Endpoint URL
 settings-api-key = API key
 settings-model = Model
+settings-ghost = Ghost text
 settings-web-search = Web search
 settings-page-fetching = Page fetching
 settings-journal = Journal
@@ -56,6 +57,7 @@ settings-memory-hint = recall memory only in the current directory
 settings-splash-hint = the wordmark reveal at startup
 settings-banner-hint = the wordmark above the first prompt
 settings-text-width-hint = 0 = full width
+settings-ghost-hint = suggest a command as you type natural language
 settings-read-only-hint = the AI answers, but never runs a command
 settings-approval-policy-hint = ask before destructive commands
 settings-approval-policy-auto-hint = ⚠ AUTO: runs commands with no prompt — the hard-deny list and read-only mode still refuse

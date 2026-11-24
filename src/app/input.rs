@@ -1321,6 +1321,12 @@ impl App {
         {
             return None;
         }
+        // `ui.ghost` off (task 018): no suggestion is ever requested or
+        // painted, so nothing here is live — the key belongs to the shell
+        // (and `Tab` stays the shell's completion).
+        if !self.config.ui.ghost {
+            return None;
+        }
         match key.code {
             KeyCode::Esc if self.ghost.is_ready() || self.ghost.is_pending() => {
                 self.ghost.dismiss();

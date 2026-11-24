@@ -42,7 +42,6 @@ use crate::agent::{
     Agent, AgentConfig, AgentDeps, AgentEvent, AgentThread, AppAction, ApprovalDecision,
     ApprovalPolicy, ChannelGate, ConversationState, FinishReason, LlmTransport,
 };
-use crate::ai::capture::OutputCapture;
 use crate::ai::filter::LineFilter;
 use crate::ai::screen;
 use crate::ai::seam::CommandNotFoundDetector;
@@ -396,11 +395,6 @@ struct App {
     /// The PTY→VT output filter that hides the 127 line from the grid while
     /// AI is enabled (DC-019). Disabled (byte pass-through) when AI is off.
     filter: LineFilter,
-    /// The rolling capture of the last visible output lines (task 017): fed
-    /// from the *same* display tap as the grid (post-filter), so `Ctrl+X` /
-    /// `:explain` attach what the user actually saw — 127 lines never reach
-    /// the buffer.
-    capture: OutputCapture,
     /// The last exit code the seam actually knows (task 017): `Some(127)`
     /// after a detected `command not found`, cleared when the next line is
     /// submitted. `None` = unknown — exit-code detection is otherwise
@@ -839,7 +833,6 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         app_owns_screen: false,
         seam,
         filter,
-        capture: OutputCapture::new(),
         last_exit: None,
         config: config.clone(),
         watcher,
@@ -1063,9 +1056,6 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                 let display = app.filter.feed(&chunk);
                 if !display.is_empty() {
                     app.feed_grid(&display);
-                    // Task 017: the capture shares the grid's tap — it sees
-                    // exactly what the user saw (never the filtered 127 lines).
-                    app.capture.feed(&display);
                 }
             }
             app.dirty = true;
@@ -1076,7 +1066,6 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         let flushed = app.filter.flush();
         if !flushed.is_empty() {
             app.feed_grid(&flushed);
-            app.capture.feed(&flushed);
             app.dirty = true;
         }
 
@@ -1426,10 +1415,10 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // byte. In particular Ctrl+Q is 0x11 (not Quit) and
                         // Ctrl+X is 0x18 (not explain). No `KILL_LINE` is
                         // ever written here. Making Ctrl+X unreachable also
-                        // keeps `OutputCapture` out of a turn started over an
-                        // app: it splits on newlines and cannot represent a
-                        // cursor-addressed screen (the side panel attaches a
-                        // grid snapshot instead, task 058).
+                        // keeps an explain turn from attaching a byte stream
+                        // over an app: a byte stream splits on newlines and
+                        // cannot represent a cursor-addressed screen (the
+                        // explain block is a grid snapshot, BR-023).
                         //
                         // This branch sits before the running-turn branch on
                         // purpose (task 058): a panel turn can run in the
@@ -3758,6 +3747,7 @@ impl App {
     fn pump_ghost(&mut self) {
         let guard = ghost::allowed(
             AiAvailability::from_config(&self.config).is_enabled(),
+            self.config.ui.ghost,
             self.turn.is_some(),
             self.ai_mode,
             self.quote_choice.is_some()
@@ -3971,6 +3961,15 @@ impl App {
         // The animation switches (task 097, DC-084): re-resolve the master and
         // every effect; turning one off cancels it immediately.
         self.animations.set_config(&self.config.ui);
+        // The ghost-text switch (task 018, DC-108): turning it off clears any
+        // suggestion already painted or in flight, so the toggle is live.
+        if !self.config.ui.ghost {
+            self.ghost.abort();
+            self.ghost_remembered = false;
+            self.ghost_stale = false;
+            self.ghost_input_at = None;
+            self.ghost_pending_at = None;
+        }
         self.filter
             .set_enabled(AiAvailability::from_config(&self.config).is_enabled());
         // Journal master switch (DC-024): hot-applied; retention/caps take
@@ -6466,7 +6465,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::capture::format_explain_input;
+    use crate::ai::explain::format_explain_input;
     use crossterm::event::MouseEvent;
     use ratatui::text::Span;
     use ratatui::widgets::{Paragraph, Widget};
@@ -9980,18 +9979,20 @@ mod tests {
         }
     }
 
-    /// Task 017: the explain turn renders like any AI turn — the captured
-    /// block (what the user saw, the in-progress prompt excluded) rides
-    /// along in the input, and the transcript overlay clamps to the grid's
-    /// bottom (the status strip's row, task 016, is never painted over).
+    /// Task 017: the explain turn renders like any AI turn — the attached
+    /// block (the visible screen: BR-023 reads the grid, not a byte stream)
+    /// rides along in the input, and the transcript overlay clamps to the
+    /// grid's bottom (the status strip's row, task 016, is never painted
+    /// over).
     #[test]
     fn the_explain_transcript_renders_like_any_turn() {
-        // Capture a realistic stream: the echoed command, its output, the
-        // fresh prompt (the tail — never captured).
-        let mut capture = OutputCapture::new();
-        capture.feed(b"user@host:~$ seq 1 5\n1\n2\n3\n4\n5\nuser@host:~$ ");
+        // The explain block is the visible grid: the echoed command, its
+        // output, and the fresh prompt (no line-editing artifacts).
+        let mut state = crate::terminal::state::TerminalState::new(24, 80);
+        state.feed(b"user@host:~$ seq 1 5\r\n1\r\n2\r\n3\r\n4\r\n5\r\nuser@host:~$ ");
+        let lines = screen::snapshot(state.term());
         assert_eq!(
-            capture.take_all(),
+            lines,
             vec![
                 "user@host:~$ seq 1 5".to_owned(),
                 "1".to_owned(),
@@ -9999,13 +10000,10 @@ mod tests {
                 "3".to_owned(),
                 "4".to_owned(),
                 "5".to_owned(),
+                "user@host:~$".to_owned(),
             ]
         );
-        let input = format_explain_input(
-            &capture.take_all(),
-            Some(std::path::Path::new("/home/k")),
-            None,
-        );
+        let input = format_explain_input(&lines, Some(std::path::Path::new("/home/k")), None);
         // The request context: the ask, the cwd, the sidecar's shell dialect
         // when it differs from the user's (card 114), then the fenced block.
         let mut expected =
@@ -10016,7 +10014,7 @@ mod tests {
         }
         expected.push_str("\n\n---\n");
         assert!(input.starts_with(&expected), "input: {input}");
-        assert!(input.ends_with("5\n---"));
+        assert!(input.ends_with("user@host:~$\n---"));
 
         // The turn's transcript state builds like any other turn's…
         let mut answer = String::new();
