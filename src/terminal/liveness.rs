@@ -81,6 +81,14 @@ pub fn install() {
 /// instead of waiting out `timeout` (task 063). Without a wake — non-unix, or
 /// a pipe that failed to create — it is a plain timeout poll, as before.
 pub fn wait(timeout: Duration, wake: Option<&Wake>) -> Result<Wait, AppError> {
+    // Never call into crossterm once the driver is known to be gone: its Unix
+    // source spins forever on a permanent EOF (see the module docs), and the
+    // caller's own `lost()` check only runs at the top of the loop — after a
+    // hang-up lands mid-iteration, this is the check that keeps it from
+    // re-entering the trap (BR-024).
+    if lost() {
+        return Ok(Wait::Lost);
+    }
     // crossterm may already hold a buffered event (or the tty may be
     // readable): take it before our own poll so a rapid key burst is never
     // delayed by crossterm's internal parser buffer.
@@ -202,6 +210,20 @@ mod unix {
         })
     }
 
+    /// The event bits the hang-up watchers ask for.
+    ///
+    /// Not `0`: macOS's `poll(2)` only reports `POLLHUP` to a caller that asked
+    /// for *some* event — with `events: 0` a hung-up pty slave polls as a
+    /// plain timeout (measured on this machine: `0` → no events, `POLLPRI` →
+    /// `POLLPRI|POLLHUP`). Linux reports `POLLHUP` regardless, so `0` looked
+    /// correct there and the guard slept forever on macOS while crossterm
+    /// spun in its EOF read loop (BR-024).
+    ///
+    /// `POLLPRI` and not `POLLIN`: a live tty never sets `POLLPRI`, so the
+    /// guard wakes only on the hang-up. `POLLIN` would make it wake on every
+    /// keystroke — and spin while an unconsumed byte sits in the input queue.
+    pub(super) const HANGUP_EVENTS: libc::c_short = libc::POLLPRI;
+
     /// Whether the driving tty is hung up *right now* (non-blocking check).
     pub(super) fn hung_up() -> bool {
         let Some(fd) = input_fd() else {
@@ -209,7 +231,7 @@ mod unix {
         };
         let mut pfd = libc::pollfd {
             fd,
-            events: 0,
+            events: HANGUP_EVENTS,
             revents: 0,
         };
         // SAFETY: one valid pollfd, zero timeout.
@@ -295,7 +317,7 @@ mod unix {
     fn guard(fd: libc::c_int) {
         let mut pfd = libc::pollfd {
             fd,
-            events: 0,
+            events: HANGUP_EVENTS,
             revents: 0,
         };
         loop {
@@ -400,5 +422,48 @@ mod tests {
             Ok(Wait::Timeout) | Ok(Wait::Lost) | Ok(Wait::Wake) | Err(_) => {}
             Ok(Wait::Event(_)) => panic!("unexpected event in a unit test"),
         }
+    }
+
+    /// BR-024: a hung-up pty must wake the guard. This is the regression that
+    /// cost hours of CPU on macOS — `poll` with `events: 0` reports nothing
+    /// there, so the guard slept while crossterm spun on the permanent EOF.
+    /// The bits the guard asks for (`HANGUP_EVENTS`) must carry `POLLHUP`.
+    #[test]
+    #[cfg(unix)]
+    fn a_hung_up_pty_wakes_the_guards_poll_bits() {
+        let (mut master, mut slave) = (0 as libc::c_int, 0 as libc::c_int);
+        // SAFETY: `openpty` writes two owned descriptors through the pointers.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return; // no pty available in this environment: nothing to prove
+        }
+        // Hang the slave up exactly like a driver that closed its master.
+        // SAFETY: both descriptors are owned locals.
+        unsafe { libc::close(master) };
+
+        let mut pfd = libc::pollfd {
+            fd: slave,
+            events: unix::HANGUP_EVENTS,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, zero timeout.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        // SAFETY: the slave is still an owned descriptor here.
+        unsafe { libc::close(slave) };
+
+        assert!(rc > 0, "a hung-up pty must wake the guard");
+        assert!(
+            pfd.revents & libc::POLLHUP != 0,
+            "revents {:#x} lacks POLLHUP",
+            pfd.revents
+        );
     }
 }

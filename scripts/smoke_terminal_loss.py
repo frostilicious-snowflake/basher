@@ -157,27 +157,43 @@ def wait_for_prompt(master, proc, total=20.0):
     return False
 
 
-def cpu_ticks(pid):
-    """utime+stime (clock ticks) of a live process, from /proc."""
-    with open(f"/proc/{pid}/stat") as f:
-        fields = f.read().split()
-    # Fields 14/15 are utime/stime (1-based after the comm field split).
-    return int(fields[13]) + int(fields[14])
+def cpu_seconds(pid):
+    """utime+stime of a live process, in seconds.
+
+    `ps` rather than `/proc`: the leaked instances were on macOS, where
+    `/proc` does not exist and this harness crashed on `None` instead of
+    reporting the spin (the reason the macOS regression went unnoticed).
+    """
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "time=", "-p", str(pid)],
+            capture_output=True, text=True,
+        )
+    except OSError:
+        return None
+    text = out.stdout.strip()
+    if out.returncode != 0 or not text:
+        return None
+    days, _, clock = text.rpartition("-")
+    total = 0.0
+    try:
+        for part in clock.split(":"):
+            total = total * 60 + float(part)
+    except ValueError:
+        return None
+    return total + (int(days) * 86400 if days else 0)
 
 
 def cpu_percent(pid, window):
     """%CPU of `pid` over `window` seconds (one core = 100%)."""
-    hz = os.sysconf("SC_CLK_TCK")
-    try:
-        before = cpu_ticks(pid)
-    except (FileNotFoundError, ProcessLookupError, IndexError):
+    before = cpu_seconds(pid)
+    if before is None:
         return None
     time.sleep(window)
-    try:
-        after = cpu_ticks(pid)
-    except (FileNotFoundError, ProcessLookupError, IndexError):
+    after = cpu_seconds(pid)
+    if after is None:
         return None
-    return (after - before) / hz / window * 100.0
+    return (after - before) / window * 100.0
 
 
 def scenario_master_closed(timeout):
@@ -188,7 +204,7 @@ def scenario_master_closed(timeout):
         if not wait_for_prompt(master, proc):
             return False, "A: basher never drew its prompt"
         # Idle-looking before the hangup (the loop's 16 ms poll is cheap).
-        before = cpu_percent(proc.pid, 0.4)
+        before = cpu_percent(proc.pid, 0.4) or 0.0
         os.close(master)
         master = None
         started = time.time()
@@ -202,8 +218,9 @@ def scenario_master_closed(timeout):
             time.sleep(0.05)
         # Still alive: the bug. Report the spin rate like the bug report.
         spin = cpu_percent(proc.pid, CPU_SAMPLE)
+        rate = f"{spin:.0f}% CPU" if spin is not None else "a CPU sample it outlived"
         return False, (f"A: still running {timeout:.1f}s after the master "
-                       f"closed — {spin:.0f}% CPU (the leaked instance)")
+                       f"closed — {rate} (the leaked instance)")
     finally:
         if master is not None:
             try:

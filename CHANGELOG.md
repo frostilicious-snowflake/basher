@@ -68,6 +68,22 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.25.1 — a Basher whose terminal died now exits instead of burning a
+  core.** A bugfix: the tty-guard thread that is supposed to notice the driving
+  terminal hanging up waited with `poll(events: 0)`, and macOS only reports
+  `POLLHUP` to a caller that asked for an event — so on this Mac the guard slept
+  forever, `lost()` never fired, and the main thread stayed inside crossterm
+  0.29's EOF read loop (it only breaks on `WouldBlock`, never on `read(2) == 0`).
+  That is the leaked instance the owner saw at 100% CPU for half an hour: a
+  driverless Basher with no controlling terminal (`ps` shows `TT ??`) and a
+  healthy inner shell. The guard and the `hung_up()` check now ask for
+  `POLLPRI` — a live tty never sets it, so there are no spurious wakeups, and a
+  hung-up one reports `POLLPRI|POLLHUP` on both macOS and Linux. `wait()` also
+  refuses to enter crossterm once the loss is known. Verified by
+  `smoke_terminal_loss.py`, which now runs on macOS too (it read
+  `/proc/<pid>/stat` for its CPU sample, so it had never been green here and
+  crashed on the `None` instead of reporting the spin).
+
 - **Basher 0.25.0 — `Ctrl+X` explains the command you actually ran, and ghost
   text has a switch.** The owner's screenshot (BR-023): after typing
   `sudo lsof -nP …`, deleting `sudo` and pressing Enter (so the shell ran
