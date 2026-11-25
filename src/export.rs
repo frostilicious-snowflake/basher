@@ -3,8 +3,9 @@
 //!
 //! `:export` writes `~/basher-session-<yyyymmdd-hhmmss>.md` (home via the
 //! `dirs` seam, never an inline `~`); `:export clip` copies the same content
-//! to the clipboard via an OSC 52 escape written to the app's own stdout (no
-//! external binary).
+//! to the clipboard through [`crate::clipboard::copy`] — the OSC 52 escape on
+//! the app's own stdout, plus the platform pasteboard where one exists
+//! (DC-075, DC-109).
 //!
 //! The builders are pure and unit-testable; the only I/O seams are
 //! [`write_file`] and the clipboard payload construction. Privacy (DC-024):

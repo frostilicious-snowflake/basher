@@ -456,33 +456,6 @@ pub(crate) fn error_of(reason: Option<&FinishReason>) -> Option<&str> {
     }
 }
 
-/// Write `text` to the host clipboard through OSC 52 (task 088, DC-075) — the
-/// same payload `:export clip` has always used, so Basher needs no `pbcopy`
-/// and copy works over SSH and in terminals that only accept the escape.
-///
-/// The escape goes to the app's own stdout (the terminal that owns the
-/// clipboard) — never to the PTY master (that is the shell's stdin). `Err`
-/// carries the reason: an oversized payload, or a failed write.
-pub(crate) fn write_clipboard(text: &str) -> Result<(), String> {
-    let Some(payload) = crate::export::osc52_clipboard(text) else {
-        return Err(crate::i18n::ta(
-            "app-too-large-for-the-clipboard-kb-use",
-            &[("arg1", format!("{}", text.len() / 1024))],
-        ));
-    };
-    use std::io::Write as _;
-    let mut stdout = std::io::stdout();
-    stdout
-        .write_all(payload.as_bytes())
-        .and_then(|_| stdout.flush())
-        .map_err(|err| {
-            crate::i18n::ta(
-                "app-clipboard-write-failed-err",
-                &[("err", format!("{err}"))],
-            )
-        })
-}
-
 /// The last `n` raw lines of `text` (cut at a newline). Wrapping plain text
 /// is line-independent, so the tail of the wrap equals the wrap of the tail —
 /// bounding the per-frame cost of the uncollapsed reasoning view while the

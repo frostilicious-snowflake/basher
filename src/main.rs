@@ -15,6 +15,8 @@ mod app;
 // `brand` is the shared wordmark for the splash and the wizard's Welcome (040).
 mod brand;
 mod cli;
+// `clipboard` is the copy seam (DC-075; the macOS pasteboard leg is DC-109).
+mod clipboard;
 mod config;
 // `export` renders the session transcript for `:export` (task 024).
 mod error;

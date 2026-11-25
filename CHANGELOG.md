@@ -68,6 +68,36 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.25.2 — copy reaches the macOS pasteboard even in Terminal.app.** The
+  owner's report (BR-025): on this Mac a copy in Basher said it worked and
+  pasting elsewhere yielded the old contents. Reproduced on the previous build —
+  a real drag into Basher printed `copied 17 chars · 2 lines`, emitted its OSC 52
+  escape, and left `pbpaste` holding the pre-test sentinel. Every copy path
+  (a grid drag's release, a panel drag's release, `:copy`, `Ctrl+Shift+C`,
+  `:export clip`) went through one helper that wrote **only** OSC 52 to the app's
+  own stdout (DC-075's deliberate no-`pbcopy` rule, for SSH and portability), and
+  the owner's terminal is Apple's **Terminal.app** — which implements no OSC 52 at
+  all, so the escape is parsed as nothing and the copy lands nowhere, silently,
+  while `pbcopy`/`pbpaste` on the same machine work. The copy path is now a
+  dedicated seam, **`src/clipboard.rs`** (DC-109): it still writes the OSC 52
+  escape first — the portable path is unchanged, including over SSH — and, where
+  the platform has a pasteboard program, it *also* writes the pasteboard through
+  it (`pbcopy` on macOS, the one OS fact in the file; Linux and Windows keep
+  OSC 52 alone, having no always-present clipboard binary). A copy counts as done
+  when either leg succeeded, the helper's stdio is nulled and it is always
+  reaped (BR-027), and the OSC 52 size cap still bounds the escape while a
+  too-large payload can still land on the macOS pasteboard. `write_clipboard` is
+  gone; the two call sites use `crate::clipboard::copy`. Verified on this Mac:
+  `scripts/smoke_clipboard.py` (new) drives a real drag into a PTY and reads
+  `pbpaste` — **3/3 after, and check 2 fails against the previous build** (the
+  pasteboard still held the sentinel); unit tests cover the platform choice and
+  the helper plumbing (a missing program, a non-zero exit, and the exact bytes
+  that cross the child's stdin); `cargo test --bin basher` **1548 passed / 0
+  failed / 4 ignored**, `smoke_selection.py` 10/10 and `smoke_split_panel.py`
+  30/30 unchanged. **Residual**: an OSC 52-blind terminal that is *not* on macOS
+  (e.g. an old Linux terminal) still copies nowhere; the seam is where a future
+  `xclip`/`wl-copy` leg would go.
+
 - **Basher 0.25.1 — a Basher whose terminal died now exits instead of burning a
   core.** A bugfix: the tty-guard thread that is supposed to notice the driving
   terminal hanging up waited with `poll(events: 0)`, and macOS only reports

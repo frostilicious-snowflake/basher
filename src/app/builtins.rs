@@ -7,8 +7,8 @@
 use std::time::Instant;
 
 use super::{
-    truncate_line, write_clipboard, App, HistoryView, InfoView, PaneFocus, PromptCapture,
-    ResumeView, UndoView, COMPRESS_KEEP_TURNS, KILL_LINE, UNDO_LIST_LIMIT,
+    truncate_line, App, HistoryView, InfoView, PaneFocus, PromptCapture, ResumeView, UndoView,
+    COMPRESS_KEEP_TURNS, KILL_LINE, UNDO_LIST_LIMIT,
 };
 use crate::ai::explain::format_explain_input;
 use crate::ai::session::{AiAvailability, PendingLine};
@@ -97,7 +97,7 @@ impl App {
             builtins::Builtin::Export { clip } => {
                 // Transcript export (task 024): a Markdown
                 // file in the home directory, or the
-                // clipboard via OSC 52.
+                // clipboard through `crate::clipboard`.
                 self.export_session(clip);
             }
             builtins::Builtin::Resume => {
@@ -274,7 +274,7 @@ impl App {
             }
             builtins::Builtin::Copy => {
                 // `:copy` (task 088, DC-075): the mouse selection, through the
-                // same OSC 52 path the drag's release uses. `copy_selection`
+                // same clipboard seam the drag's release uses. `copy_selection`
                 // sets its own notice (including "nothing is selected").
                 self.copy_selection();
             }
@@ -700,7 +700,7 @@ impl App {
 
         if clip {
             self.notice = Some((
-                match write_clipboard(&markdown) {
+                match crate::clipboard::copy(&markdown) {
                     Ok(()) => crate::i18n::ta(
                         "app-exported-line-s-to-the-clipboard",
                         &[("arg1", format!("{}", markdown.lines().count()))],

@@ -2873,7 +2873,7 @@ impl App {
         };
         let chars = text.chars().count();
         let lines = text.lines().count().max(1);
-        let notice = match write_clipboard(&text) {
+        let notice = match crate::clipboard::copy(&text) {
             Ok(()) if lines == 1 => crate::i18n::ta(
                 "app-copied-chars-chars-1-line",
                 &[("chars", format!("{chars}"))],

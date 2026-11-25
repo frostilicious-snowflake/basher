@@ -40,7 +40,8 @@ pub enum Builtin {
     Explain,
     /// `:export` (task 024) — render the current session as a Markdown
     /// transcript. `clip: false` writes `~/basher-session-<timestamp>.md`;
-    /// `clip: true` (`:export clip`) copies it to the clipboard via OSC 52.
+    /// `clip: true` (`:export clip`) copies it to the clipboard through
+    /// [`crate::clipboard::copy`] (OSC 52, plus the macOS pasteboard).
     Export { clip: bool },
     /// `:resume` (task 020) — the session picker: a fuzzy-filterable list
     /// of saved conversations to restore the current AI conversation from.
@@ -89,7 +90,8 @@ pub enum Builtin {
     Kill { target: Option<String>, force: bool },
     /// `:copy` (task 088, DC-075) — copy the current text selection (the
     /// mouse drag, or `Shift`+drag over an app that tracks the mouse) to the
-    /// host clipboard via OSC 52. The copy key `Ctrl+Shift+C` does the same.
+    /// host clipboard through [`crate::clipboard::copy`] (OSC 52, plus the
+    /// macOS pasteboard — DC-109). The copy key `Ctrl+Shift+C` does the same.
     Copy,
     /// `:reset` (task 108, DC-093) — the ownership escape: send `Ctrl+C` to
     /// the foreground job, then `reset` + `stty sane` to the shell, and clear

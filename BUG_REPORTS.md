@@ -68,20 +68,6 @@ Copy this block, fill it in, and append it under **Open reports**:
 
 ## Open reports
 
-### BR-025 — Copying to the clipboard does nothing on macOS
-
-- **Captured**: 2026-11-25 · owner, in passing
-- **Severity**: unknown until triage
-- **Component**: the copy path (`src/app/input.rs` / `src/app/builtins.rs` /
-  `src/export.rs` mention a clipboard)
-- **What happens**: on this Mac, selecting/copying text in Basher puts nothing
-  on the system clipboard — pasting elsewhere yields the old clipboard.
-- **What should happen**: the copied selection lands on the macOS pasteboard.
-- **Reproduce**: copy any text in a Basher window, then paste in another app —
-  `not known yet` whether it is every copy or one path (mouse selection, the
-  copy built-in, the AI reply).
-- **Status**: `captured`
-
 ### BR-026 — `:compress` shows nothing, and the context meter never moves
 
 - **Captured**: 2026-11-25 · owner, in passing
