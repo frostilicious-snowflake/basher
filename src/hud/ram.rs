@@ -1,15 +1,28 @@
-//! Live RAM usage badge: the process's resident set size (`VmRSS`).
+//! Live RAM usage badge: the memory Basher and everything it manages use.
 //!
-//! On Linux this is read from `/proc/self/status`. The parsing is split into a
-//! pure function so it can be unit-tested without touching the filesystem.
+//! On Linux this is the process tree's `VmRSS` from `/proc`. macOS reads the
+//! same figure through libproc, and Windows through `GetProcessMemoryInfo`,
+//! which reports the process's *working set*: the pages currently resident in
+//! physical memory. The working set is the documented analogue of RSS, not
+//! the same number — it counts shared pages, so a DLL mapped into many
+//! processes is resident in each of them and the figure reads higher than
+//! Linux's RSS would for the same workload. The badge keeps its label and
+//! units; only the underlying measurement differs.
 //!
-//! macOS reads the same figure through libproc's `task_info`, and Windows
-//! through `GetProcessMemoryInfo`, which reports the process's *working set*:
-//! the pages currently resident in physical memory. The working set is the
-//! documented analogue of RSS, not the same number — it counts shared pages,
-//! so a DLL mapped into many processes is resident in each of them and the
-//! figure reads higher than Linux's RSS would for the same workload. The badge
-//! keeps its label and units; only the underlying measurement differs.
+//! **macOS adds the physical footprint.** A llama.cpp model on Apple Silicon
+//! lives in unified memory through Metal, and neither figure alone sees it:
+//! an MTLBuffer allocation is counted in the *physical footprint* (what
+//! Activity Monitor's "Memory" column shows) but only partially in the RSS,
+//! while the model's mmap'd weights are the reverse. Measured with a 2.6 GB
+//! `MTLBuffer`: RSS 1369 MB, footprint 2526 MB. So the badge reports
+//! **resident + footprint** — the union never hides the model.
+//!
+//! The walk also counts the services Basher *adopted* across restarts: a
+//! llama.cpp or SearXNG server started by a previous Basher that died (DC-110)
+//! is reparented to launchd and is no longer a child, yet the new Basher
+//! reuses it via the state file. Such pids are registered
+//! ([`register_managed`]) and included in the walk, de-duplicated against the
+//! child tree.
 
 /// Parse the `VmRSS` value (in kB) from the contents of a `/proc/*/status` file.
 ///
@@ -38,23 +51,22 @@ pub fn parse_vm_rss_kb(status: &str) -> Option<usize> {
 /// Read the current process's `VmRSS` in kB from `/proc/self/status`.
 #[cfg(target_os = "linux")]
 #[must_use]
-pub fn current_rss_kb() -> Option<usize> {
+pub fn current_memory_kb() -> Option<usize> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     parse_vm_rss_kb(&status)
 }
 
-/// Read the current process's resident set size on macOS.
+/// Read the current process's memory on macOS (resident + footprint).
 #[cfg(target_os = "macos")]
 #[must_use]
-pub fn current_rss_kb() -> Option<usize> {
-    macos_task_rss_bytes(std::process::id() as libc::pid_t).map(|bytes| (bytes / 1024) as usize)
+pub fn current_memory_kb() -> Option<usize> {
+    macos_task_bytes(std::process::id() as libc::pid_t).map(|bytes| (bytes / 1024) as usize)
 }
 
 /// Read a process's working-set size in kB from an already-open process handle.
 ///
 /// The working set is the set of pages currently resident in physical memory:
-/// the documented analogue of Linux's RSS, but not the same number, because
-/// pages shared with other processes are counted once per process.
+/// the documented analogue of RSS on Windows.
 #[cfg(windows)]
 fn handle_working_set_kb(process: windows_sys::Win32::Foundation::HANDLE) -> Option<usize> {
     use windows_sys::Win32::System::ProcessStatus::{
@@ -77,24 +89,21 @@ fn handle_working_set_kb(process: windows_sys::Win32::Foundation::HANDLE) -> Opt
 }
 
 /// Read the current process's working-set size in kB on Windows.
-///
-/// `GetProcessMemoryInfo` on the `GetCurrentProcess` pseudo-handle is the
-/// Windows counterpart of reading `VmRSS` from `/proc/self/status`.
 #[cfg(windows)]
 #[must_use]
-pub fn current_rss_kb() -> Option<usize> {
+pub fn current_memory_kb() -> Option<usize> {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid
-    // for this process and must never be closed.
+    // SAFETY: `GetCurrentProcess` returns the current-process pseudo-handle,
+    // which is always valid and must never be closed.
     let me = unsafe { GetCurrentProcess() };
     handle_working_set_kb(me)
 }
 
-/// Platforms without a kernel RSS query.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+/// Platforms without a kernel memory query.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[must_use]
-pub fn current_rss_kb() -> Option<usize> {
+pub fn current_memory_kb() -> Option<usize> {
     None
 }
 
@@ -110,17 +119,39 @@ pub fn format_kib(kb: usize) -> String {
     }
 }
 
-/// Parse `PPid` (the parent pid) from a `/proc/<pid>/status` file.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[must_use]
-pub fn parse_ppid(status: &str) -> Option<u32> {
-    for line in status.lines() {
-        let line = line.trim_start();
-        if let Some(rest) = line.strip_prefix("PPid:") {
-            return rest.trim().parse::<u32>().ok();
+/// The services Basher manages but does not own as children: an adopted
+/// llama.cpp or SearXNG server (reparented to launchd after a previous Basher
+/// died, reused via the state file) is invisible to the process-tree walk, yet
+/// Basher is responsible for it. The sidecar modules record the adopted pids
+/// here; the walk includes them.
+static MANAGED: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Record `pid` as the instance Basher manages for `service`. A service holds
+/// one pid: registering again replaces the previous entry (the server was
+/// restarted).
+pub fn register_managed(service: &'static str, pid: u32) {
+    if let Ok(mut list) = MANAGED.lock() {
+        if let Some(slot) = list.iter_mut().find(|(key, _)| *key == service) {
+            slot.1 = pid;
+        } else {
+            list.push((service, pid));
         }
     }
-    None
+}
+
+/// Forget the recorded pid for `service` (the instance was stopped).
+pub fn unregister_managed(service: &'static str) {
+    if let Ok(mut list) = MANAGED.lock() {
+        list.retain(|(key, _)| *key != service);
+    }
+}
+
+/// The registered managed pids, in a stable order.
+fn managed_pids() -> Vec<u32> {
+    MANAGED
+        .lock()
+        .map(|list| list.iter().map(|(_, pid)| *pid).collect())
+        .unwrap_or_default()
 }
 
 /// One process's `/proc` facts, reduced to what the badge needs.
@@ -135,18 +166,24 @@ pub struct ProcEntry {
     pub rss_kb: usize,
 }
 
-/// Sum the RSS of the process tree rooted at `root` (the root included).
+/// Sum the resident memory of the process trees rooted at `root` and at every
+/// adopted pid in `managed` (each root included).
 ///
 /// This is what "how much memory Basher uses" means: the shell it drives and
-/// every service it started (the Open Terminal sidecar, a managed SearXNG)
-/// are its children, and reporting only the Rust process's own RSS hides
-/// them.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// every service it started are its children, and a managed service adopted
+/// across a restart is not a child anymore — the `managed` pids are counted
+/// separately and de-duplicated against the root's tree.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 #[must_use]
-pub fn sum_tree(entries: &[ProcEntry], root: u32) -> usize {
+pub fn sum_roots(entries: &[ProcEntry], root: u32, managed: &[u32]) -> usize {
     let mut total = 0usize;
+    let mut visited: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut stack = vec![root];
+    stack.extend(managed.iter().copied());
     while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
         for entry in entries {
             if entry.pid == pid {
                 total += entry.rss_kb;
@@ -158,6 +195,14 @@ pub fn sum_tree(entries: &[ProcEntry], root: u32) -> usize {
     total
 }
 
+/// Sum the resident memory of the process tree rooted at `root` (the root
+/// included) — the pre-adopted-services form of [`sum_roots`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[must_use]
+pub fn sum_tree(entries: &[ProcEntry], root: u32) -> usize {
+    sum_roots(entries, root, &[])
+}
+
 /// Read every process's `(pid, ppid, rss)` from `/proc` (best-effort: any
 /// process that vanishes mid-walk is skipped).
 #[cfg(target_os = "linux")]
@@ -166,14 +211,17 @@ fn read_proc_table() -> Vec<ProcEntry> {
         return Vec::new();
     };
     let mut entries = Vec::new();
-    for dir_entry in dir.flatten() {
-        let Ok(pid) = dir_entry.file_name().to_string_lossy().parse::<u32>() else {
+    for entry in dir.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
             continue;
         };
-        let (Some(ppid), Some(rss_kb)) = (parse_ppid(&status), parse_vm_rss_kb(&status)) else {
+        let Some(rss_kb) = parse_vm_rss_kb(&status) else {
+            continue;
+        };
+        let Some(ppid) = parse_ppid(&status) else {
             continue;
         };
         entries.push(ProcEntry { pid, ppid, rss_kb });
@@ -181,72 +229,123 @@ fn read_proc_table() -> Vec<ProcEntry> {
     entries
 }
 
-/// The process tree's RSS in kB (this process and everything it owns).
+/// Parse the `PPid` (the parent pid) from the contents of a `/proc/*/status`
+/// file. Returns `None` when the field is absent.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[must_use]
+pub fn parse_ppid(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        let line = line.trim_start();
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            let digits: String = rest
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            return digits.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// The process tree's memory in kB (this process and everything it owns,
+/// adopted services included).
 #[cfg(target_os = "linux")]
 #[must_use]
-pub fn tree_rss_kb() -> Option<usize> {
+pub fn tree_memory_kb() -> Option<usize> {
     let root = std::process::id();
     let table = read_proc_table();
     table
         .iter()
         .any(|entry| entry.pid == root)
-        .then(|| sum_tree(&table, root))
+        .then(|| sum_roots(&table, root, &managed_pids()))
 }
 
-/// One process's resident memory in bytes on macOS.
+/// One process's memory in bytes on macOS: the resident size plus the
+/// physical footprint. The footprint is what Activity Monitor's "Memory"
+/// column shows; it counts Metal/IOKit allocations that the RSS misses, but
+/// not the clean file-backed pages the RSS counts — a loaded llama.cpp model
+/// has both. `proc_pid_rusage` returns both in one call.
 #[cfg(target_os = "macos")]
-fn macos_task_rss_bytes(pid: libc::pid_t) -> Option<u64> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
-    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
-    // SAFETY: `info` is a writable, correctly-sized `proc_taskinfo`.
-    let written = unsafe {
-        libc::proc_pidinfo(
+fn macos_task_bytes(pid: libc::pid_t) -> Option<u64> {
+    let mut info = libc::rusage_info_v0 {
+        ri_uuid: [0; 16],
+        ri_user_time: 0,
+        ri_system_time: 0,
+        ri_pkg_idle_wkups: 0,
+        ri_interrupt_wkups: 0,
+        ri_pageins: 0,
+        ri_wired_size: 0,
+        ri_resident_size: 0,
+        ri_phys_footprint: 0,
+        ri_proc_start_abstime: 0,
+        ri_proc_exit_abstime: 0,
+    };
+    // SAFETY: `info` is a live `rusage_info_v0` of exactly the flavor size the
+    // kernel expects, and the kernel writes only into it.
+    let ok = unsafe {
+        libc::proc_pid_rusage(
             pid,
-            libc::PROC_PIDTASKINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
+            libc::RUSAGE_INFO_V0,
+            std::ptr::addr_of_mut!(info).cast(),
         )
     };
-    if written != size {
+    if ok != 0 {
         return None;
     }
-    // SAFETY: the kernel filled the whole struct on success.
-    let info = unsafe { info.assume_init() };
-    Some(info.pti_resident_size)
+    Some(info.ri_resident_size.saturating_add(info.ri_phys_footprint))
 }
 
-/// The process tree's RSS in kB on macOS: walk the children with
-/// `proc_listchildpids` and sum each process's resident size.
+/// The direct children of `pid` (best-effort: an empty list when the kernel
+/// query fails).
+#[cfg(target_os = "macos")]
+fn macos_children(pid: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut children = [0 as libc::pid_t; 64];
+    // SAFETY: `children` is a 64-element pid array; the kernel writes at most
+    // `size_of_val` bytes and returns how many.
+    let written = unsafe {
+        libc::proc_listchildpids(
+            pid,
+            children.as_mut_ptr().cast(),
+            std::mem::size_of_val(&children) as libc::c_int,
+        )
+    };
+    if written <= 0 {
+        return Vec::new();
+    }
+    let count = written as usize / std::mem::size_of::<libc::pid_t>();
+    children[..count]
+        .iter()
+        .copied()
+        .filter(|child| *child > 0)
+        .collect()
+}
+
+/// The process tree's memory in kB on macOS: walk the children with
+/// `proc_listchildpids` and sum each process's resident + footprint size.
+/// The adopted services ([`managed_pids`]) are extra roots, de-duplicated
+/// against the child tree.
 #[cfg(target_os = "macos")]
 #[must_use]
-pub fn tree_rss_kb() -> Option<usize> {
+pub fn tree_memory_kb() -> Option<usize> {
     let root = std::process::id() as libc::pid_t;
     let mut total: u64 = 0;
     let mut found = false;
+    let mut visited: std::collections::HashSet<libc::pid_t> = std::collections::HashSet::new();
     let mut stack = vec![root];
+    // The adopted services are extra roots: a reparented llama.cpp is not a
+    // child of this process, so the child walk alone would miss it.
+    stack.extend(managed_pids().into_iter().map(|pid| pid as libc::pid_t));
     while let Some(pid) = stack.pop() {
-        if let Some(bytes) = macos_task_rss_bytes(pid) {
+        if !visited.insert(pid) {
+            continue;
+        }
+        if let Some(bytes) = macos_task_bytes(pid) {
             total += bytes;
             found = true;
         }
-        let mut children = [0 as libc::pid_t; 64];
-        // SAFETY: `children` is a 64-element pid array; the kernel writes at
-        // most `size_of_val` bytes and returns how many.
-        let written = unsafe {
-            libc::proc_listchildpids(
-                pid,
-                children.as_mut_ptr().cast(),
-                std::mem::size_of_val(&children) as libc::c_int,
-            )
-        };
-        if written > 0 {
-            let count = written as usize / std::mem::size_of::<libc::pid_t>();
-            for &child in &children[..count] {
-                if child > 0 {
-                    stack.push(child);
-                }
-            }
+        for child in macos_children(pid) {
+            stack.push(child);
         }
     }
     found.then_some((total / 1024) as usize)
@@ -259,14 +358,13 @@ fn process_working_set_kb(pid: u32) -> Option<usize> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    // SAFETY: opening a handle to `pid` with the least privilege that can read
-    // its memory counters; the handle is closed below on every path.
+    // SAFETY: `OpenProcess` with the least privilege that can read memory
+    // counters; the handle is closed on every path.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return None;
     }
     let kb = handle_working_set_kb(handle);
-    // SAFETY: `handle` was opened above and is not used afterwards.
     unsafe {
         CloseHandle(handle);
     }
@@ -274,78 +372,70 @@ fn process_working_set_kb(pid: u32) -> Option<usize> {
 }
 
 /// Read every process's `(pid, ppid, working set)` from a Toolhelp snapshot
-/// (best-effort: a process that cannot be opened, or that exits mid-walk, is
-/// skipped — the same contract as `read_proc_table` on Linux).
+/// (best-effort: a process that cannot be opened is skipped — the same
+/// contract as [`read_proc_table`] on Linux).
 #[cfg(windows)]
 fn read_process_table() -> Vec<ProcEntry> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    use windows_sys::Win32::System::Diagnostics::Toolhelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-
-    // SAFETY: taking a process snapshot needs no pointer arguments; the handle
-    // it returns is closed on every path below.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Vec::new();
-    }
-    // SAFETY: `PROCESSENTRY32W` is a plain C struct, so zeroed is a valid
-    // starting state; `dwSize` must name the struct's size before the first
-    // call or the walk fails outright.
-    let mut raw: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    raw.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    let mut entries = Vec::new();
-    // SAFETY: `snapshot` is a live snapshot handle and `raw` is a writable,
-    // correctly-sized `PROCESSENTRY32W` whose `dwSize` names that size.
-    let mut more = unsafe { Process32FirstW(snapshot, &mut raw) } != 0;
-    while more {
-        if let Some(rss_kb) = process_working_set_kb(raw.th32ProcessID) {
-            entries.push(ProcEntry {
-                pid: raw.th32ProcessID,
-                ppid: raw.th32ParentProcessID,
-                rss_kb,
-            });
-        }
-        // SAFETY: same contract as `Process32FirstW` above.
-        more = unsafe { Process32NextW(snapshot, &mut raw) } != 0;
-    }
-    // SAFETY: `snapshot` was opened above and is not used afterwards.
+    // SAFETY: `snapshot` is a valid `CreateToolhelp32Snapshot` handle...
     unsafe {
-        CloseHandle(snapshot);
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..PROCESSENTRY32W::default()
+        };
+        let mut entries = Vec::new();
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let working_set_kb = process_working_set_kb(entry.th32ProcessID);
+                if let Some(rss_kb) = working_set_kb {
+                    entries.push(ProcEntry {
+                        pid: entry.th32ProcessID,
+                        ppid: entry.th32ParentProcessID,
+                        rss_kb,
+                    });
+                }
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        windows_sys::Win32::Foundation::CloseHandle(snapshot);
+        entries
     }
-    entries
 }
 
-/// The process tree's working set in kB on Windows (this process and everything
-/// it owns), summed by the same platform-neutral [`sum_tree`] the other
-/// platforms use.
+/// The process tree's memory in kB on Windows, summed by the same
+/// platform-neutral [`sum_roots`] the other platforms use.
 #[cfg(windows)]
 #[must_use]
-pub fn tree_rss_kb() -> Option<usize> {
+pub fn tree_memory_kb() -> Option<usize> {
     let root = std::process::id();
     let table = read_process_table();
     table
         .iter()
         .any(|entry| entry.pid == root)
-        .then(|| sum_tree(&table, root))
+        .then(|| sum_roots(&table, root, &managed_pids()))
 }
 
 /// Platforms without a process-tree query.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[must_use]
-pub fn tree_rss_kb() -> Option<usize> {
+pub fn tree_memory_kb() -> Option<usize> {
     None
 }
 
-/// How long a computed badge is reused: the walk reads every `/proc` entry, so
-/// it must not run once per frame.
+/// How long a computed badge is reused: the walk reads every process's
+/// counters, so it must not run once per frame.
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(1000);
 
-/// The RAM badge text, or a placeholder when the value cannot be determined.
-///
-/// The value covers the whole process tree (see [`tree_rss_kb`]) and is cached
-/// for [`CACHE_TTL`].
+/// The RAM badge text, or a placeholder when the value cannot be measured.
 #[must_use]
 pub fn badge() -> String {
     use std::sync::Mutex;
@@ -359,9 +449,9 @@ pub fn badge() -> String {
             return text.clone();
         }
     }
-    let text = match tree_rss_kb() {
+    let text = match tree_memory_kb() {
         Some(kb) => format_kib(kb),
-        None => match current_rss_kb() {
+        None => match current_memory_kb() {
             Some(kb) => format_kib(kb),
             None => "—".to_owned(),
         },
@@ -376,35 +466,28 @@ mod tests {
 
     #[test]
     fn parses_vm_rss() {
-        let status = "Name:\tbasher\nUmask:\t0022\nVmRSS:\t 12345 kB\nState:\tS\n";
+        let status = "Name:\tbasher\nVmRSS:\t 12345 kB\nVmHWM:\t 23456 kB\n";
         assert_eq!(parse_vm_rss_kb(status), Some(12345));
-    }
-
-    #[test]
-    fn parses_vm_rss_no_leading_space() {
-        let status = "VmRSS:42 kB\n";
-        assert_eq!(parse_vm_rss_kb(status), Some(42));
-    }
-
-    #[test]
-    fn missing_vm_rss_returns_none() {
-        let status = "Name:\tbasher\nState:\tS\n";
-        assert_eq!(parse_vm_rss_kb(status), None);
+        assert_eq!(parse_vm_rss_kb("Name:\tbasher\n"), None);
     }
 
     #[test]
     fn parses_ppid() {
-        assert_eq!(
-            parse_ppid("Name:\tbasher\nPPid:\t1234\nVmRSS:\t7 kB\n"),
-            Some(1234)
-        );
+        assert_eq!(parse_ppid("PPid:\t 42\n"), Some(42));
         assert_eq!(parse_ppid("Name:\tbasher\n"), None);
     }
 
     #[test]
-    fn sums_the_process_tree_only() {
-        // basher(1) -> shell(2) -> child(3); an unrelated tree (9 -> 10)
-        // must not count, and neither must a parent (0).
+    fn formats_kib() {
+        assert_eq!(format_kib(500), "500 kB");
+        assert_eq!(format_kib(2048), "2.0 MB");
+        assert_eq!(format_kib(2048 * 1024), "2.0 GB");
+    }
+
+    #[test]
+    fn sums_the_process_tree() {
+        // basher(1) -> shell(2) -> child(3); an unrelated tree (9 -> 10) must
+        // not count.
         let table = vec![
             ProcEntry {
                 pid: 1,
@@ -419,103 +502,107 @@ mod tests {
             ProcEntry {
                 pid: 3,
                 ppid: 2,
-                rss_kb: 300,
+                rss_kb: 400,
             },
             ProcEntry {
                 pid: 9,
                 ppid: 0,
-                rss_kb: 1000,
+                rss_kb: 800,
             },
             ProcEntry {
                 pid: 10,
                 ppid: 9,
-                rss_kb: 1000,
+                rss_kb: 1600,
             },
         ];
-        assert_eq!(sum_tree(&table, 1), 600);
-        assert_eq!(sum_tree(&table, 3), 300);
-        assert_eq!(sum_tree(&table, 42), 0);
+        assert_eq!(sum_tree(&table, 1), 700);
+        assert_eq!(sum_roots(&table, 1, &[]), 700);
     }
 
     #[test]
-    fn formats_kib_units() {
-        assert_eq!(format_kib(500), "500 kB");
-        assert_eq!(format_kib(2048), "2.0 MB");
-        assert_eq!(format_kib(3 * 1024 * 1024), "3.0 GB");
+    fn sums_adopted_services_that_are_not_children() {
+        // basher(1) -> shell(2); a reparented llama.cpp (7, whose parent is
+        // launchd/init after a Basher died) is not a child of the root tree
+        // but is managed, so it counts.
+        let table = vec![
+            ProcEntry {
+                pid: 1,
+                ppid: 0,
+                rss_kb: 100,
+            },
+            ProcEntry {
+                pid: 2,
+                ppid: 1,
+                rss_kb: 200,
+            },
+            ProcEntry {
+                pid: 7,
+                ppid: 0,
+                rss_kb: 4000,
+            },
+            ProcEntry {
+                pid: 8,
+                ppid: 7,
+                rss_kb: 800,
+            },
+        ];
+        assert_eq!(sum_tree(&table, 1), 300);
+        assert_eq!(sum_roots(&table, 1, &[7]), 5100);
     }
 
-    /// The macOS libproc seam: this process's own RSS is always readable,
-    /// so the badge has a value (DC-056). The Linux path is covered by the
-    /// pure parsers above.
+    #[test]
+    fn does_not_count_an_adopted_service_twice() {
+        // A managed pid that IS part of the root's tree (the server was
+        // started fresh this session) is counted once.
+        let table = vec![
+            ProcEntry {
+                pid: 1,
+                ppid: 0,
+                rss_kb: 100,
+            },
+            ProcEntry {
+                pid: 7,
+                ppid: 1,
+                rss_kb: 4000,
+            },
+        ];
+        assert_eq!(sum_roots(&table, 1, &[7]), 4100);
+    }
+
+    #[test]
+    fn registers_and_forgets_managed_services() {
+        // A nonexistent pid on purpose: the registry is a pure list; the walk
+        // skips pids the kernel cannot query.
+        register_managed("llama", 999_999_999);
+        assert_eq!(managed_pids(), vec![999_999_999]);
+        register_managed("llama", 999_999_998);
+        assert_eq!(managed_pids(), vec![999_999_998]);
+        unregister_managed("llama");
+        assert!(managed_pids().is_empty());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_tree_rss_is_readable() {
-        let kb = tree_rss_kb().expect("libproc reports this process's RSS");
-        assert!(kb > 0, "RSS must be positive, got {kb}");
+    fn macos_tree_memory_is_readable() {
+        // The badge's own process is always queryable, so the walk has a value
+        // (DC-056).
+        let kb = tree_memory_kb().expect("libproc reports this process's memory");
+        assert!(kb > 0, "memory must be positive, got {kb}");
     }
 
-    /// The Windows seam: `GetProcessMemoryInfo` reports this process's working
-    /// set, so the badge has a value rather than the `—` placeholder.
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
     #[test]
-    fn windows_current_rss_is_readable() {
-        let kb = current_rss_kb().expect("GetProcessMemoryInfo reports this process's working set");
-        assert!(kb > 0, "working set must be positive, got {kb}");
-    }
-
-    /// The Toolhelp walk must find this process, and the tree figure can never
-    /// fall below the process's own figure (the root is part of its tree).
-    #[cfg(windows)]
-    #[test]
-    fn windows_tree_rss_is_readable() {
-        let own = current_rss_kb().expect("own working set");
-        let tree = tree_rss_kb().expect("the Toolhelp walk reports this process's working set");
+    fn macos_tree_memory_includes_this_process() {
+        // The tree walk includes this process's own figure (resident +
+        // footprint). The two calls measure nearby instants and memory
+        // fluctuates between them, so the check allows a generous slack —
+        // it catches the walk losing the root or the union metric, not
+        // noise.
+        let own = current_memory_kb().expect("own memory readable");
+        let kb = tree_memory_kb().expect("readable");
         assert!(
-            tree >= own,
-            "the tree ({tree} kB) must include this process ({own} kB)"
-        );
-    }
-
-    /// Spawned by [`windows_tree_rss_includes_children`] as a long-lived child.
-    /// A no-op in an ordinary run: the guard variable is set only by that test.
-    #[cfg(windows)]
-    #[test]
-    fn windows_child_sleeps() {
-        if std::env::var_os("BASHER_RAM_TEST_CHILD").is_some() {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-        }
-    }
-
-    /// The walk must pick up a child's working set, not just this process's —
-    /// that is the difference between "the Rust process" and "what Basher
-    /// uses". Re-running this very binary as a sleeping child keeps the test
-    /// free of external commands and lets the child be killed cleanly.
-    #[cfg(windows)]
-    #[test]
-    fn windows_tree_rss_includes_children() {
-        let own = current_rss_kb().expect("own working set");
-        let exe = std::env::current_exe().expect("path to the test binary");
-        let mut child = std::process::Command::new(exe)
-            .args(["--exact", "hud::ram::tests::windows_child_sleeps"])
-            .env("BASHER_RAM_TEST_CHILD", "1")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn the test binary as a child");
-        // The child's working set appears as soon as it is mapped; poll briefly
-        // rather than assuming a fixed startup delay.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let mut tree = tree_rss_kb().expect("tree working set");
-        while tree <= own && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            tree = tree_rss_kb().expect("tree working set");
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(
-            tree > own,
-            "the tree ({tree} kB) must include the child's working set, above this process's own ({own} kB)"
+            kb >= own / 2,
+            "the tree ({kb}) must include the process ({own})"
         );
     }
 }

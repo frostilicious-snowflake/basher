@@ -53,6 +53,10 @@ use crate::brand;
 use crate::config::{BannerMode, Config, LlmMode};
 use crate::error::AppError;
 use crate::hud::{self, TopbarAction};
+// The spinner frames live in `crate::hud` (the top-row badges animate with
+// the same rhythm); re-exported here so `app/draw.rs` and `app/turn_render.rs`
+// can keep importing them from `crate::app`.
+pub(crate) use crate::hud::SPINNER_FRAMES;
 use crate::input::{editor::AiEditor, ghost, InputAction};
 use crate::journal;
 use crate::llm::{ChatMessage, LlmClient};
@@ -127,9 +131,6 @@ const SHELL_LOG_MAX: usize = 100;
 const TURN_OUTCOME_TIMEOUT: Duration = Duration::from_secs(1);
 /// The transcript keeps at most this many tool steps (the oldest is dropped).
 const MAX_ACTIVITY: usize = 200;
-/// Spinner frames for the animated reasoning line (braille dots), cycled in
-/// order while the turn has produced nothing visible yet.
-const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// How often the spinner advances while the reasoning line is animating.
 const SPINNER_TICK: Duration = Duration::from_millis(100);
 /// The prompt-capture stability window: a capture (and its cursor column)
@@ -141,9 +142,16 @@ const PROMPT_SETTLE_LIMIT: Duration = Duration::from_secs(1);
 /// prompt right then, and a mid-redraw capture would garble the AI-mode
 /// editor row with an erased cell (`khas hayar@host:~ $`).
 const PROMPT_FREEZE: Duration = Duration::from_millis(500);
-/// The "shell exited" screen's input-poll slice: short enough to notice a
-/// vanished driving terminal quickly (see [`liveness`]) without burning CPU.
-const SHELL_EXITED_POLL: Duration = Duration::from_millis(100);
+/// How long the load badge's "model ready" flash stays up (card 160): a
+/// confirmation, not a stain — gone after a couple of seconds.
+const LOAD_READY_DISPLAY: Duration = Duration::from_millis(2000);
+/// How long the load badge's "model failed" flash stays up (card 160): a
+/// failure needs more reading time than a confirmation.
+const LOAD_FAILED_DISPLAY: Duration = Duration::from_millis(5000);
+/// The shutdown screen's minimum display (card 160): the teardown is often
+/// instant, and the message must be readable. The spinner keeps animating
+/// for at least this long before Basher exits.
+const SHUTDOWN_MIN_DISPLAY: Duration = Duration::from_millis(1200);
 
 /// The side panel's target width, as a percentage of the terminal's columns
 /// (task 058, DC-048).
@@ -373,6 +381,90 @@ pub(crate) struct PanelView {
     reasoning_row: Option<usize>,
 }
 
+/// The local model's load state, as the top-row badge shows it (card 160):
+/// the phase and the spinner frame, plus the clocks that decide when the
+/// phase's display window ends.
+#[derive(Debug, Clone, Copy)]
+struct LlamaLoadState {
+    phase: hud::ModelLoadPhase,
+    /// The spinner frame index (advanced on [`SPINNER_TICK`] while loading).
+    frame: usize,
+    /// When the current phase was entered (the ready/failed display window).
+    at: Instant,
+    /// When the spinner frame last advanced.
+    frame_at: Instant,
+}
+
+impl LlamaLoadState {
+    /// From a progress report's stage: `None` for a stage the badge does not
+    /// show (today: none — the four stages map one-to-one).
+    fn from_stage(stage: llamacpp::LlamaStage) -> Option<Self> {
+        let phase = match stage {
+            llamacpp::LlamaStage::Downloading | llamacpp::LlamaStage::Starting => {
+                hud::ModelLoadPhase::Loading
+            }
+            llamacpp::LlamaStage::Ready => hud::ModelLoadPhase::Ready,
+            llamacpp::LlamaStage::Failed => hud::ModelLoadPhase::Failed,
+        };
+        let now = Instant::now();
+        Some(Self {
+            phase,
+            frame: 0,
+            at: now,
+            frame_at: now,
+        })
+    }
+}
+
+/// The shared mailbox the pre-warm thread writes its progress into (card
+/// 160): the closure reports each stage, the main loop drains it and keeps
+/// the badge current.
+#[derive(Default)]
+struct LlamaLoadMailbox {
+    progress: std::sync::Mutex<Option<llamacpp::LlamaProgress>>,
+    fresh: std::sync::atomic::AtomicBool,
+}
+
+impl LlamaLoadMailbox {
+    /// Report the latest progress (overwrites any earlier report the loop
+    /// has not drained yet).
+    fn report(&self, progress: llamacpp::LlamaProgress) {
+        if let Ok(mut slot) = self.progress.lock() {
+            *slot = Some(progress);
+        }
+        self.fresh.store(true, Ordering::Relaxed);
+    }
+
+    /// Take the latest report, if a new one has arrived since the last drain.
+    fn drain(&self) -> Option<llamacpp::LlamaProgress> {
+        if !self.fresh.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        self.progress.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+/// Spawn the pre-warm thread for `candidate` (card 160): the server starts
+/// (or is adopted) off the main loop, and its progress feeds the top-row
+/// badge through the shared mailbox.
+fn spawn_llama_prewarm(
+    app: &mut App,
+    candidate: &'static llamacpp::CuratedModel,
+    ctx: u64,
+    flavor: gpu::Flavor,
+) {
+    let Some(llama) = app.llama.clone() else {
+        return;
+    };
+    let mailbox = Arc::new(LlamaLoadMailbox::default());
+    app.llama_load_mailbox = Some(mailbox.clone());
+    std::thread::spawn(move || {
+        let _ = llama.ensure_running_with_progress(candidate, ctx, flavor, &|progress| {
+            mailbox.report(progress);
+        });
+    });
+}
+
 /// The running application state.
 struct App {
     terminal: Terminal<CrosstermBackend<std::io::Stdout>>,
@@ -491,6 +583,17 @@ struct App {
     /// The managed llama.cpp manager (card 041, DC-053): present when the
     /// local-model mode is configured, so the server dies with Basher.
     llama: Option<LlamaSidecar>,
+    /// The local model's load state (card 160): the top-row badge's phase and
+    /// spinner frame, fed by the pre-warm thread through
+    /// [`App::llama_load_mailbox`]. `None` when there is nothing to show.
+    llama_load: Option<LlamaLoadState>,
+    /// The shared mailbox the pre-warm thread writes its progress into
+    /// (card 160): the main loop drains it and keeps the badge current.
+    llama_load_mailbox: Option<Arc<LlamaLoadMailbox>>,
+    /// Whether the shutdown teardown has already run (card 160): the exit
+    /// paths funnel through the animated shutdown screen, which tears
+    /// everything down itself; the post-loop cleanup is then a no-op.
+    shutdown_done: bool,
     /// What GPU detection concluded at startup, and therefore which official
     /// llama.cpp runtime the native mode uses (DC-062). Detected once (the
     /// probe runs a query tool) and never a user choice.
@@ -863,6 +966,9 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         sidecar_info: None,
         searxng: None,
         llama: None,
+        llama_load: None,
+        llama_load_mailbox: None,
+        shutdown_done: false,
         gpu: gpu::detect(),
         gate_sender: None,
         read_only: false,
@@ -988,9 +1094,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                 let flavor = app.gpu.flavor;
                 app.llama = Some(llama.clone());
                 if installed {
-                    std::thread::spawn(move || {
-                        let _ = llama.ensure_running(candidate, ctx, flavor);
-                    });
+                    spawn_llama_prewarm(&mut app, candidate, ctx, flavor);
                 } else {
                     app.notice = Some((
                         crate::i18n::ta(
@@ -1131,11 +1235,45 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
             // Tracing (task 047): a memory sample every 5 s, so a runaway
             // sidecar shows up in the timeline next to the timings.
             if crate::trace::every(5) {
-                if let Some(kb) = crate::hud::ram::tree_rss_kb() {
-                    crate::trace::log(format!("rss {} kB (whole tree)", kb));
+                if let Some(kb) = crate::hud::ram::tree_memory_kb() {
+                    crate::trace::log(format!("memory {} kB (whole tree)", kb));
                 }
             }
             app.dirty = true;
+        }
+
+        // The local model's load badge (card 160): drain the pre-warm
+        // thread's progress, then animate the badge at the spinner cadence
+        // while it loads and clear it when its display window ends.
+        if let Some(mailbox) = &app.llama_load_mailbox {
+            if let Some(progress) = mailbox.drain() {
+                if let Some(state) = LlamaLoadState::from_stage(progress.stage) {
+                    app.llama_load = Some(state);
+                    app.dirty = true;
+                }
+            }
+        }
+        if let Some(load) = &mut app.llama_load {
+            let mut expired = false;
+            match load.phase {
+                hud::ModelLoadPhase::Loading => {
+                    if load.frame_at.elapsed() >= SPINNER_TICK {
+                        load.frame = (load.frame + 1) % SPINNER_FRAMES.len();
+                        load.frame_at = Instant::now();
+                        app.dirty = true;
+                    }
+                }
+                hud::ModelLoadPhase::Ready => {
+                    expired = load.at.elapsed() >= LOAD_READY_DISPLAY;
+                }
+                hud::ModelLoadPhase::Failed => {
+                    expired = load.at.elapsed() >= LOAD_FAILED_DISPLAY;
+                }
+            }
+            if expired {
+                app.llama_load = None;
+                app.dirty = true;
+            }
         }
 
         // Advance the turn's spinner while it has something to show as
@@ -2067,18 +2205,25 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         // handler, `end_turn` (a deferred tool request), or a mouse click on
         // the topbar's quit.
         if app.quit_requested {
-            app.cleanup();
+            // Card 160: the shutdown screen — the teardown runs behind its
+            // animation, and Basher quits when the services are gone.
+            app.show_shutdown();
             return Ok(());
         }
 
-        // If the shell exited, show a message and quit on the next key.
+        // The shell exited (the user typed `exit`): the same shutdown
+        // screen, then Basher quits — no keypress (card 160).
         if app.shell_exited() {
-            app.show_shell_exited()?;
+            app.show_shutdown();
             break;
         }
     }
 
-    app.cleanup();
+    // A break that did not go through the shutdown screen (e.g. the PTY
+    // reader's clean-shutdown EIO) still tears down.
+    if !app.shutdown_done {
+        app.cleanup();
+    }
     Ok(())
 }
 
@@ -2635,6 +2780,12 @@ impl App {
             // its clickable `Panel(Ctrl+Alt+B)` segment is always in the bar
             // (first, so it is the last to be trimmed from a narrow row).
             panel_open: self.panel_open,
+            // Card 160: the local model's load badge, while it loads or
+            // flashes its confirmation / failure.
+            model_load: self.llama_load.map(|load| hud::ModelLoadBadge {
+                phase: load.phase,
+                frame: load.frame,
+            }),
         }
     }
 
@@ -4013,14 +4164,17 @@ impl App {
                     let ctx = self.config.llm.effective_context_size();
                     let flavor = self.gpu.flavor;
                     if llama.model_installed(candidate) {
-                        std::thread::spawn(move || {
-                            let _ = llama.ensure_running(candidate, ctx, flavor);
-                        });
+                        spawn_llama_prewarm(self, candidate, ctx, flavor);
                     }
                 }
             }
         } else if let Some(llama) = &self.llama {
             llama.terminate();
+            // Leaving Native mode: the badge's state is stale, the pre-warm
+            // thread's reports (if any) go nowhere.
+            self.llama_load = None;
+            self.llama_load_mailbox = None;
+            self.dirty = true;
         }
         // The context gauge follows the new config: a changed context size is
         // both a new denominator and (through the assembled view) a new
@@ -6474,58 +6628,82 @@ impl App {
         }
     }
 
+    /// Fold a finished turn's outcome back into the sticky session (card
+    /// 160): the conversation state, the AFK windows, and the persist. The
+    /// one implementation shared by [`App::cleanup`] and the shutdown
+    /// screen, so the two can never drift.
+    fn absorb_turn_outcome(&mut self, mut turn: ActiveTurn) {
+        let _ = turn.thread.join();
+        if let Ok(outcome) = turn.state_rx.try_recv() {
+            // AFK (task 025, DC-030): quitting mid-turn exits AFK the
+            // same way a turn's end does (the open window is closed).
+            if turn.afk {
+                let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                for window in turn.afk_windows.iter_mut().rev() {
+                    if window.exited.is_none() {
+                        window.exited = Some(now);
+                        break;
+                    }
+                }
+                self.afk = false;
+            }
+            self.ai = Some(AiSession {
+                state: outcome.state,
+                read_only: turn.read_only,
+                policy: turn.policy,
+                started_at: turn.started_at,
+                trust: turn.trust,
+                afk: false,
+                afk_windows: turn.afk_windows,
+            });
+            self.persist_conversation();
+        }
+    }
+
+    /// Stop a running turn: the flag asks the agent thread to wind down
+    /// (checked between rounds and before each tool), then this joins it
+    /// and folds the outcome into the session.
+    fn stop_turn(&mut self) {
+        if let Some(turn) = self.turn.take() {
+            turn.stop.store(true, Ordering::Relaxed);
+            self.absorb_turn_outcome(turn);
+        }
+    }
+
+    /// Terminate the managed services (card 160): the Open Terminal
+    /// sidecar, the managed web-search instance, and the local model. Each
+    /// dies with Basher (DC-037, DC-053) — the owner's rule, kept in one
+    /// place so the shutdown screen and the silent teardown cannot drift.
+    fn stop_services(&mut self) {
+        self.gate_sender = None;
+        if let Some(sidecar) = &self.sidecar {
+            sidecar.terminate();
+        }
+        if let Some(searxng) = &self.searxng {
+            searxng.terminate();
+        }
+        if let Some(llama) = &self.llama {
+            llama.terminate();
+        }
+    }
+
+    /// Kill the PTY child (the last teardown stage: the terminal is
+    /// restored after the shell is gone).
+    fn stop_pty(&mut self) {
+        if let Err(err) = self.pty.kill() {
+            eprintln!("warning: failed to kill PTY child: {err}");
+        }
+    }
+
     /// Tear everything down: stop a running turn, terminate the sidecar,
     /// and kill the PTY child. A turn that is stopped here gets its
     /// conversation persisted best-effort (phase I): the thread sends the
     /// outcome before it exits, so after the join the state can be
     /// reclaimed from the outcome channel.
     fn cleanup(&mut self) {
-        if let Some(mut turn) = self.turn.take() {
-            // Ask the loop to stop; the agent thread ends on its own (the
-            // flag is checked between rounds and before each tool).
-            turn.stop.store(true, Ordering::Relaxed);
-            let _ = turn.thread.join();
-            if let Ok(outcome) = turn.state_rx.try_recv() {
-                // AFK (task 025, DC-030): quitting mid-turn exits AFK the
-                // same way a turn's end does (the open window is closed).
-                if turn.afk {
-                    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                    for window in turn.afk_windows.iter_mut().rev() {
-                        if window.exited.is_none() {
-                            window.exited = Some(now);
-                            break;
-                        }
-                    }
-                    self.afk = false;
-                }
-                self.ai = Some(AiSession {
-                    state: outcome.state,
-                    read_only: turn.read_only,
-                    policy: turn.policy,
-                    started_at: turn.started_at,
-                    trust: turn.trust,
-                    afk: false,
-                    afk_windows: turn.afk_windows,
-                });
-                self.persist_conversation();
-            }
-        }
-        self.gate_sender = None;
-        if let Some(sidecar) = &self.sidecar {
-            sidecar.terminate();
-        }
-        // The managed web-search instance dies with Basher (DC-037): the
-        // owner's rule is that both services are Basher's, not the user's.
-        if let Some(searxng) = &self.searxng {
-            searxng.terminate();
-        }
-        // The managed local model dies with Basher (DC-053).
-        if let Some(llama) = &self.llama {
-            llama.terminate();
-        }
-        if let Err(err) = self.pty.kill() {
-            eprintln!("warning: failed to kill PTY child: {err}");
-        }
+        self.stop_turn();
+        self.stop_services();
+        self.stop_pty();
     }
 }
 
@@ -6536,6 +6714,47 @@ mod tests {
     use crossterm::event::MouseEvent;
     use ratatui::text::Span;
     use ratatui::widgets::{Paragraph, Widget};
+
+    #[test]
+    fn the_load_badge_maps_the_llama_stages() {
+        // Card 160: every stage the pre-warm thread reports has a badge
+        // phase — starting and downloading load, ready confirms, failed
+        // alarms.
+        let loading = LlamaLoadState::from_stage(llamacpp::LlamaStage::Starting).expect("starting");
+        assert_eq!(loading.phase, hud::ModelLoadPhase::Loading);
+        let downloading =
+            LlamaLoadState::from_stage(llamacpp::LlamaStage::Downloading).expect("downloading");
+        assert_eq!(downloading.phase, hud::ModelLoadPhase::Loading);
+        let ready = LlamaLoadState::from_stage(llamacpp::LlamaStage::Ready).expect("ready");
+        assert_eq!(ready.phase, hud::ModelLoadPhase::Ready);
+        let failed = LlamaLoadState::from_stage(llamacpp::LlamaStage::Failed).expect("failed");
+        assert_eq!(failed.phase, hud::ModelLoadPhase::Failed);
+    }
+
+    #[test]
+    fn the_load_mailbox_reports_and_drains() {
+        let mailbox = LlamaLoadMailbox::default();
+        assert!(mailbox.drain().is_none(), "an empty mailbox has nothing");
+        mailbox.report(llamacpp::LlamaProgress::simple(
+            llamacpp::LlamaStage::Starting,
+            "warming up",
+        ));
+        let progress = mailbox.drain().expect("the report is delivered");
+        assert_eq!(progress.stage, llamacpp::LlamaStage::Starting);
+        assert!(mailbox.drain().is_none(), "a drained report is gone");
+        // A newer report overwrites one the loop has not drained yet — the
+        // badge always shows the latest stage, never a stale queue.
+        mailbox.report(llamacpp::LlamaProgress::simple(
+            llamacpp::LlamaStage::Starting,
+            "first",
+        ));
+        mailbox.report(llamacpp::LlamaProgress::simple(
+            llamacpp::LlamaStage::Ready,
+            "second",
+        ));
+        let progress = mailbox.drain().expect("the newest report survives");
+        assert_eq!(progress.stage, llamacpp::LlamaStage::Ready);
+    }
 
     fn mouse_event(kind: MouseEventKind, row: u16, mods: KeyModifiers) -> MouseEvent {
         MouseEvent {

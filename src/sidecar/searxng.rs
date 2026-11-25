@@ -723,6 +723,10 @@ impl SearxngSidecar {
         if let Some(state) = load_state(&self.paths.state_file) {
             let healthy = health_check(state.port, REUSE_PROBE_TIMEOUT);
             if should_reuse(healthy, &state.version) {
+                // The reused instance may be adopted (reparented to launchd
+                // after a previous Basher died) — record it so the RAM badge
+                // counts it (card 160).
+                crate::hud::ram::register_managed("searxng", state.pid);
                 report(SearxngProgress {
                     stage: SearxngStage::Ready,
                     detail: ta(
@@ -797,6 +801,7 @@ impl SearxngSidecar {
     /// group is meaningless and the tree walk does that job — nothing is left
     /// behind when Basher exits.
     fn stop_saved(&self, pid: u32) {
+        crate::hud::ram::unregister_managed("searxng");
         if !pid_alive(pid) {
             return;
         }

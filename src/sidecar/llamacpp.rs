@@ -545,6 +545,10 @@ impl LlamaSidecar {
         if let Some(saved) = load_state(&self.paths.state_file) {
             let healthy = pid_alive(saved.pid) && health_check(saved.port, REUSE_PROBE_TIMEOUT);
             if should_reuse(healthy, &saved, candidate, ctx_size, &binary_id) {
+                // The reused instance may be adopted (reparented to launchd
+                // after a previous Basher died) — record it so the RAM badge
+                // counts it (card 160).
+                crate::hud::ram::register_managed("llama", saved.pid);
                 // The served context comes from the server itself: `--fit` may
                 // have capped it below what we asked for (DC-062).
                 let effective = server_props(saved.port)
@@ -1044,6 +1048,7 @@ pub fn parse_props(body: &str) -> ServerProps {
 }
 
 fn stop_saved(paths: &LlamaPaths, saved: Option<LlamaState>) {
+    crate::hud::ram::unregister_managed("llama");
     if let Some(state) = saved {
         if pid_alive(state.pid) {
             let _ = terminate_pid(state.pid);

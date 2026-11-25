@@ -7,6 +7,45 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Session — 2026-11-25 (task 160: the local model's load becomes visible, the RAM badge tells the truth, and the shutdown says goodbye — BR-032)
+
+Task 160 (0.28.0), the owner's four asks in one card. **The startup load is now
+visible.** The pre-warm thread that starts llama.cpp at startup (Native mode)
+reports through a shared mailbox (`LlamaLoadMailbox`); the main loop drains it
+into a top-row badge — `⠋ loading model…` while the server starts (animated at
+the spinner cadence, non-blocking: Basher is usable the whole time), then
+`model ready` for two seconds or `model failed` for five, then the badge clears.
+Leaving Native mode in `:settings` clears the badge and its mailbox. **The RAM
+badge tells the truth** (BR-032). On macOS the badge now reports resident +
+physical footprint (`proc_pid_rusage`) — the union covers Metal/IOKit
+allocations *and* clean file-backed pages, which each metric alone misses
+(measured: a 2.6 GB `MTLBuffer` reads 1369 MB RSS but 2526 MB footprint, and
+mmap'd weights are the reverse — the union never hides the model). A
+managed-pid registry (`hud::ram::register_managed`) feeds the walk, so an
+*adopted* service — a llama.cpp/SearXNG started by a previous Basher that died,
+reparented to launchd, reused via the state file — is counted though it is no
+longer a child; the sidecar manager, SearXNG and llama.cpp register at adoption
+and unregister at termination. A VRAM badge was investigated and deferred: on
+Apple Silicon unified memory VRAM *is* RAM (the fixed badge already shows it);
+discrete-GPU per-process VRAM needs vendor plumbing (nvidia-smi/rocm-smi), so it
+stays a follow-up. **The shutdown says goodbye.** The yellow screen on `exit` —
+whose message key was never defined in any catalogue (it rendered the raw
+`app-shell-exited-press-any-key-to-quit`) — is replaced by `show_shutdown`: the
+screen appears immediately with an animated "shutting down services…" (the
+owner's gul ram stays), the turn winds down behind it (the agent thread's
+`is_finished` flag polled at the spinner cadence), the services terminate, the
+PTY dies last, and Basher exits with no keypress (minimum display ~1.2 s). The
+`:exit`/Ctrl+Q path now shows the same screen. `cleanup()` splits into
+`stop_turn` / `stop_services` / `stop_pty` with the turn's outcome bookkeeping
+shared (`absorb_turn_outcome`), so the screen and the silent teardown cannot
+drift. Localized English + Swedish throughout. Verified: `cargo fmt --check`
+clean; `cargo test --bin basher` 1575 passed / 0 failed / 4 ignored;
+`scripts/i18n_check.py` OK (936 keys, parity holds). Smokes (release 0.28.0):
+`smoke_quit.py` 5/5, `smoke_terminal_loss.py` 2/2, `smoke_chrome.py` 4/4,
+`smoke_sidecar_lifecycle.py` 9/9; `smoke_memory.py`'s `command ran (run's own
+temp dir listed)` fails **identically on the clean 0.27.2 tree** (harness
+environment, not this change).
+
 ### Session — 2026-11-25 (task 159: a typed command reaches the shell — BR-029/BR-030)
 
 Task 159 (0.27.1), the routing/trust class of card 107/DC-092, from the owner's
@@ -104,6 +143,21 @@ the owner's tier-2 check). Delegation: none — one small, cross-cutting fix.
   deletion. Pure and offline — no new read, no new surface.
 
 ### Changed
+
+- **Basher 0.28.0 — the local model's load is visible, the RAM badge counts
+  everything Basher is responsible for, and the shutdown is animated.** Four
+  asks in one card (task 160, BR-032). (1) The top row shows `⠋ loading
+  model…` while the startup pre-warm loads llama.cpp, then flashes `model
+  ready` / `model failed` — Basher stays usable the whole time, and a hot
+  mode/model change in `:settings` drives the same badge. (2) The RAM badge
+  reports resident + phys_footprint on macOS — plain RSS misses Metal
+  allocations (a 2.6 GB buffer reads ~1.4 GB as RSS), the footprint misses
+  mmap'd weights — and a managed-pid registry counts services adopted across
+  restarts (reparented to launchd, invisible to the child walk). (3) The
+  yellow `exit` screen becomes an animated "shutting down services…" while the
+  teardown runs behind it — no keypress, and the previously silent
+  `:exit`/Ctrl+Q path shows the same screen. (4) Every new string ships in
+  English and Swedish.
 
 - **Basher 0.27.2 — the wizard's local-model list walks with `↑/↓`, and `Tab`
   jumps to the action row.** The owner's report: in the wizard's AI step, `↓`

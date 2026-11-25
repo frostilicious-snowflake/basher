@@ -6,3 +6,6 @@ hud-ai = AI{ $keys }
 hud-ro = RO{ $keys }
 hud-panel = Panel{ $keys }
 hud-ai-active = (AI active)
+hud-loading-model = loading model…
+hud-model-ready = model ready
+hud-model-failed = model failed

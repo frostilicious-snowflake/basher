@@ -3,6 +3,7 @@
 //! picker's modal transition (DC-089) and the shell-exit screen. The module
 //! is `App`-coupled: the composition reads and mutates `App` state directly.
 
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use alacritty_terminal::vte::ansi::CursorShape;
@@ -16,7 +17,7 @@ use ratatui::widgets::{Block, Borders};
 use crate::error::AppError;
 use crate::hud;
 use crate::input::ghost;
-use crate::terminal::liveness::{self, Wait as InputWait};
+use crate::terminal::liveness;
 use crate::terminal::render;
 use crate::theme;
 
@@ -30,7 +31,7 @@ use super::{
     panel_reasoning_screen_row, queue_offer_line, resume_view_lines, split_areas, stopped_line,
     style_for, tail_line, turn_spinner_pending, undo_view_lines, wrap_lane_line,
     wrapped_reasoning_lines, AiRow, GhostView, ModalTransition, Overlay, PaneFocus, TKind,
-    TurnHead, PANEL_GAP_COLS, SHELL_EXITED_POLL, SPINNER_FRAMES, SPINNER_TICK,
+    TurnHead, PANEL_GAP_COLS, SHUTDOWN_MIN_DISPLAY, SPINNER_FRAMES, SPINNER_TICK,
 };
 
 impl App {
@@ -846,50 +847,115 @@ impl App {
         }
         Some(Overlay::plain(anchor_row, lines, reasoning_row))
     }
-    /// Render the "shell exited" screen and wait for a key to quit.
-    pub(crate) fn show_shell_exited(&mut self) -> Result<(), AppError> {
-        let drawn = self.terminal.draw(|f| {
-            f.buffer_mut().reset();
-            // Dark background so the message is readable on any parent
-            // terminal profile (the old version could paint white-on-white).
-            let area = f.area();
-            f.buffer_mut()
-                .set_style(area, Style::default().bg(theme::bg()));
-            let msg = Line::styled(
-                crate::i18n::t("app-shell-exited-press-any-key-to-quit"),
-                Style::default().fg(Color::Yellow).bg(theme::bg()).bold(),
-            );
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .style(Style::default().bg(theme::bg()));
-            let inner = block.inner(area);
-            f.render_widget(block, area);
-            f.render_widget(
-                ratatui::widgets::Paragraph::new(msg).alignment(Alignment::Center),
-                inner,
-            );
-        });
-        if let Err(err) = drawn {
-            // The driving terminal can vanish while the box is up: there is
-            // nobody to show it to (and nothing left to draw into).
-            if liveness::lost() {
-                return Ok(());
-            }
-            return Err(AppError::Io(err));
-        }
+    /// Draw one frame of the shutdown screen (card 160): the yellow frame,
+    /// a spinner, and "shutting down services…" centered in the middle.
+    /// The caller advances `frame` — the spinner never stands still.
+    ///
+    /// The screen is best-effort: the driving terminal can vanish while the
+    /// teardown runs (there is nobody left to show it to), and the teardown
+    /// must run regardless — so a draw error is returned, never fatal.
+    fn draw_shutdown_screen(&mut self, frame: usize, shell_exited: bool) -> Result<(), AppError> {
+        self.terminal
+            .draw(|f| {
+                f.buffer_mut().reset();
+                // Dark background so the message is readable on any parent
+                // terminal profile (the old version could paint white-on-white).
+                let area = f.area();
+                f.buffer_mut()
+                    .set_style(area, Style::default().bg(theme::bg()));
+                let style = Style::default().fg(Color::Yellow).bg(theme::bg()).bold();
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(style)
+                    .style(Style::default().bg(theme::bg()));
+                let inner = block.inner(area);
+                let spinner = SPINNER_FRAMES[frame % SPINNER_FRAMES.len()];
+                let mut lines = vec![];
+                // When the exit came from the shell itself, say so: the
+                // services are shutting down *because* the shell is gone.
+                if shell_exited {
+                    lines.push(Line::styled(
+                        crate::i18n::t("app-shell-exited"),
+                        Style::default().fg(theme::ansi(8)).bg(theme::bg()),
+                    ));
+                }
+                lines.push(Line::styled(
+                    format!(
+                        "{} {}",
+                        spinner,
+                        crate::i18n::t("app-shutting-down-services")
+                    ),
+                    style,
+                ));
+                // Vertically centered: the message block sits in the middle
+                // rows.
+                let middle = inner.height / 2;
+                let height = lines.len() as u16;
+                let top = middle.saturating_sub(height / 2);
+                f.render_widget(block, area);
+                f.render_widget(
+                    ratatui::widgets::Paragraph::new(lines).alignment(Alignment::Center),
+                    Rect::new(inner.x, inner.y + top, inner.width, height),
+                );
+            })
+            .map_err(AppError::Io)
+            .map(|_| ())
+    }
 
-        // Wait for a key to quit — but only while someone can still press
-        // one. A driverless Basher must not wait here (and crossterm's poll
-        // never returns once the tty is gone: see [`liveness`]).
-        while !liveness::lost() {
-            match liveness::wait(SHELL_EXITED_POLL, None) {
-                Ok(InputWait::Event(_)) | Ok(InputWait::Lost) | Err(_) => break,
-                Ok(InputWait::Timeout) | Ok(InputWait::Wake) => {}
-            }
+    /// The shutdown screen (card 160): the owner's yellow frame, animated
+    /// with "shutting down services…" while the teardown actually runs, and
+    /// Basher exits when it is done — no keypress. The draws are
+    /// best-effort; the teardown is the contract.
+    pub(crate) fn show_shutdown(&mut self) {
+        let start = Instant::now();
+        let mut frame = 0usize;
+        // The screen is up immediately; the teardown runs behind it. Whether
+        // the shell itself exited decides the context line, and it is fixed
+        // before the teardown (the PTY kill must not change the message).
+        let shell_exited = self.shell_exited();
+        let _ = self.draw_shutdown_screen(frame, shell_exited);
+
+        // The turn winds down first: the flag asks the agent thread to stop,
+        // and the spinner keeps spinning while it does (a stubborn command
+        // is SIGKILL'd by the escalation clock, DC-094, so the wait is
+        // bounded).
+        if let Some(turn) = &self.turn {
+            turn.stop.store(true, Ordering::Relaxed);
         }
-        // Discard anything queued behind that key so it cannot leak into the
+        while self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| !turn.thread.is_finished())
+        {
+            if !liveness::lost() {
+                frame = (frame + 1) % SPINNER_FRAMES.len();
+                let _ = self.draw_shutdown_screen(frame, shell_exited);
+            }
+            std::thread::sleep(SPINNER_TICK);
+        }
+        // The thread is finished: the join is instant, and the outcome is
+        // folded into the session (the conversation persists).
+        self.stop_turn();
+
+        // The services die with Basher (DC-037, DC-053): the Open Terminal
+        // sidecar, the managed web-search instance, and the local model.
+        self.stop_services();
+        if !liveness::lost() {
+            frame = (frame + 1) % SPINNER_FRAMES.len();
+            let _ = self.draw_shutdown_screen(frame, shell_exited);
+        }
+        self.stop_pty();
+        self.shutdown_done = true;
+
+        // Hold the message long enough to read even when the teardown was
+        // instant; a vanished terminal needs no hold.
+        while !liveness::lost() && start.elapsed() < SHUTDOWN_MIN_DISPLAY {
+            frame = (frame + 1) % SPINNER_FRAMES.len();
+            let _ = self.draw_shutdown_screen(frame, shell_exited);
+            std::thread::sleep(SPINNER_TICK);
+        }
+        // Discard anything queued behind the exit so it cannot leak into the
         // parent shell after the terminal is restored.
         drain_pending_events();
-        Ok(())
     }
 }

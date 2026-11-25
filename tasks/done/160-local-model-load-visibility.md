@@ -14,11 +14,18 @@
 
 ## Architecture
 
-- `src/hud/ram.rs` — the badge. macOS: `proc_pidinfo(PROC_PIDTASKINFO)` → `pti_resident_size` only. Fix: `proc_pid_rusage(RUSAGE_INFO_V0)` gives `ri_resident_size` **and** `ri_phys_footprint` in one call; sum both (the union covers Metal allocations and mmap'd weights; each alone misses one). Managed-pid registry: services adopted across restarts (llama.cpp, SearXNG, the fetch sidecar) are not children; their pids are registered (`register_managed`) at adoption and counted in the walk, deduped against the child tree.
-- `src/hud/mod.rs` — `TopbarState` gains the load badge; the badge text/styles; the spinner frames move here from `src/app.rs` so the badge and the turn spinner share one set.
-- `src/app.rs` — the pre-warm thread switches to `ensure_running_with_progress` and reports into a shared mailbox; the main loop drains it and animates the badge; `show_shell_exited` becomes `show_shutdown(shell_exited)`; the teardown runs behind the animation (services on a worker thread, the turn + PTY on the main thread after it).
-- `src/sidecar/llamacpp.rs`, `src/sidecar/searxng.rs`, `src/sidecar/mod.rs` — register the adopted pid in the reuse paths.
-- `locales/en/*.ftl`, `locales/sv/*.ftl` — new strings, both languages.
+- `src/hud/ram.rs` — the badge. macOS: `proc_pidinfo(PROC_PIDTASKINFO)` → `pti_resident_size` only. Fix: `proc_pid_rusage(RUSAGE_INFO_V0)` gives `ri_resident_size` **and** `ri_phys_footprint` in one call; sum both (the union covers Metal allocations and mmap'd weights; each alone misses one). Managed-pid registry: services adopted across restarts (llama.cpp, SearXNG, the fetch sidecar) are not children; their pids are registered (`register_managed`) at adoption and counted in the walk (`sum_roots`), deduped against the child tree.
+- `src/hud/mod.rs` — `TopbarState` gains the load badge (`ModelLoadPhase`/`ModelLoadBadge`); the spinner frames move here (`SPINNER_FRAMES`) so the badge and the turn spinner share one set.
+- `src/app.rs` — the pre-warm threads report into a shared mailbox (`LlamaLoadMailbox`) via `ensure_running_with_progress`; the main loop drains it and animates the badge at the spinner cadence; `show_shutdown` replaces `show_shell_exited`; `cleanup()` splits into `stop_turn` / `stop_services` / `stop_pty` with the turn's outcome bookkeeping shared through `absorb_turn_outcome`, so the shutdown screen and the silent teardown cannot drift.
+- `src/sidecar/llamacpp.rs`, `src/sidecar/searxng.rs`, `src/sidecar/mod.rs` — register the adopted pid in the reuse paths, unregister on stop.
+- `locales/en/{app,hud}.ftl`, `locales/sv/{app,hud}.ftl` — new strings, both languages.
+
+## Implementation notes (as built)
+
+- The shutdown screen runs the whole teardown on the main thread, not on a worker thread: the turn's agent thread is asked to stop, its `is_finished` flag is polled at the spinner cadence while the screen animates, and only then is it joined (instant) and its outcome absorbed. The services terminate behind the screen, the PTY dies last.
+- The screen's context line (`app-shell-exited`) shows only when the shell itself exited — the `:exit` path sees just "shutting down services…".
+- Also fixed en route: the old screen's message key (`app-shell-exited-press-any-key-to-quit`) was never defined in any catalogue — `t()` rendered the raw key. The screen now uses `app-shell-exited` (already defined) and `app-shutting-down-services`.
+
 
 ## Requirements
 

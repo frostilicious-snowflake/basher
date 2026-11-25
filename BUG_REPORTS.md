@@ -78,13 +78,3 @@ Copy this block, fill it in, and append it under **Open reports**:
 - **Reproduce**: `cd` into a directory and ask the AI to work on the files in the current directory; it looks somewhere else. Exact steps `not known yet`.
 - **Status**: `captured`
 
-### BR-032 — The RAM badge misses llama.cpp + the model's memory
-
-- **Captured**: 2026-11-25 · the owner, on the machine with the local model installed (Apple Silicon, unified memory)
-- **Severity**: `unknown`
-- **Component**: `src/hud/ram.rs` (the top-row RAM badge)
-- **What happens**: with a local model running, the badge shows megabytes — the memory llama.cpp + the loaded model take (gigabytes) is not visible. The owner's words: "Dessutom syns inte minnet som llama.cpp + modell tar i top row där bashers minnesanvändning syns."
-- **What should happen**: the badge shows everything Basher is responsible for: all sidecars, external apps it manages, AND llama.cpp when it runs locally.
-- **Reproduce**: run Basher with a local model configured; the model loads (gigabytes); the badge reads megabytes. Model not available on the dev machine — owner's machine only.
-- **Status**: `captured`
-

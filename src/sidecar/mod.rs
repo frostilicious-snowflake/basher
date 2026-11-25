@@ -241,6 +241,10 @@ impl Sidecar {
                 // re-stamp its owner so a concurrent start does not reap it.
                 self.sweep_orphans(Some(state.pid));
                 self.sweep_orphan_processes();
+                // The reused instance may be adopted (reparented to launchd
+                // after a previous Basher died) — record it so the RAM badge
+                // counts it (card 160).
+                crate::hud::ram::register_managed("open-terminal", state.pid);
                 let info = SidecarInfo {
                     pid: state.pid,
                     port: state.port,
@@ -268,6 +272,7 @@ impl Sidecar {
                     state.pid
                 );
             }
+            crate::hud::ram::unregister_managed("open-terminal");
             let _ = std::fs::remove_file(&self.paths.state_file);
         }
         // A fresh start is the moment to reap what an older build or a hard
@@ -311,6 +316,7 @@ impl Sidecar {
             // The sidecar is gone by our own hand: drop its registry record so
             // the next sweep has nothing stale to weigh.
             self.forget(state.pid);
+            crate::hud::ram::unregister_managed("open-terminal");
         }
         if let Err(err) = std::fs::remove_file(&self.paths.state_file) {
             eprintln!("[basher:sidecar] failed to remove state file: {err}");

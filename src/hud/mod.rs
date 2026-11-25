@@ -23,6 +23,30 @@ fn accent() -> Color {
 /// The gap between segments and between info items.
 const SEP: &str = "  ";
 
+/// Spinner frames for the badges that animate in the top row (the local
+/// model's load). The same braille set as the turn spinner, so the HUD
+/// never shows two different spinners at once.
+pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// The phase of the local-model load, as the badge shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelLoadPhase {
+    /// The model is being loaded into memory: the badge animates.
+    Loading,
+    /// The load finished: the badge confirms briefly.
+    Ready,
+    /// The load failed: the badge says so briefly.
+    Failed,
+}
+
+/// The local-model load badge's state, fed to [`right_items`] from the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelLoadBadge {
+    pub phase: ModelLoadPhase,
+    /// The spinner frame (only meaningful while [`ModelLoadPhase::Loading`]).
+    pub frame: usize,
+}
+
 /// A topbar action — the single mapping shared by the clickable segments
 /// and the Alt-key hotkeys, so the two can never drift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +90,9 @@ pub struct TopbarState {
     /// The side panel is open (task 058): the `Panel` segment wears the
     /// "active" accent.
     pub panel_open: bool,
+    /// The local model's load badge (task 160), while it loads / flashes
+    /// ready / flashes failed. `None` = nothing to show.
+    pub model_load: Option<ModelLoadBadge>,
 }
 
 /// The clickable segments, in menu order, with their state styles. Column
@@ -178,6 +205,33 @@ fn right_items(state: &TopbarState) -> Vec<(String, Style)> {
         ),
         Style::default().fg(accent()).bg(theme::bar_bg()).bold(),
     )];
+    if let Some(load) = state.model_load {
+        // Task 160: the local model's load badge — a spinner while it loads,
+        // a brief confirmation / failure afterwards. Between the info block
+        // and the mode badges, so the info block is always kept.
+        let (label, style) = match load.phase {
+            ModelLoadPhase::Loading => (
+                format!(
+                    "{} {}",
+                    SPINNER_FRAMES[load.frame % SPINNER_FRAMES.len()],
+                    crate::i18n::t("hud-loading-model")
+                ),
+                Style::default().fg(accent()).bg(theme::bar_bg()).bold(),
+            ),
+            ModelLoadPhase::Ready => (
+                crate::i18n::t("hud-model-ready"),
+                Style::default().fg(accent()).bg(theme::bar_bg()).bold(),
+            ),
+            ModelLoadPhase::Failed => (
+                crate::i18n::t("hud-model-failed"),
+                Style::default()
+                    .fg(theme::ansi(1))
+                    .bg(theme::bar_bg())
+                    .bold(),
+            ),
+        };
+        items.push((label, style));
+    }
     if state.ai_active {
         items.push((
             crate::i18n::t("hud-ai-active"),
@@ -330,6 +384,7 @@ mod tests {
             ai_active: false,
             ai_enabled: true,
             panel_open: false,
+            model_load: None,
         }
     }
 
@@ -397,6 +452,7 @@ mod tests {
             ai_active: true,
             ai_enabled: true,
             panel_open: false,
+            model_load: None,
         };
         terminal
             .draw(|f| draw(f, Rect::new(0, 0, 100, 1), &state, None))
@@ -683,6 +739,68 @@ mod tests {
     }
 
     #[test]
+    fn the_load_badge_shows_the_loading_spinner() {
+        // Card 160: while the local model loads, the badge animates in the
+        // top row — the spinner frame of the moment, then the label.
+        let state = TopbarState {
+            model_load: Some(ModelLoadBadge {
+                phase: ModelLoadPhase::Loading,
+                frame: 3,
+            }),
+            ..full_state()
+        };
+        let labels: Vec<String> = right_items(&state).into_iter().map(|(l, _)| l).collect();
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.starts_with(SPINNER_FRAMES[3]) && l.ends_with("loading model…")),
+            "the loading badge animates: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn the_load_badge_confirms_ready_and_failure() {
+        let ready = TopbarState {
+            model_load: Some(ModelLoadBadge {
+                phase: ModelLoadPhase::Ready,
+                frame: 0,
+            }),
+            ..full_state()
+        };
+        let labels: Vec<String> = right_items(&ready).into_iter().map(|(l, _)| l).collect();
+        assert!(labels.iter().any(|l| l == "model ready"), "{labels:?}");
+        let failed = TopbarState {
+            model_load: Some(ModelLoadBadge {
+                phase: ModelLoadPhase::Failed,
+                frame: 0,
+            }),
+            ..full_state()
+        };
+        let items = right_items(&failed);
+        let (_, style) = items
+            .iter()
+            .find(|(l, _)| l == "model failed")
+            .expect("the failed badge present");
+        assert_eq!(
+            style.fg,
+            Some(theme::ansi(1)),
+            "the failure wears the alarm red"
+        );
+    }
+
+    #[test]
+    fn the_load_badge_is_absent_without_a_load() {
+        let labels: Vec<String> = right_items(&full_state())
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert!(
+            labels.iter().all(|l| !l.contains("model")),
+            "no load badge without a load: {labels:?}"
+        );
+    }
+
+    #[test]
     fn the_panel_segment_is_always_in_the_bar() {
         // Task 089 (DC-076): the panel is the assistant's surface at the shell
         // prompt too, so the segment is always there — no app required — and it
@@ -762,6 +880,7 @@ mod tests {
                 ai_active: true,
                 ai_enabled: true,
                 panel_open: false,
+                model_load: None,
             },
         ] {
             let joined = right_items(&state)
@@ -794,6 +913,7 @@ mod tests {
                 ai_active: true,
                 ai_enabled: true,
                 panel_open: false,
+                model_load: None,
             },
         ] {
             let labels: String = right_items(&state)
