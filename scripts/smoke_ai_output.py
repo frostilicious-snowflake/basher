@@ -24,6 +24,7 @@ import pty
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -38,6 +39,38 @@ import pyte
 BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "basher")
 
 _LIVE_PROCS = []
+_LIVE_ROOTS = []
+
+
+def reap_sidecars(root):
+    """Kill any Open Terminal sidecar this harness's isolated world owns.
+
+    The Open Terminal tools are on by default, so a session starts a sidecar in
+    its own `XDG_DATA_HOME` (`<root>/data/basher/uv`). A graceful quit ends it,
+    but a `SIGKILL` or a raised driver would leak it (BR-027); this is the
+    harness's own teardown. It only ever touches a process whose command line
+    names *this* root and the pinned package — never a developer's own sidecar.
+    """
+    marker = os.path.join(root, "data", "basher", "uv")
+    try:
+        listing = subprocess.run(
+            ["ps", "-Ao", "pid=,command="], capture_output=True, text=True, check=False
+        ).stdout
+    except OSError:
+        return
+    for line in listing.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if not pid.isdigit() or "open-terminal@" not in command or marker not in command:
+            continue
+        # The `uvx` wrapper leads its own process group, so a group signal
+        # reaches the Python child that holds the port too.
+        try:
+            os.killpg(int(pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, ValueError):
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, ValueError):
+                pass
 
 
 def reap_children():
@@ -52,6 +85,8 @@ def reap_children():
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
+    for root in _LIVE_ROOTS:
+        reap_sidecars(root)
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -154,6 +189,7 @@ def make_clean_shell(root, source_home=None):
 class Session:
     def __init__(self, root, width, height, llm, text_width=None, home=None):
         self.width, self.height = width, height
+        self.root = root
         self.screen = pyte.Screen(width, height)
         self.stream = pyte.ByteStream(self.screen)
         if home is not None:
@@ -180,6 +216,7 @@ class Session:
         )
         os.close(slave)
         _LIVE_PROCS.append(self.proc)
+        _LIVE_ROOTS.append(root)
         # Everything Basher has written to the outer terminal, verbatim: pyte
         # (the screen) cannot show escapes that are not drawn — the OSC 52
         # clipboard payload of task 088 is the case that needs it.
@@ -224,6 +261,9 @@ class Session:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+        # A SIGKILLed basher (the timeout above) would otherwise leak the
+        # sidecar; end whatever this root still owns (BR-027).
+        reap_sidecars(self.root)
         os.close(self.master)
 
 

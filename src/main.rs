@@ -179,6 +179,15 @@ impl Drop for StderrLog {
 }
 
 fn main() -> Result<(), AppError> {
+    // The sidecar guard (BR-027): a re-exec of this binary with the hidden
+    // `__sidecar-guard` argument, started by `sidecar::guard::spawn` to reap an
+    // Open Terminal sidecar whose Basher has died — even on a `SIGKILL`.
+    // Dispatched before any CLI parsing so the hidden argument never reaches
+    // clap and the guard process touches nothing else; it never returns.
+    if std::env::args().nth(1).as_deref() == Some(sidecar::guard::GUARD_ARG) {
+        sidecar::guard::run_from_args();
+    }
+
     // Opt-in tracing (task 047): `BASHER_TRACE=1` writes a timing log to
     // ~/.local/state/basher/trace-<unix>.log. A no-op otherwise.
     let started = std::time::Instant::now();

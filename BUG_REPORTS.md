@@ -68,24 +68,4 @@ Copy this block, fill it in, and append it under **Open reports**:
 
 ## Open reports
 
-### BR-027 — Basher leaves its sidecars running after it is gone
-
-- **Captured**: 2026-11-25 · owner: "basher lämnar ständigt processer efter
-  sig även när jag inte har basher öppet någonstans"
-- **Severity**: unknown until triage
-- **Component**: the open-terminal sidecar's lifecycle (`src/tools/open_terminal.rs`,
-  `src/sidecar/uv.rs`)
-- **What happens**: 23 `open-terminal` sidecars were alive with no Basher open:
-  23 `uv tool uvx open-terminal@0.16.1 run …` wrappers, each with its python
-  child, **all reparented to pid 1**, each holding a `127.0.0.1` LISTEN port.
-  The oldest had run **1 day 21 h**; 22 of them came from
-  `/var/folders/…/T/basher-smoke-*/…` (E2E runs), the oldest from
-  `~/Library/Application Support/basher/uv/` (a real session). Nothing ever
-  reaped them, so they accumulate across every run and survive the app.
-- **What should happen**: a sidecar dies with its Basher (parent-death or a
-  shutdown that waits for it), and a stale one is swept on next start.
-- **Reproduce**: `pgrep -f 'uv tool uvx open-terminal' | wc -l` after quitting
-  Basher — it grows and never shrinks; `ps -Ao pid,ppid,etime,command | grep
-  open-terminal` shows `ppid 1` and hours of runtime.
-- **Status**: `captured`
 

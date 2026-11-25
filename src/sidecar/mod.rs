@@ -10,10 +10,21 @@
 //! The manager takes explicit paths (`Sidecar::with_paths`) so unit tests
 //! never touch the real home directory; `Sidecar::new` resolves the real
 //! ones (mirroring the config module's `load`/`load_from` split).
+//!
+//! **A sidecar never outlives its Basher** (BR-027). The instance is spawned
+//! in its own process group and a detached [`guard`] process reaps that group
+//! the moment Basher is gone — even on a `SIGKILL` no teardown hook can catch.
+//! Every started instance is also recorded in an orphan registry
+//! (`sidecars.json`, beside the state file) so a later start can reap a
+//! sidecar an older build or a hard kill left behind, and nothing else: an
+//! entry is only ever signalled while it is provably ours (its command line
+//! still carries the random API key we generated) and its owning Basher is
+//! gone.
 
 pub mod client;
 pub mod fetch;
 pub mod gpu;
+pub mod guard;
 pub mod llamacpp;
 pub mod policy;
 pub mod release;
@@ -105,6 +116,14 @@ impl SidecarPaths {
             log_file,
         }
     }
+
+    /// The orphan registry (BR-027): every sidecar Basher started, so a later
+    /// start can reap one a hard kill or an older build left behind. It sits
+    /// beside the state file so the two share a directory.
+    #[must_use]
+    pub fn registry_file(&self) -> PathBuf {
+        self.state_file.with_file_name("sidecars.json")
+    }
 }
 
 /// Information about a running (or freshly started) sidecar instance.
@@ -145,6 +164,21 @@ pub struct SidecarState {
     pub port: u16,
     pub api_key: String,
     pub version: String,
+    pub started_at: String,
+}
+
+/// One sidecar Basher started, recorded so a later start can reap an orphan
+/// (BR-027). The `api_key` is the proof of ownership the sweep checks against
+/// the process's command line; `owner_pid` is the Basher that started it, so
+/// only a sidecar whose owning Basher is *gone* is ever touched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryEntry {
+    /// The Basher process that started (or last adopted) the sidecar.
+    pub owner_pid: u32,
+    /// The sidecar's process-group leader pid.
+    pub pid: u32,
+    pub port: u16,
+    pub api_key: String,
     pub started_at: String,
 }
 
@@ -202,6 +236,18 @@ impl Sidecar {
         if let Some(state) = load_state(&self.paths.state_file) {
             let healthy = health_check(state.port, REUSE_PROBE_TIMEOUT);
             if should_reuse(healthy, &state.version) {
+                // A reused instance is ours and in use: sweep any *other*
+                // orphan a dead Basher left behind, but never this pid, and
+                // re-stamp its owner so a concurrent start does not reap it.
+                self.sweep_orphans(Some(state.pid));
+                self.sweep_orphan_processes();
+                let info = SidecarInfo {
+                    pid: state.pid,
+                    port: state.port,
+                    api_key: state.api_key,
+                    version: state.version,
+                };
+                self.record_instance(&info);
                 report(SidecarProgress {
                     stage: SidecarStage::Ready,
                     detail: crate::i18n::ta(
@@ -209,17 +255,14 @@ impl Sidecar {
                         &[("arg1", format!("{}", state.port))],
                     ),
                 });
-                return Ok(SidecarInfo {
-                    pid: state.pid,
-                    port: state.port,
-                    api_key: state.api_key,
-                    version: state.version,
-                });
+                return Ok(info);
             }
             // Stale state: stop the old process (if alive) and clear the file.
-            // The whole tree goes: on Windows the `uvx` launcher and the
-            // Python it started are separate processes (card 114).
-            if let Err(err) = terminate_tree(state.pid) {
+            // The whole group goes: the `uvx` wrapper does not forward a
+            // signal to the Python grandchild that holds the port, and on
+            // Windows the launcher and the Python it started are separate
+            // processes (BR-027, card 114).
+            if let Err(err) = stop_tree(state.pid) {
                 eprintln!(
                     "[basher:sidecar] failed to stop stale instance (pid {}): {err}",
                     state.pid
@@ -227,6 +270,11 @@ impl Sidecar {
             }
             let _ = std::fs::remove_file(&self.paths.state_file);
         }
+        // A fresh start is the moment to reap what an older build or a hard
+        // kill left behind (BR-027): no instance is in use, so any registry
+        // entry whose owning Basher is gone is an orphan.
+        self.sweep_orphans(None);
+        self.sweep_orphan_processes();
         self.start_fresh_with_progress(report)
     }
 
@@ -254,16 +302,128 @@ impl Sidecar {
     /// failures are logged, never fatal.
     pub fn terminate(&self) {
         if let Some(state) = load_state(&self.paths.state_file) {
-            if let Err(err) = terminate_tree(state.pid) {
+            if let Err(err) = stop_tree(state.pid) {
                 eprintln!(
                     "[basher:sidecar] failed to terminate pid {}: {err}",
                     state.pid
                 );
             }
+            // The sidecar is gone by our own hand: drop its registry record so
+            // the next sweep has nothing stale to weigh.
+            self.forget(state.pid);
         }
         if let Err(err) = std::fs::remove_file(&self.paths.state_file) {
             eprintln!("[basher:sidecar] failed to remove state file: {err}");
         }
+    }
+
+    /// Record `info` in the orphan registry as owned by this process,
+    /// replacing any entry for the same pid and pruning entries whose process
+    /// has already exited.
+    fn record_instance(&self, info: &SidecarInfo) {
+        let path = self.paths.registry_file();
+        let mut entries = load_registry(&path);
+        entries.retain(|entry| entry.pid != info.pid && pid_alive(entry.pid));
+        entries.push(RegistryEntry {
+            owner_pid: std::process::id(),
+            pid: info.pid,
+            port: info.port,
+            api_key: info.api_key.clone(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+        });
+        if let Err(err) = save_registry(&path, &entries) {
+            crate::trace::log(format!("sidecar registry: could not save: {err}"));
+        }
+    }
+
+    /// Drop `pid`'s entry from the orphan registry (best effort).
+    fn forget(&self, pid: u32) {
+        let path = self.paths.registry_file();
+        let mut entries = load_registry(&path);
+        let before = entries.len();
+        entries.retain(|entry| entry.pid != pid);
+        if entries.len() != before {
+            let _ = save_registry(&path, &entries);
+        }
+    }
+
+    /// Reap sidecars Basher left behind and prune the registry (BR-027).
+    ///
+    /// An entry is reaped only when **all** of these hold, so an unrelated
+    /// process is never touched: the recorded sidecar is still alive, its
+    /// owning Basher is a *different* process that is gone, and (where the
+    /// platform lets us read it) its command line still carries the random API
+    /// key we generated. `keep` names a pid that must be left alone (the
+    /// instance this start is about to reuse). Returns how many were reaped.
+    fn sweep_orphans(&self, keep: Option<u32>) -> usize {
+        let path = self.paths.registry_file();
+        let entries = load_registry(&path);
+        if entries.is_empty() {
+            return 0;
+        }
+        let total = entries.len();
+        let self_pid = std::process::id();
+        let mut kept = Vec::with_capacity(entries.len());
+        let mut reaped = 0;
+        for entry in entries {
+            if !pid_alive(entry.pid) {
+                continue; // Already gone: just drop the record.
+            }
+            let orphan = Some(entry.pid) != keep
+                && entry.owner_pid != self_pid
+                && !pid_alive(entry.owner_pid);
+            if orphan && instance_is_ours(&entry) {
+                crate::trace::log(format!(
+                    "sidecar sweep: reaping orphan pid {} (port {}) left by basher {}",
+                    entry.pid, entry.port, entry.owner_pid
+                ));
+                let _ = stop_tree(entry.pid);
+                reaped += 1;
+                continue;
+            }
+            kept.push(entry);
+        }
+        if kept.len() != total {
+            let _ = save_registry(&path, &kept);
+        }
+        reaped
+    }
+
+    /// Reap sidecars with **no owning Basher and no registry entry** — a leak
+    /// from a build older than the registry, or one whose state file was
+    /// removed while the process lived (BR-027).
+    ///
+    /// The proof is "same data dir" (the task's own criterion): a process that
+    /// runs from *our* private `uv` dir, names the pinned package, and has
+    /// been reparented to `init` (`ppid 1`) can only be a sidecar whose Basher
+    /// is gone — an unrelated `open-terminal` a user runs never lives under our
+    /// data dir, and a live instance always has its Basher as its parent.
+    /// Returns how many were reaped.
+    fn sweep_orphan_processes(&self) -> usize {
+        let marker = format!("open-terminal@{OPEN_TERMINAL_PIN}");
+        let dir = self.paths.uv_dir.to_string_lossy().into_owned();
+        let Some(text) = run_capture("ps", &["-Ao", "pid=,ppid=,command="]) else {
+            return 0;
+        };
+        let mut reaped = 0;
+        for line in text.lines() {
+            let Some((pid, ppid)) = leading_pids(line) else {
+                continue;
+            };
+            if ppid == 1
+                && pid != std::process::id()
+                && line.contains(&marker)
+                && line.contains(&dir)
+            {
+                crate::trace::log(format!(
+                    "sidecar sweep: reaping reparented sidecar pid {pid} from {}",
+                    self.paths.uv_dir.display()
+                ));
+                let _ = stop_tree(pid);
+                reaped += 1;
+            }
+        }
+        reaped
     }
 
     /// Start a fresh instance: ensure `uv`, pick a port and API key, spawn
@@ -304,7 +464,7 @@ impl Sidecar {
         };
         let uvx = uv::uvx_binary(&self.paths.uv_dir);
         let mut command = std::process::Command::new(uvx);
-        let command = command
+        command
             .arg(format!("open-terminal@{OPEN_TERMINAL_PIN}"))
             .arg("run")
             .arg("--host")
@@ -319,8 +479,10 @@ impl Sidecar {
             .envs(python_env())
             .stdout(stdout)
             .stderr(stderr);
-        let child = command
-            .spawn()
+        // Own process group + a detached parent-death guard (BR-027): the
+        // wrapper and the Python grandchild it starts die with Basher, even on
+        // a `SIGKILL`.
+        let child = guard::spawn(&mut command)
             .map_err(|err| {
                 AppError::Sidecar(crate::i18n::ta(
                     "mod-failed-to-spawn-open-terminal-via-uvx",
@@ -330,7 +492,8 @@ impl Sidecar {
             .map_err(fail)?;
         let pid = child.id();
         // Dropping the `Child` handle does not kill the process: the instance
-        // is intentionally detached and lives as long as Basher wants it.
+        // is intentionally detached and lives as long as Basher wants it (the
+        // guard ends it if Basher goes away first).
 
         // Health-check loop: probe until healthy, the process dies, or the
         // startup budget runs out.
@@ -346,7 +509,7 @@ impl Sidecar {
                 ))));
             }
             if Instant::now() >= deadline {
-                let _ = terminate_tree(pid);
+                let _ = stop_tree(pid);
                 return Err(fail(AppError::Sidecar(crate::i18n::ta(
                     "mod-open-terminal-did-not-become-healthy-within",
                     &[
@@ -372,6 +535,9 @@ impl Sidecar {
             },
         )
         .map_err(fail)?;
+        // Record the instance so a later start can reap it if this Basher dies
+        // without a teardown (BR-027).
+        self.record_instance(&info);
         report(SidecarProgress {
             stage: SidecarStage::Ready,
             detail: crate::i18n::ta("mod-running-on-port-port", &[("port", format!("{port}"))]),
@@ -663,6 +829,59 @@ pub fn terminate_tree(pid: u32) -> Result<(), AppError> {
     }
 }
 
+/// Stop `pid` **and everything it started** (BR-027).
+///
+/// The Open Terminal sidecar is spawned in its own process group, so
+/// [`terminate_group`] reaps the `uvx` wrapper and the Python grandchild that
+/// holds the port together — the wrapper does not forward a signal to its
+/// child. An instance recorded by an **older** build never led a group, so on
+/// unix the descendant tree is walked from `ps` as well (the portable analogue
+/// of `windows_descendants`, DC-025) and each descendant is signalled before
+/// the wrapper; on Windows [`terminate_tree`] already walks the tree. All
+/// best-effort; every call no-ops on a pid that is already gone.
+pub fn stop_tree(pid: u32) -> Result<(), AppError> {
+    let group = terminate_group(pid);
+    #[cfg(unix)]
+    for descendant in unix_descendants(pid) {
+        let _ = terminate_pid(descendant);
+    }
+    let single = terminate_tree(pid);
+    match (group, single) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), _) => Err(err),
+        (_, Err(err)) => Err(err),
+    }
+}
+
+/// Every descendant of `root`, deepest first, from `ps` (DC-025's unix
+/// counterpart to `windows_descendants`). Empty when `ps` is unavailable.
+#[cfg(unix)]
+#[must_use]
+fn unix_descendants(root: u32) -> Vec<u32> {
+    let Some(text) = run_capture("ps", &["-Ao", "pid=,ppid="]) else {
+        return Vec::new();
+    };
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for line in text.lines() {
+        if let Some((pid, ppid)) = leading_pids(line) {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut descendants = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some(kids) = children.get(&node) {
+            for &kid in kids {
+                descendants.push(kid);
+                stack.push(kid);
+            }
+        }
+    }
+    // Deepest first: end the leaves before the process that owns them.
+    descendants.reverse();
+    descendants
+}
+
 /// A pid that answers `GetExitCodeProcess` with `STILL_ACTIVE`. A pid whose
 /// handle cannot be opened for lack of rights counts as alive.
 #[cfg(windows)]
@@ -847,6 +1066,52 @@ pub fn save_state(path: &Path, state: &SidecarState) -> Result<(), AppError> {
         .map_err(|err| AppError::Sidecar(format!("failed to serialize sidecar state: {err}")))?;
     std::fs::write(path, json)?;
     Ok(())
+}
+
+/// Load the orphan registry (BR-027); an empty list when it is missing or
+/// malformed (a corrupt registry is treated as "nothing recorded", never
+/// fatal).
+#[must_use]
+pub fn load_registry(path: &Path) -> Vec<RegistryEntry> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Save the orphan registry as pretty JSON, creating the parent directory.
+pub fn save_registry(path: &Path, entries: &[RegistryEntry]) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(entries)
+        .map_err(|err| AppError::Sidecar(format!("failed to serialize sidecar registry: {err}")))?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
+/// Whether a registry entry's pid is still the sidecar that was recorded: its
+/// command line still names the pinned package *and* the random API key we
+/// generated (the proof of ownership that guards against a reused pid). Where
+/// the platform cannot read another process's command line, the registry
+/// itself is the proof and the answer is `true`.
+#[must_use]
+fn instance_is_ours(entry: &RegistryEntry) -> bool {
+    match guard::process_command_line(entry.pid) {
+        Some(command) => command.contains("open-terminal@") && command.contains(&entry.api_key),
+        None => true,
+    }
+}
+
+/// The `pid` and `ppid` fields of one `ps -Ao pid=,ppid=,command=` line: the
+/// first two whitespace-separated tokens (neither field can contain a space,
+/// while the command can). `None` for a header or a malformed line.
+#[must_use]
+fn leading_pids(line: &str) -> Option<(u32, u32)> {
+    let mut fields = line.split_whitespace();
+    let pid = fields.next()?.parse().ok()?;
+    let ppid = fields.next()?.parse().ok()?;
+    (pid != 0 && ppid != 0).then_some((pid, ppid))
 }
 
 #[cfg(test)]
@@ -1082,6 +1347,128 @@ mod tests {
     #[test]
     fn startup_timeout_is_300_seconds() {
         assert_eq!(STARTUP_TIMEOUT, Duration::from_secs(300));
+    }
+
+    /// BR-027: a single-pid kill (`terminate_tree` on unix) leaves the `uvx`
+    /// grandchild behind; [`stop_tree`] must take the whole group.
+    #[cfg(unix)]
+    #[test]
+    fn stop_tree_reaps_the_process_group() {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new("sh");
+        // `& wait` keeps `sh` alive so the group is genuinely multi-process.
+        command.arg("-c").arg("sleep 30 & wait");
+        command.process_group(0);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().expect("spawn a grouped tree");
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(200));
+        stop_tree(pid).expect("stop the tree");
+        let _ = child.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while guard::group_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !guard::group_alive(pid),
+            "the whole group (wrapper + grandchild) must be gone after stop_tree"
+        );
+    }
+
+    /// BR-027: the sweep reaps a registry entry whose owning Basher is gone.
+    #[cfg(unix)]
+    #[test]
+    fn sweep_reaps_an_orphaned_registry_entry() {
+        use std::os::unix::process::CommandExt;
+        let (sidecar, dir) = test_sidecar("sweep");
+        let key = "deadbeefcafe".to_owned();
+        // A grouped stand-in for a leaked sidecar: `& wait` keeps `sh` alive so
+        // its command line keeps the pinned package and our key, which is the
+        // ownership proof the sweep checks.
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 30 & wait")
+            .arg("open-terminal@0.16.1")
+            .arg(&key);
+        command.process_group(0);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut orphan = command.spawn().expect("spawn the orphan");
+        let orphan_pid = orphan.id();
+        // An owning Basher that has already exited.
+        let mut dead_child = std::process::Command::new("true").spawn().expect("spawn");
+        let dead = dead_child.id();
+        let _ = dead_child.wait();
+
+        let registry = sidecar.paths().registry_file();
+        save_registry(
+            &registry,
+            &[RegistryEntry {
+                owner_pid: dead,
+                pid: orphan_pid,
+                port: 1,
+                api_key: key.clone(),
+                started_at: "now".to_owned(),
+            }],
+        )
+        .expect("save registry");
+
+        let reaped = sidecar.sweep_orphans(None);
+        assert_eq!(reaped, 1, "the orphaned entry must be reaped");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while guard::group_alive(orphan_pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!guard::group_alive(orphan_pid), "the orphan must be gone");
+        let _ = orphan.wait();
+        assert!(
+            load_registry(&registry).is_empty(),
+            "the registry must be pruned after the sweep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BR-027: the sweep never touches an entry a *live* Basher owns, so a
+    /// second Basher's sidecar survives.
+    #[cfg(unix)]
+    #[test]
+    fn sweep_keeps_a_live_owners_entry() {
+        let (sidecar, dir) = test_sidecar("sweep-keep");
+        let registry = sidecar.paths().registry_file();
+        save_registry(
+            &registry,
+            &[RegistryEntry {
+                // Our own pid stands in for a live, concurrent Basher.
+                owner_pid: std::process::id(),
+                pid: std::process::id(),
+                port: 1,
+                api_key: "x".to_owned(),
+                started_at: "now".to_owned(),
+            }],
+        )
+        .expect("save registry");
+        assert_eq!(sidecar.sweep_orphans(None), 0);
+        assert_eq!(load_registry(&registry).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `ps` prefix parser the reparented-process sweep keys the pid off: a
+    /// command may contain spaces (our uv dir does), the pid fields may not.
+    #[test]
+    fn leading_pids_reads_the_ps_prefix() {
+        assert_eq!(
+            leading_pids(" 69977  69950 /path with space/uv tool uvx open-terminal@0.16.1"),
+            Some((69977, 69950))
+        );
+        assert_eq!(leading_pids("1 0 launchd"), None);
+        assert_eq!(leading_pids(""), None);
+        assert_eq!(leading_pids("PID PPID COMMAND"), None);
     }
 
     /// A minimal HTTP stub: answers every request on its port with

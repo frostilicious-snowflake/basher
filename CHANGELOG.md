@@ -68,6 +68,41 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.25.4 — a sidecar no longer outlives its Basher, and stale ones
+  are swept.** The owner's report (BR-027): *"Basher constantly leaves processes
+  behind even when I do not have Basher open anywhere"* — 23 Open Terminal
+  sidecars alive with no Basher running, each a `uvx` wrapper plus the Python
+  grandchild that held its `127.0.0.1` port, all reparented to `ppid 1`, the
+  oldest 1 day 21 h. The cause was structural: the sidecar was spawned detached
+  with **no parent-death linkage**, so a `SIGKILL` (or any of `main`'s signal
+  handlers, which `_exit` past teardown) left it running forever, and on unix
+  `terminate_tree` sent a single `SIGTERM` to the `uvx` wrapper, which does not
+  forward it — the Python grandchild holding the port survived even a graceful
+  quit. Three changes, all in the sidecar seam. (1) **Its own process group +
+  a parent-death guard**: the sidecar now leads a fresh process group and a
+  tiny detached guard process (`src/sidecar/guard.rs`, a re-exec of Basher
+  with the hidden `__sidecar-guard` argument) reaps that whole group the moment
+  Basher is gone, however it died — on unix by noticing `getppid` no longer
+  matches, on Windows by polling the owner. A group signal reaches the wrapper
+  *and* the Python child; an old-format wrapper that never led a group has its
+  descendant tree walked. (2) **An orphan registry swept on every start**: each
+  started instance is recorded (`sidecars.json`, beside the state file) with its
+  owning Basher's pid and the random API key it generated, and the next start
+  reaps any entry whose owning Basher is **gone** and whose command line still
+  carries that key — never a live one, never an unrelated process. (3) **A
+  "same data dir" scan** for leaks from a build older than the registry: a
+  process that runs from *our* private `uv` dir, names the pinned package and
+  has been reparented to `init` is reaped. The harness's shared `Session` also
+  now ends whatever sidecar its isolated world still owns on teardown, so the
+  smoke runs stop leaking one per run. No new setting or surface — a user has
+  nothing new to learn. Verified: the new `scripts/smoke_sidecar_lifecycle.py`
+  (9/9: `SIGKILL` the real Basher and the real pinned sidecar's tree is gone and
+  its port closes; a planted registry orphan and a planted reparented orphan are
+  both swept on the next start) plus unit regressions that fail without the fix
+  (`stop_tree_reaps_the_process_group`, `sweep_reaps_an_orphaned_registry_entry`,
+  `sweep_keeps_a_live_owners_entry`, `watch_reaps_the_group_when_the_parent_is_gone`),
+  and `cargo test --bin basher` **1557 passed / 0 failed**.
+
 - **Basher 0.25.3 — the context meter shows the real usage, and `:compress`
   says it is working.** The owner's report (BR-026) was two claims, and triage
   separated them. *Feedback* was already there: `:compress` reports itself with
