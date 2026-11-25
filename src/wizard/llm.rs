@@ -285,6 +285,10 @@ impl RuntimeDownload {
 pub struct LlmScreen {
     focus: Field,
     model_box: Combobox,
+    /// The cursor's row in the local-model list (the mode radios' pattern, one
+    /// level down): `↑/↓` walks it, `Enter` picks, `←/→` stays a shortcut, and
+    /// it may sit on a model that is not the selected one.
+    local_model_cursor: usize,
     /// Inline validation error shown when the user tries to advance.
     error: Option<String>,
     /// Open the model dropdown as soon as the in-flight fetch lands (`d`, or
@@ -305,6 +309,7 @@ impl LlmScreen {
         Self {
             focus: Field::ModeEndpoint,
             model_box,
+            local_model_cursor: 0,
             error: None,
             open_on_fetch: false,
             download: None,
@@ -347,11 +352,15 @@ impl LlmScreen {
 
         match key.code {
             KeyCode::Up => {
-                self.move_focus(-1, shared);
+                if !self.move_local_model_cursor(-1, shared) {
+                    self.move_focus(-1, shared);
+                }
                 Flow::Stay
             }
             KeyCode::Down => {
-                self.move_focus(1, shared);
+                if !self.move_local_model_cursor(1, shared) {
+                    self.move_focus(1, shared);
+                }
                 Flow::Stay
             }
             // Task 096 (DC-082): a default terminal delivers Shift+Tab as
@@ -365,8 +374,11 @@ impl LlmScreen {
                 self.move_focus(-1, shared);
                 Flow::Stay
             }
+            // Tab jumps straight to the screen's action row (the wizard's
+            // "get me to the end" key); `↑/↓` walks the fields.
             KeyCode::Tab => {
-                self.move_focus(1, shared);
+                self.focus = Field::Continue;
+                self.model_box.close();
                 Flow::Stay
             }
             // `←/→` stays a shortcut for the mode rows; `Enter` picks one. The
@@ -381,6 +393,9 @@ impl LlmScreen {
             }
             KeyCode::Left | KeyCode::Right if self.focus == Field::LocalModel => {
                 cycle_local_model(shared);
+                // The shortcut drags the cursor with the selection, so the two
+                // markers never disagree (the mode radios' rule).
+                self.sync_local_model_cursor(shared);
                 self.error = None;
                 Flow::Stay
             }
@@ -453,17 +468,57 @@ impl LlmScreen {
     }
 
     /// Move the focus one field (wrapping); entering the Model field fetches
-    /// the model list when needed.
+    /// the model list when needed, and entering the local-model list lands the
+    /// cursor on the selected model.
     fn move_focus(&mut self, delta: isize, shared: &mut WizardShared) {
         let order = focused_fields(shared.config.llm.mode);
         let index = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         let next = (index as isize + delta).rem_euclid(order.len() as isize) as usize;
         self.focus = order[next];
-        if self.focus == Field::Model {
-            self.on_model_focus(shared);
-        } else {
-            self.model_box.close();
+        match self.focus {
+            Field::Model => self.on_model_focus(shared),
+            Field::LocalModel => {
+                self.sync_local_model_cursor(shared);
+                self.model_box.close();
+            }
+            _ => self.model_box.close(),
         }
+    }
+
+    /// The row the local-model cursor sits on, clamped to the list (the list
+    /// can shrink when the selection changes).
+    fn cursor_index(&self, shared: &WizardShared) -> usize {
+        let len = wizard_model_list(shared).len();
+        self.local_model_cursor.min(len.saturating_sub(1))
+    }
+
+    /// Land the cursor on the selected model (called when the list is entered).
+    fn sync_local_model_cursor(&mut self, shared: &WizardShared) {
+        let models = wizard_model_list(shared);
+        let current = selected_local_model(shared).map(|model| model.id);
+        self.local_model_cursor = models
+            .iter()
+            .position(|model| Some(model.id) == current)
+            .unwrap_or(0);
+    }
+
+    /// Move the cursor within the local-model list (`↑`/`↓`), keeping the field
+    /// focus — the mode radios' pattern, one level down. Returns `false` at
+    /// either end, so the caller moves the field focus instead: `↓` from the
+    /// last model reaches the context field, `↑` from the first reaches the
+    /// mode radios.
+    fn move_local_model_cursor(&mut self, delta: isize, shared: &mut WizardShared) -> bool {
+        if self.focus != Field::LocalModel {
+            return false;
+        }
+        let len = wizard_model_list(shared).len() as isize;
+        let next = self.cursor_index(shared) as isize + delta;
+        if next < 0 || next >= len {
+            return false;
+        }
+        self.local_model_cursor = next as usize;
+        self.error = None;
+        true
     }
 
     /// Land on the first field below the mode radios after a mode was picked
@@ -475,10 +530,13 @@ impl LlmScreen {
             .find(|field| field_mode(**field).is_none())
             .copied()
             .unwrap_or(Field::Continue);
-        if self.focus == Field::Model {
-            self.on_model_focus(shared);
-        } else {
-            self.model_box.close();
+        match self.focus {
+            Field::Model => self.on_model_focus(shared),
+            Field::LocalModel => {
+                self.sync_local_model_cursor(shared);
+                self.model_box.close();
+            }
+            _ => self.model_box.close(),
         }
     }
 
@@ -525,6 +583,22 @@ impl LlmScreen {
                 self.error = None;
                 self.step_into_body(shared);
                 return Flow::Stay;
+            }
+        }
+        // A local-model row: Enter picks the model under the cursor (the mode
+        // radios' pattern). On the already-selected row it falls through to
+        // validate/continue, so hammering Enter still walks the wizard forward.
+        if self.focus == Field::LocalModel {
+            let cursor_id = wizard_model_list(shared)
+                .get(self.cursor_index(shared))
+                .map(|candidate| candidate.id);
+            if let Some(id) = cursor_id {
+                if shared.config.llm.local_model.as_deref() != Some(id) {
+                    shared.config.llm.local_model = Some(id.to_owned());
+                    self.sync_local_model_cursor(shared);
+                    self.error = None;
+                    return Flow::Stay;
+                }
             }
         }
         // Enter on the download row is the install action.
@@ -908,6 +982,7 @@ impl LlmScreen {
         let models: Vec<&CuratedModel> = wizard_model_list(shared);
         let selected = selected_local_model(shared);
         let focused = self.focus == Field::LocalModel;
+        let cursor = self.cursor_index(shared);
 
         // `Modell` is a heading, not a field: the focus marker belongs on the
         // selected radio row, so the caption and the first model can never
@@ -960,17 +1035,16 @@ impl LlmScreen {
         let status_rows = status_lines.min(status_room);
         let body_bottom = download_y.saturating_sub(status_rows);
 
-        for (candidate, detail) in models.iter().zip(&details) {
+        for (index, (candidate, detail)) in models.iter().zip(&details).enumerate() {
             if y >= body_bottom {
                 break;
             }
             let is_active = selected.is_some_and(|model| model.id == candidate.id);
-            let style = if is_active {
-                if focused {
-                    focused_style()
-                } else {
-                    Style::default().fg(theme::ansi(15)).bold()
-                }
+            let is_cursor = focused && index == cursor;
+            let style = if is_cursor {
+                focused_style()
+            } else if is_active {
+                Style::default().fg(theme::ansi(15)).bold()
             } else {
                 dim_style()
             };
@@ -980,7 +1054,7 @@ impl LlmScreen {
                 y,
                 &format!(
                     "{} {} {}",
-                    if focused && is_active { ">" } else { " " },
+                    if is_cursor { ">" } else { " " },
                     if is_active { "(•)" } else { "( )" },
                     candidate.label
                 ),
@@ -1896,6 +1970,63 @@ mod tests {
         );
     }
 
+    /// The Gemma list is a list of rows, like the mode radios (the owner's
+    /// report: `↓` jumped straight to the context field instead of moving
+    /// between the two Gemmas). `↑/↓` walks the cursor — which may sit on a
+    /// model that is not selected — `Enter` picks it, and `←/→` stays a
+    /// shortcut that drags the cursor along.
+    #[test]
+    fn the_local_model_rows_walk_with_the_arrows() {
+        let mut screen = LlmScreen::new();
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        cycle_mode(&mut shared); // endpoint → native (E4B selected)
+        screen.focus = Field::LocalModel;
+        screen.sync_local_model_cursor(&shared);
+        assert_eq!(screen.local_model_cursor, 1, "the cursor starts on E4B");
+
+        // `↑` moves the cursor to E2B and keeps the field focus; the selection
+        // does not change until `Enter`.
+        screen.handle_key(press(KeyCode::Up), &mut shared);
+        assert_eq!(screen.focus, Field::LocalModel);
+        assert_eq!(screen.local_model_cursor, 0);
+        assert_eq!(
+            shared.config.llm.local_model.as_deref(),
+            Some("gemma-4-e4b")
+        );
+        assert_eq!(
+            screen.handle_key(press(KeyCode::Enter), &mut shared),
+            Flow::Stay
+        );
+        assert_eq!(
+            shared.config.llm.local_model.as_deref(),
+            Some("gemma-4-e2b"),
+            "Enter picks the model under the cursor"
+        );
+
+        // `↓` walks back to E4B; `↓` again leaves the list for the context row.
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(screen.local_model_cursor, 1);
+        assert_eq!(screen.focus, Field::LocalModel);
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(screen.focus, Field::ContextSize);
+
+        // `↑` from the first model leaves the list for the mode radios.
+        screen.focus = Field::LocalModel;
+        screen.sync_local_model_cursor(&shared); // E2B is selected → cursor 0
+        assert_eq!(screen.local_model_cursor, 0);
+        screen.handle_key(press(KeyCode::Up), &mut shared);
+        assert_eq!(screen.focus, Field::ModeOff);
+
+        // `←/→` stays a shortcut: it cycles the selection and drags the cursor.
+        screen.focus = Field::LocalModel;
+        screen.handle_key(press(KeyCode::Right), &mut shared);
+        assert_eq!(
+            shared.config.llm.local_model.as_deref(),
+            Some("gemma-4-e4b")
+        );
+        assert_eq!(screen.local_model_cursor, 1);
+    }
+
     /// Card 037 + task 075: `Enter` never starts a test (`Ctrl+T` does). On a
     /// mode radio it picks the mode; anywhere else it validates and continues.
     #[test]
@@ -2228,15 +2359,19 @@ mod tests {
     }
 
     #[test]
-    fn tab_and_shift_tab_move_focus() {
+    fn tab_reaches_the_action_row_and_arrows_walk_the_fields() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        // Tab walks the three radios, then the endpoint body (task 075).
+        // Tab jumps straight to the screen's action row.
         screen.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut shared);
+        assert_eq!(screen.focus, Field::Continue);
+        // `↓` walks the fields from the top: the three radios, then the body.
+        screen.focus = Field::ModeEndpoint;
+        screen.handle_key(press(KeyCode::Down), &mut shared);
         assert_eq!(screen.focus, Field::ModeLocal);
-        screen.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut shared);
+        screen.handle_key(press(KeyCode::Down), &mut shared);
         assert_eq!(screen.focus, Field::ModeOff);
-        screen.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut shared);
+        screen.handle_key(press(KeyCode::Down), &mut shared);
         assert_eq!(screen.focus, Field::BaseUrl);
         // Shift+Tab arrives as `BackTab` (`ESC[Z`) from a default terminal.
         screen.handle_key(

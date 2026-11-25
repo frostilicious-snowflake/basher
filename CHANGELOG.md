@@ -105,6 +105,21 @@ the owner's tier-2 check). Delegation: none — one small, cross-cutting fix.
 
 ### Changed
 
+- **Basher 0.27.2 — the wizard's local-model list walks with `↑/↓`, and `Tab`
+  jumps to the action row.** The owner's report: in the wizard's AI step, `↓`
+  could not move the cursor from one Gemma to the other — it left the list and
+  landed on the context field. The two Gemmas were a *single* focus stop whose
+  cursor was glued to the selection, while the three mode rows right above them
+  were three focus stops with a cursor separate from the `(•)`. The list now
+  follows the mode rows' pattern (DC-064): each Gemma is a cursor stop, `↑/↓`
+  walks them (the cursor may sit on a model that is not selected), `Enter` picks
+  the model under the cursor, and `←/→` stays a shortcut that drags the cursor
+  with the selection — `↓` from the last model reaches the context field and `↑`
+  from the first reaches the mode radios. `Tab` now jumps straight to the
+  screen's action row (`Continue`) on the AI and Tools steps instead of walking
+  every field, so "get me to the end" is one key. Tests: `cargo test --bin
+  basher` 1568 passed / 0 failed / 4 ignored.
+
 - **Basher 0.27.1 — a typed command reaches the shell: the prompt anchor works
   on any prompt, and `Tab` stays the shell's.** Two defects, one promise
   (BR-029/BR-030). **The stale-line grid read could not anchor a zsh prompt.**

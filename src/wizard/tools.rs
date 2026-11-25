@@ -160,8 +160,14 @@ impl Tools {
                 self.move_focus(-1);
                 Flow::Stay
             }
-            KeyCode::Down | KeyCode::Tab => {
+            KeyCode::Down => {
                 self.move_focus(1);
+                Flow::Stay
+            }
+            // Tab jumps straight to the screen's action row (the wizard's
+            // "get me to the end" key); `↑/↓` walks the rows.
+            KeyCode::Tab => {
+                self.focus = Self::continue_row();
                 Flow::Stay
             }
             // `←/→` turns the focused tool on or off (task 075, DC-064): the row
@@ -1330,34 +1336,33 @@ mod tests {
         assert!(!text.contains("Open Terminal"), "{text}");
     }
 
-    /// Task 096 (DC-082): Tab walks the rows forward and reaches the continue
-    /// action; Shift+Tab (delivered as `BackTab`) walks back. The old form had
-    /// them inverted, so a plain Tab moved focus *backwards*.
+    /// Tab jumps straight to the action row (the wizard's "get me to the end"
+    /// key); `↑/↓` walk the rows, and Shift+Tab (delivered as `BackTab`) steps
+    /// back one row. Task 096 (DC-082) fixed the old inverted pair.
     #[test]
-    fn tab_moves_forward_and_shift_tab_moves_back() {
+    fn tab_reaches_the_action_row_and_arrows_walk_the_rows() {
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
-        // Forward from the default (the continue row) wraps to the first row.
-        screen.focus = Tools::continue_row();
+        // Tab from anywhere lands on the continue action.
+        screen.focus = Tools::search_row();
         screen.handle_key(press(KeyCode::Tab), &mut shared);
+        assert_eq!(screen.focus, Tools::continue_row());
+        // `↓`/`↑` walk the rows (wrapping).
+        screen.handle_key(press(KeyCode::Down), &mut shared);
         assert_eq!(screen.focus, Tools::search_row());
-        screen.handle_key(press(KeyCode::Tab), &mut shared);
+        screen.handle_key(press(KeyCode::Down), &mut shared);
         assert_eq!(screen.focus, Tools::fetch_row());
-        screen.handle_key(press(KeyCode::Tab), &mut shared);
-        assert_eq!(
-            screen.focus,
-            Tools::continue_row(),
-            "Tab reaches the action row"
-        );
-        // `BackTab` is Shift+Tab: it steps back.
+        screen.handle_key(press(KeyCode::Up), &mut shared);
+        assert_eq!(screen.focus, Tools::search_row());
+        // `BackTab` is Shift+Tab: it steps back one row.
         screen.handle_key(press(KeyCode::BackTab), &mut shared);
-        assert_eq!(screen.focus, Tools::fetch_row());
+        assert_eq!(screen.focus, Tools::continue_row());
         // The SHIFT-modifier spelling (extended-keyboard terminals) agrees.
         screen.handle_key(
             KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
             &mut shared,
         );
-        assert_eq!(screen.focus, Tools::search_row());
+        assert_eq!(screen.focus, Tools::fetch_row());
     }
 
     #[test]
