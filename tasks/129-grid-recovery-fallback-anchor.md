@@ -34,6 +34,38 @@ Acceptance criteria:
    prompt-character prompt still recovers (the existing tests at 15947–16022
    stay green).
 
+## Evidence — a zsh prompt carries no marker at all (BR-029, 2026-11-25)
+
+A second failure of the same anchor, reported from a real zsh session: the
+prompt is `✔ ~/Documents/basher (main) ❯ ` (`vcs_info` + `%3~` + `❯`), which
+contains **no** `$`, `%`, `>` or `#`. So `prompt_prefix_len` matches nothing —
+not "wrongly", but *never* — and the primary anchor is no help either, because
+the settled prompt is captured only in **AI mode**: `compose_ai_row_view`
+(`src/app/draw.rs`) returns early (`prompt_capture.pause()`) unless
+`self.ai_mode`, and `ai_mode` is off by default (`Ctrl+Space` toggles it).
+In the default mode `App::ai_prompt` is therefore `""`, and
+`recover_line_from_grid(&mut state, "")` has nothing but the marker fallback.
+
+Consequence: on any `Stale` Enter — `Tab` completion above all, then `↑`/`↓`,
+a yank, `Ctrl+R` — the read fails and the `Unsure` gate fires
+("the line could not be read back … send it to the assistant, or run it in the
+shell?"). The reporter's two symptoms ("`Tab` doesn't always work" and "obvious
+commands aren't understood as commands") are that one gate: a command they
+typed is *offered to the assistant*.
+
+Why no harness caught it: the E2E shell is `PS1='PROMPT> '`
+(`scripts/smoke_ai_output.py::make_clean_shell`), whose `>` **is** a fallback
+marker, so every harness exercises the branch that works. A `❯`/`➜`/`λ` prompt
+is untested.
+
+This does not change the card's intent, it sharpens it: the anchor must not be
+a `$%>#`-shaped guess. The cleanest way out is the card's own recommendation
+("prefer the settled anchor") taken one step further — capture the prompt row
+whenever the shell is at its prompt, not only in AI mode (the invariant is
+`watcher.armed() && watcher.line().is_empty()`, which is exactly "the cursor row
+is the prompt"). The marker fallback then becomes the rare path, and card 129's
+requirement 1–2 harden what is left of it.
+
 ## Architecture
 
 - `src/app.rs` — `recover_line_from_grid` (8899): the primary anchor loop
