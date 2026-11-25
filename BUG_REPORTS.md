@@ -68,3 +68,13 @@ Copy this block, fill it in, and append it under **Open reports**:
 
 ## Open reports
 
+### BR-031 — Basher's cwd disagrees with the shell's
+
+- **Captured**: 2026-11-25 · the owner, working in `~/dev/basher/entry/bilder`
+- **Severity**: `unknown`
+- **Component**: cwd tracking (the shell prompt / the OSC 7 seam)
+- **What happens**: the owner is `cd`'d into `~/dev/basher/entry/bilder`, but Basher believes it is elsewhere — asked to convert the `.mov` files "in the folder", it searched `~/Downloads` and answered about files that were not in the current directory.
+- **What should happen**: Basher's idea of the cwd matches the shell's prompt.
+- **Reproduce**: `cd` into a directory and ask the AI to work on the files in the current directory; it looks somewhere else. Exact steps `not known yet`.
+- **Status**: `captured`
+
