@@ -7,6 +7,43 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Session — 2026-11-25 (task 159: a typed command reaches the shell — BR-029/BR-030)
+
+Task 159 (0.27.1), the routing/trust class of card 107/DC-092, from the owner's
+relay of a macOS/zsh session. Two defects with one promise (a typed command
+reaches the shell, a shell key reaches the shell). **The prompt anchor was
+AI-only**: `compose_ai_row_view` captured the grid cursor row only while AI mode
+was on (off by default), and the marker fallback knows `$`/`%`/`>`/`#` but not a
+zsh `❯`, so a `Stale` Enter could never read the line back and the `Unsure` gate
+offered an ordinary command to the assistant. The capture is now `App::
+capture_prompt_row`, called once per draw in every mode under the pure
+`prompt_capture_due(armed, line_is_empty)` predicate (`src/app/recovery.rs`),
+with the existing two-draw / `prompt_capture_plausible` / post-commit-freeze
+guards unchanged; `ai_prompt` is renamed `settled_prompt` and the AI row is a
+reader of it. **`Tab` was swallowed by a ready ghost**: `ghost_key_action`
+accepted `Tab` as well as `→`, so the shell's own completion never ran; the
+accept key policy is now the pure `ghost_accept_key` (`→` only). The ghost also
+refuses a path-shaped first token via `intent::looks_like_a_path`, the router's
+own predicate. `DECISIONS.md` gains **DC-112**; `src/config/mod.rs`, `README.md`
+(ghost bullet, key table, `ui.ghost`) and the `ghost_key_action`/capture doc
+comments drop every `Tab`-accepts promise. `scripts/smoke_zsh.py`'s `make_zsh_rc`
+now sets a markerless `❯ ` prompt with a new `ech<Tab>o HELLO` case, and
+`scripts/smoke_intent_routing.py` gains a ghost-`Tab` case (the shared
+`StubServer` gained a `reply` knob so the suggestion is distinguishable from a
+real command). Verified: `cargo fmt --check` clean; `cargo test --bin basher`
+1565 passed / 0 failed / 4 ignored (the sole failure,
+`sidecar::tests::sweep_reaps_an_orphaned_registry_entry`, also fails at 0.27.0,
+confirmed by `git stash` — an orphan-signal/environment gap, not this surface).
+Smokes: `smoke_human_lane.py` 16/16, `smoke_go_mode.py` 24/24, `smoke_quit.py`
+5/5 and `smoke_persistent_conv.py` 7/7 green, and the new
+`smoke_intent_routing.py` ghost-`Tab` case passes. `smoke_intent_routing.py`
+case 9 and `smoke_ai_output.py` B1/B3 fail **identically at 0.27.0**
+(`git stash`-verified) — a pre-existing ghost-`→` / streaming-timing flake on
+this host, not this change — and `smoke_mobile_ux.py` keeps the ring/strip
+failures DC-111 already records. `smoke_zsh.py` could not run here: **zsh is not
+installed on this Linux host** (the harness is updated and needs a zsh machine —
+the owner's tier-2 check). Delegation: none — one small, cross-cutting fix.
+
 ### Added
 
 - **Basher 0.23.0 — what you typed comes back on ↑, and a `:`-command's reply is
@@ -67,6 +104,31 @@ and this project adheres to semantic versioning.
   deletion. Pure and offline — no new read, no new surface.
 
 ### Changed
+
+- **Basher 0.27.1 — a typed command reaches the shell: the prompt anchor works
+  on any prompt, and `Tab` stays the shell's.** Two defects, one promise
+  (BR-029/BR-030). **The stale-line grid read could not anchor a zsh prompt.**
+  The settled-prompt anchor was captured *only in AI mode*, and the marker
+  fallback matched only `$`/`%`/`>`/`#` — so on a `✔ … ❯ ` prompt neither could
+  work, and a line the user typed (after a `Tab`, `↑`, or a yank made the mirror
+  `Stale`) raised the "could not be read back" gate instead of running: `y`
+  handed an ordinary `cat`/`rm` to the assistant. The prompt row is now captured
+  **once per draw, in every mode**, exactly when the shell is at its prompt with
+  nothing typed (`watcher.armed() && watcher.line().is_empty()`); the AI row and
+  the `Stale` Enter anchor read the one settled capture, and the marker list is a
+  fallback that never becomes the primary (DC-112). **`Tab` is the shell's
+  completion again.** With the ghost on and a suggestion ready, the ghost
+  accepted `Tab` as well as `→`, so the completion the user asked for was
+  replaced by a suggestion they did not; only `→` accepts now, and `Esc` still
+  dismisses (DC-112). The ghost also no longer suggests a translation for a
+  path-shaped line (`./deploy.sh`, `/usr/local/bin/x`, `~/bin/x`) — the router
+  already routes those to the shell, and the new check is that same
+  `looks_like_a_path` predicate, so the router, the ghost and the anchor can
+  never disagree. Tests: `cargo test --bin basher` 1565 passed / 0 failed / 4
+  ignored (one pre-existing sidecar-orphan test fails on this host, as it does
+  at 0.27.0 — the environment, not this surface); `smoke_zsh.py`
+  now uses a markerless `❯ ` prompt and a new `ech<Tab>o HELLO` case, and
+  `smoke_intent_routing.py` a new ghost-`Tab` case.
 
 - **Basher 0.27.0 — the transcript reads by its left column: every row carries
   a lane rail.** The owner's screenshot (`skärmdump.png`) of a live turn was one

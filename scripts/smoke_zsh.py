@@ -10,6 +10,12 @@ and prose composed with a cursor move is *routed* rather than executed (task
 083, DC-070: the mirror must survive the arrows, or zsh answers with its
 glob-qualifier error).
 
+The prompt is a markerless `❯ ` (task 159, BR-029): it carries none of
+`$`/`%`/`>`/`#`, so the stale-line marker fallback matches nothing and a
+`Tab`-completed line can only be read back through the *settled* prompt
+captured in every mode. The `ech<Tab>o HELLO` case is the regression the
+marker-only suite was blind to.
+
 No network: the LLM endpoint is dead (http://127.0.0.1:9). The turn the
 seam starts may fail or stop at the sidecar-consent screen; the assertion
 is that the *line was detected*, not that a model answered.
@@ -100,7 +106,10 @@ def make_zsh_rc(config_home):
     zdotdir = os.path.join(config_home, "zdotdir")
     os.makedirs(zdotdir)
     with open(os.path.join(zdotdir, ".zshrc"), "w") as f:
-        f.write("PROMPT='PROMPT> '\n")
+        # A zsh-like prompt with *no* `$`/`%`/`>`/`#` marker (task 159,
+        # BR-029): the marker fallback matches nothing, so the stale-line read
+        # can only succeed through the settled prompt captured in every mode.
+        f.write("PROMPT='❯ '\n")
         f.write("setopt NO_BEEP\n")
     with open(os.path.join(zdotdir, ".zprofile"), "w") as f:
         f.write("# empty: keep the login shell out of the user's dotfiles\n")
@@ -147,7 +156,7 @@ def stop(master, proc):
 
 def prompt_ready():
     line = SCREEN.display[SCREEN.cursor.y]
-    return line.startswith("PROMPT>") and not line[len("PROMPT> "):].strip()
+    return line.startswith("❯") and not line[len("❯ "):].strip()
 
 
 def main():
@@ -172,7 +181,7 @@ def main():
         type_slow(master, "pwd\r")
         wait_for(master, prompt_ready, total=10.0)
         screen = screen_text()
-        checks["cd + pwd land in /tmp"] = "PROMPT> pwd" in screen and "/tmp" in screen
+        checks["cd + pwd land in /tmp"] = "❯ pwd" in screen and "/tmp" in screen
         hud_lines = [ln for ln in screen.splitlines() if "ai:" in ln]
         checks["status strip shows the shell cwd"] = any("/tmp" in ln for ln in hud_lines)
 
@@ -193,6 +202,19 @@ def main():
         checks["resize keeps the session alive"] = wait_for(
             master, lambda: "AFTER_RESIZE" in screen_text(), total=10.0
         )
+
+        # ---- A `Tab` inside a command must reach zsh (task 159, BR-029).
+        # The `❯ ` prompt carries none of `$`/`%`/`>`/`#`, so the marker
+        # fallback matches nothing: the line is only recoverable through the
+        # *settled* prompt, which the old build captured in AI mode alone. A
+        # `Tab` degrades the mirror to `Stale`; without the settled anchor the
+        # Enter raised the "could not be read back" gate instead of running the
+        # line. `ech<Tab>o HELLO` is a command however zsh completes `ech`.
+        type_slow(master, "ech\to HELLO\r")
+        ran = wait_for(master, lambda: "HELLO" in screen_text(), total=10.0)
+        no_gate = "could not be read back" not in screen_text()
+        checks["a Tab-completed line runs in the shell (BR-029)"] = ran
+        checks["the stale line is read back, not gated (BR-029)"] = no_gate
 
         # command-not-found seam (DC-016/DC-032): zsh's line is detected and
         # filtered, and a turn starts. Run last: with a dead endpoint the

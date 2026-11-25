@@ -21,6 +21,10 @@ and flashed `command not found`. Now:
      word is the `du` command and whose file name disqualifies it from the
      sentence test — `y` sends the *whole line* to the assistant, `n` runs it in
      the shell.
+  8. **`Tab` is the shell's completion even with a ghost suggestion ready**
+     (task 159, DC-112): pressing `Tab` while the ghost is on forwards the key
+     to the shell (completion), and only `→` accepts the suggestion — so the
+     prose, not the suggestion, is what reaches the assistant.
 
 Stub LLM only: no real calls.
 """
@@ -299,6 +303,47 @@ def main():
         finally:
             echo_session.quit()
             echo_stub.stop()
+
+        # ---- 13. A ready ghost suggestion must not swallow `Tab` (task 159,
+        # DC-112). With `ui.ghost` on and a suggestion ready, `Tab` is the
+        # shell's own completion and must reach the shell; only `→` accepts.
+        # Before the fix the ghost consumed `Tab` and wrote the suggestion's
+        # bytes to the PTY, so the completion the user asked for was replaced by
+        # a suggestion they did not. The stub answers the ghost call
+        # (non-streaming) with a distinctive suggestion and the turn (streaming)
+        # by echoing the user message, so the assertion is about *what the
+        # assistant received*: the prose, never the suggestion.
+        ghost_suggestion = "zzghostcmd"
+        ghost_stub = StubServer([], 0.0, echo=True, reply=ghost_suggestion)
+        ghost_session = Session(
+            os.path.join(root, "g"), 100, 30, llm_config(ghost_stub.base_url())
+        )
+        try:
+            ghost_session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
+            phrase = "explain the widget please"
+            ghost_session.send(phrase)
+            ready = ghost_session.wait_for(
+                lambda s: ghost_suggestion in s.text(), timeout=15
+            )
+            ghost_session.send("\t")  # Tab: the shell's completion, never accept
+            ghost_session.pump(0.2)
+            ghost_session.send("\r")
+            reached_ai = ghost_session.wait_for(
+                lambda s: "".join(("ECHO:" + phrase).split())
+                in "".join(s.text().split()),
+                timeout=20,
+            )
+            flat = "".join(ghost_session.text().split())
+            checks.append(
+                (
+                    "a ready ghost suggestion does not swallow Tab (task 159)",
+                    ready and reached_ai and "commandnotfound" not in flat,
+                    ghost_session.text()[-400:],
+                )
+            )
+        finally:
+            ghost_session.quit()
+            ghost_stub.stop()
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

@@ -171,6 +171,31 @@ pub(crate) enum GhostKeyAction {
     Dismiss,
 }
 
+/// Whether `key` accepts a ready ghost suggestion (task 018, task 159): only
+/// `→` — **never `Tab`**, which is always the shell's own completion
+/// (DC-112) — with the suggestion ready, the line mirror armed, and the cursor
+/// at the line's end (the acceptance appends bytes computed from the whole
+/// line, which readline only does at the end, DC-070).
+///
+/// Pure and `App`-free, so the key policy is testable on its own; the caller
+/// ([`App::ghost_key_action`]) owns the byte computation.
+#[must_use]
+pub(crate) fn ghost_accept_key(
+    key: &KeyEvent,
+    ready: bool,
+    armed: bool,
+    cursor_at_end: bool,
+) -> bool {
+    key.kind == KeyEventKind::Press
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && key.code == KeyCode::Right
+        && ready
+        && armed
+        && cursor_at_end
+}
+
 impl App {
     /// Handle a key while a turn is running: the PTY must not see it.
     ///
@@ -1307,12 +1332,13 @@ impl App {
 
     /// The ghost-text key action (task 018), if the key is consumed by the
     /// ghost: `Esc` dismisses a ready or pending suggestion (the key is
-    /// swallowed, nothing reaches the shell), and `Tab`/`→` at end-of-line
-    /// accepts a ready one — the mirror is armed (no cursor movement since
-    /// the last Enter, so the cursor is at the end of the line). Returns
-    /// `None` for every other key, which falls through to the normal
-    /// routing (where it dismisses the suggestion via
-    /// [`App::ghost_input_changed`]).
+    /// swallowed, nothing reaches the shell), and `→` at end-of-line accepts a
+    /// ready one (the mirror is armed — no cursor movement since the last
+    /// Enter, so the cursor is at the end of the line). `Tab` is deliberately
+    /// **not** an accept key (task 159, DC-112): it is the shell's own
+    /// completion and always reaches the shell. Returns `None` for every other
+    /// key, which falls through to the normal routing (where it dismisses the
+    /// suggestion via [`App::ghost_input_changed`]).
     pub(crate) fn ghost_key_action(&mut self, key: &KeyEvent) -> Option<GhostKeyAction> {
         if key.kind != KeyEventKind::Press
             || key
@@ -1335,12 +1361,13 @@ impl App {
                 self.dirty = true;
                 Some(GhostKeyAction::Dismiss)
             }
-            KeyCode::Tab | KeyCode::Right
-                if self.ghost.is_ready()
-                    && self.watcher.armed()
-                    // The acceptance appends bytes computed from the whole
-                    // line, which readline only does at the end (DC-070).
-                    && self.watcher.cursor_at_end() =>
+            KeyCode::Right
+                if ghost_accept_key(
+                    key,
+                    self.ghost.is_ready(),
+                    self.watcher.armed(),
+                    self.watcher.cursor_at_end(),
+                ) =>
             {
                 let typed = self.watcher.line().to_owned();
                 let (new_line, bytes) = self.ghost.take_accept(&typed)?;

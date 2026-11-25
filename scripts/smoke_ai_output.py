@@ -99,6 +99,9 @@ class StubHandler(BaseHTTPRequestHandler):
     # instead of `chunks` — a test can then prove the assistant received the
     # whole line (task 064's paste regression).
     echo = False
+    # The non-streaming reply (the ghost suggestion). A test that must tell the
+    # suggestion's bytes apart from a real shell command overrides it.
+    reply = "pwd"
 
     def log_message(self, *args):  # noqa: A003
         pass
@@ -140,7 +143,7 @@ class StubHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
             return
-        payload = json.dumps({"choices": [{"message": {"content": "pwd"}}]}).encode()
+        payload = json.dumps({"choices": [{"message": {"content": self.reply}}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -149,7 +152,7 @@ class StubHandler(BaseHTTPRequestHandler):
 
 
 class StubServer:
-    def __init__(self, chunks, delay, pause_before_done=0.0, echo=False):
+    def __init__(self, chunks, delay, pause_before_done=0.0, echo=False, reply="pwd"):
         handler = type(
             "H",
             (StubHandler,),
@@ -158,6 +161,7 @@ class StubServer:
                 "delay": delay,
                 "pause_before_done": pause_before_done,
                 "echo": echo,
+                "reply": reply,
             },
         )
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)

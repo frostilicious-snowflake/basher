@@ -10,12 +10,14 @@ use alacritty_terminal::term::cell::Flags;
 use crate::input::editor::char_width;
 use crate::terminal::state::TerminalState;
 
-/// The prompt-capture stability gate for the AI-mode editor row.
+/// The prompt-capture stability gate.
 ///
-/// The shell prompt is captured from the grid's cursor row on every draw.
+/// The shell prompt is captured from the grid's cursor row on every draw, in
+/// **every** mode (task 159, DC-112) — it is the anchor a later `Stale` Enter
+/// reads the typed line back with, not just the AI-mode row's prefix.
 /// Around a turn commit the shell redraws its prompt, and on a slow link a
 /// draw can land mid-redraw: the captured row then carries an erased cell
-/// (`khas hayar@host:~ $`). Two rules keep that out of [`App::ai_prompt`]:
+/// (`khas hayar@host:~ $`). Two rules keep that out of the settled prompt:
 /// a capture is plausible only when the grid cursor sits at the trimmed
 /// row's end (a partially redrawn row has old text beyond the cursor), and
 /// only an identical capture at the same cursor column on two consecutive
@@ -95,6 +97,19 @@ pub(crate) fn prompt_capture_plausible(text: &str, column: usize) -> bool {
     column >= width
 }
 
+/// Whether a draw should observe the shell's prompt row (task 159, DC-112):
+/// the capture is due exactly when the shell is at its prompt with nothing
+/// typed — the line mirror is armed and its line is empty. Everywhere else
+/// the capture is paused (the last settled prompt is kept), so a row showing a
+/// half-typed line, a running command or a full-screen app never becomes the
+/// anchor.
+///
+/// Kept pure (no terminal, no `App`) so the rule is testable on its own.
+#[must_use]
+pub(crate) fn prompt_capture_due(armed: bool, line_is_empty: bool) -> bool {
+    armed && line_is_empty
+}
+
 /// A line read back off the terminal grid at a stale Enter (task 107,
 /// DC-092).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,8 +120,8 @@ pub(crate) struct RecoveredLine {
     pub(crate) text: String,
     /// Whether a prompt anchor was found at all.
     pub(crate) anchor_found: bool,
-    /// Whether the anchor came from the settled `ai_prompt` text (`true`) or
-    /// from the shell-prompt-character fallback (`false`).
+    /// Whether the anchor came from the settled prompt text (`true`) or from
+    /// the shell-prompt-character fallback (`false`).
     pub(crate) settled_anchor: bool,
 }
 
@@ -116,10 +131,9 @@ pub(crate) struct RecoveredLine {
 /// The grid is the ground truth at a `Stale` Enter: the shell echoed the typed
 /// line there, so the rows from the prompt anchor down to the cursor — joined
 /// in wrap order, prompt prefix stripped, taken up to the cursor — are the
-/// line bash is about to execute. The anchor is the settled `ai_prompt` when
-/// it is known (the AI-mode capture, `settled_prompt`), otherwise the nearest
-/// row at or above the cursor that carries a shell-prompt marker (`$`, `%`,
-/// `>`, `#`).
+/// line bash is about to execute. The anchor is the settled prompt captured in
+/// every mode (task 159, DC-112) when it is known, otherwise the nearest row at
+/// or above the cursor that carries a shell-prompt marker (`$`, `%`, `>`, `#`).
 ///
 /// Nothing here is authoritative when the anchor cannot be found: the caller
 /// must ask rather than forward (`anchor_found == false`, or an empty `text`).

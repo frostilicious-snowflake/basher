@@ -118,7 +118,9 @@ pub fn first_token(line: &str) -> &str {
 /// at least [`GHOST_MIN_LEN`] characters, and its first token is neither a
 /// known executable (from the PATH name set), a shell builtin, nor — on
 /// Windows — a PowerShell cmdlet (task 123: a typed cmdlet is a command the user
-/// means to run, not a request to translate).
+/// means to run, not a request to translate), nor a path-shaped invocation
+/// (`./deploy.sh`, `/usr/local/bin/x`, `~/bin/x`; task 159, DC-112: the router
+/// already routes those to the shell, so no translation may be suggested).
 #[must_use]
 pub fn should_request(line: &str, commands: &HashSet<String>) -> bool {
     if line.chars().count() < GHOST_MIN_LEN || first_token(line).is_empty() {
@@ -128,6 +130,7 @@ pub fn should_request(line: &str, commands: &HashSet<String>) -> bool {
     !commands.contains(token)
         && !SHELL_BUILTINS.contains(&token)
         && !crate::input::intent::is_powershell_cmdlet(token)
+        && !crate::input::intent::looks_like_a_path(token)
 }
 
 /// The file names of every entry in the directories of the given `PATH`
@@ -405,6 +408,23 @@ mod tests {
         assert!(!should_request("cd /tmp", &commands));
         assert!(!should_request("exit now", &commands));
         assert!(!should_request("export A=1", &commands));
+    }
+
+    /// Task 159 (DC-112): a path-shaped invocation is a command, not natural
+    /// language — the router already routes it to the shell
+    /// (`intent::looks_like_a_path`), so the ghost must never suggest a
+    /// translation for it. Sharing the predicate keeps the router, the ghost
+    /// and the anchor's "is this a command?" answer in agreement.
+    #[test]
+    fn a_path_shaped_first_token_is_not_natural_language() {
+        let commands = set(&[]);
+        assert!(!should_request("./scr", &commands));
+        assert!(!should_request("./deploy.sh", &commands));
+        assert!(!should_request("/usr/local/bin/x", &commands));
+        assert!(!should_request("~/bin/x", &commands));
+        assert!(!should_request("../x", &commands));
+        // Plain prose is still a request.
+        assert!(should_request("what is the thing", &commands));
     }
 
     /// Task 123: on Windows a typed PowerShell cmdlet is a command the user

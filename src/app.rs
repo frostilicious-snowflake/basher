@@ -526,19 +526,21 @@ struct App {
     /// The open reply overlay (BR-017): a scrollable listing from a
     /// `:`-command (`:notes`, `:memory`, `:skills`). `None` = closed.
     info_view: Option<InfoView>,
-    /// The shell's prompt text captured from the grid's cursor row (used to
-    /// compose the AI-mode editor row); empty until captured.
-    ai_prompt: String,
+    /// The shell's prompt text captured from the grid's cursor row, in every
+    /// mode (task 159, DC-112); empty until captured. It is both the AI-mode
+    /// editor row's prefix and the anchor a `Stale` Enter reads the typed line
+    /// back with.
+    settled_prompt: String,
     /// The prompt-capture stability gate (the capture races the shell's
     /// post-commit prompt redraw): a capture is only promoted into
-    /// [`App::ai_prompt`] once it is consistent — the grid cursor ends the
-    /// captured row and the same capture was seen on two consecutive draws.
+    /// [`App::settled_prompt`] once it is consistent — the grid cursor ends
+    /// the captured row and the same capture was seen on two consecutive draws.
     prompt_capture: PromptCapture,
     /// A short window after a turn commit during which the prompt capture is
     /// frozen: the shell is redrawing its prompt right then, and a mid-redraw
     /// capture would garble the AI-mode editor row. The pre-turn prompt is
-    /// still correct (the shell receives no input while AI mode is on).
-    ai_prompt_frozen_until: Option<Instant>,
+    /// still correct (the shell receives no input in AI mode).
+    settled_prompt_frozen_until: Option<Instant>,
     /// The AI-mode line editor (the Basher-owned input line).
     editor: AiEditor,
     /// The shell lines run since the previous AI turn (the context
@@ -876,9 +878,9 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         quit_requested: false,
         palette: None,
         info_view: None,
-        ai_prompt: String::new(),
+        settled_prompt: String::new(),
         prompt_capture: PromptCapture::default(),
-        ai_prompt_frozen_until: None,
+        settled_prompt_frozen_until: None,
         editor: AiEditor::new(),
         shell_log: Vec::new(),
         hovered: None,
@@ -1603,10 +1605,12 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         // readline never sees the key.
                     } else if let Some(action) = app.ghost_key_action(&key) {
                         // Ghost text (task 018): `Esc` dismisses the
-                        // suggestion (nothing is written), and `Tab`/`→` at
+                        // suggestion (nothing is written), and `→` at
                         // end-of-line accepts it — the completion bytes
-                        // become real shell input. Every other key falls
-                        // through to the normal routing, where
+                        // become real shell input. `Tab` is never consumed
+                        // here (task 159, DC-112): it is the shell's own
+                        // completion and falls through. Every other key
+                        // falls through to the normal routing, where
                         // `ghost_input_changed` dismisses the suggestion.
                         match action {
                             GhostKeyAction::Accept(bytes) => {
@@ -4730,7 +4734,7 @@ impl App {
     }
 
     /// The grid cursor's viewport row and that row's text (left to right),
-    /// used to capture the shell's prompt while AI mode is on.
+    /// used to capture the shell's prompt (task 159, DC-112: in every mode).
     fn grid_cursor_row(&mut self) -> (usize, String) {
         let term = self.state.term();
         let offset = term.grid().display_offset();
@@ -4756,6 +4760,41 @@ impl App {
         (row, text)
     }
 
+    /// Capture the shell's prompt row from the grid (task 159, DC-112).
+    ///
+    /// Called once per draw, before the AI row is composed, and in **every**
+    /// mode: the settled prompt is the anchor a `Stale` Enter reads the typed
+    /// line back with, so making it AI-only left the default mode unable to
+    /// recover a line (BR-029). The capture is due exactly when the shell is
+    /// at its prompt with nothing typed ([`prompt_capture_due`]); everywhere
+    /// else [`PromptCapture::pause`] keeps the last settled prompt and drops
+    /// an unconfirmed candidate. The existing guards are unchanged: the
+    /// two-identical-draws rule and `prompt_capture_plausible` live in
+    /// [`PromptCapture::observe`], and the post-commit freeze is applied here.
+    fn capture_prompt_row(&mut self) {
+        if !prompt_capture_due(self.watcher.armed(), self.watcher.line().is_empty()) {
+            self.prompt_capture.pause();
+            return;
+        }
+        let (_, text) = self.grid_cursor_row();
+        // Normalize the capture: escape bytes cannot survive the grid (this
+        // keeps the mirror clean no matter the source) and the cells after
+        // the prompt are spaces. Non-ASCII prompt text is preserved.
+        let clean = strip_ansi_text(&text);
+        let column = self.state.term().renderable_content().cursor.point.column.0;
+        let frozen = self
+            .settled_prompt_frozen_until
+            .is_some_and(|until| Instant::now() < until);
+        // Stability rule (defect: the capture raced the shell's post-commit
+        // prompt redraw and grabbed a partially erased row): only promote a
+        // capture that ends at the grid cursor and was seen identically on
+        // two consecutive draws. The extra frames are requested by the draw
+        // loop while `settling()` is true.
+        self.prompt_capture
+            .observe(clean.trim_end(), column, frozen);
+        self.settled_prompt = self.prompt_capture.settled.clone();
+    }
+
     /// Recover the line the shell is about to run from the terminal grid
     /// (task 107, DC-092).
     ///
@@ -4767,7 +4806,7 @@ impl App {
     /// text. The caller routes the result; when the read fails it asks instead
     /// of forwarding.
     fn recover_prompt_line(&mut self) -> RecoveredLine {
-        recover_line_from_grid(&mut self.state, &self.ai_prompt)
+        recover_line_from_grid(&mut self.state, &self.settled_prompt)
     }
 }
 
@@ -6218,11 +6257,12 @@ impl App {
         // `bash: :settings: command not found` defect).
         self.watcher.rearm_at_prompt();
 
-        // The shell redraws its prompt right now: freeze the AI-mode prompt
-        // capture for a short window so a mid-redraw row (a partially erased
-        // `khas hayar@host:~ $`) can never become the painted prompt. The
-        // pre-turn prompt stays correct (the shell received no input).
-        self.ai_prompt_frozen_until = Some(Instant::now() + PROMPT_FREEZE);
+        // The shell redraws its prompt right now: freeze the prompt capture
+        // for a short window so a mid-redraw row (a partially erased
+        // `khas hayar@host:~ $`) can never become the settled prompt (the
+        // AI-mode row's prefix *and* the `Stale` Enter anchor). The pre-turn
+        // prompt stays correct (the shell received no input).
+        self.settled_prompt_frozen_until = Some(Instant::now() + PROMPT_FREEZE);
         self.prompt_capture.pause();
     }
 
@@ -9550,6 +9590,32 @@ mod tests {
         assert!(recovered.text.is_empty());
     }
 
+    /// Task 159 (BR-029), the missing half: a zsh prompt with no `$`/`%`/`>`/`#`
+    /// marker (`✔ ~/Documents/basher (main) ❯ `) is anchored through the
+    /// **settled** prompt captured in the default mode, so a line completed with
+    /// `Tab` reads back and runs in the shell.
+    #[test]
+    fn a_markerless_zsh_prompt_is_anchored_through_the_settled_prompt() {
+        let mut state = TerminalState::new(24, 120);
+        state.feed("✔ ~/Documents/basher (main) ❯ ls -la".as_bytes());
+        let recovered = recover_line_from_grid(&mut state, "✔ ~/Documents/basher (main) ❯");
+        assert!(recovered.anchor_found, "the settled prompt anchored it");
+        assert!(recovered.settled_anchor);
+        assert_eq!(recovered.text, "ls -la");
+    }
+
+    /// The companion: with no settled prompt (the default mode before task 159
+    /// captured one) and a markerless prompt, the fallback matches nothing, the
+    /// read reports no anchor, and the caller asks — never forwards blind.
+    #[test]
+    fn a_markerless_prompt_without_a_settled_anchor_is_not_recovered() {
+        let mut state = TerminalState::new(24, 120);
+        state.feed("✔ ~/Documents/basher (main) ❯ ls -la".as_bytes());
+        let recovered = recover_line_from_grid(&mut state, "");
+        assert!(!recovered.anchor_found, "no marker, no settled prompt");
+        assert!(recovered.text.is_empty());
+    }
+
     /// The owner's exact sentence (task 107): typed with a Tab in the middle
     /// the mirror goes Stale, the line is recovered from the grid, and it
     /// routes to the assistant — never to bash.
@@ -9920,6 +9986,47 @@ mod tests {
     fn the_prompt_capture_keeps_non_ascii_prompt_text() {
         let clean = strip_ansi_text("\x1b[1måäö@host:~ $\x1b[0m");
         assert_eq!(clean, "åäö@host:~ $");
+    }
+
+    /// Task 159 (DC-112): the capture is due exactly when the shell is at its
+    /// prompt with nothing typed — the mirror armed and its line empty. A typed
+    /// line, a disarmed mirror (a foreground job) or a full-screen app must not
+    /// update the settled anchor.
+    #[test]
+    fn the_prompt_capture_is_due_only_at_an_empty_armed_prompt() {
+        assert!(prompt_capture_due(true, true));
+        assert!(
+            !prompt_capture_due(true, false),
+            "a typed line is not a prompt"
+        );
+        assert!(!prompt_capture_due(false, true), "the mirror is disarmed");
+        assert!(!prompt_capture_due(false, false));
+    }
+
+    /// Task 159 (DC-112): `→` accepts a ready ghost suggestion; `Tab` never
+    /// does — it is the shell's completion. The `ready`/`armed`/`cursor_at_end`
+    /// guards still withhold acceptance.
+    #[test]
+    fn tab_is_never_a_ghost_accept_key() {
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let right = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
+        assert!(!input::ghost_accept_key(&tab, true, true, true));
+        assert!(input::ghost_accept_key(&right, true, true, true));
+        assert!(
+            !input::ghost_accept_key(&right, false, true, true),
+            "not ready"
+        );
+        assert!(
+            !input::ghost_accept_key(&right, true, false, true),
+            "disarmed"
+        );
+        assert!(
+            !input::ghost_accept_key(&right, true, true, false),
+            "mid-line"
+        );
+        // A control-modified arrow is not acceptance either.
+        let ctrl_right = KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL);
+        assert!(!input::ghost_accept_key(&ctrl_right, true, true, true));
     }
 
     /// Task 011: a long buffer word-wraps; the first row carries the prefix

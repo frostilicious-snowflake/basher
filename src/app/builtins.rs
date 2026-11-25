@@ -324,11 +324,11 @@ impl App {
         self.watcher.rearm_at_prompt();
         self.ai_mode = true;
         self.editor.clear();
-        self.ai_prompt.clear();
+        self.settled_prompt.clear();
         // The toggle writes kill-line, so bash redraws its prompt: recapture
         // from scratch through the stability gate.
         self.prompt_capture = PromptCapture::default();
-        self.ai_prompt_frozen_until = None;
+        self.settled_prompt_frozen_until = None;
         self.notice = Some((
             crate::i18n::t("app-ai-mode-on-type-a-message-for").to_owned(),
             Instant::now(),

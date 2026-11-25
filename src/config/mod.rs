@@ -404,7 +404,8 @@ pub struct UiConfig {
     /// Whether the ghost-text suggestion runs (task 018): type a natural-
     /// language line at the shell prompt and Basher paints a suggested command
     /// as a dim suffix. On by default; off means no suggestion is ever
-    /// requested, painted or accepted (the `Tab`/`→` acceptance is inert).
+    /// requested, painted or accepted (the `→` acceptance is inert; `Tab` is
+    /// always the shell's completion either way — DC-112).
     ///
     /// It is a *UI* switch rather than an `llm` one because it governs what the
     /// prompt shows and accepts, not which model answers a turn.

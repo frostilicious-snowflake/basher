@@ -28,7 +28,7 @@ use super::{
     lane_head_lines, last_raw_lines, overlay_anchor_clamped, overlay_anchor_row, overlay_area,
     overlay_reasoning_screen_row, paint_ai_row, paint_ghost_buf, paint_panel, palette_view_lines,
     panel_reasoning_screen_row, queue_offer_line, resume_view_lines, split_areas, stopped_line,
-    strip_ansi_text, style_for, tail_line, turn_spinner_pending, undo_view_lines, wrap_lane_line,
+    style_for, tail_line, turn_spinner_pending, undo_view_lines, wrap_lane_line,
     wrapped_reasoning_lines, AiRow, GhostView, ModalTransition, Overlay, PaneFocus, TKind,
     TurnHead, PANEL_GAP_COLS, SHELL_EXITED_POLL, SPINNER_FRAMES, SPINNER_TICK,
 };
@@ -36,13 +36,12 @@ use super::{
 impl App {
     /// The AI-mode editor row (DC-021), composed before the draw: Basher
     /// paints the prompt row itself — the dim-red `(AI active)` prefix, the
-    /// captured shell prompt, and the editor buffer with the cursor.
+    /// settled shell prompt, and the editor buffer with the cursor.
     /// `None` when AI mode is off or a turn / choice owns the view.
     ///
-    /// Also (re)captures the shell's prompt text from the grid's cursor row:
-    /// the shell receives no input in AI mode, so that row is always the
-    /// clean prompt (transient partial frames self-correct on the next
-    /// draw).
+    /// The prompt row is *captured* separately, once per draw and in every
+    /// mode ([`App::capture_prompt_row`]); this row only reads the settled
+    /// text, so the anchor and the painted prefix can never disagree.
     fn compose_ai_row_view(&mut self, term_area: Rect) -> Option<AiRow> {
         // Task 057: while a full-screen app owns the screen its cursor row is
         // not the shell's prompt — Basher paints nothing over the app.
@@ -53,33 +52,14 @@ impl App {
             || self.go_choice.is_some()
             || self.app_owns_screen
         {
-            // The row is not painted: stop forcing settle frames (the last
-            // settled prompt is kept for when the row returns).
-            self.prompt_capture.pause();
             return None;
         }
-        let (row, text) = self.grid_cursor_row();
-        // Normalize the capture: escape bytes cannot survive the grid (this
-        // keeps the mirror clean no matter the source) and the cells after
-        // the prompt are spaces. Non-ASCII prompt text is preserved.
-        let clean = strip_ansi_text(&text);
-        let column = self.state.term().renderable_content().cursor.point.column.0;
-        let frozen = self
-            .ai_prompt_frozen_until
-            .is_some_and(|until| Instant::now() < until);
-        // Stability rule (defect: the capture raced the shell's post-commit
-        // prompt redraw and grabbed a partially erased row): only promote a
-        // capture that ends at the grid cursor and was seen identically on
-        // two consecutive draws. The extra frames are requested by the draw
-        // loop while `settling()` is true.
-        self.prompt_capture
-            .observe(clean.trim_end(), column, frozen);
-        self.ai_prompt = self.prompt_capture.settled.clone();
+        let (row, _) = self.grid_cursor_row();
         // The editor starts on the shell cursor's row; the wrap is bounded
         // by the terminal bottom (the rows below the start row).
         let width = term_area.width as usize;
         let needed = ai_editor_rows(
-            &self.ai_prompt,
+            &self.settled_prompt,
             self.editor.buffer(),
             self.editor.cursor(),
             width,
@@ -108,7 +88,7 @@ impl App {
         };
         let max_rows = term_area.height.saturating_sub(row as u16).max(1) as usize;
         let (lines, cursor) = compose_ai_rows(
-            &self.ai_prompt,
+            &self.settled_prompt,
             self.editor.buffer(),
             self.editor.cursor(),
             width,
@@ -219,6 +199,11 @@ impl App {
         // past a multi-row editor, and before the draw call so the closure
         // never borrows `self` (the grid's `&mut` state borrow would conflict
         // with it).
+        // Capture the shell's prompt row once per draw, in every mode (task
+        // 159, DC-112): it is the anchor a later `Stale` Enter reads the typed
+        // line back with, so it may not depend on AI mode being on. The AI row
+        // below only reads the settled text.
+        self.capture_prompt_row();
         let ai_row = self.compose_ai_row_view(main_area);
         let editor_extra_rows = ai_row.as_ref().map_or(0, AiRow::extra_rows);
 
