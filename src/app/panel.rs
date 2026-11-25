@@ -913,3 +913,18 @@ pub(crate) fn context_usage(session: &AiSession) -> Option<(usize, usize)> {
     let total = session.state.context_size as usize;
     (total > 0).then_some((session.state.last_view_tokens, total))
 }
+
+/// Recompute a conversation's context meter from its own state (BR-026).
+///
+/// `last_view_tokens` is only written by [`crate::agent::assemble`] — inside a
+/// turn. A state restored from disk carries `0` (nothing has been assembled),
+/// so the meter would read `0%` — or, under a managed local model where the
+/// config size is unset, render *no gauge at all* — until the next turn.
+/// Setting the effective size and assembling once fixes both, so the gauge
+/// shows the real usage the moment the conversation is loaded or its size
+/// changes. Pure over a session, so the contract is unit-testable without an
+/// `App`.
+pub(crate) fn refresh_meter(session: &mut AiSession, context_size: u64) {
+    session.state.context_size = context_size;
+    session.state.last_view_tokens = crate::agent::assemble(&mut session.state).tokens;
+}

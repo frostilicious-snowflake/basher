@@ -4018,7 +4018,10 @@ impl App {
         } else if let Some(llama) = &self.llama {
             llama.terminate();
         }
-        self.context_usage = self.context_usage_of();
+        // The context gauge follows the new config: a changed context size is
+        // both a new denominator and (through the assembled view) a new
+        // numerator — refresh both, not just the total (BR-026).
+        self.refresh_context_meter();
         self.notice = Some((
             crate::i18n::t("app-settings-saved-the-new-config-is-active").to_owned(),
             Instant::now(),
@@ -4234,7 +4237,7 @@ impl App {
         let state = crate::ai::persistence::state_from_record(
             &record,
             &prompt,
-            self.config.llm.context_size,
+            self.config.llm.effective_context_size(),
         );
         self.read_only = record.read_only;
         // Trust rules are session-scoped (DC-028): a restored conversation
@@ -4255,7 +4258,10 @@ impl App {
             afk: false,
             afk_windows: record.afk_windows.clone(),
         });
-        self.context_usage = self.context_usage_of();
+        // BR-026: a restored conversation carries `last_view_tokens == 0`, so
+        // the gauge must be assembled once here — otherwise it read `0%` (or
+        // showed no gauge) until the next turn.
+        self.refresh_context_meter();
         // Best-effort sidecar cwd re-sync: only when the record carried a
         // cwd AND a sidecar instance is known. When the sidecar is not
         // running the next turn re-syncs the cwd on its own, so the gap is
@@ -4819,6 +4825,19 @@ impl App {
     /// is configured.
     fn context_usage_of(&self) -> Option<(usize, usize)> {
         self.ai.as_ref().and_then(context_usage)
+    }
+
+    /// Refresh the context meter from the live conversation (BR-026): the
+    /// gauge must reflect the *real* usage outside a turn, not just the value
+    /// the last `assemble()` left behind — a state restored from disk carries
+    /// `0`. Called whenever the conversation is (re)loaded or its context size
+    /// changes (a fresh `:new` and a running turn keep their own paths).
+    fn refresh_context_meter(&mut self) {
+        let context_size = self.config.llm.effective_context_size();
+        if let Some(session) = self.ai.as_mut() {
+            refresh_meter(session, context_size);
+        }
+        self.context_usage = self.context_usage_of();
     }
 
     /// Start an agent turn for `input`, moving the sticky conversation into
@@ -5804,6 +5823,13 @@ impl App {
         let tx = self.compact_tx.clone();
         let gen = self.compact_gen + 1;
         self.compact_gen = gen;
+        // Ack the command immediately (BR-026): the summary is a silent
+        // network round-trip, so without this the user sees nothing at all
+        // until the completion note lands. `pump_compaction` clears it.
+        self.notice = Some((
+            crate::i18n::t("app-compressing-the-context").to_owned(),
+            Instant::now(),
+        ));
         // The plan is kept on the UI side (applied when the result
         // arrives); the thread gets its own copy for the summary call.
         self.compact_plan = Some(plan.clone());
@@ -5844,13 +5870,6 @@ impl App {
                                 eprintln!("warning: failed to append the full history: {err}");
                             }
                         }
-                        // The meter reflects the compacted state at once
-                        // (a turn's first assemble would recompute it
-                        // anyway).
-                        session.state.last_view_tokens =
-                            crate::agent::assemble(&mut session.state).tokens;
-                        self.persist_conversation();
-                        self.context_usage = self.context_usage_of();
                         self.compact_note = Some(CompactionNote {
                             before,
                             after,
@@ -5858,6 +5877,12 @@ impl App {
                             expanded: false,
                         });
                     }
+                    self.persist_conversation();
+                    // BR-026: the meter is assembled from the live (now
+                    // compacted) state, not a stale cache; the "compressing…"
+                    // ack is replaced by the completion note.
+                    self.refresh_context_meter();
+                    self.notice = None;
                 }
                 Err(err) => {
                     self.notice = Some((
@@ -9747,6 +9772,39 @@ mod tests {
             25,
             "25% of the context is used"
         );
+    }
+
+    /// BR-026: the meter is refreshed from the live state, so a conversation
+    /// built the way `:resume` builds one — history in the buffer, nothing
+    /// yet assembled (`last_view_tokens == 0`) — reads its *real* usage (and
+    /// an effective size) as soon as it is loaded, not the stale `0`.
+    #[test]
+    fn refresh_meter_reports_the_real_usage_of_a_restored_conversation() {
+        let mut state =
+            ConversationState::new("conv-meter".to_owned(), "you are basher".to_owned())
+                .with_context_size(0);
+        state.push_user("the first question, long enough to count as tokens");
+        state.push_assistant("the first answer, also long enough to count");
+        assert_eq!(
+            state.last_view_tokens, 0,
+            "a state restored from a record carries no assembled view"
+        );
+        let mut session = AiSession {
+            state,
+            read_only: false,
+            policy: Default::default(),
+            started_at: String::new(),
+            trust: TrustRules::new(),
+            afk: false,
+            afk_windows: Vec::new(),
+        };
+        // Before the refresh: no gauge (size 0), and the stale view is 0.
+        assert_eq!(context_usage(&session), None);
+        refresh_meter(&mut session, 128_000);
+        let (used, total) = context_usage(&session).expect("a gauge after the refresh");
+        assert_eq!(total, 128_000, "the effective size is applied");
+        assert!(used > 0, "the real usage replaces the stale 0: {used}");
+        assert_eq!(used, session.state.last_view_tokens);
     }
 
     /// Concatenate a composed row's spans into plain text (test helper).

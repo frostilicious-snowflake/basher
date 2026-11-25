@@ -205,6 +205,7 @@ app-a-turn-is-running-wait-for-it = en tur körs — vänta tills den är klar (
 app-no-conversation-to-compress-start-an-ai = ingen konversation att komprimera (starta en AI-konversation först)
 app-compaction-needs-a-context-size-set-one = komprimering kräver en kontextstorlek — ställ in i :settings
 app-nothing-to-compact-yet-the-conversation-is = inget att komprimera än (konversationen är för kort)
+app-compressing-the-context = komprimerar kontexten…
 app-compaction-failed-err = komprimering misslyckades: { $err }
 app-ran-n-command-on-its-own-auto = körde { $n } kommando{ $arg1 } på egen hand — AUTO är fortfarande på (`:go off` stoppar det)
 app-auto-is-still-on-nothing-ran-on = AUTO är fortfarande på — inget kördes på egen hand denna tur

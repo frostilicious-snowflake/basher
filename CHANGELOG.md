@@ -68,6 +68,30 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.25.3 — the context meter shows the real usage, and `:compress`
+  says it is working.** The owner's report (BR-026) was two claims, and triage
+  separated them. *Feedback* was already there: `:compress` reports itself with
+  the `┆ context compacted N→M tokens — "gist"` note, and every refusal or
+  failure is a notice — verified on screen in AI mode and at the shell prompt,
+  at 80 and 44 columns. What was *not* there is the second half of the
+  requirement, "the meter reflects the real context usage before and after":
+  the strip's `ctx` gauge reads `ConversationState::last_view_tokens`, which
+  only `assemble()` ever writes — inside a turn — so a conversation **restored
+  with `:resume`** showed `0%` for a buffer that was really ~15% full, and a
+  managed-local model whose config `context_size` is unset
+  (`effective_context_size` falls back to 8k) carried `0` on resume and so
+  rendered **no gauge at all** (and never compacted). The meter is now
+  assembled from the live state the moment a conversation is loaded or its
+  size changes (`App::refresh_context_meter` → `panel::refresh_meter`), and
+  `:resume` passes the *effective* size. The manual `:compress`/`Ctrl+K` summary
+  is also acked immediately with a `compressing the context…` notice (the
+  round-trip was silent until the result landed), cleared when the completion
+  note takes over. Verified: `scripts/smoke_compress_manual.py` (new) resumes a
+  seeded conversation and asserts, on a `pyte` screen, that the gauge reads the
+  real usage right after the resume (it read `0%` before this fix), that
+  `:compress` prints its line, and that the gauge then drops (19% → 9%); a unit
+  test pins `refresh_meter`'s contract.
+
 - **Basher 0.25.2 — copy reaches the macOS pasteboard even in Terminal.app.** The
   owner's report (BR-025): on this Mac a copy in Basher said it worked and
   pasting elsewhere yielded the old contents. Reproduced on the previous build —

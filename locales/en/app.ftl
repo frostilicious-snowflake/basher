@@ -165,6 +165,7 @@ app-a-turn-is-running-wait-for-it = a turn is running — wait for it (or press 
 app-no-conversation-to-compress-start-an-ai = no conversation to compress (start an AI conversation first)
 app-compaction-needs-a-context-size-set-one = compaction needs a context size — set one with :settings
 app-nothing-to-compact-yet-the-conversation-is = nothing to compact yet (the conversation is too short)
+app-compressing-the-context = compressing the context…
 app-compaction-failed-err = compaction failed: { $err }
 app-ran-n-command-on-its-own-auto = ran { $n } command{ $arg1 } on its own — AUTO still on (\`:go off\` stops it)
 app-auto-is-still-on-nothing-ran-on = AUTO is still on — nothing ran on its own this turn
