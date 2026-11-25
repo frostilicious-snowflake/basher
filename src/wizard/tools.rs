@@ -76,7 +76,7 @@ fn tool_row(f: &mut Frame, y: u16, label: &str, on: bool, state: &str, focused: 
         chip_style = chip_style.add_modifier(Modifier::REVERSED);
     }
     draw(f, VALUE_COLUMN, y, &chip, chip_style);
-    draw(f, VALUE_COLUMN + 8, y, state, style);
+    draw_truncated(f, VALUE_COLUMN + 8, y, state, style);
 }
 
 /// The private-install spawner (a function pointer so tests substitute a
@@ -549,7 +549,7 @@ impl Tools {
         };
         draw_truncated(f, 4, 6, &fetch_detail, dim_style());
 
-        draw(f, 4, 8, &t("wizard-tools-move-hint"), dim_style());
+        draw_truncated(f, 4, 8, &t("wizard-tools-move-hint"), dim_style());
 
         let note_y = f.area().height.saturating_sub(7);
         if note_y > 11 {

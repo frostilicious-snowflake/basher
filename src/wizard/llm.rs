@@ -35,8 +35,8 @@ use crate::widgets::combobox::Combobox;
 
 use super::{
     continue_row, dim_style, draw, draw_footer, draw_header, draw_truncated, draw_wrapped,
-    error_style, focused_style, plain_style, spinner, text_field_row, Flow, Screen, TestLine,
-    WizardShared,
+    error_style, focused_style, plain_style, spinner, text_field_row_at, value_column,
+    wrapped_rows, Flow, Screen, TestLine, WizardShared, LABEL_COLUMN, VALUE_COLUMN,
 };
 
 /// The LLM screen's fields. Which ones are reachable depends on the mode
@@ -773,19 +773,76 @@ impl LlmScreen {
     pub fn render(&self, f: &mut Frame, shared: &WizardShared) {
         draw_header(f, Screen::Llm);
         draw(f, 2, 2, &t("wizard-llm-mode-question"), plain_style());
-        self.render_mode_row(f, shared);
+        // One value column for the whole screen, measured from the widest
+        // label it will draw, so copy and layout cannot collide (BR-028).
+        let width = f.area().width;
+        let extra = match shared.config.llm.mode {
+            LlmMode::Native => self.native_prefixes(shared),
+            LlmMode::OpenAiCompatible => self.endpoint_prefixes(),
+            LlmMode::Disabled => Vec::new(),
+        };
+        let value_x = self.column_for(width, &extra);
+        self.render_mode_row(f, shared, value_x);
         match shared.config.llm.mode {
-            LlmMode::OpenAiCompatible => self.render_endpoint(f, shared),
-            LlmMode::Native => self.render_native(f, shared),
+            LlmMode::OpenAiCompatible => self.render_endpoint(f, shared, value_x),
+            LlmMode::Native => self.render_native(f, shared, value_x),
             LlmMode::Disabled => self.render_disabled(f),
         }
+    }
+
+    /// The three mode labels, in row order.
+    fn mode_labels(&self) -> [String; 3] {
+        [
+            t("wizard-llm-mode-endpoint"),
+            t("wizard-llm-mode-local"),
+            t("wizard-llm-mode-off"),
+        ]
+    }
+
+    /// The column this screen's values start at: two columns past the widest
+    /// `prefix` (a row's marker + label, drawn from `x=2`), never before
+    /// [`VALUE_COLUMN`], and never so late that a value has fewer than twelve
+    /// columns left.
+    fn column_for(&self, width: u16, extra: &[String]) -> u16 {
+        let mut prefixes: Vec<String> = self
+            .mode_labels()
+            .iter()
+            .map(|label| format!("  ( ) {label}"))
+            .collect();
+        prefixes.extend(extra.iter().cloned());
+        value_column(&prefixes, VALUE_COLUMN).min(width.saturating_sub(12).max(VALUE_COLUMN))
+    }
+
+    /// The label prefixes of the local-model screen's rows, for [`column_for`].
+    fn native_prefixes(&self, shared: &WizardShared) -> Vec<String> {
+        let mut prefixes = vec![
+            format!("  {}", t("wizard-llm-context-size")),
+            format!("  {}", t("wizard-llm-download-row")),
+        ];
+        for candidate in wizard_model_list(shared) {
+            prefixes.push(format!("  ( ) {}", candidate.label));
+        }
+        prefixes
+    }
+
+    /// The label prefixes of the endpoint screen's rows, for [`column_for`].
+    fn endpoint_prefixes(&self) -> Vec<String> {
+        [
+            t("wizard-llm-base-url"),
+            t("wizard-llm-api-key"),
+            t("wizard-llm-model-field"),
+            t("wizard-llm-context-size"),
+        ]
+        .iter()
+        .map(|label| format!("  {label}"))
+        .collect()
     }
 
     /// The mode rows (task 075, DC-064): one focusable row per mode, so `↑/↓`
     /// walks them and `Enter` picks one. The active mode is bright, the focused
     /// row carries the marker — no hidden `←/→` step (the reason the old single
     /// focus stop read as "the list just swallowed the arrow keys").
-    fn render_mode_row(&self, f: &mut Frame, shared: &WizardShared) {
+    fn render_mode_row(&self, f: &mut Frame, shared: &WizardShared, value_x: u16) {
         let active = Style::default().fg(theme::ansi(15)).bold();
         let width = f.area().width;
         let options: [(Field, LlmMode, String, String); 3] = [
@@ -819,7 +876,7 @@ impl LlmScreen {
                 dim_style()
             };
             let y = 3 + i as u16;
-            draw(
+            draw_truncated(
                 f,
                 2,
                 y,
@@ -830,76 +887,128 @@ impl LlmScreen {
                 ),
                 style,
             );
-            // The one-word tag rides a fixed column when the terminal is wide
-            // enough for it (it never crowds the label).
-            if width >= 52 {
-                draw(f, 44, y, tag, dim_style());
+            // The one-word tag rides the shared value column, and only when it
+            // fits whole: a half-word ("Basher kör den å") is worse than no tag
+            // at all (BR-028).
+            if value_x + tag.chars().count() as u16 <= width {
+                draw(f, value_x, y, tag, dim_style());
             }
         }
     }
 
     /// The managed local-model list, its size/RAM/tool-calling facts, the
     /// context size, and the download progress/action (card 041).
-    fn render_native(&self, f: &mut Frame, shared: &WizardShared) {
+    fn render_native(&self, f: &mut Frame, shared: &WizardShared, value_x: u16) {
+        let width = f.area().width;
+        let height = f.area().height;
+        // The action row and the continue row are pinned to the bottom, so the
+        // body above them can never paint over them (BR-028: at 44×18 the
+        // download row used to land on top of "Fortsätt").
+        let download_y = height.saturating_sub(6);
+        let models: Vec<&CuratedModel> = wizard_model_list(shared);
         let selected = selected_local_model(shared);
         let focused = self.focus == Field::LocalModel;
-        let label_style = if focused {
-            focused_style()
-        } else {
-            plain_style()
-        };
-        let marker = if focused { ">" } else { " " };
-        draw(
-            f,
-            4,
-            6,
-            &format!("{marker} {}", t("wizard-llm-model-label")),
-            label_style,
-        );
-        let active = Style::default().fg(theme::ansi(15)).bold();
-        let mut y = 6;
-        for candidate in wizard_model_list(shared) {
+
+        // `Modell` is a heading, not a field: the focus marker belongs on the
+        // selected radio row, so the caption and the first model can never
+        // share a row (BR-028: it printed `Modell( ) Gemma 4 E2B`).
+        let mut y: u16 = 7;
+        if y < download_y {
+            draw(
+                f,
+                LABEL_COLUMN,
+                y,
+                &t("wizard-llm-model-label"),
+                dim_style(),
+            );
+            y += 1;
+        }
+
+        let details: Vec<String> = models
+            .iter()
+            .map(|candidate| {
+                ta(
+                    "wizard-llm-model-detail",
+                    &[
+                        ("size", llamacpp::display_size(candidate.download_bytes)),
+                        ("ram", llamacpp::display_size(candidate.ram_bytes_8k)),
+                        (
+                            "tools",
+                            if candidate.tool_calling {
+                                t("wizard-llm-tools")
+                            } else {
+                                t("wizard-llm-no-tools")
+                            },
+                        ),
+                    ],
+                )
+            })
+            .collect();
+        let details_fit = details
+            .iter()
+            .all(|detail| value_x as usize + detail.chars().count() <= width as usize);
+
+        // Vertical budget first: the action row and "Fortsätt" are pinned, the
+        // state line may use what is left between the model block and them —
+        // and none at all when the screen is short (BR-028: at 44×18 the old
+        // layout painted the download row on top of the context field).
+        let (status, status_style) = self.native_status(shared);
+        let status_width = width.saturating_sub(4).max(1);
+        let status_lines = wrapped_rows(&status, status_width);
+        let model_rows = models.len() as u16 + u16::from(!details_fit);
+        let status_room = download_y.saturating_sub(7 + model_rows + 2);
+        let status_rows = status_lines.min(status_room);
+        let body_bottom = download_y.saturating_sub(status_rows);
+
+        for (candidate, detail) in models.iter().zip(&details) {
+            if y >= body_bottom {
+                break;
+            }
             let is_active = selected.is_some_and(|model| model.id == candidate.id);
             let style = if is_active {
                 if focused {
                     focused_style()
                 } else {
-                    active
+                    Style::default().fg(theme::ansi(15)).bold()
                 }
             } else {
                 dim_style()
             };
             draw(
                 f,
-                12,
+                2,
                 y,
                 &format!(
-                    "{} {}",
+                    "{} {} {}",
+                    if focused && is_active { ">" } else { " " },
                     if is_active { "(•)" } else { "( )" },
                     candidate.label
                 ),
                 style,
             );
-            let detail = ta(
-                "wizard-llm-model-detail",
-                &[
-                    ("size", llamacpp::display_size(candidate.download_bytes)),
-                    ("ram", llamacpp::display_size(candidate.ram_bytes_8k)),
-                    (
-                        "tools",
-                        if candidate.tool_calling {
-                            t("wizard-llm-tools")
-                        } else {
-                            t("wizard-llm-no-tools")
-                        },
-                    ),
-                ],
-            );
-            draw(f, 44, y, &detail, dim_style());
+            if details_fit {
+                draw(f, value_x, y, detail, dim_style());
+                y += 1;
+            } else if is_active && y + 1 < body_bottom {
+                // Too narrow for a second column: the chosen model's facts get
+                // their own wrapped line, the others keep just their name.
+                y = draw_wrapped(
+                    f,
+                    LABEL_COLUMN + 2,
+                    y + 1,
+                    width.saturating_sub(LABEL_COLUMN + 4),
+                    detail,
+                    dim_style(),
+                );
+            } else {
+                y += 1;
+            }
+        }
+
+        // A blank line only when the screen can spare one.
+        if y + 1 < body_bottom {
             y += 1;
         }
-        y += 1;
-
         let context = if shared.context_auto {
             ta(
                 "wizard-llm-context-auto",
@@ -908,51 +1017,68 @@ impl LlmScreen {
         } else {
             shared.context_text.clone()
         };
-        text_field_row(
-            f,
-            y,
-            &t("wizard-llm-context-size"),
-            &context,
-            self.focus == Field::ContextSize,
-            (self.focus == Field::ContextSize).then_some(t("wizard-llm-context-hint").as_str()),
-        );
-        if let Some(candidate) = selected {
-            // Card 074: the detected backend and the context the policy
-            // requests from it, next to the model's own footprint.
-            let models: Vec<CuratedModel> =
-                wizard_model_list(shared).into_iter().copied().collect();
-            let detection = gpu::detection();
-            let choice = policy::choose(detection.vram_bytes(), &models);
-            draw(
+        let context_focused = self.focus == Field::ContextSize;
+        let hint = context_focused.then(|| t("wizard-llm-context-hint"));
+        if y < body_bottom {
+            text_field_row_at(
                 f,
-                6,
-                y + 1,
-                &ta(
-                    "wizard-llm-ram-clause",
-                    &[
-                        ("ram", llamacpp::display_size(candidate.ram_bytes_8k)),
-                        ("detect", detection.summary()),
-                        ("requested", llamacpp::display_size(choice.ctx)),
-                    ],
-                ),
-                dim_style(),
+                y,
+                &t("wizard-llm-context-size"),
+                &context,
+                context_focused,
+                hint.as_deref(),
+                value_x,
             );
-        } else if context_text_to_u64(&shared.context_text) == 0 {
-            draw(f, 6, y + 1, &t("wizard-llm-context-required"), dim_style());
+            y += 1;
         }
-        y = y.saturating_add(2);
 
-        let (status, style) = self.native_status(shared);
-        draw_truncated(f, 2, y, &status, style);
-        y += 1;
+        // The machine line: what will run the model. It used to read
+        // `≈ 6.4 GB RAM vid 8k · Apple M2 (Metal) · 0 MB begärd` — a stale
+        // "8k", and a token count printed as bytes (BR-028).
+        if y < body_bottom {
+            let note = match selected {
+                Some(_) => Some(ta(
+                    "wizard-llm-hardware",
+                    &[("detect", gpu::detection().summary())],
+                )),
+                None if context_text_to_u64(&shared.context_text) == 0 => {
+                    Some(t("wizard-llm-context-required"))
+                }
+                None => None,
+            };
+            if let Some(note) = note {
+                let rows = wrapped_rows(&note, width.saturating_sub(LABEL_COLUMN));
+                if y + rows <= body_bottom {
+                    draw_wrapped(
+                        f,
+                        LABEL_COLUMN,
+                        y,
+                        width.saturating_sub(LABEL_COLUMN),
+                        &note,
+                        dim_style(),
+                    );
+                } else {
+                    draw_truncated(f, LABEL_COLUMN, y, &note, dim_style());
+                }
+            }
+        }
+
+        // The state line, when the budget allows it. Wrapped, not cut: at 80
+        // columns the old one lost "the Metal build … is not installed" behind
+        // an ellipsis.
+        if status_rows > 0 {
+            let status_y = download_y - status_rows;
+            if status_rows == status_lines {
+                draw_wrapped(f, 2, status_y, status_width, &status, status_style);
+            } else {
+                draw_truncated(f, 2, status_y, &status, status_style);
+            }
+        }
+
         let runtime_installed = runtime_clause_is_ready();
-        let download_size = if runtime_installed {
-            selected.map_or_else(String::new, |model| {
-                llamacpp::display_size(model.download_bytes)
-            })
-        } else {
-            release::asset(gpu::detection().flavor).bytes.to_string()
-        };
+        let download_size = selected.map_or_else(String::new, |model| {
+            llamacpp::display_size(model.download_bytes)
+        });
         let action = match self.runtime.as_ref().and_then(RuntimeDownload::snapshot) {
             Some(state) if state.error.is_some() => t("wizard-llm-resume"),
             Some(_) => t("wizard-llm-cancel"),
@@ -966,10 +1092,29 @@ impl LlmScreen {
                     } else {
                         ta(
                             "wizard-llm-get-build",
-                            &[("backend", backend_name().to_string())],
+                            &[
+                                ("backend", backend_name().to_string()),
+                                (
+                                    "size",
+                                    // A byte count, not `16915889` (BR-028).
+                                    llamacpp::display_size(
+                                        release::asset(gpu::detection().flavor).bytes,
+                                    ),
+                                ),
+                            ],
                         )
                     }
                 }
+                None if !runtime_installed => ta(
+                    "wizard-llm-get-build",
+                    &[
+                        ("backend", backend_name().to_string()),
+                        (
+                            "size",
+                            llamacpp::display_size(release::asset(gpu::detection().flavor).bytes),
+                        ),
+                    ],
+                ),
                 None => ta("wizard-llm-download", &[("size", download_size)]),
             },
         };
@@ -982,7 +1127,7 @@ impl LlmScreen {
         draw(
             f,
             2,
-            y,
+            download_y,
             &format!(
                 "{} {}",
                 if download_focused { ">" } else { " " },
@@ -990,10 +1135,10 @@ impl LlmScreen {
             ),
             download_style,
         );
-        draw(
+        draw_truncated(
             f,
-            12,
-            y,
+            value_x,
+            download_y,
             &action,
             if download_focused {
                 download_style
@@ -1121,32 +1266,49 @@ impl LlmScreen {
 
     /// The no-AI note.
     fn render_disabled(&self, f: &mut Frame) {
-        draw(f, 4, 6, &t("wizard-llm-disabled-line1"), plain_style());
-        draw(f, 4, 7, &t("wizard-llm-disabled-line2"), dim_style());
+        let width = f.area().width.saturating_sub(6).max(1);
+        let y = draw_wrapped(
+            f,
+            4,
+            6,
+            width,
+            &t("wizard-llm-disabled-line1"),
+            plain_style(),
+        );
+        draw_wrapped(
+            f,
+            4,
+            y + 1,
+            width,
+            &t("wizard-llm-disabled-line2"),
+            dim_style(),
+        );
         self.render_continue(f);
         self.render_error(f);
         draw_footer(f, &llm_hints(), PRIMARY_CONTINUE);
     }
 
     /// The endpoint fields, the fetch state and the connection line.
-    fn render_endpoint(&self, f: &mut Frame, shared: &WizardShared) {
+    fn render_endpoint(&self, f: &mut Frame, shared: &WizardShared, value_x: u16) {
         let area = f.area();
-        text_field_row(
+        text_field_row_at(
             f,
             6,
             &t("wizard-llm-base-url"),
             &shared.config.llm.base_url,
             self.focus == Field::BaseUrl,
             (self.focus == Field::BaseUrl).then_some(t("wizard-llm-type-to-edit").as_str()),
+            value_x,
         );
         let masked = "*".repeat(shared.config.llm.api_key.len());
-        text_field_row(
+        text_field_row_at(
             f,
             7,
             &t("wizard-llm-api-key"),
             &masked,
             self.focus == Field::ApiKey,
             (self.focus == Field::ApiKey).then_some(t("wizard-llm-type-to-edit").as_str()),
+            value_x,
         );
 
         let mut y: u16 = 9;
@@ -1158,13 +1320,14 @@ impl LlmScreen {
             );
             y = 8 + 1 + visible;
         } else {
-            text_field_row(
+            text_field_row_at(
                 f,
                 8,
                 &t("wizard-llm-model-field"),
                 &shared.config.llm.model,
                 self.focus == Field::Model,
                 (self.focus == Field::Model).then_some(t("wizard-llm-model-hint").as_str()),
+                value_x,
             );
             if shared.model_fetch.running().is_some() {
                 let info = ta(
@@ -1205,13 +1368,14 @@ impl LlmScreen {
         } else {
             shared.context_text.clone()
         };
-        text_field_row(
+        text_field_row_at(
             f,
             y,
             &t("wizard-llm-context-size"),
             &context,
             self.focus == Field::ContextSize,
             (self.focus == Field::ContextSize).then_some(t("wizard-llm-context-hint").as_str()),
+            value_x,
         );
         if context_text_to_u64(&shared.context_text) == 0 {
             draw(f, 6, y + 1, &t("wizard-llm-context-required"), dim_style());
@@ -2086,5 +2250,91 @@ mod tests {
             &mut shared,
         );
         assert_eq!(screen.focus, Field::ModeLocal);
+    }
+
+    /// Paint the LLM screen and return its rows as text (one string per row).
+    fn rendered_rows(width: u16, height: u16, shared: &WizardShared) -> Vec<String> {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        let screen = LlmScreen::new();
+        terminal
+            .draw(|frame| screen.render(frame, shared))
+            .expect("draw");
+        let cells = terminal.backend().buffer().content().to_vec();
+        (0..height)
+            .map(|row| {
+                (0..width)
+                    .map(|column| cells[(row * width + column) as usize].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn native_shared() -> WizardShared {
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        select_mode(&mut shared, LlmMode::Native);
+        shared
+    }
+
+    /// BR-028: the model caption used to be drawn on the first model's row, so
+    /// the screen read `Modell( ) Gemma 4 E2B`. The caption is a heading now.
+    #[test]
+    fn the_model_heading_never_shares_a_row_with_the_first_model() {
+        let rows = rendered_rows(100, 30, &native_shared());
+        let heading = rows
+            .iter()
+            .position(|row| row.trim() == t("wizard-llm-model-label"))
+            .expect("the model heading is drawn");
+        let first = rows
+            .iter()
+            .position(|row| row.contains("Gemma 4 E2B"))
+            .expect("the first model is drawn");
+        assert!(first > heading, "heading {heading}, first model {first}");
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("()") || row.contains("( )Gemma")),
+            "a label is glued to a value: {rows:#?}"
+        );
+    }
+
+    /// BR-028: the download row's label and its action were drawn at x=2 and
+    /// x=12, so a Swedish `Ladda ner` printed `Nedladdnladda ner …`.
+    #[test]
+    fn the_download_label_and_its_action_keep_a_gap_at_any_width() {
+        for width in [44, 60, 80, 120] {
+            let rows = rendered_rows(width, 24, &native_shared());
+            let label = t("wizard-llm-download-row");
+            let row = rows
+                .iter()
+                .find(|row| row.contains(&label))
+                .unwrap_or_else(|| panic!("no download row at {width}: {rows:#?}"));
+            let end = row.find(&label).expect("label") + label.chars().count();
+            let rest = &row[end..];
+            assert!(
+                rest.starts_with("  ") || rest.trim().is_empty(),
+                "at {width} columns the value starts inside the label: {row:?}"
+            );
+        }
+    }
+
+    /// BR-028: at 44×18 the body used to paint over the context field and the
+    /// action row. Nothing may overwrite a mandatory row, and every mandatory
+    /// row must still be there.
+    #[test]
+    fn a_short_narrow_screen_keeps_its_mandatory_rows() {
+        let rows = rendered_rows(44, 18, &native_shared()).join("\n");
+        for required in [
+            "Gemma 4 E2B",
+            t("wizard-llm-context-size").as_str(),
+            t("wizard-llm-download-row").as_str(),
+            t("wizard-llm-continue").as_str(),
+        ] {
+            assert!(rows.contains(required), "missing {required:?}:\n{rows}");
+        }
+        assert!(
+            !rows.contains("nerorlek") && !rows.contains("Downloadorlek"),
+            "the action row overwrote the context field:\n{rows}"
+        );
     }
 }

@@ -68,6 +68,30 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.26.0 — the setup wizard has a layout that measures its own copy,
+  so no label can run into its value.** The owner's screenshot showed
+  `Nedladdn` glued to `ladda ner …`, and the local-AI screen had more of it:
+  the `Modell:` caption sat on the first model's row (`Modell( ) Gemma 4 E2B`),
+  the model facts were pinned at column 44 and silently disappeared on any
+  terminal narrower than 45, the Metal build's size printed as `16915889`, the
+  GPU line said `vid 8k` next to a 131072-token context and reported the
+  requested context as `0 MB`, mode tags and footer hints were cut mid-word
+  (`Basher kör den å`, `⏎ välj · f`), and at 44×18 the body painted over the
+  context field and the action row. Every screen now computes **one value
+  column** from the widest label it will draw (`wizard::value_column`) instead
+  of picking 12, 22 and 44 by hand; `Modell` is a heading with the focus marker
+  on the selected radio row; a list row's facts move to their own wrapped line
+  when they do not fit beside the name; the state line wraps and is given a
+  vertical budget, so a short terminal drops it rather than overlapping; the
+  action row and `Fortsätt` are pinned to the bottom and the body cannot paint
+  past them; and the footer drops whole hints by priority (extras first, never
+  the primary action) instead of clipping one. Copy: the download row is
+  `Ladda ner` with the size or the state as its value (`hämta Metal-builden
+  (17 MB) först`), and the machine line is `Grafikkort: Apple M2 (Metal)`.
+  Three layout regression tests pin the collisions (heading vs first model,
+  label vs action at 44/60/80/120 columns, the mandatory rows at 44×18), and
+  `wrapped_rows` is asserted to match what `draw_wrapped` consumes.
+
 - **Basher 0.25.4 — a sidecar no longer outlives its Basher, and stale ones
   are swept.** The owner's report (BR-027): *"Basher constantly leaves processes
   behind even when I do not have Basher open anywhere"* — 23 Open Terminal

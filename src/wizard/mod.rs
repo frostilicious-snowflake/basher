@@ -778,15 +778,54 @@ pub(crate) fn draw_footer<K: AsRef<str>, L: AsRef<str>>(
     let area = f.area();
     let y = area.height.saturating_sub(2);
     draw_rule(f, y.saturating_sub(1));
+    // Drop trailing hints rather than clip one mid-word: a terminal too narrow
+    // for the whole legend still shows the keys that matter — the primary one
+    // is never dropped (BR-028).
+    let width = area.width as usize;
+    let primary = primary.min(hints.len().saturating_sub(1));
+    let columns = |keep: &[bool]| -> usize {
+        let mut columns = 0;
+        let mut drawn = 0;
+        for (index, (key, label)) in hints.iter().enumerate() {
+            if !keep[index] {
+                continue;
+            }
+            if drawn > 0 {
+                columns += 5;
+            }
+            columns += key.as_ref().chars().count() + 2 + label.as_ref().chars().count();
+            drawn += 1;
+        }
+        columns
+    };
+    // A narrow terminal loses whole hints, never half a word: extras after the
+    // primary go first (Esc), then the ones before it, nearest first (the
+    // test key), so navigation and the primary action stay readable (BR-028).
+    let mut keep = vec![true; hints.len()];
+    let mut order: Vec<usize> = (primary + 1..hints.len()).rev().collect();
+    order.extend((0..primary).rev());
+    for index in order {
+        if 2 + columns(&keep) <= width {
+            break;
+        }
+        keep[index] = false;
+    }
     let mut x: u16 = 2;
     for (index, (key, label)) in hints.iter().enumerate() {
+        if !keep[index] {
+            continue;
+        }
         let text = format!("{}  {}", key.as_ref(), label.as_ref());
         let style = if index == primary {
             primary_style()
         } else {
             dim_style()
         };
-        draw(f, x, y, &text, style);
+        if x as usize + text.chars().count() > width {
+            draw_truncated(f, x, y, &text, style);
+        } else {
+            draw(f, x, y, &text, style);
+        }
         x += text.chars().count() as u16 + 5;
     }
 }
@@ -803,6 +842,43 @@ pub(crate) fn draw_truncated(f: &mut ratatui::Frame, x: u16, y: u16, text: &str,
     draw(f, x, y, &format!("{clipped}…"), style);
 }
 
+/// Break `text` into display lines of at most `width` columns, wrapping on
+/// spaces and hard-breaking a single word that is wider than a line.
+fn wrap_lines(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let mut current = String::new();
+        for word in line.split_inclusive(' ') {
+            if !current.is_empty() && current.chars().count() + word.chars().count() > width {
+                lines.push(current.trim_end().to_owned());
+                current = word.trim_start().to_owned();
+            } else {
+                current.push_str(word);
+            }
+            // A single word wider than the row: hard-break it.
+            while current.chars().count() > width {
+                let cut: String = current.chars().take(width).collect();
+                lines.push(cut);
+                current = current.chars().skip(width).collect();
+            }
+        }
+        if !current.trim().is_empty() {
+            lines.push(current.trim_end().to_owned());
+        } else if line.is_empty() {
+            lines.push(String::new());
+        }
+    }
+    lines
+}
+
+/// The rows [`draw_wrapped`] will use for `text` in `width` columns — so a
+/// caller can reserve space before drawing (BR-028).
+#[must_use]
+pub(crate) fn wrapped_rows(text: &str, width: u16) -> u16 {
+    wrap_lines(text, width as usize).len() as u16
+}
+
 /// Word-wrap `text` starting at (x, y), fitting each line into `width`
 /// columns, and return the first free row after the wrapped text (task 036:
 /// long messages stay readable instead of hard-cut at a fixed column).
@@ -815,32 +891,9 @@ pub(crate) fn draw_wrapped(
     style: Style,
 ) -> u16 {
     let mut row = y;
-    for line in text.split('\n') {
-        let mut current = String::new();
-        for word in line.split_inclusive(' ') {
-            if !current.is_empty()
-                && current.chars().count() + word.chars().count() > width as usize
-            {
-                draw(f, x, row, current.trim_end(), style);
-                row += 1;
-                current = word.trim_start().to_owned();
-            } else {
-                current.push_str(word);
-            }
-            // A single word wider than the row: hard-break it.
-            while current.chars().count() > width as usize {
-                let cut: String = current.chars().take(width as usize).collect();
-                draw(f, x, row, &cut, style);
-                row += 1;
-                current = current.chars().skip(width as usize).collect();
-            }
-        }
-        if !current.trim().is_empty() {
-            draw(f, x, row, current.trim_end(), style);
-            row += 1;
-        } else if line.is_empty() {
-            row += 1;
-        }
+    for line in wrap_lines(text, width as usize) {
+        draw(f, x, row, &line, style);
+        row += 1;
     }
     row
 }
@@ -885,6 +938,28 @@ fn field_row(f: &mut ratatui::Frame, y: u16, label: &str, value: &str, focused: 
 /// The column where a row's value starts (labels are shorter than this).
 pub(crate) const VALUE_COLUMN: u16 = 22;
 
+/// The text column of a label, i.e. after the two-column focus marker at `x=2`.
+pub(crate) const LABEL_COLUMN: u16 = 4;
+
+/// The column where the values of a block start, from a list of `prefixes`
+/// (a row's marker, radio and label as drawn from `x=2`, so the leading two
+/// columns are included in each count). The result is the first column of the
+/// value: two columns past the widest prefix, never before `min`.
+///
+/// Screens used to pick this column by hand — `12` for one row, `44` for the
+/// next, `22` for the fields — so a translated label that grew two characters
+/// ran into its value (BR-028: `Nedladdn` + `ladda ner`). Measuring the block
+/// makes the column a consequence of the copy instead of a guess about it.
+#[must_use]
+pub(crate) fn value_column<S: AsRef<str>>(prefixes: &[S], min: u16) -> u16 {
+    let widest = prefixes
+        .iter()
+        .map(|prefix| prefix.as_ref().chars().count() as u16)
+        .max()
+        .unwrap_or(0);
+    min.max(widest.saturating_add(4))
+}
+
 /// A row whose value is typed: `label  [ value▊ ]` (task 044). The brackets
 /// and the caret are the affordance that says "type here" — the wizard's
 /// fields used to read as static text.
@@ -895,6 +970,20 @@ pub(crate) fn text_field_row(
     value: &str,
     focused: bool,
     hint: Option<&str>,
+) {
+    text_field_row_at(f, y, label, value, focused, hint, VALUE_COLUMN);
+}
+
+/// [`text_field_row`] with the value column chosen by the screen, so a field
+/// lines up with the list rows above it (BR-028).
+pub(crate) fn text_field_row_at(
+    f: &mut ratatui::Frame,
+    y: u16,
+    label: &str,
+    value: &str,
+    focused: bool,
+    hint: Option<&str>,
+    value_x: u16,
 ) {
     let style = if focused {
         focused_style()
@@ -908,10 +997,13 @@ pub(crate) fn text_field_row(
         format!("[ {value} ]")
     };
     draw(f, 2, y, &format!("{marker} {label}"), style);
-    draw(f, VALUE_COLUMN, y, &shown, style);
+    draw_truncated(f, value_x, y, &shown, style);
     if let Some(hint) = hint {
-        let x = VALUE_COLUMN + shown.chars().count() as u16 + 2;
-        draw_truncated(f, x, y, hint, dim_style());
+        let x = value_x + shown.chars().count() as u16 + 2;
+        // Drop the hint rather than leave a lone `…` on a narrow terminal.
+        if x + 8 <= f.area().width {
+            draw_truncated(f, x, y, hint, dim_style());
+        }
     }
 }
 
@@ -948,6 +1040,46 @@ mod tests {
 
     fn wizard(first_launch: bool) -> Wizard {
         Wizard::new(&Config::default(), first_launch)
+    }
+
+    /// BR-028: a value column is measured from the copy, so a longer
+    /// translation moves the values instead of running into them.
+    #[test]
+    fn the_value_column_grows_with_the_widest_prefix() {
+        // Two columns of air past the prefix, and never before the minimum.
+        assert_eq!(value_column(&["  Modell"], VALUE_COLUMN), VALUE_COLUMN);
+        assert_eq!(
+            value_column(&["  Modell", "  ( ) En OpenAI-kompatibel endpoint"], 0),
+            "  ( ) En OpenAI-kompatibel endpoint".chars().count() as u16 + 4
+        );
+        // A wide copy never pushes the value past the frame: the caller clamps.
+        assert!(value_column(&["x".repeat(200)], 0) > 100);
+    }
+
+    /// [`wrapped_rows`] is what a screen reserves before drawing; it must agree
+    /// with the rows [`draw_wrapped`] actually consumes.
+    #[test]
+    fn wrapped_rows_matches_what_draw_wrapped_uses() {
+        for (text, width) in [
+            ("hej", 10),
+            ("en ganska lång rad som måste brytas", 12),
+            ("a  b\n\nc", 4),
+            ("supercalifragilisticexpialidocious", 5),
+        ] {
+            let backend = ratatui::backend::TestBackend::new(30, 12);
+            let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+            let mut end = 0;
+            terminal
+                .draw(|f| {
+                    end = draw_wrapped(f, 0, 0, width, text, Style::default());
+                })
+                .expect("draw");
+            assert_eq!(
+                end,
+                wrapped_rows(text, width),
+                "mismatch for {text:?} at {width}"
+            );
+        }
     }
 
     #[test]
