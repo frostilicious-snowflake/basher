@@ -68,6 +68,35 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.27.0 — the transcript reads by its left column: every row carries
+  a lane rail.** The owner's screenshot (`skärmdump.png`) of a live turn was one
+  flat column: the user's prompt, every tool step and every notice shared the
+  `> ` marker, and the most numerous lane — the tool steps — was drawn in the
+  dimmest colour on screen. The head now opens with the **lane's own glyph** in
+  its own colour (a bold `▌` bar for the user's own words, `▸`/`✓`/`✗` for a
+  command and its result, `⏺` for the reasoning marker, `·` for a notice, `✗`
+  for an error) and a wrapped line's continuation rows carry the `│` rail, so a
+  lane that spans rows reads as one column rather than a ragged block. The
+  answer's two-space indent becomes the same rail, so the whole transcript is
+  read by its left edge. The markers moved out of the locale strings (glyphs are
+  language-neutral; the `TKind` table owns them now, in both En and Sv — the
+  words are unchanged), and `commit_transcript` writes the head as **SGR**
+  instead of flattening it with `line_text`, so the scrollback keeps the lanes
+  the live overlay draws (before this, everything but the markdown answer
+  committed as plain text). Every glyph is one a monospace font actually
+  covers (`▌`, `│` and `·` already shipped) — no tofu — and the two-cell gutter
+  is unchanged, so no width budget moved. `ANSWER_INDENT`'s task-011 choice of
+  two plain spaces over a bar is superseded by DC-111: the rail *is* the lane.
+  Tests: 1562 pass; `smoke_markdown.py` (10/10),
+  `smoke_human_lane.py` (16/16), `smoke_turn_control.py` (7/7),
+  `smoke_cancel_command.py` (5/5) and `smoke_go_mode.py` (24/24) are green, and
+  every harness that asserts on a transcript marker (`smoke_afk.py`,
+  `smoke_mobile_ux.py`, `probe_turn_prompt_click.py`) is updated to the new
+  glyphs. `smoke_mobile_ux.py` and `smoke_afk.py` still fail exactly as they
+  did against `dist/basher-mac-arm64` (0.26.0) — the ring's 44-column layout,
+  the splash-skip replay, the ghost stub — none of them on a surface this
+  change touched; their `wrap:` checks fail on 0.26.0 and pass here.
+
 - **Basher 0.26.0 — the setup wizard has a layout that measures its own copy,
   so no label can run into its value.** The owner's screenshot showed
   `Nedladdn` glued to `ladda ner …`, and the local-AI screen had more of it:

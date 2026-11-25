@@ -54,7 +54,7 @@ pub enum AgentEvent {
     },
     /// A command the tool started is running in the sidecar (task 111,
     /// DC-094). Emitted as soon as the process id exists — *before* any
-    /// polling — so the UI can show it (`> ran: … (pid …, …s)`) and cancel
+    /// polling — so the UI can show it (`▸ ran: … (pid …, …s)`) and cancel
     /// it (`kill_process`) without waiting for the tool to return.
     CommandStarted {
         call_id: String,

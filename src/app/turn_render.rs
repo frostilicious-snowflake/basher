@@ -33,7 +33,7 @@ pub(crate) fn trim_activity(activity: &mut Vec<ActivityEntry>) {
 /// Apply one agent event to the running turn's transcript state (the pure
 /// core of the inline overlay and the end-of-turn commit).
 ///
-/// A reasoning delta marks the turn as having reasoned (the `> Reasoning…`
+/// A reasoning delta marks the turn as having reasoned (the `⏺ Reasoning…`
 /// marker) and accumulates the streamed text (shown when the marker is
 /// uncollapsed with Tab); a tool start pushes an activity entry; a tool
 /// finish completes it (status); a notice is appended; content deltas extend
@@ -127,11 +127,11 @@ pub(crate) fn apply_event_to_turn(
 /// `…` mark stays — the glyph is the animation, the mark is the state.
 /// `None` renders every glyph static: the commit path and the committed
 /// panel turns pass it, so the scrollback never carries a stray spinner
-/// frame (a step stopped mid-flight commits as `> …`, deterministic).
+/// frame (a step stopped mid-flight commits as `▸ …`, deterministic).
 ///
 /// `running` (task 111, DC-094): the commands the turn started that are
 /// still running. A step with a matching running command shows its process
-/// id and elapsed time — `> ran: sleep 45 (pid 2026…-e2cdfd, 12s)` — so the
+/// id and elapsed time — `▸ ran: sleep 45 (pid 2026…-e2cdfd, 12s)` — so the
 /// user sees what a stop will cancel.
 #[must_use]
 pub(crate) fn head_lines(
@@ -145,13 +145,17 @@ pub(crate) fn head_lines(
     let mut lines = Vec::new();
     if !prompt.is_empty() {
         lines.push(TLine {
-            text: format!("> {prompt}"),
+            text: format!("{} {prompt}", TKind::Prompt.glyph()),
             kind: TKind::Prompt,
         });
     }
     if reasoning {
         lines.push(TLine {
-            text: crate::i18n::t("app-reasoning").to_owned(),
+            text: format!(
+                "{} {}",
+                TKind::Reasoning.glyph(),
+                crate::i18n::t("app-reasoning")
+            ),
             kind: TKind::Reasoning,
         });
     }
@@ -178,7 +182,7 @@ pub(crate) fn head_lines(
         let (mark, kind) = match step.ok {
             Some(true) => ("✓", TKind::ToolOk),
             Some(false) => ("✗", TKind::ToolFail),
-            None => ("…", TKind::ToolRun),
+            None => ("▸", TKind::ToolRun),
         };
         // One tag at most: the trust auto-approval wins the display slot
         // (it is the rarer, more noteworthy case).
@@ -189,9 +193,11 @@ pub(crate) fn head_lines(
         } else {
             String::new()
         };
+        // The lane glyph leads the row (DC-111): the status once the step has
+        // landed, the shared spinner frame while it is still in flight.
         let glyph = match spinning {
             Some((spin_idx, f)) if spin_idx == idx => SPINNER_FRAMES[f],
-            _ => ">",
+            _ => mark,
         };
         // A step with a running command shows its id and elapsed time
         // (task 111): the cancel target, in the line the user reads.
@@ -207,7 +213,7 @@ pub(crate) fn head_lines(
             })
             .unwrap_or_default();
         lines.push(TLine {
-            text: format!("{glyph} {} {mark}{auto_tag}{running_tag}", step.display),
+            text: format!("{glyph} {}{auto_tag}{running_tag}", step.display),
             kind,
         });
     }
@@ -253,17 +259,21 @@ pub(crate) fn turn_spinner_running(turn: &ActiveTurn) -> bool {
     turn_spinner_pending(turn) || turn_step_pending(turn)
 }
 
-/// The animated reasoning marker line: `> Reasoning <spinner frame>`. The
+/// The animated reasoning marker line: `⏺ Reasoning <spinner frame>`. The
 /// frame index cycles modulo [`SPINNER_FRAMES`].
 #[must_use]
 pub(crate) fn reasoning_head_line(frame: usize) -> TLine {
     TLine {
-        text: crate::i18n::ta(
-            "app-reasoning-2",
-            &[(
-                "arg1",
-                format!("{}", SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]),
-            )],
+        text: format!(
+            "{} {}",
+            TKind::Reasoning.glyph(),
+            crate::i18n::ta(
+                "app-reasoning-2",
+                &[(
+                    "arg1",
+                    format!("{}", SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]),
+                )],
+            )
         ),
         kind: TKind::Reasoning,
     }
@@ -480,12 +490,16 @@ pub(crate) fn last_raw_lines(text: &str, n: usize) -> &str {
     text
 }
 
-/// The transcript's tail line: the `> error: …` line of a failed turn (shown
+/// The transcript's tail line: the `✗ error: …` line of a failed turn (shown
 /// after the model's answer), if any.
 #[must_use]
 pub(crate) fn tail_line(error: Option<&str>) -> Option<TLine> {
     error.map(|err| TLine {
-        text: crate::i18n::ta("app-error-err", &[("err", format!("{err}"))]),
+        text: format!(
+            "{} {}",
+            TKind::Error.glyph(),
+            crate::i18n::ta("app-error-err", &[("err", format!("{err}"))])
+        ),
         kind: TKind::Error,
     })
 }
@@ -496,7 +510,11 @@ pub(crate) fn tail_line(error: Option<&str>) -> Option<TLine> {
 #[must_use]
 pub(crate) fn stopped_line(reason: Option<&FinishReason>) -> Option<TLine> {
     matches!(reason, Some(FinishReason::Stopped)).then(|| TLine {
-        text: crate::i18n::t("app-stopped").to_owned(),
+        text: format!(
+            "{} {}",
+            TKind::Notice.glyph(),
+            crate::i18n::t("app-stopped")
+        ),
         kind: TKind::Notice,
     })
 }
@@ -626,7 +644,7 @@ pub(crate) fn approval_line(command: &str, deferred: bool) -> Line<'static> {
 //
 // One invariant holds the panel's rendering together: **every composed line
 // fits its target width**. Before this, only the answer body was width-aware —
-// every head line (`> {prompt}`, `> ran: {command}`, `· {note}`) and the
+// every head line (`▌ {prompt}`, `▸ ran: {command}`, `· {note}`) and the
 // approval line were emitted at natural width and painted by a `Paragraph`
 // without `.wrap()`, so anything wider than the panel was silently clipped at
 // the right edge. The worst case was the approval prompt: the command you were
@@ -670,6 +688,58 @@ pub(crate) fn line_text(line: &Line<'_>) -> String {
         .iter()
         .map(|span| span.content.as_ref())
         .collect()
+}
+
+/// Render one composed line to the SGR bytes the VT understands (DC-111) —
+/// the commit path's copy of the overlay's styling, so the scrollback carries
+/// the same lanes the live transcript drew.
+///
+/// Each span opens its own SGR and the line's spans each close with a reset,
+/// so a lane's colour can never leak into the next one.
+#[must_use]
+pub(crate) fn line_to_ansi(line: &Line<'_>) -> String {
+    let mut out = String::new();
+    for span in &line.spans {
+        out.push_str(&sgr_for_style(span.style));
+        out.push_str(&span.content);
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+/// The SGR sequence a ratatui `Style` opens with, or `""` for a default style.
+/// Theme colours are emitted as truecolor: the grid maps the same palette back,
+/// so the committed line and the overlay agree exactly.
+fn sgr_for_style(style: Style) -> String {
+    let mut codes: Vec<String> = Vec::new();
+    match style.fg {
+        Some(ratatui::style::Color::Rgb(r, g, b)) => codes.push(format!("38;2;{r};{g};{b}")),
+        Some(ratatui::style::Color::Indexed(index)) => {
+            let (r, g, b) = theme::ansi_rgb(usize::from(index));
+            codes.push(format!("38;2;{r};{g};{b}"));
+        }
+        _ => {}
+    }
+    if style.add_modifier.contains(Modifier::BOLD) {
+        codes.push("1".to_owned());
+    }
+    if style.add_modifier.contains(Modifier::DIM) {
+        codes.push("2".to_owned());
+    }
+    if style.add_modifier.contains(Modifier::ITALIC) {
+        codes.push("3".to_owned());
+    }
+    if style.add_modifier.contains(Modifier::UNDERLINED) {
+        codes.push("4".to_owned());
+    }
+    if style.add_modifier.contains(Modifier::REVERSED) {
+        codes.push("7".to_owned());
+    }
+    if codes.is_empty() {
+        String::new()
+    } else {
+        format!("\x1b[{}m", codes.join(";"))
+    }
 }
 
 /// Group per-cell `(char, style)` runs into spans, merging neighbours with an
@@ -779,13 +849,73 @@ pub(crate) fn wrap_head_line(
         .collect()
 }
 
+/// The dim style of a lane's rail (DC-111): the gutter of every row that is
+/// not a lane's own first row. Defined by the theme, shared with the answer's
+/// rail so the two agree.
+#[must_use]
+pub(crate) fn rail_style() -> Style {
+    theme::rail_style()
+}
+
+/// The rail `HEAD_INDENT` cells wide that opens a lane's continuation row or
+/// an already-wrapped stream line (DC-111).
+#[must_use]
+pub(crate) fn rail_prefix(kind: TKind) -> String {
+    let mut text = String::from(kind.continuation());
+    for _ in 1..HEAD_INDENT {
+        text.push(' ');
+    }
+    text
+}
+
+/// One plain line behind a lane's rail (DC-111) — a stream whose marker was
+/// already printed on the row above it.
+#[must_use]
+pub(crate) fn rail_line(text: String, kind: TKind) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(rail_prefix(kind), rail_style()),
+        Span::styled(text, style_for(kind)),
+    ])
+}
+
+/// Give a wrapped lane line's continuation rows the lane rail (DC-111): the
+/// rows after the first drop their leading spaces for the lane's continuation
+/// glyph, so a lane that spans rows reads as one column instead of a ragged
+/// block. The first row keeps the marker `wrap_head_line` produced (the lane's
+/// own glyph, in the lane's own style).
+#[must_use]
+pub(crate) fn rail_rows(mut rows: Vec<Line<'static>>, kind: TKind) -> Vec<Line<'static>> {
+    for row in rows.iter_mut().skip(1) {
+        let Some(first) = row.spans.first_mut() else {
+            continue;
+        };
+        // `wrap_head_line` opens every continuation row with its indent as a
+        // single run of spaces; anything else is content and stays untouched.
+        let width = first.content.chars().count();
+        if width == 0 || !first.content.chars().all(|c| c == ' ') {
+            continue;
+        }
+        first.content = rail_prefix(kind).into();
+        first.style = rail_style();
+    }
+    rows
+}
+
+/// Wrap one head line at the shared indent and rail its continuation rows
+/// (DC-111) — the shape every transcript line in the overlay, the panel and
+/// the commit path shares.
+#[must_use]
+pub(crate) fn wrap_lane_line(line: Line<'static>, kind: TKind, width: usize) -> Vec<Line<'static>> {
+    rail_rows(wrap_head_line(line, HEAD_INDENT, width), kind)
+}
+
 /// The render-relevant head of a live or committed turn, fed to the one
 /// shared composer (DC-091) so the inline overlay, the side panel and the
 /// commit path cannot drift (DC-045/DC-019).
 pub(crate) struct TurnHead<'a> {
     /// The user's prompt (`""` when there is none).
     pub(crate) prompt: &'a str,
-    /// Whether the turn produced reasoning (the `> Reasoning…` marker).
+    /// Whether the turn produced reasoning (the `⏺ Reasoning…` marker).
     pub(crate) reasoning: bool,
     /// The tool steps, in event order.
     pub(crate) activity: &'a [ActivityEntry],
@@ -809,7 +939,7 @@ pub(crate) struct TurnHead<'a> {
     /// painted directly under the prompt — the user's own words, wrapping
     /// rather than eliding (requirement 9).
     pub(crate) lane: &'a str,
-    /// The queued assistant lines, in order (task 110): one `> queued: …`
+    /// The queued assistant lines, in order (task 110): one `│ queued: …`
     /// row each, directly under the lane.
     pub(crate) queued: &'a [String],
     /// AUTO is on (task 109, DC-096): the prompt's `>` marker and the lane's
@@ -852,7 +982,7 @@ impl<'a> TurnHead<'a> {
 /// The one width-aware head composer (DC-091): the turn's head lines — the
 /// prompt, the reasoning marker (with its uncollapsed stream), the tool steps
 /// and the notices — wrapped to `width` with a hanging indent under each
-/// marker. Returns the lines and the row of the live `> Reasoning…` marker
+/// marker. Returns the lines and the row of the live `⏺ Reasoning…` marker
 /// within them (the click target, DC-060).
 #[must_use]
 pub(crate) fn compose_turn_head(
@@ -869,7 +999,7 @@ pub(crate) fn compose_turn_head(
     );
     // The human lane (task 110, DC-095): the user's own live line and the
     // queued prompts ride directly under the prompt, so the transcript reads
-    // `> you: git status▌` where the user is typing. Spliced *before* the
+    // `▌ you: git status▌` where the user is typing. Spliced *before* the
     // marker arithmetic below, so the reasoning row stays correct.
     if !head.lane.is_empty() || !head.queued.is_empty() {
         let at = usize::from(tl.first().is_some_and(|line| line.kind == TKind::Prompt));
@@ -878,13 +1008,16 @@ pub(crate) fn compose_turn_head(
     // AUTO (task 109, DC-096): the prompt marker changes while the mode is
     // on, so a turn running with no prompts says so on its own first line —
     // in the live overlay, in the side panel, and in the transcript the user
-    // scrolls back through. The glyph rides *after* the two-character `> `
+    // scrolls back through. The glyph rides *after* the two-character `▌ `
     // marker, because the wrapper splits the marker off by character count
     // (a wide glyph in the marker itself would break the fit invariant).
     if head.go {
         if let Some(line) = tl.first_mut() {
             if line.kind == TKind::Prompt {
-                line.text = format!("> {GO_MARKER}{}", &line.text[1..]);
+                let lead = format!("{} ", TKind::Prompt.glyph());
+                if let Some(rest) = line.text.strip_prefix(&lead) {
+                    line.text = format!("{lead}{GO_MARKER} {rest}");
+                }
             }
         }
     }
@@ -900,15 +1033,17 @@ pub(crate) fn compose_turn_head(
         if Some(i) == marker_pos {
             marker_row = Some(out.len());
         }
-        out.extend(wrap_head_line(head_line_to_line(t), HEAD_INDENT, width));
+        out.extend(wrap_lane_line(head_line_to_line(t), t.kind, width));
     }
-    // The uncollapsed reasoning stream rides directly below its marker.
+    // The uncollapsed reasoning stream rides directly below its marker, behind
+    // the same rail (DC-111).
     if let Some(row) = marker_row {
         if !head.reasoning_stream.is_empty() {
-            let wrapped: Vec<Line<'static>> = wrapped_reasoning_lines(head.reasoning_stream, width)
-                .into_iter()
-                .map(|text| Line::styled(text, style_for(TKind::Reasoning)))
-                .collect();
+            let wrapped: Vec<Line<'static>> =
+                wrapped_reasoning_lines(head.reasoning_stream, width.saturating_sub(HEAD_INDENT))
+                    .into_iter()
+                    .map(|text| rail_line(text, TKind::Reasoning))
+                    .collect();
             out.splice(row + 1..row + 1, wrapped);
         }
     }
@@ -1115,7 +1250,7 @@ pub(crate) fn style_for(kind: TKind) -> Style {
         TKind::Notice => Style::default()
             .fg(theme::ansi(8))
             .add_modifier(Modifier::DIM),
-        // The lane is the user's live line (`> you: …`): loud bold red, so it
+        // The lane is the user's live line (`▌ you: …`): loud bold red, so it
         // can never be glanced over while the agent is still working — it is
         // the one row the user has to see to know their words landed. The
         // color is the theme's alert red (tuned per palette for contrast),

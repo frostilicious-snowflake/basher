@@ -37,7 +37,7 @@ pub struct Theme {
     /// Default text color.
     pub fg: UiColor,
     /// The alarm/attention color: red, but hand-tuned per palette so it keeps
-    /// a strong contrast against this theme's [`Self::bg`] (the live `> you:`
+    /// a strong contrast against this theme's [`Self::bg`] (the live `▌ you:`
     /// lane rides on it, and a red that vanishes into a dark background is
     /// worse than no color at all). Never use the raw [`ansi`] red for a
     /// line that *must* be seen.
@@ -225,6 +225,19 @@ pub fn fg() -> UiColor {
 #[must_use]
 pub fn alert() -> UiColor {
     current().alert
+}
+
+/// The dim style of the transcript's lane rail and other de-emphasised lane
+/// text (DC-111): the ANSI-8 grey at DIM weight.
+///
+/// One definition for the overlay, the panel and the committed scrollback, so
+/// the three cannot drift apart — `src/ai/markdown.rs` (the answer's rail) and
+/// `src/app/turn_render.rs` (the head's) both ask for it here.
+#[must_use]
+pub fn rail_style() -> ratatui::style::Style {
+    ratatui::style::Style::default()
+        .fg(ansi(8))
+        .add_modifier(ratatui::style::Modifier::DIM)
 }
 
 /// One entry of the active 16-color ANSI ramp (`index` wraps around 16, so an

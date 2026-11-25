@@ -2,7 +2,7 @@
 """PTY E2E for the human lane and the prompt queue (task 110, DC-095).
 
 While the agent works the user is no longer locked out: a Basher-owned lane
-(`> you: …▌`) sits under the prompt, its Enter routes through the same
+(`▌ you: …▌`) sits under the prompt, its Enter routes through the same
 `intent::route` as always (a shell command runs *now*, an assistant line is
 queued FIFO), a shell command the user typed holds a **step lease** the
 agent's `run_command` waits for, and a stop keeps the queue.
@@ -15,7 +15,7 @@ Four sessions, one per surface:
      wait for the user's own (e) — proved with a file only the user's command
      creates, which the agent's `cat` reads; two assistant lines are queued,
      counted in the strip, and run after the commit in order (c).
-  B. A stop: the queue survives it and is offered (`> queued: …` + the strip
+  B. A stop: the queue survives it and is offered (`│ queued: …` + the strip
      count), `Esc` never kills the command the *user* is running (d), and a
      `:`-command typed into the active lane runs its built-in instead of
      reaching the shell or the assistant (g, task 112/BR-009).
@@ -246,11 +246,11 @@ def run_session_a(checks):
     try:
         session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
         session.send("do the thing\r")
-        session.wait_for(lambda s: "> do the thing" in s.text(), timeout=20)
+        session.wait_for(lambda s: "▌ do the thing" in s.text(), timeout=20)
 
         # (a) Typing during the turn echoes in the lane; the PTY gets nothing.
         session.send(USER_ECHO)
-        echoed = session.wait_for(lambda s: f"> you: {USER_ECHO}" in s.text(), timeout=10)
+        echoed = session.wait_for(lambda s: f"▌ you: {USER_ECHO}" in s.text(), timeout=10)
         text = session.text()
         checks.append(("a: typing during a turn echoes in the lane", echoed, text[-500:]))
         checks.append(
@@ -327,7 +327,7 @@ def run_session_a(checks):
         )
         # (f) No lane row survives into the scrollback.
         session.pump(1.0)
-        lane_rows = [row for row in session.rows() if "> you:" in row]
+        lane_rows = [row for row in session.rows() if "▌ you:" in row]
         checks.append(
             (
                 "f: no lane row survives in the committed scrollback",
@@ -378,7 +378,7 @@ def run_session_b(checks):
         session.send("\x1b")
         session.pump(1.5)
         text = session.text()
-        still_running = "assistant:" in text and "> stopped" not in text
+        still_running = "assistant:" in text and "· stopped" not in text
         survived = session.wait_for(
             lambda s: any("SURVIVED-6" in row for row in s.rows()), timeout=25
         )
@@ -393,7 +393,7 @@ def run_session_b(checks):
         # The shell owns the tty again: now `Esc` stops the turn (and cancels
         # the *agent's* command — card 111).
         session.send("\x1b")
-        stopped = session.wait_for(lambda s: "> stopped" in s.text(), timeout=60)
+        stopped = session.wait_for(lambda s: "· stopped" in s.text(), timeout=60)
         checks.append(
             (
                 "d: a stop still stops the turn once the shell is back",
@@ -405,8 +405,8 @@ def run_session_b(checks):
         # The queue is kept and offered — and not drained automatically.
         session.pump(1.5)
         text = session.text()
-        offered = "> queued: kept prompt" in text and "1 queued" in text
-        not_drained = not has_row(session, "> kept prompt")
+        offered = "│ queued: kept prompt" in text and "1 queued" in text
+        not_drained = not has_row(session, "▌ kept prompt")
         checks.append(
             (
                 "d: a stop keeps the queue and offers it",
@@ -429,8 +429,8 @@ def run_session_b(checks):
             (
                 "g: a `:`-command in the lane runs its built-in, not the assistant",
                 readonly
-                and not has_row(session, "> :ro")
-                and "> queued: kept prompt" in text,
+                and not has_row(session, "▌ :ro")
+                and "│ queued: kept prompt" in text,
                 text[-500:],
             )
         )
@@ -450,7 +450,7 @@ def run_session_b(checks):
         checks.append(
             (
                 "g2: a `:settings` in the lane opens the panel with no assistant turn",
-                opened and "> :settings" not in text,
+                opened and "▌ :settings" not in text,
                 text[-500:],
             )
         )
@@ -458,7 +458,7 @@ def run_session_b(checks):
         # Enter runs the next queued prompt (the offer's promise): the queued
         # line becomes a turn of its own, with its own transcript row.
         session.send("\r")
-        ran = session.wait_for(lambda s: has_row(s, "> kept prompt"), timeout=60)
+        ran = session.wait_for(lambda s: has_row(s, "▌ kept prompt"), timeout=60)
         checks.append(
             (
                 "d: Enter runs the next queued prompt",
@@ -488,17 +488,17 @@ def scripted_turn_rows(root, use_lane):
     try:
         session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
         session.send("do the thing\r")
-        session.wait_for(lambda s: "> do the thing" in s.text(), timeout=20)
+        session.wait_for(lambda s: "▌ do the thing" in s.text(), timeout=20)
         if use_lane:
             # The lane is opened, edited, and submitted *during* the turn —
             # then it is empty again when the commit happens.
             session.send(USER_ECHO)
-            session.wait_for(lambda s: f"> you: {USER_ECHO}" in s.text(), timeout=10)
+            session.wait_for(lambda s: f"▌ you: {USER_ECHO}" in s.text(), timeout=10)
             session.send("\r")
             session.wait_for(lambda s: has_row(s, "HUMAN-LANE-OK"), timeout=15)
         session.wait_for(lambda s: "TURN-ONE-DONE" in s.text(), timeout=90)
         session.pump(2.0)
-        return transcript_rows(session, "> do the thing")
+        return transcript_rows(session, "▌ do the thing")
     finally:
         try:
             session.quit()
@@ -529,7 +529,7 @@ def run_control_sessions(checks):
                 "f: the shell's prompt follows the transcript (no blank row)",
                 rows_c is not None
                 and rows_c[-1].strip() != ""
-                and all("> you:" not in row for row in rows_c),
+                and all("▌ you:" not in row for row in rows_c),
                 f"rows: {rows_c}",
             )
         )

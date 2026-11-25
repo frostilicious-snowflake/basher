@@ -233,10 +233,10 @@ def answer_rows_width(width):
     current = ""
     for word in ANSWER.split():
         if current and len(current) + 1 + len(word) > max_len:
-            rows.append("  " + current)
+            rows.append("│ " + current)
             current = ""
         current = word if not current else current + " " + word
-    rows.append("  " + current)
+    rows.append("│ " + current)
     return rows
 
 
@@ -319,7 +319,7 @@ def run_stub_matrix(width, height, stub):
         )
 
         expected = answer_rows_width(width)
-        got = [row for row in session.rows() if row.startswith("  ") and row.strip()]
+        got = [row for row in session.rows() if row.startswith("│ ") and row.strip()]
         answer_detected = [row for row in got if "Your home" in row or "home directory" in row]
         check(
             checks,

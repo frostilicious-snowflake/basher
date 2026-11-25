@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """PTY probe for task 070 (DC-060): the turn's prompt stays visible and the
-`> Reasoning…` marker is a click target.
+`⏺ Reasoning…` marker is a click target.
 
 Checks, in one session with a stub LLM:
 
   1. DURING the turn the screen shows the user's prompt as the first
-     transcript line (`> my prompt line`), followed by the `> Reasoning`
+     transcript line (`▌ my prompt line`), followed by the `> Reasoning`
      marker — the user's own words are visible while the AI thinks.
   2. A left click on the marker's row reveals the streamed reasoning text
      (Tab does the same; the click must not require the keyboard).
@@ -180,8 +180,8 @@ class Session:
         os.close(self.master)
 
 
-PROMPT_LINE = "> my prompt line"
-MARKER_RE = re.compile(r"^> Reasoning")
+PROMPT_LINE = "▌ my prompt line"
+MARKER_RE = re.compile(r"^⏺ Reasoning")
 REASON_TEXT = "R1 R2 R3"
 
 

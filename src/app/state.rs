@@ -50,7 +50,7 @@ pub(crate) enum TKind {
     /// The user's submitted prompt line, first in the transcript
     /// (accent-styled so it can never be mistaken for the shell prompt).
     Prompt,
-    /// The `> Reasoning…` marker (dim).
+    /// The `⏺ Reasoning…` marker (dim).
     Reasoning,
     /// A tool step that succeeded (green `✓`).
     ToolOk,
@@ -60,17 +60,58 @@ pub(crate) enum TKind {
     ToolRun,
     /// An inline loop notice (dim).
     Notice,
-    /// The user's own live line in the human lane (`> you: …`, task 110,
+    /// The user's own live line in the human lane (`▌ you: …`, task 110,
     /// DC-095): loud bold red, because it is the user's words and the one row
     /// that must not be glanced over while the agent works.
     Lane,
-    /// A queued assistant line (`> queued: …`, task 110): the user's words
+    /// A queued assistant line (`│ queued: …`, task 110): the user's words
     /// too, dim because they are waiting their turn.
     Queue,
     /// A failed turn's final line (red).
     Error,
     /// The inline approval prompt (reverse video).
     Approval,
+}
+
+impl TKind {
+    /// The lane's glyph in the transcript's two-cell gutter (DC-111): the
+    /// first cell of a lane's row, replaced by [`Self::continuation`] on the
+    /// wrapped rows that follow it.
+    ///
+    /// Every glyph here is one display cell and widely covered by monospace
+    /// fonts (`▌`, `│` and `·` are already shipped by the transcript and the
+    /// settings panel) — a lane marker that renders as a tofu box would be
+    /// worse than no marker at all.
+    #[must_use]
+    pub(crate) fn glyph(self) -> &'static str {
+        match self {
+            // The user's own words are the bar *they* own — the loudest cell
+            // on screen (the style does the rest).
+            TKind::Prompt | TKind::Lane => "▌",
+            // The queue is the user's words too, but waiting: a thin rail.
+            TKind::Queue => "│",
+            TKind::Reasoning => "⏺",
+            // A tool step: a command while it runs, its result once it lands.
+            TKind::ToolRun => "▸",
+            TKind::ToolOk => "✓",
+            TKind::ToolFail => "✗",
+            TKind::Notice => "·",
+            TKind::Error => "✗",
+            TKind::Approval => "?",
+        }
+    }
+
+    /// The glyph a *wrapped* row of this lane carries after its first row
+    /// (DC-111): a continuous rail, so a lane that spans rows reads as one
+    /// column instead of a ragged block. The user's own lanes keep their bar;
+    /// every other lane uses the thin rail.
+    #[must_use]
+    pub(crate) fn continuation(self) -> &'static str {
+        match self {
+            TKind::Prompt | TKind::Lane => "▌",
+            _ => "│",
+        }
+    }
 }
 
 /// One transcript line: its text plus the visual role that styles it.
@@ -116,7 +157,7 @@ pub(crate) struct RunningCommand {
     pub(crate) call_id: String,
     /// The service's process id (`2026…-e2cdfd`) — the `kill_process` target.
     pub(crate) process_id: String,
-    /// The command text (the `> ran: …` line's, for notices).
+    /// The command text (the `▸ ran: …` line's, for notices).
     pub(crate) command: String,
     /// When the `CommandStarted` event landed (the head's elapsed time).
     pub(crate) started_at: Instant,
@@ -145,7 +186,7 @@ pub(crate) struct ActiveTurn {
     /// bounded window (DC-069) keep the styling of a construct that opened
     /// above its cut, without scanning the answer in `draw`.
     pub(crate) answer_context: crate::ai::markdown::BlockContext,
-    /// Whether the `> Reasoning…` marker line shows. Initialized to `true` at
+    /// Whether the `⏺ Reasoning…` marker line shows. Initialized to `true` at
     /// turn start (immediate visible feedback below the command) and stays
     /// true once a reasoning delta arrives.
     pub(crate) reasoning: bool,

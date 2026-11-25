@@ -21,8 +21,8 @@ Checks:
   5. `Alt+S` is refused during a turn: the settings pane takes the whole
      terminal, so it would hide the running turn (a notice instead).
   6. `Esc` stops the answer mid-stream: the transcript commits with a dim
-     `> stopped` line and the answer never completes.
-  7. A stop *before* the first token also says `> stopped` (this used to
+     `· stopped` line and the answer never completes.
+  7. A stop *before* the first token also says `· stopped` (this used to
      leave a bare head — "the AI was aborted" with no explanation).
 
 Stub LLM only: no real calls.
@@ -43,7 +43,7 @@ ALT_S = "\x1bs"
 
 PALETTE_HEADER = "commands — type to filter"
 SETTINGS_MARKER = "Tab section"
-STOPPED = "> stopped"
+STOPPED = "· stopped"
 STOP_REFUSAL = "Esc stops it first"
 TURN_SEGMENT = "assistant: working"
 STOP_KEY = "Esc stops"
@@ -146,7 +146,7 @@ def main():
         text = session.text()
         checks.append(
             (
-                "Esc stops the answer mid-stream (`> stopped`)",
+                "Esc stops the answer mid-stream (`· stopped`)",
                 STOPPED in text and "word39" not in text,
                 f"last word: {last_word(text)}; {text[-400:]}",
             )
@@ -183,7 +183,7 @@ def main():
         session2.pump(1.0)
         checks.append(
             (
-                "a stop before the answer says `> stopped`",
+                "a stop before the answer says `· stopped`",
                 stopped,
                 f"{session2.text()[-400:]}",
             )

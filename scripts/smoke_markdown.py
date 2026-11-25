@@ -104,40 +104,40 @@ def main():
 
         checks.append(
             ("the heading keeps its marker and shows the level",
-             "  # Title here" in body and "  ## Steps" in body, body[-400:])
+             "│ # Title here" in body and "│ ## Steps" in body, body[-400:])
         )
         checks.append(
             ("soft-wrapped prose reflows onto one line",
-             "  Body text the model wrapped across two source lines." in body,
+             "│ Body text the model wrapped across two source lines." in body,
              body[-400:])
         )
         checks.append(
             ("numbered and nested lists keep their structure",
-             "  1. first" in body
-             and "  2. second" in body
-             and "  • bullet one" in body
-             and "    • nested bullet" in body,
+             "│ 1. first" in body
+             and "│ 2. second" in body
+             and "│ • bullet one" in body
+             and "│   • nested bullet" in body,
              body[-400:])
         )
         checks.append(
             ("task boxes render",
-             "  [x] checked" in body and "  [ ] unchecked" in body, body[-400:])
+             "│ [x] checked" in body and "│ [ ] unchecked" in body, body[-400:])
         )
         checks.append(
             ("a fenced block is labelled and barred, and keeps its indentation",
-             "  · rust" in body
-             and "  | fn main() {" in body
-             and '  |     let x = 1;' in body,
+             "│ · rust" in body
+             and "│ | fn main() {" in body
+             and '│ |     let x = 1;' in body,
              body[-400:])
         )
         checks.append(
-            ("a quote gets its marker", "  > quoted" in body, body[-400:])
+            ("a quote gets its marker", "│ > quoted" in body, body[-400:])
         )
-        table = [r for r in rows if re.match(r"^\s+col", r) or re.match(r"^\s+─", r)]
+        table = [r for r in rows if re.match(r"^│\s*col", r) or re.match(r"^│\s*─", r)]
         aligned = (
-            any(r.strip().startswith("col") and "note" in r for r in rows)
+            any(r.strip().startswith("│ col") and "note" in r for r in rows)
             and any("alpha" in r for r in rows)
-            and any(set(r.strip()) <= {"─", " "} and "─" in r for r in rows)
+            and any(set(r.strip().lstrip("│ ")) <= {"─", " "} and "─" in r for r in rows)
         )
         checks.append(
             ("the table renders with aligned columns and a header rule",
@@ -145,7 +145,7 @@ def main():
         )
         checks.append(
             ("a horizontal rule renders and blocks are separated by blank lines",
-             "  ────────────────" in body and "\n\n" in body, body[-400:])
+             "│ ────────────────" in body and "\n\n" in body, body[-400:])
         )
 
         # ---- a table with wide glyphs, emoji and an over-long cell ----
@@ -158,7 +158,7 @@ def main():
         # the same place (both prefixes are ASCII, so the char index *is* the
         # screen column).
         header_at = next(
-            (r.index("notes") for r in rows if r.strip().startswith("feature")), -1
+            (r.index("notes") for r in rows if r.strip().lstrip("│ ").startswith("feature")), -1
         )
         # (The first table's header is measured by the earlier check.)
         body_at = next(

@@ -807,7 +807,7 @@ fn run_command(
     let started_at = Instant::now();
     let mut outcome = api.start_command(session_id, command, budget.min(MAX_INLINE_WAIT))?;
 
-    // The id exists: publish it now (the UI shows `> ran: … (pid …, …s)`
+    // The id exists: publish it now (the UI shows `▸ ran: … (pid …, …s)`
     // and can cancel from the UI thread — this call is blocked in a poll,
     // it cannot kill anything itself).
     if let (Some(emit), Some(call_id)) = (&ctx.on_event, &ctx.call_id) {

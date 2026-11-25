@@ -28,9 +28,9 @@ use super::{
     lane_head_lines, last_raw_lines, overlay_anchor_clamped, overlay_anchor_row, overlay_area,
     overlay_reasoning_screen_row, paint_ai_row, paint_ghost_buf, paint_panel, palette_view_lines,
     panel_reasoning_screen_row, queue_offer_line, resume_view_lines, split_areas, stopped_line,
-    strip_ansi_text, style_for, tail_line, turn_spinner_pending, undo_view_lines, wrap_head_line,
+    strip_ansi_text, style_for, tail_line, turn_spinner_pending, undo_view_lines, wrap_lane_line,
     wrapped_reasoning_lines, AiRow, GhostView, ModalTransition, Overlay, PaneFocus, TKind,
-    TurnHead, HEAD_INDENT, PANEL_GAP_COLS, SHELL_EXITED_POLL, SPINNER_FRAMES, SPINNER_TICK,
+    TurnHead, PANEL_GAP_COLS, SHELL_EXITED_POLL, SPINNER_FRAMES, SPINNER_TICK,
 };
 
 impl App {
@@ -241,7 +241,7 @@ impl App {
         let picker = self.picker_rect(&overlay, main_area);
         let modal_transition = self.modal_transition(picker);
 
-        // The `> Reasoning…` markers' absolute screen rows (DC-060): stored
+        // The `⏺ Reasoning…` markers' absolute screen rows (DC-060): stored
         // here, between the compose and the draw, so the mouse handler can
         // hit-test them without recomposing the overlay (the same pattern as
         // the topbar's `hovered`).
@@ -702,14 +702,14 @@ impl App {
             let mut lines: Vec<Line<'static>> =
                 lane_head_lines(&lane_text, &queued, self.go_mode())
                     .into_iter()
-                    .flat_map(|line| wrap_head_line(head_line_to_line(&line), HEAD_INDENT, width))
+                    .flat_map(|line| wrap_lane_line(head_line_to_line(&line), line.kind, width))
                     .collect();
             // The offer (task 110, DC-095): a stop, a denial or an error keeps
             // the queue in the user's hands, and this line says which keys.
             if !queued.is_empty() {
-                lines.extend(wrap_head_line(
+                lines.extend(wrap_lane_line(
                     Line::styled(queue_offer_line(queued.len()), auto_tag_style()),
-                    HEAD_INDENT,
+                    TKind::Notice,
                     width,
                 ));
             }
@@ -815,7 +815,7 @@ impl App {
         lines.extend(crate::ai::markdown::indent_ratatui_lines(answer_lines));
         crate::trace::micros("overlay answer", answer_at.elapsed());
         if let Some(tail) = tail_line(error).or_else(|| stopped_line(turn.reason.as_ref())) {
-            lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
+            lines.extend(wrap_lane_line(head_line_to_line(&tail), tail.kind, width));
         }
         // The inline approval prompt (always visible, at the bottom): the
         // shared gate composer wraps it so the command is fully readable

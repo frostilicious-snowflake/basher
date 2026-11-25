@@ -7,11 +7,11 @@ must cancel the *command*, not only the thinking. The stub model starts
 long-polls); the harness then presses `Esc` and checks the whole path:
 
   1. The head shows the running command with its process id
-     (`> ran: sleep 45 (pid …)`) — `CommandStarted` reached the UI before
+     (`▸ ran: sleep 45 (pid …)`) — `CommandStarted` reached the UI before
      the poll loop settled.
   2. The cancel notice appears promptly (the UI thread sends the
      `kill_process`; the blocked tool call cannot).
-  3. The turn commits with `> stopped` — the stop flag ends the turn at the
+  3. The turn commits with `· stopped` — the stop flag ends the turn at the
      next round boundary (no further model round), and the cancelled step is
      committed with its mark, so the work is not erased.
   4. No orphan: `:kill` at the prompt reports no running commands. `sleep 45`
@@ -192,17 +192,17 @@ def main():
         # The stop flag ends the turn at the next round boundary (the model
         # is not asked again), and the cancelled step is committed with its
         # mark — the work is not erased (task 086's precedent).
-        committed = session.wait_for(lambda s: "> stopped" in s.text(), timeout=60)
+        committed = session.wait_for(lambda s: "· stopped" in s.text(), timeout=60)
         session.pump(1.0)
         text = session.text()
         checks.append(
             (
-                "the turn commits with `> stopped`",
+                "the turn commits with `· stopped`",
                 committed,
                 text[-600:],
             )
         )
-        stepped = re.search(r"ran: sleep 45 [✓✗]", text) is not None
+        stepped = re.search(r"[✓✗] ran: sleep 45", text) is not None
         checks.append(
             (
                 "the cancelled step is committed with its mark (not erased)",

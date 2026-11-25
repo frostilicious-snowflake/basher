@@ -1184,16 +1184,23 @@ pub fn to_ansi_lines_wrapped(md: &[MdLine], width: usize) -> Vec<String> {
     out
 }
 
-/// The uniform indent prepended to every non-blank answer line (task 011),
-/// so the model's answer reads as a block distinct from shell output.
+/// The lane rail that opens every non-blank answer line (task 011, amended by
+/// DC-111): the answer is the assistant's lane, so its two-cell gutter is the
+/// rail rather than two plain spaces.
 ///
-/// Two plain spaces, chosen over a glyph bar (e.g. `▎`): the bar's
-/// East-Asian width is ambiguous — it renders two cells wide on
-/// CJK-oriented terminals and one elsewhere, which would misalign the
-/// answer block between the live overlay, the scrollback copy, and the
-/// terminal's own wrap. Spaces are unambiguous in every locale and keep
-/// the overlay/commit agreement trivially exact.
-pub const ANSWER_INDENT: &str = "  ";
+/// Task 011 chose two plain spaces over a glyph bar (e.g. `▎`) because a bar's
+/// East-Asian width is ambiguous — two cells on CJK-oriented terminals, one
+/// elsewhere — which would misalign the block between the live overlay, the
+/// scrollback copy and the terminal's own wrap. DC-111 supersedes that on the
+/// owner's request: the rail *is* the lane, and the transcript is read by its
+/// left column. `│` is the light rail every monospace font the project can
+/// reach ships (Menlo, SF Mono, Courier New), and one cell wide on every
+/// terminal that does not opt into ambiguous-wide — where it would leave the
+/// block one cell off, not broken.
+///
+/// Still exactly two cells, so every width budget and the row-for-row
+/// agreement between the overlay, the panel and the commit are unchanged.
+pub const ANSWER_INDENT: &str = "│ ";
 
 /// Prepend [`ANSWER_INDENT`] to every non-blank line (ratatui target).
 /// Blank lines stay blank so the block's paragraph spacing is preserved.
@@ -1210,17 +1217,17 @@ pub fn indent_ratatui_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
                 line
             } else {
                 let mut spans = line.spans;
-                spans.insert(0, Span::raw(ANSWER_INDENT));
+                spans.insert(0, Span::styled(ANSWER_INDENT, theme::rail_style()));
                 Line::from(spans)
             }
         })
         .collect()
 }
 
-/// Prepend [`ANSWER_INDENT`] to every non-blank line (ANSI target). The
-/// indent is plain text: it takes no SGR of its own, so a styled line's
-/// codes start after the spaces and the reset at the line end covers only
-/// the styled part (as before).
+/// Prepend [`ANSWER_INDENT`] to every non-blank line (ANSI target). The rail
+/// carries the theme's dim grey (`2;90`, the same colour `theme::rail_style`
+/// gives the overlay) and is reset immediately, so a styled span's own SGR
+/// still starts the line's text.
 #[must_use]
 pub fn indent_ansi_lines(lines: Vec<String>) -> Vec<String> {
     lines
@@ -1229,8 +1236,10 @@ pub fn indent_ansi_lines(lines: Vec<String>) -> Vec<String> {
             if line.is_empty() {
                 line
             } else {
-                let mut out = String::with_capacity(line.len() + ANSWER_INDENT.len());
+                let mut out = String::with_capacity(line.len() + ANSWER_INDENT.len() + 12);
+                out.push_str("\x1b[2;90m");
                 out.push_str(ANSWER_INDENT);
+                out.push_str("\x1b[0m");
                 out.push_str(&line);
                 out
             }
@@ -2443,18 +2452,27 @@ mod tests {
             "a\x1b[1mbold\x1b[0m".to_owned(),
         ];
         let indented = indent_ansi_lines(lines);
-        assert_eq!(indented[0], format!("{ANSWER_INDENT}hello"));
+        // The rail carries the theme's dim grey and is reset before the
+        // line's own text (DC-111).
+        assert_eq!(
+            indented[0],
+            format!("\x1b[2;90m{ANSWER_INDENT}\x1b[0mhello")
+        );
         assert_eq!(indented[1], "");
-        // The SGR codes start after the plain-space indent and the reset
-        // still closes the line.
-        assert_eq!(indented[2], format!("{ANSWER_INDENT}a\x1b[1mbold\x1b[0m"));
+        // The rail's reset returns to the default, and the line's own SGR
+        // still opens (and closes) after it.
+        assert_eq!(
+            indented[2],
+            format!("\x1b[2;90m{ANSWER_INDENT}\x1b[0ma\x1b[1mbold\x1b[0m")
+        );
     }
 
     #[test]
-    fn indent_is_two_plain_spaces() {
-        // The choice is documented on `ANSWER_INDENT` (spaces over a glyph
-        // bar: the bar's East-Asian width is ambiguous across terminals).
-        assert_eq!(ANSWER_INDENT, "  ");
+    fn indent_is_the_two_cell_lane_rail() {
+        // Documented on `ANSWER_INDENT` (DC-111 supersedes task 011's two
+        // spaces): the rail is the lane, and it is still exactly two cells,
+        // so no width budget moved.
+        assert_eq!(ANSWER_INDENT, "│ ");
         assert_eq!(ANSWER_INDENT.chars().count(), 2);
     }
 

@@ -101,7 +101,7 @@ def settle(session, timeout=90):
     return session.wait_for(
         lambda s: "assistant:" not in s.text()
         and APPROVAL not in s.text()
-        and "> you:" not in s.text(),
+        and "▌ you:" not in s.text(),
         timeout=timeout,
     )
 
@@ -185,7 +185,7 @@ def main():
         # ---- 2. `A` trusts the exact command for this session. ----
         session.send("A")
         allowed = session.wait_for(
-            lambda s: f"ran: {DANGEROUS} ✓" in s.text(), timeout=90
+            lambda s: f"✓ ran: {DANGEROUS}" in s.text(), timeout=90
         )
         # The notice is a full row of the settled screen: the raw byte stream
         # cannot be used for it, because the renderer only rewrites the cells
@@ -213,7 +213,7 @@ def main():
         checks.append(
             (
                 "2: the step keeps the head's auto mark",
-                f"ran: {DANGEROUS} ✓ ⚙ auto-approved" in session.text(),
+                f"✓ ran: {DANGEROUS} ⚙ auto-approved" in session.text(),
                 session.text()[-600:],
             )
         )

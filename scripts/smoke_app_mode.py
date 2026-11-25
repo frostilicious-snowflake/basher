@@ -451,7 +451,7 @@ def main():
             session2.pump(0.3)
             session2.send("explain the widget\r")
             started = session2.wait_for(
-                lambda s: "Reasoning" in s.text() or "> explain" in s.text(),
+                lambda s: "Reasoning" in s.text() or "▌ explain" in s.text(),
                 timeout=10,
             )
             # Close the panel again: the running turn has no surface on screen

@@ -177,7 +177,7 @@ const PANEL_SCROLL_STEP: usize = 5;
 /// the rows used.
 const PANEL_PROMPT_MAX_ROWS: usize = 3;
 /// The hanging indent of a wrapped head line's continuations: the width of
-/// the two-cell marker (`> `, `· `) every head line starts with (DC-091).
+/// the two-cell marker (`▌ `, `· `) every head line starts with (DC-091).
 const HEAD_INDENT: usize = 2;
 /// The approval line's marker (`allow? [y/N/d/a] `): the hanging indent a
 /// wrapped approval command's continuations align under, so the command you
@@ -347,7 +347,7 @@ pub(crate) struct PanelTurn {
     /// The turn's final error, when it failed.
     error: Option<String>,
     /// The user stopped this turn (task 086, DC-073): the panel shows the same
-    /// dim `> stopped` line as the inline transcript.
+    /// dim `· stopped` line as the inline transcript.
     stopped: bool,
     /// The answer was clipped to its last [`PANEL_TURN_MAX_CHARS`] characters:
     /// the panel renders a visible `… (truncated)` marker (defect F), so a
@@ -361,13 +361,13 @@ pub(crate) struct PanelView {
     header: Line<'static>,
     /// The transcript (already windowed to the visible tail).
     body: Vec<Line<'static>>,
-    /// The prompt editor rows (`> …` with the reverse-video caret), bottom
+    /// The prompt editor rows (`▸ …` with the reverse-video caret), bottom
     /// aligned in the panel.
     input: Vec<Line<'static>>,
     /// The caret's `(column, row)` relative to the panel's inner area (the
     /// frame's border excluded).
     cursor: (u16, u16),
-    /// The row (within `body`, 0-based) of the live turn's `> Reasoning…`
+    /// The row (within `body`, 0-based) of the live turn's `⏺ Reasoning…`
     /// marker, when it is visible in the window — the left-click target for
     /// toggling the streamed reasoning (DC-060).
     reasoning_row: Option<usize>,
@@ -547,11 +547,11 @@ struct App {
     /// The topbar segment under the mouse (hover highlight); `None` when
     /// the pointer is not over a clickable segment.
     hovered: Option<TopbarAction>,
-    /// The absolute screen row of the inline transcript's `> Reasoning…`
+    /// The absolute screen row of the inline transcript's `⏺ Reasoning…`
     /// marker from the last draw (the left-click target, DC-060); `None`
     /// when no turn transcript (or its marker) is on screen.
     overlay_reasoning_row: Option<u16>,
-    /// The absolute screen row of the side panel's `> Reasoning…` marker
+    /// The absolute screen row of the side panel's `⏺ Reasoning…` marker
     /// from the last draw (the left-click target, DC-060); `None` when the
     /// panel is closed or its marker is outside the visible window.
     panel_reasoning_row: Option<u16>,
@@ -1896,7 +1896,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     // without tracking, the wheel scrolls basher's own
                     // viewport (today's behavior). DC-060: routed while a
                     // turn runs too — the topbar, the side panel, and the
-                    // transcript's `> Reasoning…` marker stay reachable,
+                    // transcript's `⏺ Reasoning…` marker stay reachable,
                     // and forwarding to a mouse-tracking app is unchanged.
                     let mode = app.state.mouse_mode();
                     let (width, height) = app
@@ -2026,7 +2026,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             }
                             MouseRoute::Ignore => {
                                 // DC-060: while a turn runs, a left click on
-                                // the inline transcript's `> Reasoning…`
+                                // the inline transcript's `⏺ Reasoning…`
                                 // marker toggles the streamed reasoning (the
                                 // marker's row is composed and stored by
                                 // `draw`).
@@ -3693,7 +3693,7 @@ impl App {
     /// The panel's transcript lines, oldest first: the committed panel turns
     /// and then the live turn, all rendered with the inline path's renderer
     /// (DC-045) so the conversation reads the same wherever it appears.
-    /// Returns the lines and the index of the live turn's `> Reasoning…`
+    /// Returns the lines and the index of the live turn's `⏺ Reasoning…`
     /// marker within them (the click target, DC-060), if any.
     fn panel_body_lines(&self, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -6088,7 +6088,7 @@ impl App {
             }
         }
 
-        // A failed turn leaves a persistent `> error: …` line in the
+        // A failed turn leaves a persistent `✗ error: …` line in the
         // committed transcript (replacing the old one-line notice flash).
         //
         // The queue (task 110, DC-095): a clean end hands the next queued
@@ -6110,15 +6110,17 @@ impl App {
     fn commit_transcript(&mut self, turn: &ActiveTurn, reason: Option<&FinishReason>) {
         let error = error_of(reason);
 
-        // The committed transcript: the plain head (the user's prompt, the
-        // reasoning marker, tool steps, notices — DC-060), the model's answer
-        // rendered as markdown (ANSI/SGR bytes the grid themes automatically),
-        // and — on a failed turn — the final error line.
+        // The committed transcript: the head (the user's prompt, the reasoning
+        // marker, tool steps, notices — DC-060/DC-111) rendered to the same SGR
+        // the overlay drew, the model's answer rendered as markdown (ANSI/SGR
+        // bytes the grid themes automatically), and — on a failed turn — the
+        // final error line. The head used to be flattened with `line_text`,
+        // which is why the scrollback had no lanes; DC-111 fixes that.
         let term_width_u16 = self.terminal.size().map(|s| s.width).unwrap_or(80);
         let term_width = usize::from(term_width_u16);
         let width = usize::from(self.config.ui.content_width(term_width_u16));
         // No spinner frame: the turn is over, so the committed head is
-        // deterministic (a step stopped mid-flight stays `> …`, never a
+        // deterministic (a step stopped mid-flight stays `▸ …`, never a
         // stray frame — task 105). The shared composer wraps the head with
         // its hanging indent (DC-091), so the scrollback copy agrees with the
         // overlay and the panel row for row (DC-045/DC-019).
@@ -6126,7 +6128,7 @@ impl App {
         let mut body: Vec<String> = compose_turn_head(width, &head)
             .0
             .iter()
-            .map(line_text)
+            .map(line_to_ansi)
             .collect();
         // The compaction that ran before this turn (task 022): committed at
         // the top of the transcript, wrapped like a head line so it agrees
@@ -6134,7 +6136,7 @@ impl App {
         if let Some(note) = &turn.compaction {
             let note_lines: Vec<String> = compaction_note_lines(note, width)
                 .iter()
-                .map(line_text)
+                .map(line_to_ansi)
                 .collect();
             body.splice(0..0, note_lines);
         }
@@ -6158,7 +6160,7 @@ impl App {
             crate::ai::markdown::to_ansi_lines_wrapped(&answer_md, render_width);
         body.extend(crate::ai::markdown::indent_ansi_lines(answer_wrapped));
         if let Some(tail) = tail_line(error).or_else(|| stopped_line(reason)) {
-            body.push(tail.text);
+            body.push(line_to_ansi(&head_line_to_line(&tail)));
         }
         // Word-wrap every committed line at the *current* terminal width
         // before injection (generalizing the task-011 reasoning wrap): the
@@ -6580,7 +6582,7 @@ mod tests {
     }
 
     /// The head shows a running command's pid and elapsed time
-    /// (`> ran: sleep 45 (pid p-1, 12s)`), paired by the `run_command`
+    /// (`▸ ran: sleep 45 (pid p-1, 12s)`), paired by the `run_command`
     /// call id.
     #[test]
     fn the_head_shows_the_running_command_pid_and_elapsed() {
@@ -7246,7 +7248,7 @@ mod tests {
     fn the_panel_input_line_keeps_the_caret() {
         let (rows, cursor) = panel_input_line("hello", 5, 20, true, PANEL_PROMPT_MAX_ROWS);
         assert_eq!(rows.len(), 1);
-        assert_eq!(line_text(&rows[0]), "> hello ");
+        assert_eq!(line_text(&rows[0]), "▌ hello ");
         assert_eq!(cursor, (7, 0));
         // A caret inside the buffer is a reverse-video cell at its position.
         let (rows, cursor) = panel_input_line("hello", 2, 20, true, PANEL_PROMPT_MAX_ROWS);
@@ -7273,7 +7275,7 @@ mod tests {
             PANEL_PROMPT_MAX_ROWS - 1,
             "the caret keeps the bottom row"
         );
-        assert_eq!(rows[0].spans[0].content.as_ref(), "> ");
+        assert_eq!(rows[0].spans[0].content.as_ref(), "▌ ");
         assert_eq!(rows[1].spans[0].content.as_ref(), "  ", "a hanging indent");
         // Degenerate width: still a caret cell, no panic.
         let (rows, _) = panel_input_line("hello", 5, 2, true, PANEL_PROMPT_MAX_ROWS);
@@ -7315,21 +7317,28 @@ mod tests {
                     line_text(line)
                 );
             }
-            let flat = flat_text(&lines);
+            // The lane markers are the gutter, not content: drop them and
+            // every word of the head must survive the wrap whole.
+            let flat: String = flat_text(&lines)
+                .split_whitespace()
+                .filter(|word| !matches!(*word, "▌" | "│" | "·" | "✓" | "✗" | "▸" | "⏺"))
+                .collect::<Vec<_>>()
+                .join(" ");
             assert!(
-                flat.contains(&format!("> {prompt}")),
+                flat.contains(prompt),
                 "the prompt survives whole at {width}: {flat}"
             );
             assert!(flat.contains(command), "the command survives at {width}");
             assert!(flat.contains(note), "the note survives at {width}");
-            // The marker leads row one; continuations align under the text.
-            assert_eq!(lines[0].spans[0].content.as_ref(), "> ");
+            // The lane glyph leads row one; every other row opens with the
+            // lane's two-cell gutter too (its own glyph, or the rail).
+            assert_eq!(lines[0].spans[0].content.as_ref(), "▌ ");
             assert!(
-                lines.iter().skip(1).all(|line| {
+                lines.iter().all(|line| {
                     let first = line.spans[0].content.as_ref();
-                    first == "  " || first == "> " || first == "· "
+                    first.chars().count() == 2 && first.ends_with(' ')
                 }),
-                "every row starts with its marker or the hanging indent"
+                "every row starts with its two-cell lane gutter: {flat}"
             );
         }
     }
@@ -7450,7 +7459,7 @@ mod tests {
             "the note leads the live turn: {text:?}"
         );
         assert!(
-            text[2 + note_rows].starts_with("> what happened?"),
+            text[2 + note_rows].starts_with("▌ what happened?"),
             "the prompt follows the note: {text:?}"
         );
         // The reasoning marker's row is shifted by the note's rows (the
@@ -7669,17 +7678,18 @@ mod tests {
             })
             .collect();
         assert!(
-            text[0].starts_with("> what is on screen?"),
+            text[0].starts_with("▌ what is on screen?"),
             "the user's prompt leads: {:?}",
             text.first()
         );
         let joined = text.join("\n");
         assert!(joined.contains("# Title"), "heading marker kept: {joined}");
         assert!(joined.contains("body text"), "answer body: {joined}");
-        // The answer is indented like the committed transcript (task 011).
+        // The answer rides the same rail as the committed transcript
+        // (task 011, DC-111).
         assert!(
-            text.iter().any(|line| line.starts_with("  body")),
-            "answer indent missing: {text:?}"
+            text.iter().any(|line| line.starts_with("│ body")),
+            "answer rail missing: {text:?}"
         );
     }
 
@@ -7870,7 +7880,7 @@ mod tests {
             })
             .collect();
         assert!(
-            text.iter().any(|line| line == "> error: boom"),
+            text.iter().any(|line| line == "✗ error: boom"),
             "error line missing: {text:?}"
         );
     }
@@ -7901,8 +7911,12 @@ mod tests {
             })
             .collect();
         assert!(
-            text.iter()
-                .any(|line| line == &crate::i18n::t("app-stopped")),
+            text.iter().any(|line| line
+                == &format!(
+                    "{} {}",
+                    TKind::Notice.glyph(),
+                    crate::i18n::t("app-stopped-2")
+                )),
             "stopped line missing: {text:?}"
         );
     }
@@ -8208,10 +8222,13 @@ mod tests {
         width: usize,
     ) -> Vec<String> {
         let error = error_of(reason);
-        // The commit path: no spinner frame (deterministic head).
+        // The commit path: no spinner frame (deterministic head). The head is
+        // rendered to SGR exactly as `commit_transcript` does (DC-111); the
+        // escapes are stripped again at the end so the assertions below read
+        // plain text.
         let mut body: Vec<String> = head_lines(prompt, reasoning, activity, notes, None, &[])
             .into_iter()
-            .map(|line| line.text)
+            .map(|line| line_to_ansi(&head_line_to_line(&line)))
             .collect();
         // Task 011: the answer block is indented, wrapped at the reduced
         // width first (as in `commit_transcript`).
@@ -8222,16 +8239,18 @@ mod tests {
             crate::ai::markdown::to_ansi_lines_wrapped(&md, render_width);
         body.extend(crate::ai::markdown::indent_ansi_lines(answer_wrapped));
         if let Some(tail) = tail_line(error).or_else(|| stopped_line(reason)) {
-            body.push(tail.text);
+            body.push(line_to_ansi(&head_line_to_line(&tail)));
         }
-        // The final width-driven pass (the commit does this too).
+        // The final width-driven pass (the commit does this too), then the
+        // styling is dropped so the caller compares plain text.
         body.into_iter()
             .flat_map(|line| wrap_ansi_line(&line, width))
+            .map(|line| strip_ansi_text(&line))
             .collect()
     }
 
-    /// Task 011: the committed answer lines carry the indent; the head's
-    /// tool-step/reasoning markers and the tail do not.
+    /// Task 011 (DC-111): the committed answer rides the two-cell lane rail;
+    /// the head's rows carry the head's own lane glyphs instead.
     #[test]
     fn the_committed_answer_lines_are_indented_and_the_head_is_not() {
         let body = commit_body(
@@ -8241,22 +8260,17 @@ mod tests {
             "hello\n\n**world**",
             None,
         );
-        // Head lines (reasoning marker + tool step) are unindented…
-        assert!(
-            !body[0].starts_with(' '),
-            "head line must not be indented: {:?}",
-            body[0]
-        );
-        for line in body.iter().skip(2).take_while(|l| l.starts_with(' ')) {
-            assert!(line.starts_with("  "), "answer line not indented: {line:?}");
-        }
-        // …and the answer lines are (blank answer lines stay blank).
+        // Head rows carry their own lane glyphs, never the answer's rail…
+        assert!(body[0].starts_with("⏺ "), "head line: {:?}", body[0]);
+        assert!(body[1].starts_with("✓ "), "tool line: {:?}", body[1]);
+        // …and every answer row rides the rail (a blank source line stays
+        // blank, so the paragraph spacing is preserved).
         let flat: Vec<&str> = body.iter().map(|s| s.as_str()).collect();
         let hello = flat.iter().find(|l| l.contains("hello"));
         let world = flat.iter().find(|l| l.contains("world"));
-        assert!(hello.is_some_and(|l| l.starts_with("  hello")), "{flat:?}");
+        assert!(hello.is_some_and(|l| l.starts_with("│ hello")), "{flat:?}");
         assert!(
-            world.is_some_and(|l| l.starts_with("  ") && !l.contains("**")),
+            world.is_some_and(|l| l.starts_with("│ ") && !l.contains("**")),
             "{flat:?}"
         );
     }
@@ -8269,12 +8283,19 @@ mod tests {
     #[test]
     fn the_reasoning_marker_is_present_iff_reasoning() {
         let lines = commit_body(true, &[], &[], "", None);
-        assert_eq!(lines, vec![crate::i18n::t("app-reasoning").to_owned()]);
+        assert_eq!(
+            lines,
+            vec![format!(
+                "{} {}",
+                TKind::Reasoning.glyph(),
+                crate::i18n::t("app-reasoning")
+            )]
+        );
         assert!(commit_body(false, &[], &[], "", None).is_empty());
     }
 
     #[test]
-    fn tool_lines_carry_their_status_marks() {
+    fn tool_lines_lead_with_their_status_glyph() {
         let steps = activity(&[
             ("ran: ls -la", Some(true)),
             ("reading src/main.rs", Some(false)),
@@ -8284,10 +8305,10 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "> Reasoning…".to_owned(),
-                "> ran: ls -la ✓".to_owned(),
-                "> reading src/main.rs ✗".to_owned(),
-                "> ran: pwd …".to_owned(),
+                "⏺ Reasoning…".to_owned(),
+                "✓ ran: ls -la".to_owned(),
+                "✗ reading src/main.rs".to_owned(),
+                "▸ ran: pwd".to_owned(),
             ]
         );
     }
@@ -8304,7 +8325,7 @@ mod tests {
             lines,
             vec![
                 "· (compressing: 3 messages)".to_owned(),
-                "  line one line two".to_owned(),
+                "│ line one line two".to_owned(),
             ]
         );
         // A blank line still separates paragraphs, and a hard break (two
@@ -8312,10 +8333,10 @@ mod tests {
         let lines = commit_body(false, &[], &[], "one\n\ntwo", None);
         assert_eq!(
             lines,
-            vec!["  one".to_owned(), "".to_owned(), "  two".to_owned()]
+            vec!["│ one".to_owned(), "".to_owned(), "│ two".to_owned()]
         );
         let lines = commit_body(false, &[], &[], "one  \ntwo", None);
-        assert_eq!(lines, vec!["  one".to_owned(), "  two".to_owned()]);
+        assert_eq!(lines, vec!["│ one".to_owned(), "│ two".to_owned()]);
     }
 
     #[test]
@@ -8329,15 +8350,15 @@ mod tests {
             "the answer",
             Some(&FinishReason::Error("boom".to_owned())),
         );
-        // Task 011: only the answer line is indented.
+        // Task 011 (DC-111): only the answer line wears the lane rail.
         assert_eq!(
             lines,
             vec![
-                "> Reasoning…".to_owned(),
-                "> ran: ls ✓".to_owned(),
+                "⏺ Reasoning…".to_owned(),
+                "✓ ran: ls".to_owned(),
                 "· (compressing: 3 messages)".to_owned(),
-                "  the answer".to_owned(),
-                "> error: boom".to_owned(),
+                "│ the answer".to_owned(),
+                "✗ error: boom".to_owned(),
             ]
         );
     }
@@ -8594,14 +8615,14 @@ mod tests {
         };
         let (lines, _) = compose_turn_head(60, &head);
         let texts: Vec<String> = lines.iter().map(line_text).collect();
-        assert_eq!(texts[0], "> ⚡ install it");
-        assert_eq!(texts[1], "> ⚡ you: git status▌");
+        assert_eq!(texts[0], "▌ ⚡ install it");
+        assert_eq!(texts[1], "▌ ⚡ you: git status▌");
 
         let head = TurnHead { go: false, ..head };
         let (lines, _) = compose_turn_head(60, &head);
         let texts: Vec<String> = lines.iter().map(line_text).collect();
-        assert_eq!(texts[0], "> install it");
-        assert_eq!(texts[1], "> you: git status▌");
+        assert_eq!(texts[0], "▌ install it");
+        assert_eq!(texts[1], "▌ you: git status▌");
     }
 
     /// Task 109 (DC-096), requirement 4: under AUTO every auto-run step keeps
@@ -8766,11 +8787,11 @@ mod tests {
         };
         let (lines, marker) = compose_turn_head(60, &head);
         let texts: Vec<String> = lines.iter().map(line_text).collect();
-        assert_eq!(texts[0], "> install the toolchain and make the build pass");
-        assert_eq!(texts[1], "> you: git status▌");
-        assert_eq!(texts[2], "> queued: now explain that");
-        assert_eq!(texts[3], "> queued: and that too");
-        assert_eq!(texts[4], "> Reasoning…");
+        assert_eq!(texts[0], "▌ install the toolchain and make the build pass");
+        assert_eq!(texts[1], "▌ you: git status▌");
+        assert_eq!(texts[2], "│ queued: now explain that");
+        assert_eq!(texts[3], "│ queued: and that too");
+        assert_eq!(texts[4], "⏺ Reasoning…");
         // The marker's row follows the four extra lines.
         assert_eq!(marker, Some(4));
         // Wrapping, not eliding (requirement 9): a long line keeps every word.
@@ -8794,7 +8815,12 @@ mod tests {
         // The wrap inserts the hanging indent on continuation rows: compare
         // the words, which is what "never elided" is about.
         let joined = lines.iter().map(line_text).collect::<Vec<_>>().join(" ");
-        let words: Vec<&str> = joined.split_whitespace().skip(2).collect();
+        // The lane's own gutter (`▌` on every row of the wrapped line) and
+        // the `you:` label are markers, not the user's text.
+        let words: Vec<&str> = joined
+            .split_whitespace()
+            .filter(|word| *word != TKind::Lane.continuation() && *word != "you:")
+            .collect();
         assert_eq!(
             words,
             long.split_whitespace().collect::<Vec<&str>>(),
@@ -8841,18 +8867,18 @@ mod tests {
             &[],
         );
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].text, "> why is the build slow?");
+        assert_eq!(lines[0].text, "▌ why is the build slow?");
         assert_eq!(lines[0].kind, TKind::Prompt);
-        assert_eq!(lines[1].text, "> Reasoning…");
+        assert_eq!(lines[1].text, "⏺ Reasoning…");
         assert_eq!(lines[1].kind, TKind::Reasoning);
-        assert_eq!(lines[2].text, "> ran: ls ✓");
+        assert_eq!(lines[2].text, "✓ ran: ls");
         // The prompt line renders in the panel's prompt style (DC-045).
         let line = head_line_to_line(&lines[0]);
         assert_eq!(line.style, panel_prompt_style());
         // An empty prompt adds no line (the old layout).
         let lines = head_lines("", true, &[], &[], None, &[]);
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].text, "> Reasoning…");
+        assert_eq!(lines[0].text, "⏺ Reasoning…");
     }
 
     /// DC-060: the committed scrollback transcript starts with the user's
@@ -8871,16 +8897,16 @@ mod tests {
         assert_eq!(
             body,
             vec![
-                "> summarize this file".to_owned(),
-                "> Reasoning…".to_owned(),
-                "> read f ✓".to_owned(),
-                "  the answer".to_owned(),
+                "▌ summarize this file".to_owned(),
+                "⏺ Reasoning…".to_owned(),
+                "✓ read f".to_owned(),
+                "│ the answer".to_owned(),
             ]
         );
         // An empty prompt keeps the old shape.
         assert_eq!(
             commit_body_at("", true, &[], &[], "", None, 80),
-            vec!["> Reasoning…".to_owned()]
+            vec!["⏺ Reasoning…".to_owned()]
         );
     }
 
@@ -8936,7 +8962,7 @@ mod tests {
         let lines = commit_body(false, &[], &[], "partial answer", Some(&reason));
         assert_eq!(
             lines.last().map(String::as_str),
-            Some("> error: the model returned an empty response")
+            Some("✗ error: the model returned an empty response")
         );
     }
 
@@ -8952,7 +8978,11 @@ mod tests {
             "half an answer",
             Some(&FinishReason::Stopped),
         );
-        let stopped_line = crate::i18n::t("app-stopped-2");
+        let stopped_line = format!(
+            "{} {}",
+            TKind::Notice.glyph(),
+            crate::i18n::t("app-stopped")
+        );
         assert_eq!(
             stopped.last().map(String::as_str),
             Some(stopped_line.as_str())
@@ -8975,7 +9005,14 @@ mod tests {
     #[test]
     fn stopped_line_is_only_for_a_user_stop() {
         let line = stopped_line(Some(&FinishReason::Stopped)).expect("a stop line");
-        assert_eq!(line.text, crate::i18n::t("app-stopped-3"));
+        assert_eq!(
+            line.text,
+            format!(
+                "{} {}",
+                TKind::Notice.glyph(),
+                crate::i18n::t("app-stopped")
+            )
+        );
         assert_eq!(line.kind, TKind::Notice);
         assert!(stopped_line(Some(&FinishReason::FinalAnswer)).is_none());
         assert!(stopped_line(Some(&FinishReason::MaxRounds)).is_none());
@@ -9016,7 +9053,7 @@ mod tests {
             "distinct frames required"
         );
         for (line, frame) in frames.iter().zip(SPINNER_FRAMES.iter()) {
-            assert_eq!(line, &format!("> Reasoning {frame}"));
+            assert_eq!(line, &format!("⏺ Reasoning {frame}"));
         }
         // An out-of-range index wraps modulo the frame count.
         assert_eq!(
@@ -9025,9 +9062,8 @@ mod tests {
         );
     }
 
-    /// Task 105: a running step's leading glyph is the spinner frame (the
-    /// `…` mark stays — the glyph is the animation, the mark is the state),
-    /// and the frame index drives it deterministically.
+    /// Task 105 (DC-111): a running step's lane glyph is the spinner frame —
+    /// the glyph is the animation *and* the state now.
     #[test]
     fn head_lines_animates_the_running_step_with_the_spinner_frame() {
         let entry = activity(&[("ran: cargo build", None)]);
@@ -9035,39 +9071,39 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0].text,
-            format!("{} ran: cargo build …", SPINNER_FRAMES[3]),
-            "the frame replaces the leading glyph, the `…` mark stays"
+            format!("{} ran: cargo build", SPINNER_FRAMES[3]),
+            "the frame replaces the lane glyph"
         );
         assert_eq!(lines[0].kind, TKind::ToolRun);
         // An out-of-range index wraps modulo the frame count.
         let lines = head_lines("", false, &entry, &[], Some(3 + SPINNER_FRAMES.len()), &[]);
         assert_eq!(
             lines[0].text,
-            format!("{} ran: cargo build …", SPINNER_FRAMES[3])
+            format!("{} ran: cargo build", SPINNER_FRAMES[3])
         );
     }
 
-    /// Task 105: finished steps keep the static `>` glyph and their mark,
-    /// even with a frame in play; the auto tag is untouched by the glyph.
+    /// Task 105 (DC-111): finished steps keep their status glyph even with a
+    /// frame in play; the auto tag is untouched by the glyph.
     #[test]
     fn head_lines_keeps_finished_steps_static_with_a_frame() {
         let entry = activity(&[("ran: ls", Some(true)), ("ran: apt", Some(false))]);
         let lines = head_lines("", false, &entry, &[], Some(5), &[]);
-        assert_eq!(lines[0].text, "> ran: ls ✓");
-        assert_eq!(lines[1].text, "> ran: apt ✗");
+        assert_eq!(lines[0].text, "✓ ran: ls");
+        assert_eq!(lines[1].text, "✗ ran: apt");
     }
 
-    /// Task 105: only the *last* running step animates — two spinners would
-    /// read as two running commands; an earlier stuck `ok: None` stays
-    /// visibly running with the static glyph and the `…` mark.
+    /// Task 105 (DC-111): only the *last* running step animates — two
+    /// spinners would read as two running commands; an earlier stuck
+    /// `ok: None` stays visibly running with the static `▸`.
     #[test]
     fn head_lines_only_the_last_running_step_spins() {
         let entry = activity(&[("ran: git fetch", None), ("ran: git push", None)]);
         let lines = head_lines("", false, &entry, &[], Some(2), &[]);
-        assert_eq!(lines[0].text, "> ran: git fetch …");
+        assert_eq!(lines[0].text, "▸ ran: git fetch");
         assert_eq!(
             lines[1].text,
-            format!("{} ran: git push …", SPINNER_FRAMES[2])
+            format!("{} ran: git push", SPINNER_FRAMES[2])
         );
     }
 
@@ -9078,7 +9114,7 @@ mod tests {
     fn head_lines_without_a_frame_never_spins() {
         let entry = activity(&[("ran: cargo build", None)]);
         let lines = head_lines("", false, &entry, &[], None, &[]);
-        assert_eq!(lines[0].text, "> ran: cargo build …");
+        assert_eq!(lines[0].text, "▸ ran: cargo build");
         assert_eq!(lines[0].kind, TKind::ToolRun);
     }
 
@@ -9238,14 +9274,14 @@ mod tests {
                     display_len(line)
                 );
             }
-            let answer_rows: Vec<&String> = body.iter().filter(|l| l.starts_with("  ")).collect();
+            let answer_rows: Vec<&str> = body
+                .iter()
+                .filter_map(|line| line.strip_prefix("│ "))
+                .collect();
             assert!(!answer_rows.is_empty(), "width {width}: {body:?}");
-            for row in &answer_rows {
-                assert!(row.starts_with("  "), "width {width}: {row:?}");
-            }
             let words: Vec<&str> = answer_rows
                 .iter()
-                .flat_map(|l| l.split_whitespace())
+                .flat_map(|line| line.split_whitespace())
                 .collect();
             assert_eq!(words, answer.split_whitespace().collect::<Vec<_>>());
         }
@@ -10113,7 +10149,7 @@ mod tests {
             AgentEvent::ContentDelta("a sequence from 1 to 5".into()),
         );
         let head = head_lines("", reasoning, &activity, &notes, None, &[]);
-        assert_eq!(head.first().map(|l| l.text.as_str()), Some("> Reasoning…"));
+        assert_eq!(head.first().map(|l| l.text.as_str()), Some("⏺ Reasoning…"));
         assert_eq!(answer, "a sequence from 1 to 5");
 
         // …and a long transcript clamps to the grid's bottom.
@@ -11460,7 +11496,7 @@ mod tests {
         }];
         let lines = head_lines("", false, &entries, &[], None, &[]);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].text.starts_with("> ran: git status ✓"));
+        assert!(lines[0].text.starts_with("✓ ran: git status"));
         assert!(lines[0].text.ends_with(&auto_tag()));
         let line = head_line_to_line(&lines[0]);
         let spans = &line.spans;

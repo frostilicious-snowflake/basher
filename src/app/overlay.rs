@@ -29,7 +29,7 @@ pub(crate) struct Overlay {
     /// The visible lines (the tail, capped to the space below the cursor).
     /// Already styled — the model's answer lines carry their markdown spans.
     pub(crate) lines: Vec<Line<'static>>,
-    /// The index (within `lines`) of the `> Reasoning…` marker line, when a
+    /// The index (within `lines`) of the `⏺ Reasoning…` marker line, when a
     /// turn's transcript is visible and the marker survived the tail cap.
     /// Left-click target for toggling the streamed reasoning (DC-060).
     pub(crate) reasoning_row: Option<usize>,
@@ -154,7 +154,7 @@ pub(crate) fn overlay_anchor_clamped(anchor_row: usize, grid_height: u16) -> usi
     anchor_row.min(grid_height.saturating_sub(1) as usize)
 }
 
-/// The absolute screen row of the overlay's `> Reasoning…` marker (DC-060):
+/// The absolute screen row of the overlay's `⏺ Reasoning…` marker (DC-060):
 /// the grid's top row plus the anchor plus the marker's index within the
 /// visible lines. `None` when the marker is not on screen (no turn
 /// transcript, or it fell out of the tail cap) — the mouse handler only
@@ -168,7 +168,7 @@ pub(crate) fn overlay_reasoning_screen_row(overlay: &Overlay, area_y: u16) -> Op
     })
 }
 
-/// The absolute screen row of the panel's `> Reasoning…` marker (DC-060):
+/// The absolute screen row of the panel's `⏺ Reasoning…` marker (DC-060):
 /// the panel's top row, plus the frame's top border, plus the header row,
 /// plus the marker's row within the visible body window. `None` when the
 /// panel is closed or the marker is outside the window.

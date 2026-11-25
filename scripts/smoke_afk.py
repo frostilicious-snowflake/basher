@@ -274,13 +274,13 @@ def main():
     checks = {
         "AFK on notice shown": "AFK on" in stream,
         "banner in the strip while AFK": "⚠ AFK: read-only auto-run" in pre_turn,
-        "read-only ls ran (transcript)": "ran: ls ✓" in stripped,
+        "read-only ls ran (transcript)": "✓ ran: ls" in stripped,
         "ls tagged with the dim auto tag": "⚙ auto:" in stripped,
         # Exactly one prompt in the whole stream, and it is the touch one:
         # the read-only ls never raised a prompt.
         "exactly one prompt, for the mutating command": (
             stripped.count("allow? [y/N/d/a]") == 1
-            and stripped.find("allow? [y/N/d/a]") > stripped.find("ran: ls ✓")
+            and stripped.find("allow? [y/N/d/a]") > stripped.find("✓ ran: ls")
         ),
         "mutating touch raised the prompt despite AFK": (
             "touch afk-smoke-file" in stripped and "allow? [y/N/d/a]" in stripped

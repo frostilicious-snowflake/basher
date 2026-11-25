@@ -12,7 +12,7 @@ use super::{TKind, TLine, GO_MARKER};
 use crate::input::{self, builtins, editor::AiEditor};
 
 /// The human lane's head lines (task 110, DC-095): the live line the user is
-/// typing (`> you: …`) and the queued assistant prompts (`> queued: …`), in
+/// typing (`▌ you: …`) and the queued assistant prompts (`│ queued: …`), in
 /// that order — the queue is what happens *next*, so it reads below the line
 /// being typed.
 ///
@@ -21,21 +21,22 @@ use crate::input::{self, builtins, editor::AiEditor};
 /// byte-neutral).
 #[must_use]
 pub(crate) fn lane_head_lines(lane: &str, queued: &[String], go: bool) -> Vec<TLine> {
-    // AUTO (task 109, DC-096): the lane's marker changes with the mode, so
-    // the line the user is typing into says what mode it is typing into.
-    // The glyph rides after the `> ` marker for the same reason the prompt
-    // line's does (the wrapper splits the marker by character count).
-    let prefix = if go {
-        format!("> {GO_MARKER} ")
+    // The lane's gutter is the lane's glyph (DC-111): the user's own bar for
+    // the line being typed, the thin rail for the lines waiting behind it.
+    // AUTO (task 109, DC-096) rides after the bar, for the same reason the
+    // prompt line's does — the wrapper splits the marker by character count.
+    let you_prefix = if go {
+        format!("{} {GO_MARKER} ", TKind::Lane.glyph())
     } else {
-        "> ".to_owned()
+        format!("{} ", TKind::Lane.glyph())
     };
+    let queued_prefix = format!("{} ", TKind::Queue.glyph());
     let mut lines = Vec::new();
     if !lane.is_empty() {
         lines.push(TLine {
             text: crate::i18n::ta(
                 "app-prefix-you-lane",
-                &[("prefix", format!("{prefix}")), ("lane", format!("{lane}"))],
+                &[("prefix", you_prefix), ("lane", format!("{lane}"))],
             ),
             kind: TKind::Lane,
         });
@@ -44,7 +45,10 @@ pub(crate) fn lane_head_lines(lane: &str, queued: &[String], go: bool) -> Vec<TL
         lines.push(TLine {
             text: crate::i18n::ta(
                 "app-prefix-queued-line",
-                &[("prefix", format!("{prefix}")), ("line", format!("{line}"))],
+                &[
+                    ("prefix", queued_prefix.clone()),
+                    ("line", format!("{line}")),
+                ],
             ),
             kind: TKind::Queue,
         });
@@ -93,7 +97,7 @@ pub(crate) const HUMAN_LEASE_FALLBACK: Duration = Duration::from_secs(2);
 /// exactly as safe as it was before the lane existed.
 #[derive(Debug, Default)]
 pub(crate) struct HumanLane {
-    /// The line being typed (`> you: …`).
+    /// The line being typed (`▌ you: …`).
     pub(crate) editor: AiEditor,
     /// The assistant lines typed in the lane, in the order they arrived.
     pub(crate) queue: std::collections::VecDeque<String>,
@@ -322,7 +326,7 @@ pub(crate) fn lane_edit(key: &KeyEvent) -> Option<LaneEdit> {
 }
 
 /// The lane's display text with the cursor mark inserted (task 110): the
-/// composer draws `> you: {…▌…}`, and the mark is where the user's cursor is
+/// composer draws `▌ you: {…▌…}`, and the mark is where the user's cursor is
 /// — the lane is a real editor, so the mark must be honest.
 #[must_use]
 pub(crate) fn lane_display(buffer: &str, cursor: usize) -> String {

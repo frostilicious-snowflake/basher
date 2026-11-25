@@ -56,12 +56,12 @@ app-turns-turn =
         *[other] { $turns } tur
     }
 app-resumed-session-from-time-messages-messages = ↻ återupptagen session från { $time } ({ $messages } meddelanden)
-app-reasoning = > Tänker…
-app-reasoning-2 = > Tänker { $arg1 }
+app-reasoning = Tänker…
+app-reasoning-2 = Tänker { $arg1 }
 app-too-large-for-the-clipboard-kb-use = för stor för urklippet ({ $arg1 } KB) — använd :export file
 app-clipboard-write-failed-err = skrivning till urklipp misslyckades: { $err }
-app-error-err = > fel: { $err }
-app-stopped = > stoppad
+app-error-err = fel: { $err }
+app-stopped = stoppad
 app-prefix-you-lane = { $prefix }du: { $lane }
 app-prefix-queued-line = { $prefix }köad: { $line }
 app-queued-queued-enter-runs-the-next-esc = · { $queued } i kö — Enter kör nästa, Esc tar bort { $arg1 }
@@ -173,8 +173,8 @@ app-turn-ended-stopped-stopped-command-s-started =
         *[other] Tur avslutad — stoppade { $stopped } kommandon startade av den ('{ $first }')
     }
 app-turn-ended-killing-first-failed = Tur avslutad — försökte avsluta '{ $first }'… misslyckades: { $arg1 }
-app-stopped-2 = > stoppad
-app-stopped-3 = > stoppad
+app-stopped-2 = stoppad
+app-stopped-3 = stoppad
 app-a-turn-is-running-esc-stops-it-4 = en tur körs — Esc stoppar den först, sedan :explain
 app-explain-is-unavailable-while-a-full-screen = explain är inte tillgänglig när en helskärmsapp används
 app-ai-is-not-configured-3 = AI är inte konfigurerad

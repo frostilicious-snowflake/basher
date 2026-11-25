@@ -19,8 +19,8 @@ use crate::theme;
 use super::{
     auto_tag_style, cell_width, compose_gate_lines, compose_turn_head, error_of, head_line_to_line,
     last_raw_lines, line_display_width, strip_ansi_text, style_for, tail_line, truncated_marker,
-    turn_spinner_pending, wrap_head_line, wrapped_reasoning_lines, ActiveTurn, CompactionNote,
-    DescribeState, PanelTurn, PanelView, TKind, TurnHead, HEAD_INDENT,
+    turn_spinner_pending, wrap_lane_line, wrapped_reasoning_lines, ActiveTurn, CompactionNote,
+    DescribeState, PanelTurn, PanelView, TKind, TurnHead,
 };
 
 /// The composed AI-mode editor (DC-021, task 011): the screen row the
@@ -322,7 +322,7 @@ pub(crate) fn paint_ghost_buf(buf: &mut Buffer, view: &GhostView, term_area: Rec
     }
 }
 
-/// The style of the panel's user prompt line (`> …`): the topbar accent in
+/// The style of the panel's user prompt line (`▸ …`): the topbar accent in
 /// bold, so the conversation's turns are easy to scan.
 pub(crate) fn panel_prompt_style() -> Style {
     Style::default()
@@ -553,15 +553,19 @@ pub(crate) fn push_panel_turn(lines: &mut Vec<Line<'static>>, turn: &PanelTurn, 
     }
     push_panel_answer(lines, &turn.answer, width);
     if let Some(tail) = tail_line(turn.error.as_deref()) {
-        lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
+        lines.extend(wrap_lane_line(head_line_to_line(&tail), tail.kind, width));
     } else if turn.stopped {
         // Task 086 (DC-073): a stopped panel turn says so, like the inline one.
-        lines.extend(wrap_head_line(
+        lines.extend(wrap_lane_line(
             Line::styled(
-                crate::i18n::t("app-stopped-2").to_owned(),
+                format!(
+                    "{} {}",
+                    TKind::Notice.glyph(),
+                    crate::i18n::t("app-stopped-2")
+                ),
                 style_for(TKind::Notice),
             ),
-            HEAD_INDENT,
+            TKind::Notice,
             width,
         ));
     }
@@ -571,9 +575,9 @@ pub(crate) fn push_panel_turn(lines: &mut Vec<Line<'static>>, turn: &PanelTurn, 
 /// The visible truncation marker line (defect F), dim like a notice.
 #[must_use]
 pub(crate) fn truncated_line(width: usize) -> Vec<Line<'static>> {
-    wrap_head_line(
+    wrap_lane_line(
         Line::styled(truncated_marker(), auto_tag_style()),
-        HEAD_INDENT,
+        TKind::Notice,
         width,
     )
 }
@@ -656,9 +660,9 @@ impl<'a> LivePanelTurn<'a> {
 /// body, never above all history.
 #[must_use]
 pub(crate) fn compaction_note_lines(note: &CompactionNote, width: usize) -> Vec<Line<'static>> {
-    let mut out = wrap_head_line(
+    let mut out = wrap_lane_line(
         Line::styled(note.line(), auto_tag_style()),
-        HEAD_INDENT,
+        TKind::Notice,
         width,
     );
     if note.expanded {
@@ -670,7 +674,7 @@ pub(crate) fn compaction_note_lines(note: &CompactionNote, width: usize) -> Vec<
 }
 
 /// Append a live turn's body to the panel's lines (task 058) and return the
-/// row of its `> Reasoning…` marker within the *whole* body (DC-060). The
+/// row of its `⏺ Reasoning…` marker within the *whole* body (DC-060). The
 /// compaction note is inserted at the top of **this turn's** body — after the
 /// committed history, before the head — matching `commit_transcript`'s
 /// `body.insert(0, …)` placement rather than splicing above all history
@@ -696,14 +700,18 @@ pub(crate) fn push_live_panel_turn(
     }
     push_panel_window(lines, &turn.answer, width);
     if let Some(tail) = tail_line(turn.error) {
-        lines.extend(wrap_head_line(head_line_to_line(&tail), HEAD_INDENT, width));
+        lines.extend(wrap_lane_line(head_line_to_line(&tail), tail.kind, width));
     } else if turn.stopped {
-        lines.extend(wrap_head_line(
+        lines.extend(wrap_lane_line(
             Line::styled(
-                crate::i18n::t("app-stopped-3").to_owned(),
+                format!(
+                    "{} {}",
+                    TKind::Notice.glyph(),
+                    crate::i18n::t("app-stopped-3")
+                ),
                 style_for(TKind::Notice),
             ),
-            HEAD_INDENT,
+            TKind::Notice,
             width,
         ));
     }
@@ -758,7 +766,7 @@ pub(crate) fn push_panel_window(
     crate::trace::micros("panel answer", answer_at.elapsed());
 }
 
-/// The panel's prompt rows (task 058, defect D): a `> ` prefix, the editor
+/// The panel's prompt rows (task 058, defect D): a `▌ ` prefix, the editor
 /// buffer word-wrapped and windowed around the caret, and a reverse-video
 /// caret cell. Up to `max_rows` rows (`PANEL_PROMPT_MAX_ROWS` = 3) so a long
 /// prompt is readable while it is typed; the caret's row is reported so the
@@ -771,8 +779,10 @@ pub(crate) fn panel_input_line(
     focused: bool,
     max_rows: usize,
 ) -> (Vec<Line<'static>>, (u16, u16)) {
-    const PROMPT: &str = "> ";
-    let prefix_len = PROMPT.chars().count();
+    // The input's gutter is the user lane's bar (DC-111): the panel's input
+    // is the same lane the inline overlay paints.
+    let prompt = format!("{} ", TKind::Lane.glyph());
+    let prefix_len = prompt.chars().count();
     if width <= prefix_len {
         return (
             vec![Line::from(vec![Span::styled(" ", ai_cursor_style())])],
@@ -800,7 +810,7 @@ pub(crate) fn panel_input_line(
         // The marker leads the first row; continuations get a hanging indent
         // so the typed text aligns under itself (defect D).
         if row_index == 0 {
-            spans.push(Span::styled(PROMPT.to_owned(), prompt_style));
+            spans.push(Span::styled(prompt.clone(), prompt_style));
         } else {
             spans.push(Span::raw(" ".repeat(prefix_len)));
         }
@@ -823,7 +833,7 @@ pub(crate) fn panel_input_line(
     if rows.is_empty() {
         // An empty buffer: one row, the marker and the caret cell.
         rows.push(Line::from(vec![
-            Span::styled(PROMPT.to_owned(), prompt_style),
+            Span::styled(prompt, prompt_style),
             Span::styled(" ", ai_cursor_style()),
         ]));
     }
