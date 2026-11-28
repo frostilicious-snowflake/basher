@@ -1371,12 +1371,13 @@ impl LlmScreen {
 
         let mut y: u16 = 9;
         if self.model_box.is_open() {
-            let visible = shared.models.len().min(8) as u16;
-            self.model_box.render(
-                f,
-                Rect::new(4, 8, area.width.saturating_sub(4), 1 + visible),
-            );
-            y = 8 + 1 + visible;
+            // The framed dropdown aligns with the value column (DC-114, card
+            // 166) and sizes itself to its filtered list.
+            let height = self.model_box.outer_height();
+            let x = value_x.min(area.width.saturating_sub(10));
+            self.model_box
+                .render(f, Rect::new(x, 8, area.width.saturating_sub(x), height));
+            y = 8 + height;
         } else {
             text_field_row_at(
                 f,

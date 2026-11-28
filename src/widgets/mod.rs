@@ -4,3 +4,4 @@
 //! rendering reads the state and paints into a ratatui `Frame`.
 
 pub mod combobox;
+pub mod layout;

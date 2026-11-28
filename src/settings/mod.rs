@@ -2496,21 +2496,24 @@ impl SettingsPanel {
                 }
             }
         }
-        // The model picker, drawn as an overlay under the Model row while the
-        // dropdown is open (`d`).
+        // The model picker, drawn as a framed overlay under the Model row while
+        // the dropdown is open (`d`). It aligns with the row's value column and
+        // is clamped so it never runs off the panel.
         if self.model_box.is_open() {
             if let Some(r) = rows
                 .iter()
                 .position(|row| row.action == Some(RowAction::EditModel))
             {
                 if let Some(rect) = lay.row_rects.get(r).copied().flatten() {
-                    let visible = self.models.len().min(8) as u16;
-                    let x = rect.x.saturating_add(4) + inner.x;
-                    let width = inner.width.saturating_sub(rect.x.saturating_add(4)).max(10);
-                    self.model_box.render(
-                        f,
-                        Rect::new(x, rect.y.saturating_add(1) + inner.y, width, 1 + visible),
-                    );
+                    let x = lay.value_x + inner.x;
+                    let width = inner.width.saturating_sub(lay.value_x).max(10);
+                    let top = rect.y.saturating_add(1);
+                    let room = inner.height.saturating_sub(top);
+                    let height = self.model_box.outer_height().min(room);
+                    if height > 0 {
+                        self.model_box
+                            .render(f, Rect::new(x, top + inner.y, width, height));
+                    }
                 }
             }
         }
@@ -2616,6 +2619,10 @@ impl SettingsPanel {
         let text_right = lay
             .test_rect(r)
             .map_or(inner_width, |rect| rect.x.saturating_sub(2));
+        // A hint that does not fit beside the value wraps to a continuation
+        // line instead of clipping (card 166). The rows come from `row_height`,
+        // so the layout and the paint agree on the wrap.
+        let wrap_hint = layout::row_height(row, lay.value_x, inner_width) > 1;
         match row.kind {
             RowKind::Choice => {
                 // A choice option (DC-114): the label spans the row — option
@@ -2624,12 +2631,14 @@ impl SettingsPanel {
                 let x = x0.saturating_add(4);
                 let max = text_right.saturating_sub(4) as usize;
                 draw_clipped(f, x, y + y0, &row.label, max, base);
-                if let Some(note) = &row.hint {
-                    let nx = 4u16
-                        .saturating_add(row.label.chars().count() as u16)
-                        .saturating_add(3);
-                    let nmax = text_right.saturating_sub(nx) as usize;
-                    draw_clipped(f, x0.saturating_add(nx), y + y0, note, nmax, dim_style());
+                if !wrap_hint {
+                    if let Some(note) = &row.hint {
+                        let nx = 4u16
+                            .saturating_add(row.label.chars().count() as u16)
+                            .saturating_add(3);
+                        let nmax = text_right.saturating_sub(nx) as usize;
+                        draw_clipped(f, x0.saturating_add(nx), y + y0, note, nmax, dim_style());
+                    }
                 }
             }
             RowKind::Toggle => {
@@ -2650,52 +2659,82 @@ impl SettingsPanel {
                 let mut value_end = lay.value_x + 8;
                 if !row.value.is_empty() {
                     let max = text_right.saturating_sub(value_end) as usize;
+                    let drawn = row.value.chars().count().min(max);
                     draw_clipped(f, value_end + x0, y + y0, &row.value, max, base);
-                    value_end += row.value.chars().count() as u16;
+                    // Advance by what was actually drawn: a clipped value must
+                    // not push the hint past the edge it was already at
+                    // (card 166).
+                    value_end += drawn as u16;
                 }
-                if let Some(hint) = &row.hint {
-                    let x = value_end.saturating_add(2);
-                    let max = text_right.saturating_sub(x) as usize;
-                    draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
+                if !wrap_hint {
+                    if let Some(hint) = &row.hint {
+                        let x = value_end.saturating_add(2);
+                        let max = text_right.saturating_sub(x) as usize;
+                        draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
+                    }
                 }
             }
             RowKind::Text => {
                 let max = text_right.saturating_sub(lay.value_x) as usize;
+                let drawn = row.value.chars().count().min(max);
                 draw_clipped(f, lay.value_x + x0, y + y0, &row.value, max, base);
-                let value_end = lay.value_x + row.value.chars().count() as u16;
+                let value_end = lay.value_x + drawn as u16;
                 if self.editing_row(r) && value_end < text_right {
                     draw(f, value_end + x0, y + y0, "▏", base);
                 }
-                if let Some(hint) = &row.hint {
-                    let x = value_end.saturating_add(2);
-                    let max = text_right.saturating_sub(x) as usize;
-                    draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
+                if !wrap_hint {
+                    if let Some(hint) = &row.hint {
+                        let x = value_end.saturating_add(2);
+                        let max = text_right.saturating_sub(x) as usize;
+                        draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
+                    }
                 }
             }
             RowKind::Action => {
                 // The value first, then the hint: an Action row's current value
                 // must be visible, or pressing Enter looks like a no-op (the
                 // splash row showed only its static hint, DC-058).
+                let mut value_end = lay.value_x;
                 if !row.value.is_empty() {
                     let max = text_right.saturating_sub(lay.value_x) as usize;
+                    let drawn = row.value.chars().count().min(max);
                     draw_clipped(f, lay.value_x + x0, y + y0, &row.value, max, base);
+                    value_end += drawn as u16;
                 }
-                let value_end = lay.value_x + row.value.chars().count() as u16;
-                if let Some(hint) = &row.hint {
-                    let x = value_end.saturating_add(2);
-                    let max = text_right.saturating_sub(x) as usize;
-                    draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
+                if !wrap_hint {
+                    if let Some(hint) = &row.hint {
+                        let x = value_end.saturating_add(2);
+                        let max = text_right.saturating_sub(x) as usize;
+                        draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
+                    }
                 }
             }
             RowKind::Info => {
+                let mut value_end = lay.value_x;
                 if !row.value.is_empty() {
                     let max = text_right.saturating_sub(lay.value_x) as usize;
+                    let drawn = row.value.chars().count().min(max);
                     draw_clipped(f, lay.value_x + x0, y + y0, &row.value, max, base);
+                    value_end += drawn as u16;
                 }
-                if let Some(hint) = &row.hint {
-                    let x = lay.value_x + row.value.chars().count() as u16 + 1;
-                    let max = text_right.saturating_sub(x) as usize;
-                    draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
+                if !wrap_hint {
+                    if let Some(hint) = &row.hint {
+                        let x = value_end.saturating_add(1);
+                        let max = text_right.saturating_sub(x) as usize;
+                        draw_clipped(f, x + x0, y + y0, hint, max, dim_style());
+                    }
+                }
+            }
+        }
+        // The wrapped hint continuation: from the label column, on the rows the
+        // layout reserved for it.
+        if wrap_hint {
+            if let Some(hint) = &row.hint {
+                let width = inner_width.saturating_sub(4).max(1) as usize;
+                let mut hy = y.saturating_add(1) + y0;
+                for line in crate::widgets::layout::wrap_lines(hint, width) {
+                    draw(f, x0.saturating_add(4), hy, &line, dim_style());
+                    hy = hy.saturating_add(1);
                 }
             }
         }

@@ -6,8 +6,10 @@
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use ratatui::widgets::{Block, Borders};
 use ratatui::Frame;
 
+use crate::i18n::ta;
 use crate::theme;
 
 /// How many filtered items are visible at most.
@@ -142,39 +144,95 @@ impl Combobox {
         self.open = !self.open;
     }
 
-    /// Paint the combobox into `area`: the query line, then (when open) up to
-    /// [`MAX_VISIBLE`] filtered items with the highlighted one reversed.
+    /// The outer height the framed dropdown needs at the current state: two
+    /// border rows, the query line, the visible items (up to [`MAX_VISIBLE`]),
+    /// and one row for the `+N more` count when the list is longer. Zero when
+    /// the dropdown is closed.
+    #[must_use]
+    pub fn outer_height(&self) -> u16 {
+        if !self.open {
+            return 0;
+        }
+        let visible = self.filtered.len().min(MAX_VISIBLE) as u16;
+        let more = u16::from(self.filtered.len() > MAX_VISIBLE);
+        2 + 1 + visible + more
+    }
+
+    /// Paint the combobox into `area` (the OUTER box): a framed, solid-backed
+    /// dropdown (DC-114, card 166) with the query line inside, then the
+    /// filtered items, and a `+N more` count when the list runs past
+    /// [`MAX_VISIBLE`]. The caller positions `area` at the value column, so the
+    /// items line up with the row above.
     pub fn render(&self, f: &mut Frame, area: Rect) {
-        let query_style = Style::default().fg(theme::fg());
+        // The picker wears the panel's own frame (an all-sides border in the
+        // theme's dim border color) and a solid background, so the list never
+        // reads as mashed into the rows beneath it.
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme::ansi(8)).bg(theme::bar_bg()));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        // Fill the inner area with a solid background first: the rows beneath
+        // must never bleed through the dropdown.
+        f.buffer_mut()
+            .set_style(inner, Style::default().bg(theme::bar_bg()));
+
+        let query_style = Style::default().fg(theme::fg()).bg(theme::bar_bg());
         let query_line: String = format!("> {}", self.query)
             .chars()
-            .take(area.width as usize)
+            .take(inner.width as usize)
             .collect();
         f.buffer_mut()
-            .set_string(area.x, area.y, query_line, query_style);
+            .set_string(inner.x, inner.y, query_line, query_style);
 
         if !self.open {
             return;
         }
 
-        for (row, item) in self.filtered_items().take(MAX_VISIBLE).enumerate() {
-            let y = area.y + 1 + row as u16;
-            if y >= area.y + area.height {
+        // Rows below the query line; a `+N more` line takes the last one when
+        // the list is longer than the visible cap.
+        let below = inner.height.saturating_sub(1) as usize;
+        let more = self.filtered.len() > MAX_VISIBLE;
+        let item_rows = below.saturating_sub(usize::from(more));
+        let cap = MAX_VISIBLE.min(item_rows);
+
+        let mut shown = 0usize;
+        for (row, item) in self.filtered_items().take(cap).enumerate() {
+            let y = inner.y + 1 + row as u16;
+            if y >= inner.y + inner.height {
                 break;
             }
             let marker = if row == self.highlighted { ">" } else { " " };
             let line: String = format!("{marker} {item}")
                 .chars()
-                .take(area.width as usize)
+                .take(inner.width as usize)
                 .collect();
             let style = if row == self.highlighted {
                 Style::default()
                     .fg(theme::ansi(15))
+                    .bg(theme::bar_bg())
                     .add_modifier(Modifier::REVERSED)
             } else {
-                Style::default().fg(theme::fg())
+                Style::default().fg(theme::fg()).bg(theme::bar_bg())
             };
-            f.buffer_mut().set_string(area.x, y, line, style);
+            f.buffer_mut().set_string(inner.x, y, line, style);
+            shown += 1;
+        }
+
+        if more && below > 0 {
+            let hidden = self.filtered.len().saturating_sub(shown);
+            let text = ta("combobox-more", &[("count", hidden.to_string())]);
+            let line: String = text.chars().take(inner.width as usize).collect();
+            let y = inner.y + inner.height - 1;
+            f.buffer_mut().set_string(
+                inner.x,
+                y,
+                line,
+                Style::default().fg(theme::ansi(8)).bg(theme::bar_bg()),
+            );
         }
     }
 
@@ -260,5 +318,18 @@ mod tests {
         assert!(!box_.open);
         box_.toggle();
         assert!(box_.open);
+    }
+
+    #[test]
+    fn outer_height_counts_borders_query_items_and_more() {
+        let mut box_ = Combobox::new();
+        box_.set_items(model_list()); // 5 items, no overflow
+        assert_eq!(box_.outer_height(), 2 + 1 + 5);
+        // More than MAX_VISIBLE items: one extra row for the `+N more` count.
+        let many: Vec<String> = (0..12).map(|i| format!("model-{i}")).collect();
+        box_.set_items(many);
+        assert_eq!(box_.outer_height(), 2 + 1 + 8 + 1);
+        box_.close();
+        assert_eq!(box_.outer_height(), 0, "a closed dropdown needs no room");
     }
 }

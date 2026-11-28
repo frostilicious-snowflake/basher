@@ -862,41 +862,17 @@ pub(crate) fn draw_truncated(f: &mut ratatui::Frame, x: u16, y: u16, text: &str,
     draw(f, x, y, &format!("{clipped}…"), style);
 }
 
-/// Break `text` into display lines of at most `width` columns, wrapping on
-/// spaces and hard-breaking a single word that is wider than a line.
+/// Break `text` into display lines of at most `width` columns (the shared
+/// rule — `crate::widgets::layout`, DC-114 card 166).
 fn wrap_lines(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut lines = Vec::new();
-    for line in text.split('\n') {
-        let mut current = String::new();
-        for word in line.split_inclusive(' ') {
-            if !current.is_empty() && current.chars().count() + word.chars().count() > width {
-                lines.push(current.trim_end().to_owned());
-                current = word.trim_start().to_owned();
-            } else {
-                current.push_str(word);
-            }
-            // A single word wider than the row: hard-break it.
-            while current.chars().count() > width {
-                let cut: String = current.chars().take(width).collect();
-                lines.push(cut);
-                current = current.chars().skip(width).collect();
-            }
-        }
-        if !current.trim().is_empty() {
-            lines.push(current.trim_end().to_owned());
-        } else if line.is_empty() {
-            lines.push(String::new());
-        }
-    }
-    lines
+    crate::widgets::layout::wrap_lines(text, width)
 }
 
 /// The rows [`draw_wrapped`] will use for `text` in `width` columns — so a
 /// caller can reserve space before drawing (BR-028).
 #[must_use]
 pub(crate) fn wrapped_rows(text: &str, width: u16) -> u16 {
-    wrap_lines(text, width as usize).len() as u16
+    crate::widgets::layout::wrapped_rows(text, width)
 }
 
 /// Word-wrap `text` starting at (x, y), fitting each line into `width`
@@ -972,12 +948,10 @@ pub(crate) const LABEL_COLUMN: u16 = 4;
 /// makes the column a consequence of the copy instead of a guess about it.
 #[must_use]
 pub(crate) fn value_column<S: AsRef<str>>(prefixes: &[S], min: u16) -> u16 {
-    let widest = prefixes
-        .iter()
-        .map(|prefix| prefix.as_ref().chars().count() as u16)
-        .max()
-        .unwrap_or(0);
-    min.max(widest.saturating_add(4))
+    // The one rule lives in `crate::widgets::layout` (DC-114, card 166); the
+    // wizard's prefixes already carry their two leading columns, so the gap is
+    // four columns past a prefix drawn from x=0.
+    crate::widgets::layout::value_column_after(prefixes, 0, 4, min)
 }
 
 /// A row whose value is typed: `label  [ value▊ ]` (task 044). The brackets
