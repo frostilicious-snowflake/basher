@@ -1,25 +1,21 @@
 # Basher — Working Conventions
 
-> This file contains *how we work*. Decision history and rationale live in `DECISIONS.md`. The CHANGELOG tracks user-facing changes. At conflict, this file wins for process questions; DECISIONS.md wins for architectural decisions; `AGENTS.md` is the map.
-
-## Reading Order (Always, Every Session)
-
-1. `AGENTS.md` — repo entry point (what lives where, portability, token tracking).
-2. `CONVENTIONS.md` (this file).
-3. `DECISIONS.md` — binding decisions. Never run against a decision without writing a new ADR that supersedes it.
-4. `README.md` — project vision and architecture overview.
-5. Relevant plan in `plans/` or task card in `tasks/` for what you're about to build.
+> This file contains *how we work*. `AGENTS.md` is the map and the reading
+> contract; `DECISIONS.md` is the current architecture and binding decisions;
+> `DECISIONS-ARCHIVE.md` holds the full ADR history; `CHANGELOG.md` tracks
+> user-facing changes. At conflict, this file wins for process questions and
+> `DECISIONS.md` wins for architectural decisions.
 
 ## Workflow Per Session
 
-1. **Scope**: read the files above. Pick the next open task from `tasks/` (mirrors README roadmap). One goal per session unless tasks are independent.
+1. **Scope**: follow the reading contract in `AGENTS.md`. Pick the next open task from `tasks/` (mirrors the README roadmap). One goal per session unless tasks are independent.
 2. **Plan**: the task card's implementation plan serves as your guide; supplement with which files are affected and which decisions might need an ADR.
 3. **Code**: small commits, consistent style, English everywhere (code, comments, commit messages, UI strings).
 4. **Verify**: run the app or test the change. Code that hasn't run doesn't count as done.
 5. **Log**:
-   - New architectural decision or change to an old one? → `DECISIONS.md` (DC-xxx ADR).
-   - Always? → append a session summary below in `CHANGELOG.md` under `[Unreleased]`.
-6. **Tokens**: run `python3 scripts/tokens.py` at the end of each session or after each git commit. The script reads opencode's storage and updates `data/tokens.json` (total tokens, per model, local vs. cloud).
+   - New architectural decision or change to an old one? → the full ADR in `DECISIONS-ARCHIVE.md` (next DC number), and its one-line current state in `DECISIONS.md`.
+   - Always? → append a session summary in `CHANGELOG.md` under `[Unreleased]`.
+6. **Tokens**: run `python3 scripts/tokens.py` at the end of each session or after each git commit.
 
 ## Sprints (a card series that shares one plan)
 
@@ -76,6 +72,16 @@ branch.
 - **Failures are data**: if something went wrong, log it in the session summary with the exact error and how it was resolved. This is raw material for understanding what works and what doesn't.
 - **Rust safety**: no `.unwrap()` or `.expect()` in production code paths. Use `?`, `Result`, and proper error types. Panics are only acceptable in unrecoverable initialization (e.g., config file unreadable).
 
+## Doc Hygiene
+
+- **One fact, one owner.** `AGENTS.md` owns the reading contract and the file map; this file owns process; `DECISIONS.md` owns the current architecture; `DECISIONS-ARCHIVE.md` owns ADR history; `README.md` and `docs/` own user-facing documentation. Link, don't duplicate.
+- **Current vs history.** A new or changed decision updates the current state in `DECISIONS.md` and adds an ADR to `DECISIONS-ARCHIVE.md` with the next DC number. Never renumber a DC; code and docs cite them.
+- **Controlled statuses.** Use `Accepted`, `Superseded by DC-xxx`, `Amended by DC-xxx`, `Deprecated`, or `Proposed`. No prose status sentences.
+- **ADRs record decisions, not verification logs.** Test counts, smoke-harness names, exact constants and version numbers belong in the task card or `CHANGELOG.md`, not in a new ADR.
+- **ISO dates** (`YYYY-MM-DD`) in decisions, plans and cards.
+- **Docs change with code.** A change to behaviour, configuration or the CLI updates the owning doc in the same commit.
+- **Archive, don't delete.** Superseded decisions and old release notes stay available; they are history, not clutter to erase.
+
 ## Definition of Done (Per Task)
 
 - [ ] Code written and run (smoke test verified)
@@ -83,10 +89,11 @@ branch.
 - [ ] Relevant `scripts/smoke_*.py` harnesses run for the touched surfaces
 - [ ] `CONVENTIONS.md` rules respected (no unwrap, single LLM client, etc.)
 - [ ] New config options are reachable from `:settings` (configuration parity, DC-050)
+- [ ] Owning docs updated: `README.md`/`docs/` for user-facing behaviour, `DECISIONS.md` for the current state, an ADR if a decision was made or changed
+- [ ] No broken DC references or documentation links
 - [ ] Crate version bumped (`AGENTS.md` § Versioning — a bugfix bumps `z`, a
       feature bumps `y` and resets `z`)
 - [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] ADR written if a decision was made or changed
 - [ ] Task card moved to `tasks/done/`
 - [ ] **Working tree clean** — `git status --short` prints nothing when the
       session ends (the ignored runtime dirs `data/`, `dist/`, `target/`,
@@ -94,33 +101,9 @@ branch.
       shipped card, a stray scratch file, a half-staged edit — commit it or
       delete it now; never leave it for the next session to trip over.
 
-## File Layout
-
-```
-basher/
-├── AGENTS.md              # AI agent entry point (what lives where)
-├── README.md              # Project vision and architecture
-├── CONVENTIONS.md         # This file — working rules
-├── DECISIONS.md           # Binding architectural decisions (DC-xxx)
-├── CHANGELOG.md           # User-facing changes + session summaries
-├── tasks/                 # Active task cards
-│   ├── TEMPLATE.md        # Template for new task cards
-│   └── done/              # Completed cards
-├── plans/                 # Feature plans for larger work items
-├── scripts/               # tokens.py + smoke_*.py E2E harnesses
-├── dist/                  # Built self-contained binaries (gitignored)
-├── data/                  # Generated/runtime data, tokens.json (gitignored)
-└── src/                   # Rust source code
-    ├── main.rs            # Entry point
-    └── ...
-```
-
-Config, sessions, skills, notes, the journal and snapshots live under
-`~/.config/basher/` — the README's Configuration section is the full layout.
-
 ## Token Tracking
 
-Basher tracks token usage per session using `scripts/tokens.py`, modeled after the approach in the synaps project. This is important for cost awareness and debugging.
+Basher tracks token usage per session using `scripts/tokens.py`. This is important for cost awareness and debugging.
 
 ### How It Works
 
