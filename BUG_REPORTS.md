@@ -78,3 +78,13 @@ Copy this block, fill it in, and append it under **Open reports**:
 - **Reproduce**: `cd` into a directory and ask the AI to work on the files in the current directory; it looks somewhere else. Exact steps `not known yet`.
 - **Status**: `captured`
 
+### BR-033 — Settings page still walks rows on Tab while the wizard jumps to Continue
+
+- **Captured**: 2026-11-28 · the owner, comparing the wizard and the settings page
+- **Severity**: `unknown`
+- **Component**: `src/settings/mod.rs` (the settings page keyboard handling)
+- **What happens**: in the wizard, Tab now moves to the `continue` action at the bottom instead of stepping through the items; the settings page was not changed and Tab still walks every focusable row one by one.
+- **What should happen**: the settings page navigates the same way the wizard does — Tab goes to the `continue`/action row, not to the next item.
+- **Reproduce**: open `:settings` and press Tab; focus steps to the next row instead of the bottom action.
+- **Status**: `captured`
+
