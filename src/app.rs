@@ -13,6 +13,7 @@
 //! (typed keys never reach the PTY) and only `Esc` (stop/deny) and `y`/`n`
 //! (approval) are handled.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -385,6 +386,67 @@ pub(crate) struct PanelView {
     /// marker, when it is visible in the window — the left-click target for
     /// toggling the streamed reasoning (DC-060).
     reasoning_row: Option<usize>,
+}
+
+/// The cache key for the panel's committed-history lines (task 130, card 106's
+/// requirement 12 / DC-091). It is deliberately *cheap* — a serial number, the
+/// compose width and the active palette index — never a walk or hash of the very
+/// transcript text it exists to avoid re-parsing.
+///
+/// - `serial` is bumped on every mutation of `panel_history` (a turn commits, an
+///   old one is evicted at the cap, or the history is cleared on `:resume`).
+/// - `width` changes on a resize (the composed lines reflow).
+/// - `theme` is [`theme::active_index`]; a palette switch re-styles every line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PanelBodyKey {
+    serial: u64,
+    width: usize,
+    theme: usize,
+}
+
+/// Caches the panel's **committed-history** lines across frames.
+///
+/// The committed turns are immutable after [`App::record_panel_turn`] and are
+/// the expensive part of the body — up to `PANEL_HISTORY_MAX ×
+/// PANEL_TURN_MAX_CHARS` (24 000) characters of Markdown re-parsed on every
+/// frame today. The *live* turn is deliberately **not** cached: it carries the
+/// animation spinner (advanced on [`SPINNER_TICK`]), the streaming window, the
+/// human lane and the gate, so it is genuinely per-frame — and a key that
+/// captured all of that would re-parse the history on every animation tick,
+/// the opposite of the goal. So the cache holds the history and the live turn is
+/// rebuilt on top of it each draw.
+///
+/// A stale hit would break the DC-091 width invariant, which is worse than a
+/// slow frame, so the key over-approximates: any doubt is a rebuild.
+#[derive(Debug, Default)]
+struct PanelBodyCache {
+    /// The key the cached lines were built for, or `None` before the first
+    /// compose.
+    key: Option<PanelBodyKey>,
+    /// The composed committed-history lines for [`Self::key`].
+    lines: Vec<Line<'static>>,
+}
+
+impl PanelBodyCache {
+    /// The cached history lines for `key`, composed (and stored) on a miss.
+    /// `compose` runs only on a miss, so a hit skips the Markdown parse
+    /// entirely.
+    fn lines_with(
+        &mut self,
+        key: PanelBodyKey,
+        compose: impl FnOnce() -> Vec<Line<'static>>,
+    ) -> Vec<Line<'static>> {
+        if self.key == Some(key) {
+            crate::trace::log("panel body: history cache hit");
+            return self.lines.clone();
+        }
+        let at = Instant::now();
+        let lines = compose();
+        crate::trace::micros("panel body: composed history", at.elapsed());
+        self.key = Some(key);
+        self.lines = lines.clone();
+        lines
+    }
 }
 
 /// The local model's load state, as the top-row badge shows it (card 160):
@@ -777,6 +839,11 @@ struct App {
     /// [`PANEL_HISTORY_MAX`]. Their transcripts are never injected into the
     /// app's PTY.
     panel_history: Vec<PanelTurn>,
+    /// A serial bumped on every mutation of `panel_history` (task 130) — the
+    /// cache key's fingerprint of the committed history.
+    panel_history_serial: Cell<u64>,
+    /// The committed-history compose cache (task 130); see [`PanelBodyCache`].
+    panel_body_cache: RefCell<PanelBodyCache>,
     /// How many transcript lines the panel is scrolled back from the live
     /// tail (PageUp/PageDown).
     panel_scroll: usize,
@@ -1039,6 +1106,8 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         human_busy: Arc::new(AtomicBool::new(false)),
         human_lease: None,
         panel_history: Vec::new(),
+        panel_history_serial: Cell::new(0),
+        panel_body_cache: RefCell::new(PanelBodyCache::default()),
         panel_scroll: 0,
         panel_scroll_base: None,
         panel_body_len: 0,
@@ -3728,6 +3797,9 @@ impl App {
         while self.panel_history.len() > PANEL_HISTORY_MAX {
             self.panel_history.remove(0);
         }
+        // The committed history changed: the compose cache must rebuild.
+        self.panel_history_serial
+            .set(self.panel_history_serial.get() + 1);
     }
 
     /// Compose the panel's frame for one draw (task 058): the header, the
@@ -3797,7 +3869,9 @@ impl App {
             caret_row -= start;
         }
 
+        let body_at = Instant::now();
         let (mut lines, marker_index) = self.panel_body_lines(width);
+        crate::trace::micros("panel body", body_at.elapsed());
         let full_len = lines.len();
         // Sticky scroll (defect G): new output below an anchored viewport
         // raises the `↓ new` affordance; at the bottom we follow again.
@@ -3870,10 +3944,7 @@ impl App {
     /// Returns the lines and the index of the live turn's `⏺ Reasoning…`
     /// marker within them (the click target, DC-060), if any.
     fn panel_body_lines(&self, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        for turn in &self.panel_history {
-            push_panel_turn(&mut lines, turn, width);
-        }
+        let mut lines = self.panel_history_lines(width);
         let marker_index = self.turn.as_ref().and_then(|turn| {
             // The human lane belongs to the panel too (task 110, DC-095): a
             // turn watched in the panel must show the user's own line and the
@@ -3895,6 +3966,27 @@ impl App {
             }
         }
         (lines, marker_index)
+    }
+
+    /// The panel's **committed-history** lines at `width`, served from
+    /// [`PanelBodyCache`] (task 130). A redraw that does not change the history
+    /// — a keystroke, a hover, a scroll, an animation tick — reuses the cached
+    /// lines instead of re-parsing up to `PANEL_HISTORY_MAX ×
+    /// PANEL_TURN_MAX_CHARS` characters of Markdown. The live turn is appended
+    /// by [`Self::panel_body_lines`] and is not cached (see [`PanelBodyCache`]).
+    fn panel_history_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let key = PanelBodyKey {
+            serial: self.panel_history_serial.get(),
+            width,
+            theme: theme::active_index(),
+        };
+        self.panel_body_cache.borrow_mut().lines_with(key, || {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            for turn in &self.panel_history {
+                push_panel_turn(&mut lines, turn, width);
+            }
+            lines
+        })
     }
 
     /// A ghost-relevant keystroke just reached the shell (task 018): any
@@ -4465,6 +4557,9 @@ impl App {
         // untouched; the normal shell path keeps the banner.
         if self.app_owns_screen {
             self.panel_history.clear();
+            // The committed history changed: the compose cache must rebuild.
+            self.panel_history_serial
+                .set(self.panel_history_serial.get() + 1);
             self.panel_screen_lines = 0;
             self.notice = Some((
                 crate::i18n::t("app-resumed-a-saved-conversation-panel-history-reset").to_owned(),
@@ -8102,6 +8197,79 @@ mod tests {
             text.iter().any(|line| line.starts_with("│ body")),
             "answer rail missing: {text:?}"
         );
+    }
+
+    /// Task 130 (card 106 requirement 12, DC-091): the committed-history
+    /// compose cache serves a matching key without rebuilding, and rebuilds
+    /// when any dimension of the key changes.
+    #[test]
+    fn the_panel_body_cache_composes_once_per_key() {
+        let mut cache = PanelBodyCache::default();
+        let mut builds = 0;
+        let key = PanelBodyKey {
+            serial: 1,
+            width: 32,
+            theme: 0,
+        };
+        let first = cache.lines_with(key, || {
+            builds += 1;
+            vec![Line::from("history")]
+        });
+        let second = cache.lines_with(key, || {
+            builds += 1;
+            vec![Line::from("rebuilt")]
+        });
+        assert_eq!(builds, 1, "a matching key must not rebuild");
+        assert_eq!(first, second, "a hit returns the composed lines");
+
+        // Each dimension of the key invalidates the cache: a committed turn
+        // (serial), a resize (width), a palette switch (theme).
+        cache.lines_with(PanelBodyKey { serial: 2, ..key }, || {
+            builds += 1;
+            Vec::new()
+        });
+        cache.lines_with(PanelBodyKey { width: 40, ..key }, || {
+            builds += 1;
+            Vec::new()
+        });
+        cache.lines_with(PanelBodyKey { theme: 1, ..key }, || {
+            builds += 1;
+            Vec::new()
+        });
+        assert_eq!(
+            builds, 4,
+            "a turn commit, a resize and a theme change each rebuild"
+        );
+    }
+
+    /// Task 130: the cached lines equal what the uncached composer produces,
+    /// byte for byte (DC-091's width invariant is unaffected).
+    #[test]
+    fn the_panel_body_cache_is_byte_identical_to_a_fresh_compose() {
+        let turn = PanelTurn {
+            input: "hi".to_owned(),
+            answer: "**bold** text".to_owned(),
+            reasoning: false,
+            activity: Vec::new(),
+            notes: Vec::new(),
+            error: None,
+            stopped: false,
+            truncated: false,
+        };
+        let compose = || {
+            let mut lines = Vec::new();
+            push_panel_turn(&mut lines, &turn, 40);
+            lines
+        };
+        let fresh = compose();
+        let mut cache = PanelBodyCache::default();
+        let key = PanelBodyKey {
+            serial: 0,
+            width: 40,
+            theme: theme::active_index(),
+        };
+        let cached = cache.lines_with(key, compose);
+        assert_eq!(cached, fresh, "the cache must equal a fresh compose");
     }
 
     /// Task 090 (DC-077): the panel's transcript selection — the model, the

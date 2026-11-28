@@ -33,7 +33,7 @@ Landed (one version bump per card):
 - [x] 129 — `[app]` harden the grid-recovery fallback anchor against a wrapped continuation (0.29.8)
 - [x] 155 — `[app]` settle a bursted stale Enter before asking (0.29.9)
 - [x] 161 — `[ai]` always tell the model the current working directory (0.29.10)
-- [ ] 130
+- [x] 130 — `[app]` cache the panel's committed-history compose once per change (0.29.11)
 - [ ] 136
 
 Order notes:
