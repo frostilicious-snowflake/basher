@@ -150,7 +150,7 @@ def base_config(llm=None, searxng=None, fetch=None):
             if fetch is not None
             else {"enabled": False, "base_url": None, "managed": False},
         },
-        "ui": {"splash": False},
+        "ui": {"splash": False, "animations": False},
     }
 
 

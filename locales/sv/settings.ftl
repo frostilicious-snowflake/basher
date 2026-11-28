@@ -132,18 +132,18 @@ settings-llm-ok = ↳ ✓ { $message }
 settings-llm-err = ↳ ✗ { $message }
 
 # ── Footer legend (the keys that apply to the focused row) ──
-settings-footer-model = skriv för att filtrera · d väljer · Enter skriver · ↑/↓ flytta · Esc avbryt
-settings-footer-endpoint = Enter redigerar · [Test] kontrollerar nåbarhet · ↑/↓ flytta · Tab nästa · Esc avbryt
-settings-footer-tool = ←/→ på/av · Enter konfigurerar · ↑/↓ flytta · Esc avbryt
-settings-footer-ai = ←/→ på/av · Enter ändrar typ · ↑/↓ flytta · Tab nästa · Esc avbryt
-settings-footer-local-model = ←/→ eller Enter väljer en annan modell · ↑/↓ flytta · Esc avbryt
-settings-footer-delete-models = Enter två gånger raderar de cachade modellerna · ↑/↓ flytta · Esc avbryt
-settings-footer-cycle = ←/→ eller Enter ändrar den · ↑/↓ flytta · Tab nästa · Esc avbryt
-settings-footer-flip = ←/→ eller Enter vänder den · ↑/↓ flytta · Tab nästa · Esc avbryt
-settings-footer-edit = Enter redigerar · ↑/↓ flytta · Tab nästa · Esc avbryt
+settings-footer-model = skriv för att filtrera · d väljer · Enter skriver · ↑/↓/Tab flytta · Esc avbryt
+settings-footer-endpoint = Enter redigerar · [Test] kontrollerar nåbarhet · ↑/↓/Tab flytta · Esc avbryt
+settings-footer-tool = ←/→ på/av · Enter konfigurerar · ↑/↓/Tab flytta · Esc avbryt
+settings-footer-ai = ←/→ på/av · Enter ändrar typ · ↑/↓/Tab flytta · Esc avbryt
+settings-footer-local-model = ←/→ eller Enter väljer en annan modell · ↑/↓/Tab flytta · Esc avbryt
+settings-footer-delete-models = Enter två gånger raderar de cachade modellerna · ↑/↓/Tab flytta · Esc avbryt
+settings-footer-cycle = ←/→ eller Enter ändrar den · ↑/↓/Tab flytta · Esc avbryt
+settings-footer-flip = ←/→ eller Enter vänder den · ↑/↓/Tab flytta · Esc avbryt
+settings-footer-edit = Enter redigerar · ↑/↓/Tab flytta · Esc avbryt
 settings-footer-save = Enter sparar · Esc avbryt
 settings-footer-cancel = Enter avbryt (inget sparas)
-settings-footer-default = ↑/↓ flytta · ←/→ ändra · Enter öppnar · Tab nästa · / sök · ? tangenter · Esc avbryt
+settings-footer-default = ↑/↓/Tab flytta · ←/→ ändra · Enter öppnar · / sök · ? tangenter · Esc avbryt
 
 # ── Chrome: title, buttons, filter, toggles ──
 settings-title = basher — inställningar

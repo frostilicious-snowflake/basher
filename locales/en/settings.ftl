@@ -132,18 +132,18 @@ settings-llm-ok = ↳ ✓ { $message }
 settings-llm-err = ↳ ✗ { $message }
 
 # ── Footer legend (the keys that apply to the focused row) ──
-settings-footer-model = type to filter · d picks · Enter writes · ↑/↓ move · Esc cancel
-settings-footer-endpoint = Enter edits · [Test] re-checks reachability · ↑/↓ move · Tab next · Esc cancel
-settings-footer-tool = ←/→ on/off · Enter sets it up · ↑/↓ move · Esc cancel
-settings-footer-ai = ←/→ on/off · Enter changes the kind · ↑/↓ move · Tab next · Esc cancel
-settings-footer-local-model = ←/→ or Enter picks another model · ↑/↓ move · Esc cancel
-settings-footer-delete-models = Enter twice deletes the cached models · ↑/↓ move · Esc cancel
-settings-footer-cycle = ←/→ or Enter changes it · ↑/↓ move · Tab next · Esc cancel
-settings-footer-flip = ←/→ or Enter flips it · ↑/↓ move · Tab next · Esc cancel
-settings-footer-edit = Enter edits · ↑/↓ move · Tab next · Esc cancel
+settings-footer-model = type to filter · d picks · Enter writes · ↑/↓/Tab move · Esc cancel
+settings-footer-endpoint = Enter edits · [Test] re-checks reachability · ↑/↓/Tab move · Esc cancel
+settings-footer-tool = ←/→ on/off · Enter sets it up · ↑/↓/Tab move · Esc cancel
+settings-footer-ai = ←/→ on/off · Enter changes the kind · ↑/↓/Tab move · Esc cancel
+settings-footer-local-model = ←/→ or Enter picks another model · ↑/↓/Tab move · Esc cancel
+settings-footer-delete-models = Enter twice deletes the cached models · ↑/↓/Tab move · Esc cancel
+settings-footer-cycle = ←/→ or Enter changes it · ↑/↓/Tab move · Esc cancel
+settings-footer-flip = ←/→ or Enter flips it · ↑/↓/Tab move · Esc cancel
+settings-footer-edit = Enter edits · ↑/↓/Tab move · Esc cancel
 settings-footer-save = Enter saves · Esc cancels
 settings-footer-cancel = Enter cancels (nothing is saved)
-settings-footer-default = ↑/↓ move · ←/→ change · Enter opens · Tab next · / search · ? keys · Esc cancel
+settings-footer-default = ↑/↓/Tab move · ←/→ change · Enter opens · / search · ? keys · Esc cancel
 
 # ── Chrome: title, buttons, filter, toggles ──
 settings-title = basher — settings

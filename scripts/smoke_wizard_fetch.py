@@ -14,9 +14,9 @@ network, no installs):
      fetcher **and** a crawl4ai server;
   4. the connect screen has an **Address** row (the whole URL — scheme, port,
      path — in one field) plus the **API key** row (a token is what a real
-     deployment wants), Ctrl+T tests the real contract (`POST /md`, not
-     `/health` — a server that answers only /health must not read as ready),
-     and the token is forwarded;
+     deployment wants), a **debounced background probe** tests the real contract
+     (`POST /md`, not `/health` — a server that answers only /health must not
+     read as ready), and the token is forwarded;
   5. "Use this server" saves `tools.fetch = {enabled: true, managed: false,
      base_url, api_key}` — and a *wrong* token is reported as such.
 """
@@ -269,10 +269,11 @@ def main():
         for char in TOKEN:
             session.send(char)
         session.pump(0.3)
-        session.send("\x14")  # Ctrl+T: POST /md with the token
+        # DC-114: the reachability check is a debounced background probe, so no
+        # `Ctrl+T` — it fires on the next tick after the edit goes quiet.
         tested = session.wait_for(lambda s: "Connection: ✓" in s.text(), timeout=15)
         checks.append(
-            ("Ctrl+T tests the real contract (/md with the token) and passes",
+            ("the connect test runs the real POST /md with the token and passes",
              tested, session.text()[-500:])
         )
         # The 401 path: a wrong token must be reported, not accepted.
@@ -282,7 +283,6 @@ def main():
         for char in "wrong":
             session.send(char)
         session.pump(0.3)
-        session.send("\x14")
         rejected = session.wait_for(lambda s: "rejected the token" in s.text(), timeout=15)
         checks.append(
             ("a wrong token is reported as rejected, not accepted",
@@ -295,7 +295,6 @@ def main():
         for char in TOKEN:
             session.send(char)
         session.pump(0.3)
-        session.send("\x14")
         session.wait_for(lambda s: "Connection: ✓" in s.text(), timeout=15)
         session.send("\r")  # Use this server → the flow's success screen
         session.wait_for(lambda s: "connected to" in s.text(), timeout=10)

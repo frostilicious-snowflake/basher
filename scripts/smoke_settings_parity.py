@@ -48,7 +48,6 @@ _LIVE_PROCS = []
 DOWN = "\x1b[B"
 ENTER = "\r"
 BACKSPACE = "\x7f"
-CTRL_T = "\x14"
 
 
 def reap_children():
@@ -387,7 +386,7 @@ def main():
         session.pump(0.3)
 
         # ---- C: the connect test runs the real POST /md. ----
-        session.send(CTRL_T)
+        # DC-114: no `Ctrl+T` — the debounced probe fires on the next tick.
         tested = session.wait_for(
             lambda s: "fetched example.com" in s.text() and "✓" in s.text(),
             timeout=15,
