@@ -54,16 +54,20 @@ Reproduce with instrumentation, not by guessing:
 - `src/terminal/pty.rs` — `Pty::cwd()`: `/proc/<pid>/cwd` on Linux, `libproc`
   (`proc_pidinfo`) on macOS, OSC 7 (`src/terminal/shell_integration.rs`) on
   Windows; the DC-025 cwd seam. Confirm the pid is the shell, not a wrapper.
-- `src/app.rs` — the turn-start capture `let pty_cwd = self.pty.cwd();`, the
-  per-turn sidecar session-cwd sync ("harmonize locations"), `with_cwd(pty_cwd)`
-  on the `Agent`, and `strip_cwd` (the HUD cwd, refreshed on the tick).
-- `src/ai/session.rs` — `inject_shell_context` (the early return when `log` is
-  empty, and the `Current shell directory:` line).
+> **Post-split note (2026-11-28):** `src/app.rs` was split into `src/app/`
+> (cards 143–152); locate symbols by name.
+
+- `src/app.rs` — `strip_cwd` (the HUD cwd field, `:681`, refreshed on the tick,
+  `:1234`), the turn-start capture `let pty_cwd = self.pty.cwd();` (`:872`), the
+  per-turn sidecar session-cwd sync ("harmonize locations"), and
+  `with_cwd(pty_cwd)` on the `Agent` (`src/agent/mod.rs:805`).
+- `src/ai/session.rs` — `inject_shell_context` (`:54`; the early return when
+  `log` is empty, and the `Current shell directory:` line).
 - `src/agent/prompt.rs` — `system_prompt_with_skills_and_notes`: the only
   consumer of `cwd` there is the notes index filter; the prompt does **not**
   state the working directory.
-- `src/tools/open_terminal.rs` — `set_session_cwd` (per-session cwd) and the
-  tools' relative-path resolution (`list_dir`/`search` default to `.`).
+- `src/tools/open_terminal.rs` — `set_session_cwd` (`:208`, per-session cwd) and
+  the tools' relative-path resolution (`list_dir`/`search` default to `.`).
 - Decisions: DC-021 (shell-context injection), DC-025 (the cwd seam), DC-098
   (the resolved shell), DC-109/DC-110 (the sidecar seams).
 
@@ -102,16 +106,17 @@ Reproduce with instrumentation, not by guessing:
 4. Update the owning docs, CHANGELOG `[Unreleased]`, bump the version, move the
    card to `tasks/done/`.
 
-## Open questions
+## Resolved (2026-11-28)
 
-- Is the model's cwd statement a property of the **system prompt** (stable, one
-  per conversation) or the **per-turn injected context** (follows `cd`)? The
-  per-turn form matches the shell as it moves; the system-prompt form avoids
-  re-sending. Default: per-turn, beside the existing shell-context injection.
-- Does the sidecar's per-session cwd survive a sidecar restart? If not, the first
-  turn after a restart can run one command in the wrong directory before the
-  sync lands — confirm and, if so, make the sync synchronous before the first
-  tool call.
+- **Per-turn context owns "here".** The current directory is injected per turn
+  beside the existing shell-context injection (`inject_shell_context`), so it
+  follows `cd` — the system prompt does not carry a second, drifting copy. The
+  injection must be empty-safe: an unknown cwd never prints a bogus path.
+- **Confirm the sidecar-restart gap during reproduction.** If the per-session
+  cwd does not survive a sidecar restart, make the first-turn sync synchronous
+  before the first tool call; otherwise record it as a documented residual.
+- **Reproduction-first stands:** if no value is shown to be wrong, close as a
+  dismissal with the experiment recorded.
 
 ## Definition of done
 

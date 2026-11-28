@@ -40,13 +40,17 @@ Acceptance criteria:
 
 ## Architecture
 
-- `src/app.rs` — `compose_panel_view` (6534) → `panel_body_lines` (6643) →
-  `push_panel_turn` / `push_live_panel_turn`; the draw call site (12176);
-  `PANEL_HISTORY_MAX` (153), `PANEL_TURN_MAX_CHARS` (157); `PanelTurn`
-  (truncation state at 2977), `self.turn` (the live turn), `self.panel_history`.
+> **Post-split note (2026-11-28):** `src/app.rs` was split into `src/app/`
+> (cards 143–152). Locate symbols by name — the module paths below are current.
+
+- `src/app.rs` — `compose_panel_view` (`:3739`) → `panel_body_lines` (`:3853`);
+  the draw call site (`App::draw`); `PANEL_HISTORY_MAX` (`:176`),
+  `PANEL_TURN_MAX_CHARS` (`:180`); `PanelTurn` (truncation state), `self.turn`
+  (the live turn), `self.panel_history`.
+- `src/app/panel.rs` — `push_panel_turn` (`:545`) / `push_live_panel_turn`.
 - `src/ai/markdown.rs` — the renderer invoked per line (`push_panel_answer`).
-- `app.panel_scroll` / `panel_scroll_base` / `panel_body_len` (the windowing
-  state) — a cache must not break the sticky-scroll arithmetic.
+- `app.panel_scroll` / `panel_scroll_base` / `panel_body_len` (`src/app.rs:771`+)
+  — the windowing state; a cache must not break the sticky-scroll arithmetic.
 - DC-091 (the render invariant and the shared composer), card 106 (the audit;
   requirement 12), DC-045 (one renderer for overlay/panel/commit).
 
@@ -78,12 +82,13 @@ Acceptance criteria:
    byte-identical assertion against the uncached composer.
 5. Record the before/after compose time in the card's Landed section.
 
-## Open questions
+## Resolved (2026-11-28)
 
-- `Vec<Line<'static>>` clone cost vs. an `Arc<[Line]>`: the windowing code slices
-  and re-styles lines (`selected_line`), so an `Arc` would need a copy-on-write
-  shape. Recommendation: clone first (the point is to avoid the markdown parse,
-  not the clone) and optimise further only if measured.
+- **Clone first.** Store the composed `Vec<Line<'static>>` and clone on a hit;
+  the point is to avoid the markdown parse, not the clone. Revisit `Arc` /
+  copy-on-write only if the before/after timing shows the clone dominating.
+- **Version: `z`** — a pure internal optimisation, no new surface. If a cache
+  key ever becomes a binding rule, extend DC-091 rather than mint a new ADR.
 
 ## Definition of done
 

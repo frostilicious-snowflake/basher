@@ -86,13 +86,14 @@ Two deliverables, in order:
    second), the existing mirror/gate tests, and the touched smokes.
 4. Bump `z`, add the CHANGELOG bullet, move the card to `tasks/done/`.
 
-## Open questions
+## Resolved (2026-11-28)
 
-- After the retry does show the text, should a bursted line be auto-confirmed?
-  Default: **no** — the gate may re-read, but a human still confirms, exactly as
-  today. (Card 128 may later change the confirmation's wording.)
-- Is one bounded retry enough if the second read is also empty? Default: one,
-  then ask.
+- **No auto-confirm.** The gate may re-read, but a human still confirms, exactly
+  as today (card 128 owns the confirmation's wording). A line the owner typed is
+  still a line the owner confirms.
+- **One bounded retry.** If the second read is also empty, the `Unsure` gate
+  fires. The retry is bounded by a fixed frame count / short deadline — never a
+  hang — and only the `Stale` + empty-read path pays for it.
 
 ## Definition of done
 

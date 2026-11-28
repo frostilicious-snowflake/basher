@@ -1,0 +1,51 @@
+# Plan — Bugfix / hardening sprint
+
+> **Status: QUEUED.** Branch `sprint/bugfix-hardening`. Nine cards on one branch,
+> one version bump per card. The owner verifies Linux (tier 1) at the end;
+> macOS/Windows stay tier 2.
+
+## Why
+
+Nine cards on the board are fixes or hardening rather than new capability, and
+they share no plan of their own. This plan is their sprint board: one branch
+keeps `main` releasable while they land together (CONVENTIONS § Sprints).
+
+## Cards (in order)
+
+| # | Card | Type | Area |
+|---|---|---|---|
+| 133 | `Vendor::Apple` warns as dead code on Linux/Windows | bugfix | `src/sidecar/gpu.rs` |
+| 135 | `:compress` / auto-compaction / Ctrl+K time out | bugfix | `src/llm/`, `src/agent/compaction.rs` |
+| 127 | A bracket-paste during a turn lands in the lane, or is refused | bugfix | `src/app.rs`, `src/app/input.rs` |
+| 128 | The stale-Enter gate must show the text it will send, or refuse | bugfix | `src/app.rs`, `src/app/input.rs`, `src/input/intent.rs` |
+| 129 | The grid-recovery fallback anchor must not trust a `$ ` inside typed text | bugfix | `src/app/recovery.rs` |
+| 155 | The stale-Enter gate must not misfire on a one-burst line + Enter | bugfix / dismissal | `src/app/recovery.rs` |
+| 161 | Basher's "here" can disagree with the shell's cwd | research → bugfix | `src/app.rs`, `src/ai/session.rs`, `src/agent/prompt.rs` |
+| 130 | The panel must compose its body once per change | perf | `src/app.rs`, `src/app/panel.rs` |
+| 136 | Check free disk before a model download | feature | `src/sidecar/`, `src/wizard/` |
+
+Order notes:
+
+- **133 and 135** are isolated and can go first.
+- **127 → 128** both touch the paste / Enter gate in `src/app.rs`.
+- **129 → 155** both touch `src/app/recovery.rs` (155's settle-retry reuses the
+  recovery path 129 hardens).
+- **161** is research-first; **155** may close as a dismissal — both say so in
+  the card.
+- **136** is the only `y` bump (a feature); the rest are `z`.
+
+## Definition of done (plan)
+
+- [ ] Each card implemented and verified (`cargo test --bin basher`,
+      `cargo fmt --check`, the touched `scripts/smoke_*.py`), committed with its
+      version bump and CHANGELOG `[Unreleased]` bullet, and its card moved to
+      `tasks/done/`.
+- [ ] The branch pushed after every card, and `main` merged into it per card
+      (CONVENTIONS § Sprints).
+- [ ] The owner verifies on Linux; macOS/Windows deferred to the tier-2 gate.
+- [ ] Plan moved to `plans/done/` when the series lands on `main`.
+
+## References
+
+- `CONVENTIONS.md` § Sprints, § Hard Rules, § Definition of Done.
+- `AGENTS.md` § Versioning, § Portability Rules.

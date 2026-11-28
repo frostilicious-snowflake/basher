@@ -74,11 +74,12 @@ Acceptance criteria:
 4. Check the other non-streaming callers (ghost text task 018, `/models`,
    connect test) still use the short budget.
 
-## Open questions
+## Resolved (2026-11-28)
 
-- A dedicated timeout vs. reusing `STREAM_TIMEOUT` (600 s)? Recommendation: a
-  named `GENERATION_TIMEOUT` (e.g. 120 s) so a summary cannot hang the worker for
-  ten minutes; the exact number is the owner's call if he cares.
+- **A named `GENERATION_TIMEOUT` (120 s)** on the non-streaming generation path
+  the summary takes. Not `STREAM_TIMEOUT` (600 s) — a summary must not hang a
+  worker for ten minutes — but comfortably above a real generation.
+  `TOTAL_TIMEOUT` (5 s) stays for ghost text / `/models` / the connect test.
 
 ## Definition of done
 

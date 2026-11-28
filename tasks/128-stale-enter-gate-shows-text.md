@@ -45,15 +45,21 @@ Acceptance criteria:
 
 ## Architecture
 
-- `src/app.rs` — the stale-Enter resolve (the `Some(line)` / `None` arms around
-  4324–4361); `QuoteChoice` (4638) and `handle_quote_choice_key` (7160); the
-  `AskReason::Unsure` construction is the `None` arm at 4348–4356.
-- `src/input/intent.rs` — `AskReason::Unsure` (52) and `ask_line` (514); the
-  `Unsure` arm returns the generic sentence.
-- `src/app.rs` — `quote_choice_line` (4653) is the template for a gate that
-  shows the line (it uses `app-unterminated-quote-line-talk-to-the-assistant`).
-- The mirror's `Confidence` and `Submission` live in `src/input/builtins.rs`
-  (DC-092); `recover_line_from_grid` at 8899.
+> **Post-split note (2026-11-28):** `src/app.rs` was split into `src/app/`
+> (cards 143–152). Locate symbols by name — the module paths below are current.
+
+- `src/app.rs` — the stale-Enter resolve: the `Some(line)` fast path and the
+  empty-read `None` arm that builds `AskReason::Unsure` (grep `AskReason::Unsure`
+  / `recover_prompt_line`; `App::recover_prompt_line` is at `:4962`).
+- `src/app.rs` — `QuoteChoice` (`:2234`), `quote_choice_line` (`:2248`, the
+  template for a gate that shows the line — it uses
+  `app-unterminated-quote-line-talk-to-the-assistant`), and `start_turn`
+  (`:5040`), which the Accept path calls.
+- `src/app/input.rs` — `handle_quote_choice_key` (`:1022`).
+- `src/input/intent.rs` — `AskReason` (`:39`) and `ask_line` (`:514`); today the
+  `Unsure` arm returns a fixed sentence that does not carry the line.
+- `src/input/builtins.rs` — the mirror's `Confidence` / `Submission` (DC-092);
+  `src/app/recovery.rs` — `recover_line_from_grid` (`:140`).
 - DC-092 (the confidence model), DC-080 (the ask gate).
 
 ## Requirements
@@ -84,12 +90,13 @@ Acceptance criteria:
    stale-Enter family (or the grid-recovery tests) with a "no anchor" case
    asserting the gate carries the text.
 
-## Open questions
+## Resolved (2026-11-28)
 
-- Show-and-confirm, or refuse outright? The report allows either. Recommendation:
-  show the text and keep the `y`/`⏎` gate (lowest interaction cost, and the gate
-  already exists) — but confirm with the owner if a long mirrored line reads
-  badly in the one-row gate.
+- **Show-and-confirm.** The gate shows the exact mirrored text and keeps the
+  `y` / `⏎` choice (lowest interaction cost; the gate already exists). If the
+  line is too long for one row it is shortened **visibly** (an ellipsis, DC-091
+  head rules) — never silently truncated — or the gate refuses the assistant
+  path outright. Never send text the owner has not seen.
 
 ## Definition of done
 

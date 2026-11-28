@@ -68,13 +68,17 @@ requirement 1–2 harden what is left of it.
 
 ## Architecture
 
-- `src/app.rs` — `recover_line_from_grid` (8899): the primary anchor loop
-  (8938–8948) and the fallback loop (8951–8958); `prompt_prefix_len` (8989);
-  `RecoveredLine` and the callers (`App::recover_prompt_line` 8677, the
-  stale-Enter resolve ~4324–4361). Unit tests: 15947, 15959, 15970, 15981,
-  15992, 16022.
-- DC-092 (the confidence model; the residual is recorded in DECISIONS.md:836),
-  card 128 (the `Unsure` gate this falls back to).
+> **Post-split note (2026-11-28):** `src/app.rs` was split into `src/app/`
+> (cards 143–152). Locate symbols by name — the module paths below are current.
+
+- `src/app/recovery.rs` — `recover_line_from_grid` (`:140`, the primary anchor
+  loop then the marker fallback loop), `prompt_prefix_len` (`:233`), and
+  `RecoveredLine` (`:116`).
+- `src/app.rs` — `App::recover_prompt_line` (`:4962`) and the stale-Enter resolve
+  that raises the `Unsure` gate. Recovery unit tests live in `src/app.rs` (grep
+  `recover_line_from_grid`; ~`:9762`–`:9866`).
+- DC-092 (the confidence model; the residual is recorded in the ADR), card 128
+  (the `Unsure` gate this falls back to).
 
 ## Requirements
 
@@ -105,12 +109,13 @@ requirement 1–2 harden what is left of it.
    mid-sentence, sends `Tab` then `Enter`, and asserts the recovered line equals
    what was typed (or the gate appears).
 
-## Open questions
+## Resolved (2026-11-28)
 
-- Is the grid-read fallback still worth keeping once (a) is added? A prompt row
-  is very likely the settled `ai_prompt`; if the fallback only ever fires for an
-  exotic prompt, the cheapest correct answer may be to drop it in favour of the
-  `Unsure` gate. Recommendation: implement (a) conservatively first and measure.
+- **Keep the fallback, harden it conservatively.** Implement option (a) — the
+  marker row must be the first row of the logical line (its row above does not
+  wrap into it). Only if measurement shows it never fires for a real prompt
+  should dropping it in favour of the `Unsure` gate be reconsidered. Never
+  over-approximate toward a truncated recovery.
 
 ## Definition of done
 
