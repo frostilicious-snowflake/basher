@@ -43,6 +43,7 @@ use crate::i18n::{t, ta};
 use crate::llm::Model;
 use crate::setup::fetch::{self, FetchSetup};
 use crate::setup::llm as llm_probe;
+use crate::setup::probe::Debounce;
 use crate::setup::searxng::{
     self, ProbeOutcome, SearxngSetup, SetupHostAction, SetupIntent, SetupPhase, SetupProgress,
 };
@@ -153,11 +154,18 @@ pub struct SettingsPanel {
     search_probe: Option<Arc<Mutex<InlineProbe>>>,
     /// The last Web-search [Test] probe report.
     search_status: Option<(String, ProbeOutcome)>,
-    /// The endpoint connection test (Ctrl+T / the endpoint row's [Test]).
+    /// The debounced, advisory connect probe of the web-search sub-flow
+    /// (card 164, DC-114).
+    search_debounce: Debounce,
+    /// The endpoint connection test (the endpoint row's [Test] chip, and the
+    /// debounced keyless reachability probe — card 164, DC-114).
     llm_test: AsyncJob<TestLine>,
     /// The base URL the last endpoint test ran against (a test never describes
     /// a URL that has since changed).
     llm_tested_for: Option<String>,
+    /// The debounced, keyless reachability probe of the endpoint (card 164,
+    /// DC-114): armed on commit, fired between frames.
+    reach_debounce: Debounce,
     /// The endpoint's model list (the picker's source).
     models: Vec<Model>,
     /// The model fetch in flight.
@@ -179,6 +187,9 @@ pub struct SettingsPanel {
     fetch_probe: AsyncJob<Result<String, String>>,
     /// The last page-fetching [Test] report.
     fetch_status: Option<Result<String, String>>,
+    /// The debounced, advisory connect probe of the page-fetching sub-flow
+    /// (card 164, DC-114).
+    fetch_debounce: Debounce,
     /// The open sub-flow (`None` = the main view).
     subflow: Option<Subflow>,
     /// The hovered sub-flow element (an option index).
@@ -288,8 +299,10 @@ impl SettingsPanel {
             editing: None,
             search_probe: None,
             search_status: None,
+            search_debounce: Debounce::new(),
             llm_test: AsyncJob::new(),
             llm_tested_for: None,
+            reach_debounce: Debounce::new(),
             models: Vec::new(),
             model_fetch: AsyncJob::new(),
             fetched_for: None,
@@ -299,6 +312,7 @@ impl SettingsPanel {
             pending_model_query: String::new(),
             fetch_probe: AsyncJob::new(),
             fetch_status: None,
+            fetch_debounce: Debounce::new(),
             subflow: None,
             subflow_hovered: None,
             subflow_scroll: 0,
@@ -1406,13 +1420,10 @@ impl SettingsPanel {
             return None;
         }
 
-        // Ctrl+T tests the endpoint from any row; `d` on the Model row opens
-        // the picker — the wizard's keys (card 037), so the two surfaces
-        // behave the same (DC-050).
-        if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
-            self.start_llm_test();
-            return None;
-        }
+        // `d` on the Model row opens the picker — the wizard's key (card 037),
+        // so the two surfaces behave the same (DC-050). The endpoint
+        // reachability check is automatic now (card 164, DC-114): there is no
+        // `Ctrl+T`, and the row's `[Test]` chip is the manual re-check.
         if matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D'))
             && self.focused_action() == Some(RowAction::EditModel)
         {
@@ -1658,6 +1669,14 @@ impl SettingsPanel {
             self.draft.llm.base_url = self.draft.llm.base_url.trim().to_owned();
             self.llm_tested_for = None;
             self.llm_test.clear();
+            // DC-114: committing the endpoint arms the debounced, keyless
+            // reachability probe (the result paints under the row).
+            let url = self.draft.llm.base_url.clone();
+            if url.is_empty() {
+                self.reach_debounce.cancel();
+            } else {
+                self.reach_debounce.schedule(url, Instant::now());
+            }
         }
     }
 
@@ -1751,9 +1770,9 @@ impl SettingsPanel {
                 _ => SetupIntent::Noop,
             },
             Some(SetupPhase::Connect { .. }) => {
-                if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
-                    SetupIntent::Test
-                } else if ctrl && skip {
+                // DC-114: no `Ctrl+T` — the connect probe is automatic
+                // (debounced, armed on edits, fired by `tick`). `Ctrl+S` skips.
+                if ctrl && skip {
                     SetupIntent::Skip
                 } else {
                     match key.code {
@@ -1790,7 +1809,22 @@ impl SettingsPanel {
             },
             None => SetupIntent::Noop,
         };
+        let edited = matches!(intent, SetupIntent::Input(_) | SetupIntent::Backspace);
         self.apply_subflow_intent(intent);
+        // DC-114: an address edit re-arms the debounced, advisory probe.
+        if edited {
+            let url = match &self.subflow {
+                Some(Subflow::Searxng(setup)) => match &setup.phase {
+                    SetupPhase::Connect { address, .. } => searxng::base_url(address),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match url {
+                Some(url) => self.search_debounce.schedule(url, Instant::now()),
+                None => self.search_debounce.cancel(),
+            }
+        }
         None
     }
 
@@ -1839,7 +1873,7 @@ impl SettingsPanel {
             },
             KeyCode::Enter => fetch::Intent::Activate,
             KeyCode::Backspace => fetch::Intent::Backspace,
-            KeyCode::Char('t') | KeyCode::Char('T') if ctrl => fetch::Intent::Test,
+            // DC-114: no `Ctrl+T` — the connect probe is automatic.
             // On the connect screen the fields own the keyboard, so a letter is
             // *input* — otherwise a token like `homelab_secret_token` would
             // trip the `s`/`c` shortcuts and close the flow mid-typing.
@@ -1850,7 +1884,20 @@ impl SettingsPanel {
             KeyCode::Char(c) if !ctrl => fetch::Intent::Input(c),
             _ => fetch::Intent::None,
         };
+        let edited = matches!(intent, fetch::Intent::Input(_) | fetch::Intent::Backspace);
         self.apply_fetch_intent(intent);
+        if edited {
+            if let Some(setup) = self.fetch_setup() {
+                if let fetch::Phase::Connect { address, .. } = &setup.phase {
+                    let url = fetch::base_url(address);
+                    if url.is_empty() {
+                        self.fetch_debounce.cancel();
+                    } else {
+                        self.fetch_debounce.schedule(url, Instant::now());
+                    }
+                }
+            }
+        }
         None
     }
 
@@ -2347,6 +2394,9 @@ impl SettingsPanel {
             || self.llm_test.running().is_some()
             || self.model_fetch.running().is_some()
             || self.fetch_probe.running().is_some()
+            || self.reach_debounce.pending()
+            || self.search_debounce.pending()
+            || self.fetch_debounce.pending()
         {
             return true;
         }
@@ -2360,6 +2410,23 @@ impl SettingsPanel {
     /// Apply the background threads' reports (the modal loop calls this every
     /// iteration; a no-op while nothing runs).
     pub fn tick(&mut self) {
+        // DC-114: fire the debounced, advisory probes once the input is quiet.
+        // The endpoint probe is keyless reachability; the sub-flow probes reuse
+        // the machines' `Test` intent (the panel never blocks on them).
+        if let Some(url) = self.reach_debounce.take_due(Instant::now()) {
+            self.llm_tested_for = Some(url.clone());
+            self.llm_test
+                .start(url.clone(), move || match llm_probe::reachability(&url) {
+                    Ok(message) => TestLine::ok(message),
+                    Err(message) => TestLine::failed(message),
+                });
+        }
+        if self.search_debounce.take_due(Instant::now()).is_some() {
+            self.apply_subflow_intent(SetupIntent::Test);
+        }
+        if self.fetch_debounce.take_due(Instant::now()).is_some() {
+            self.apply_fetch_intent(fetch::Intent::Test);
+        }
         if let Some(progress) = self.search_probe.clone() {
             if let Ok(report) = progress.lock() {
                 if report.done {
@@ -3707,6 +3774,35 @@ mod tests {
         assert_eq!(walked.focus, first, "Tab wraps back to Home's row");
     }
 
+    /// DC-114: committing the endpoint arms the debounced, keyless probe (and
+    /// clears any stale result); nothing runs on the UI thread.
+    #[test]
+    fn committing_the_endpoint_arms_the_reachability_probe() {
+        let mut p = panel();
+        assert!(
+            !p.draft.llm.base_url.trim().is_empty(),
+            "the test config has an endpoint"
+        );
+        enter_on_action(&mut p, RowAction::EditEndpoint);
+        assert_eq!(p.editing, Some(EditTarget::Endpoint));
+        press(&mut p, KeyCode::Char('x'));
+        press(&mut p, KeyCode::Enter); // commit
+        assert_eq!(p.editing, None);
+        assert!(
+            p.reach_debounce.pending(),
+            "committing the endpoint arms the probe"
+        );
+        assert!(p.llm_test.running().is_none(), "nothing on the UI thread");
+
+        // An empty URL cancels it.
+        enter_on_action(&mut p, RowAction::EditEndpoint);
+        for _ in 0..p.draft.llm.base_url.len() + 1 {
+            press(&mut p, KeyCode::Backspace);
+        }
+        press(&mut p, KeyCode::Enter);
+        assert!(!p.reach_debounce.pending(), "an empty URL cancels");
+    }
+
     #[test]
     fn mouse_clicks_have_key_equivalents() {
         // Every RowAction is reachable by keys (the parity requirement):
@@ -4015,7 +4111,7 @@ mod tests {
     }
 
     #[test]
-    fn subflow_connect_types_tests_and_confirms() {
+    fn subflow_connect_types_and_saves_on_enter() {
         let mut p = panel();
         open_searxng(
             &mut p,
@@ -4041,6 +4137,9 @@ mod tests {
             }
             other => panic!("expected Connect, got {other:?}"),
         }
+        // DC-114: an address edit arms the debounced probe; nothing runs on
+        // the UI thread.
+        assert!(p.search_debounce.pending(), "an edit arms the probe");
         // Backspace edits the same field.
         press(&mut p, KeyCode::Backspace);
         match p.searxng_setup().map(|setup| &setup.phase) {
@@ -4049,10 +4148,17 @@ mod tests {
             }
             other => panic!("expected Connect, got {other:?}"),
         }
-        // Enter without a passing test disables web search and closes.
+        // DC-114: Enter saves the typed address (the check is advisory).
         press(&mut p, KeyCode::Enter);
-        assert!(p.subflow.is_none());
-        assert!(!p.draft.tools.searxng.enabled);
+        assert!(p.draft.tools.searxng.enabled, "the address saved");
+        assert_eq!(
+            p.draft.tools.searxng.base_url.as_deref(),
+            Some("http://localhost:888")
+        );
+        assert!(matches!(
+            p.searxng_setup().map(|setup| &setup.phase),
+            Some(SetupPhase::Success { managed: false, .. })
+        ));
     }
 
     #[test]

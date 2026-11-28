@@ -271,6 +271,7 @@ mod-message-wanted-is-not-in-the-model = { $message } · '{ $wanted }' is not in
 mod-the-endpoint-did-not-return-a-chat = the endpoint did not return a chat completion content
 mod-could-not-reach-the-endpoint-timed-out = could not reach the endpoint (timed out)
 mod-could-not-reach-the-endpoint = could not reach the endpoint
+mod-reachable-status = reachable · HTTP { $status }
 mod-request-failed-err = request failed: { $err }
 mod-endpoint-returned-status-hint = endpoint returned { $status }{ $hint }
 mod-the-endpoint-did-not-return-a-model = the endpoint did not return a model list

@@ -2,8 +2,9 @@
 //!
 //! Three ways forward, mirroring the web-search setup's shape: install
 //! Basher's own fetcher (a private uv environment running trafilatura), point
-//! Basher at a crawl4ai server you already run (one address, tested), or
-//! leave page fetching off. `s` leaves it off from every phase.
+//! Basher at a crawl4ai server you already run (one address; the reachability
+//! check is advisory, DC-114), or leave page fetching off. `s` leaves it off
+//! from every phase.
 //!
 //! The machine is pure apart from the two host actions it asks for
 //! ([`HostAction::StartInstall`] and [`HostAction::TestConnect`]) — the host
@@ -510,57 +511,45 @@ pub fn handle(setup: &mut FetchSetup, config: &mut Config, intent: Intent) -> Ho
                     }
                 }
             },
-            Intent::Activate => match state {
-                // Enter: the address field moves on, the token field confirms
-                // once a test passed — otherwise it tests (never a silent
-                // save of an untested address).
-                ConnectState::Ok(message) => {
-                    let url = base_url(&address);
-                    wire_connected(config, &url, &setup.token);
-                    setup.phase = Phase::Success {
-                        detail: ta(
-                            "setup-fetch-connected",
-                            &[("url", url.to_string()), ("message", message.to_string())],
-                        ),
+            // DC-114: the reachability check is ADVISORY, never a gate. Enter
+            // walks the fields, and on the last one SAVES the typed address
+            // whether or not a test ran or passed; the test is a background
+            // probe whose result is shown. (`s` is the way to leave it off.)
+            Intent::Activate => {
+                if state == ConnectState::Testing {
+                    return HostAction::None;
+                }
+                if focus == Field::Address {
+                    // Enter walks to the token field (the form's next row).
+                    setup.phase = Phase::Connect {
+                        address,
+                        focus: focus.next(),
+                        state,
                     };
-                    HostAction::None
+                    return HostAction::None;
                 }
-                ConnectState::Testing => HostAction::None,
-                _ => {
-                    // Enter walks the fields; the last one (the token) tests
-                    // the connection instead of advancing.
-                    if focus == Field::Address {
-                        setup.phase = Phase::Connect {
-                            address,
-                            focus: focus.next(),
-                            state,
-                        };
-                        HostAction::None
-                    } else {
-                        match base_url(&address) {
-                            url if url.is_empty() => {
-                                setup.phase = Phase::Connect {
-                                    address,
-                                    focus,
-                                    state: ConnectState::Failed(t("setup-type-address-first")),
-                                };
-                                HostAction::None
-                            }
-                            url => {
-                                setup.phase = Phase::Connect {
-                                    address,
-                                    focus,
-                                    state: ConnectState::Testing,
-                                };
-                                HostAction::TestConnect {
-                                    url,
-                                    token: setup.token.clone(),
-                                }
-                            }
-                        }
-                    }
+                let url = base_url(&address);
+                if url.is_empty() {
+                    setup.phase = Phase::Connect {
+                        address,
+                        focus,
+                        state: ConnectState::Failed(t("setup-type-address-first")),
+                    };
+                    return HostAction::None;
                 }
-            },
+                let message = match state {
+                    ConnectState::Ok(message) => message,
+                    _ => t("setup-fetch-saved-untested"),
+                };
+                wire_connected(config, &url, &setup.token);
+                setup.phase = Phase::Success {
+                    detail: ta(
+                        "setup-fetch-connected",
+                        &[("url", url.to_string()), ("message", message)],
+                    ),
+                };
+                HostAction::None
+            }
             Intent::Back => {
                 setup.phase = Phase::Choosing { focus: 1 };
                 HostAction::None
@@ -814,8 +803,10 @@ mod tests {
         assert!(!config.tools.fetch.managed);
     }
 
+    /// DC-114: the reachability check is advisory — Enter walks the fields and
+    /// the last one saves the typed address without a test.
     #[test]
-    fn connecting_tests_before_it_saves() {
+    fn connecting_walks_the_fields_then_saves_without_a_test() {
         let mut config = Config::default();
         let mut setup = FetchSetup {
             token: String::new(),
@@ -843,29 +834,15 @@ mod tests {
             "the token field must be reachable — it was not, so a token-protected \
              server could never be configured"
         );
-        // …and Enter on the last field tests instead of saving.
+        // …and Enter on the last field saves (no test required).
         setup.token = "s3cret".to_owned();
         assert_eq!(
             handle(&mut setup, &mut config, Intent::Activate),
-            HostAction::TestConnect {
-                url: "http://localhost:11235".to_owned(),
-                token: "s3cret".to_owned(),
-            }
+            HostAction::None
         );
         assert!(
-            !config.tools.fetch.enabled,
-            "an untested address never saves"
-        );
-
-        // A passing test then saves on Enter.
-        apply_test(
-            &mut setup,
-            "http://localhost:11235",
-            Ok("health ok".to_owned()),
-        );
-        assert_eq!(
-            handle(&mut setup, &mut config, Intent::Activate),
-            HostAction::None
+            config.tools.fetch.enabled,
+            "the typed address saves without a test"
         );
         assert!(matches!(setup.phase, Phase::Success { .. }));
         assert_eq!(
@@ -874,6 +851,56 @@ mod tests {
         );
         assert!(!config.tools.fetch.managed);
         assert_eq!(config.tools.fetch.api_key.as_deref(), Some("s3cret"));
+
+        // A failed test does not block the save either.
+        let mut config = Config::default();
+        let mut setup = FetchSetup {
+            token: String::new(),
+            phase: Phase::Connect {
+                address: "http://box:11235".to_owned(),
+                focus: Field::Token,
+                state: ConnectState::Failed("nothing listening".to_owned()),
+            },
+            installed: false,
+            progress: None,
+        };
+        assert_eq!(
+            handle(&mut setup, &mut config, Intent::Activate),
+            HostAction::None
+        );
+        assert!(config.tools.fetch.enabled);
+        assert_eq!(
+            config.tools.fetch.base_url.as_deref(),
+            Some("http://box:11235")
+        );
+    }
+
+    /// DC-114: an empty address has nothing to save — Enter reports and stays.
+    #[test]
+    fn connecting_with_no_address_stays() {
+        let mut config = Config::default();
+        let mut setup = FetchSetup {
+            token: String::new(),
+            phase: Phase::Connect {
+                address: String::new(),
+                focus: Field::Token,
+                state: ConnectState::Untested,
+            },
+            installed: false,
+            progress: None,
+        };
+        assert_eq!(
+            handle(&mut setup, &mut config, Intent::Activate),
+            HostAction::None
+        );
+        assert!(!config.tools.fetch.enabled, "an empty save is not an on");
+        assert!(matches!(
+            setup.phase,
+            Phase::Connect {
+                state: ConnectState::Failed(_),
+                ..
+            }
+        ));
     }
 
     #[test]

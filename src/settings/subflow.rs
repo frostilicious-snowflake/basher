@@ -749,7 +749,7 @@ mod tests {
             .iter()
             .any(|l| matches!(l, SubflowLine::Meta(t) if t.starts_with("URL:"))));
         assert!(lines.iter().any(
-            |l| matches!(l, SubflowLine::Status { text, .. } if text.contains("not tested yet"))
+            |l| matches!(l, SubflowLine::Status { text, .. } if text.contains("not checked yet"))
         ));
     }
 
@@ -1010,7 +1010,7 @@ mod tests {
             .iter()
             .any(|l| matches!(l, SubflowLine::Meta(t) if t.starts_with("URL:"))));
         let untested = lines.iter().find_map(|l| match l {
-            SubflowLine::Status { text, .. } if text.contains("not tested yet") => Some(text),
+            SubflowLine::Status { text, .. } if text.contains("not checked yet") => Some(text),
             _ => None,
         });
         let text = untested.expect("the untested status line");

@@ -9,4 +9,5 @@
 
 pub mod fetch;
 pub mod llm;
+pub mod probe;
 pub mod searxng;

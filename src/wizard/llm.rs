@@ -1,12 +1,13 @@
 //! The LLM screen: how Basher should talk to a model, the endpoint fields, the
 //! model picker, the managed local model (card 041, DC-053), the context size,
-//! and an asynchronous connection test.
+//! and an advisory reachability check.
 //!
 //! `Enter` continues (card 037: it never has a side effect, except that a local
-//! model must be downloaded before the wizard can finish). `Ctrl+T` runs the
-//! connection test and `d` opens the model picker (endpoint) or starts/cancels
-//! the model download (local); both run in the background and report through a
-//! spinner/progress line, so the event loop never blocks.
+//! model must be downloaded before the wizard can finish). `d` opens the model
+//! picker (endpoint) or starts/cancels the model download (local); both run in
+//! the background. The endpoint reachability check is a **debounced, keyless
+//! background probe** armed on commit (card 164, DC-114) — there is no
+//! `Ctrl+T`, and the result is a warning, never a wall.
 //!
 //! The mode is three focusable rows (task 075, DC-064): an OpenAI-compatible
 //! endpoint, a local model Basher runs itself (`LlmMode::Native`), or no AI at
@@ -18,6 +19,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -36,7 +38,7 @@ use crate::widgets::combobox::Combobox;
 use super::{
     continue_row, dim_style, draw, draw_footer, draw_header, draw_truncated, draw_wrapped,
     error_style, focused_style, plain_style, spinner, text_field_row_at, value_column,
-    wrapped_rows, Flow, Screen, TestLine, WizardShared, LABEL_COLUMN, VALUE_COLUMN,
+    wrapped_rows, Flow, Screen, WizardShared, LABEL_COLUMN, VALUE_COLUMN,
 };
 
 /// The LLM screen's fields. Which ones are reachable depends on the mode
@@ -116,18 +118,13 @@ fn llm_hints() -> Vec<(&'static str, String)> {
         // spells out both so neither is a surprise. There is no `←/→` change:
         // every row here is a choice, a text field or an action (card 163).
         ("↑/↓/Tab", t("wizard-hint-field")),
-        ("Ctrl+T", t("wizard-hint-test")),
         ("⏎", t("wizard-hint-select-continue")),
         ("Esc", t("wizard-hint-back")),
     ]
 }
 
 /// Index of the footer hint that continues the flow.
-const PRIMARY_CONTINUE: usize = 2;
-
-/// The key that runs the connection test (a bare `t` would be swallowed by
-/// the address and key fields; card 037).
-const TEST_KEY: &str = "Ctrl+T";
+const PRIMARY_CONTINUE: usize = 1;
 
 /// The state of the model fetch relative to the current base URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,13 +337,6 @@ impl LlmScreen {
             return Flow::Abort;
         }
 
-        // Ctrl+T tests the connection from any row and in any state: a bare
-        // `t` stays available to the address and key fields.
-        if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
-            self.start_test(shared);
-            return Flow::Stay;
-        }
-
         // While the dropdown is open, the combobox owns the keys.
         if self.focus == Field::Model && self.model_box.is_open() {
             return self.handle_dropdown_key(key, shared);
@@ -467,6 +457,7 @@ impl LlmScreen {
         let order = focused_fields(shared.config.llm.mode);
         let index = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         let next = (index as isize + delta).rem_euclid(order.len() as isize) as usize;
+        self.leave_base_url(shared);
         self.focus = order[next];
         self.enter_field(shared);
     }
@@ -478,6 +469,7 @@ impl LlmScreen {
         let Some(target) = (if last { order.last() } else { order.first() }).copied() else {
             return;
         };
+        self.leave_base_url(shared);
         self.focus = target;
         self.enter_field(shared);
     }
@@ -574,8 +566,8 @@ impl LlmScreen {
     }
 
     /// Enter: on a mode radio, pick that mode; on the download row, start the
-    /// install; anywhere else validate the draft and continue. `Ctrl+T` tests
-    /// the connection, `d` opens the model picker (card 037).
+    /// install; anywhere else validate the draft and continue. `d` opens the
+    /// model picker (card 037); the reachability check is automatic (DC-114).
     fn on_enter(&mut self, shared: &mut WizardShared) -> Flow {
         // A mode radio: Enter picks a *different* choice and steps into its
         // fields (task 075). On the radio that is already active it falls
@@ -685,9 +677,10 @@ impl LlmScreen {
             Field::ModeEndpoint | Field::ModeLocal | Field::ModeOff => {}
             Field::BaseUrl => {
                 shared.config.llm.base_url.push(c);
-                // An address change invalidates the last test (card 037): the
-                // connection line must never describe a URL that is gone.
+                // An address change invalidates the last result and re-arms the
+                // debounced probe (card 164, DC-114).
                 shared.llm_test.clear();
+                self.schedule_probe(shared);
             }
             Field::ApiKey => shared.config.llm.api_key.push(c),
             Field::Model => match shared.fetch_state() {
@@ -715,6 +708,7 @@ impl LlmScreen {
             Field::BaseUrl => {
                 shared.config.llm.base_url.pop();
                 shared.llm_test.clear();
+                self.schedule_probe(shared);
             }
             Field::ApiKey => {
                 shared.config.llm.api_key.pop();
@@ -740,38 +734,25 @@ impl LlmScreen {
         }
     }
 
-    /// `Ctrl+T`: run the connection test on a background thread (card 037).
-    /// The spinner line renders while it runs; the result replaces it.
-    fn start_test(&mut self, shared: &mut WizardShared) {
-        self.error = None;
-        if shared.config.llm.mode == LlmMode::Disabled {
-            shared
-                .llm_test
-                .set(TestLine::failed(&t("wizard-llm-test-no-ai")));
-            return;
-        }
-        if shared.config.llm.mode == LlmMode::Native {
-            shared
-                .llm_test
-                .set(TestLine::failed(&t("wizard-llm-test-managed")));
-            return;
-        }
+    /// Arm the debounced, keyless reachability probe for the current base URL
+    /// (card 164, DC-114). Empty URLs cancel it. The probe itself is fired by
+    /// the wizard loop's `tick`; its result paints the Connection line.
+    fn schedule_probe(&self, shared: &mut WizardShared) {
         let url = shared.config.llm.base_url.trim().to_owned();
         if url.is_empty() {
-            shared
-                .llm_test
-                .set(TestLine::failed(&t("wizard-llm-need-base-url")));
-            return;
+            shared.endpoint_probe.cancel();
+            shared.llm_test.clear();
+        } else {
+            shared.endpoint_probe.schedule(url, Instant::now());
         }
-        let key = api_key_for_request(shared);
-        let model = shared.config.llm.model.trim().to_owned();
-        shared.llm_test.start(
-            url.clone(),
-            move || match crate::setup::llm::test_connection(&url, key, &model) {
-                Ok(message) => TestLine::ok(message),
-                Err(message) => TestLine::failed(message),
-            },
-        );
+    }
+
+    /// Schedule the probe when the focus is about to leave the base-URL field —
+    /// the "field blur" commit (DC-114).
+    fn leave_base_url(&self, shared: &mut WizardShared) {
+        if self.focus == Field::BaseUrl {
+            self.schedule_probe(shared);
+        }
     }
 
     /// `d`: open the model picker, fetching the list first when needed.
@@ -1459,8 +1440,9 @@ impl LlmScreen {
         }
         y = y.saturating_add(2);
 
-        // The connection line (card 037): a spinner while the test runs, the
-        // result afterwards — never a frozen screen.
+        // The connection line (card 164, DC-114): the reachability check is
+        // advisory — it runs in the background and its result is shown, never
+        // required. A spinner while it runs; the result afterwards.
         match shared.llm_test.running() {
             Some(in_flight) => {
                 let text = ta(
@@ -1479,17 +1461,13 @@ impl LlmScreen {
                     draw_truncated(f, 2, y, &text, Style::default().fg(theme::ansi(2)));
                 }
                 Some(line) => {
-                    draw_truncated(f, 2, y, &t("wizard-llm-test-failed"), error_style());
+                    // A warning, not a wall: the address still saves.
+                    let warn = Style::default().fg(theme::ansi(3));
+                    draw_truncated(f, 2, y, &t("wizard-llm-test-failed"), warn);
                     let width = area.width.saturating_sub(6).max(1);
-                    draw_wrapped(f, 6, y + 1, width, &line.message, error_style());
+                    draw_wrapped(f, 6, y + 1, width, &line.message, warn);
                 }
-                None => draw_truncated(
-                    f,
-                    2,
-                    y,
-                    &ta("wizard-llm-test-untested", &[("key", TEST_KEY.to_string())]),
-                    dim_style(),
-                ),
+                None => draw_truncated(f, 2, y, &t("wizard-llm-test-untested"), dim_style()),
             },
         }
 
@@ -1714,10 +1692,6 @@ mod tests {
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    fn ctrl(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::CONTROL)
     }
 
     fn shared_with_url() -> WizardShared {
@@ -2007,10 +1981,11 @@ mod tests {
         assert_eq!(screen.focus, Field::ModeOff);
     }
 
-    /// Card 037 + task 075: `Enter` never starts a test (`Ctrl+T` does). On a
-    /// mode radio it picks the mode; anywhere else it validates and continues.
+    /// Card 037 + task 075 + DC-114: `Enter` never runs a probe — the
+    /// reachability check is automatic. On a mode radio it picks the mode;
+    /// anywhere else it validates and continues.
     #[test]
-    fn enter_validates_without_starting_a_test() {
+    fn enter_never_runs_a_probe() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         // Enter on the mode radio picks the (already active) mode.
@@ -2020,6 +1995,7 @@ mod tests {
         );
         assert!(shared.llm_test.running().is_none());
         assert!(shared.llm_test.last().is_none());
+        assert!(!shared.endpoint_probe.pending());
 
         // The draft is incomplete: Enter below the radios reports the problem
         // and stays.
@@ -2030,7 +2006,6 @@ mod tests {
         );
         assert!(screen.error.is_some());
         assert!(shared.llm_test.running().is_none());
-        assert!(shared.llm_test.last().is_none());
 
         // A complete draft advances.
         shared.config.llm.base_url = "http://127.0.0.1:11434/v1".to_owned();
@@ -2056,7 +2031,7 @@ mod tests {
 
     #[test]
     fn a_bare_t_still_types_into_the_address_field() {
-        // `Ctrl+T` tests; `t` must keep working in URLs (card 037).
+        // There is no `Ctrl+T` any more; `t` must still work in URLs.
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         // `↓` walks the three mode radios first, then the endpoint fields
@@ -2072,29 +2047,40 @@ mod tests {
         );
     }
 
-    /// `Ctrl+T` with nothing to test reports at once (no thread, no network).
+    /// DC-114: editing the base URL arms the debounced, keyless probe (and
+    /// clears the previous result); nothing runs on the UI thread.
     #[test]
-    fn ctrl_t_without_a_url_reports_immediately() {
+    fn editing_the_base_url_arms_the_reachability_probe() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         shared.config.llm.base_url.clear();
-        let flow = screen.handle_key(ctrl(KeyCode::Char('t')), &mut shared);
-        assert_eq!(flow, Flow::Stay);
-        assert!(shared.llm_test.running().is_none());
-        let line = shared.llm_test.last().expect("a result");
-        assert!(!line.ok);
-        assert!(line.message.contains("base URL"), "was: {}", line.message);
+        screen.focus = Field::BaseUrl;
+        screen.handle_key(press(KeyCode::Char('h')), &mut shared);
+        assert!(
+            shared.endpoint_probe.pending(),
+            "a keystroke arms the probe"
+        );
+        assert!(
+            shared.llm_test.running().is_none(),
+            "nothing on the UI thread"
+        );
+
+        // Clearing the URL cancels it.
+        shared.config.llm.base_url.clear();
+        screen.handle_key(press(KeyCode::Backspace), &mut shared);
+        assert!(!shared.endpoint_probe.pending(), "an empty URL cancels");
     }
 
+    /// DC-114: leaving the base-URL field (the "field blur" commit) arms the
+    /// probe too, so a prefilled-untouched URL is still checked.
     #[test]
-    fn ctrl_t_in_no_ai_mode_says_there_is_nothing_to_test() {
+    fn leaving_the_base_url_arms_the_probe() {
         let mut screen = LlmScreen::new();
-        let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        shared.config.llm.mode = LlmMode::Disabled;
-        screen.handle_key(ctrl(KeyCode::Char('t')), &mut shared);
-        let line = shared.llm_test.last().expect("a result");
-        assert!(!line.ok);
-        assert!(line.message.contains("no AI"), "was: {}", line.message);
+        let mut shared = shared_with_url();
+        screen.focus = Field::BaseUrl;
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        assert!(shared.endpoint_probe.pending());
+        assert_ne!(screen.focus, Field::BaseUrl);
     }
 
     /// `d` on the model row asks for the list without blocking the UI.

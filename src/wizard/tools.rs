@@ -14,6 +14,7 @@
 //! renders the wizard skin.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
@@ -94,6 +95,11 @@ pub struct Tools {
     fetch_setup: Option<crate::setup::fetch::FetchSetup>,
     /// The install-thread spawner.
     install_fn: InstallFn,
+    /// The debounced, advisory reachability probe of the web-search connect
+    /// screen (card 164, DC-114): armed on address edits, fired between frames.
+    search_probe: crate::setup::probe::Debounce,
+    /// The same, for the page-fetching connect screen.
+    fetch_probe: crate::setup::probe::Debounce,
 }
 
 // The in-flight connect probe's result (task 050): its worker and the shared
@@ -111,6 +117,8 @@ impl Tools {
             setup: None,
             fetch_setup: None,
             install_fn: searxng::spawn_private_install,
+            search_probe: crate::setup::probe::Debounce::new(),
+            fetch_probe: crate::setup::probe::Debounce::new(),
         }
     }
 
@@ -303,7 +311,8 @@ impl Tools {
             },
             KeyCode::Enter => Intent::Activate,
             KeyCode::Backspace => Intent::Backspace,
-            KeyCode::Char('t') | KeyCode::Char('T') if ctrl => Intent::Test,
+            // DC-114: the reachability check is a debounced, automatic probe —
+            // there is no `Ctrl+T`. Typing re-arms it; the result is advisory.
             // On the connect screen the fields own the keyboard: a letter is
             // *input*. Otherwise the token `homelab_secret_token` would have
             // triggered the `s` (skip) and `c` (connect instead) shortcuts and
@@ -315,10 +324,22 @@ impl Tools {
             }
             _ => Intent::None,
         };
+        let edited = matches!(intent, Intent::Input(_) | Intent::Backspace);
         let Some(setup) = self.fetch_setup.as_mut() else {
             return Flow::Stay;
         };
-        match flow::handle(setup, &mut shared.config, intent) {
+        let action = flow::handle(setup, &mut shared.config, intent);
+        if edited {
+            if let flow::Phase::Connect { address, .. } = &setup.phase {
+                let url = flow::base_url(address);
+                if url.is_empty() {
+                    self.fetch_probe.cancel();
+                } else {
+                    self.fetch_probe.schedule(url, Instant::now());
+                }
+            }
+        }
+        match action {
             flow::HostAction::None => {}
             flow::HostAction::Close => self.close_fetch_setup(),
             flow::HostAction::StartInstall => crate::setup::fetch::spawn_install(setup),
@@ -360,10 +381,21 @@ impl Tools {
             return Flow::Stay;
         }
         let intent = self.setup_intent(key);
+        let edited = matches!(intent, SetupIntent::Input(_) | SetupIntent::Backspace);
         let Some(setup) = self.setup.as_mut() else {
             return Flow::Stay;
         };
-        match searxng::setup_handle(setup, &mut shared.config, intent) {
+        let action = searxng::setup_handle(setup, &mut shared.config, intent);
+        // DC-114: an address edit re-arms the debounced, advisory probe.
+        if edited {
+            if let SetupPhase::Connect { address, .. } = &setup.phase {
+                match searxng::base_url(address) {
+                    Some(url) => self.search_probe.schedule(url, Instant::now()),
+                    None => self.search_probe.cancel(),
+                }
+            }
+        }
+        match action {
             searxng::SetupHostAction::None => {}
             searxng::SetupHostAction::Close => self.close_setup(),
             searxng::SetupHostAction::StartPrivate { dir } => {
@@ -434,9 +466,9 @@ impl Tools {
                 _ => SetupIntent::Noop,
             },
             Some(SetupPhase::Connect { .. }) => {
-                if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
-                    return SetupIntent::Test;
-                }
+                // DC-114: no `Ctrl+T` — the reachability check is a debounced,
+                // automatic probe (armed on edits, fired by `tick`). `Ctrl+S`
+                // still skips.
                 if ctrl && skip {
                     return SetupIntent::Skip;
                 }
@@ -479,6 +511,31 @@ impl Tools {
     /// Apply the background threads' reports between frames (called by the
     /// wizard loop every iteration; a no-op while no thread runs).
     pub fn tick(&mut self, shared: &mut WizardShared) {
+        // DC-114: fire the debounced, advisory connect probe once the address
+        // has been quiet. It never blocks Enter (which saves the address); a
+        // failing result is a warning shown on the screen.
+        if self.search_probe.take_due(Instant::now()).is_some() {
+            if let Some(setup) = self.setup.as_mut() {
+                if let searxng::SetupHostAction::TestConnect { url } =
+                    searxng::setup_handle(setup, &mut shared.config, SetupIntent::Test)
+                {
+                    searxng::start_connect_test(setup, url);
+                }
+            }
+        }
+        if self.fetch_probe.take_due(Instant::now()).is_some() {
+            if let Some(setup) = self.fetch_setup.as_mut() {
+                if let crate::setup::fetch::HostAction::TestConnect { url, token } =
+                    crate::setup::fetch::handle(
+                        setup,
+                        &mut shared.config,
+                        crate::setup::fetch::Intent::Test,
+                    )
+                {
+                    crate::setup::fetch::spawn_test(url, token);
+                }
+            }
+        }
         if let Some(setup) = self.setup.as_mut() {
             searxng::setup_tick(setup, &mut shared.config);
         }
@@ -503,6 +560,8 @@ impl Tools {
                 .fetch_setup
                 .as_ref()
                 .is_some_and(crate::setup::fetch::in_flight)
+            || self.search_probe.pending()
+            || self.fetch_probe.pending()
     }
 
     fn move_focus(&mut self, delta: isize) {
@@ -711,11 +770,10 @@ impl Tools {
                     f,
                     &[
                         ("↑/↓", t("wizard-hint-field")),
-                        ("Ctrl+T", t("wizard-hint-test")),
                         ("⏎", t("wizard-tools-hint-next-use")),
                         ("Esc", t("wizard-hint-back")),
                     ],
-                    2,
+                    1,
                 );
             }
             Phase::Consent { dir } => {
@@ -991,11 +1049,10 @@ impl Tools {
                 draw_footer(
                     f,
                     &[
-                        ("Ctrl+T", t("wizard-hint-test")),
                         ("⏎", t("wizard-tools-hint-continue-untested")),
                         ("Esc", t("wizard-hint-back")),
                     ],
-                    2,
+                    0,
                 );
             }
             SetupPhase::Consent { dir } => {
@@ -1147,10 +1204,6 @@ mod tests {
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    fn ctrl(c: char) -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
     fn shared_searxng(on: bool) -> WizardShared {
@@ -1507,12 +1560,12 @@ mod tests {
         assert!(text.contains("Address"), "{text}");
         assert!(!text.contains("Port"), "one field, no port row: {text}");
         assert!(text.contains("URL: http://localhost:8888"), "{text}");
-        assert!(text.contains("not tested yet"), "{text}");
-        assert!(text.contains("Ctrl+T"), "{text}");
+        assert!(text.contains("not checked yet"), "{text}");
+        assert!(!text.contains("Ctrl+T"), "no Ctrl+T any more: {text}");
     }
 
     #[test]
-    fn connect_screen_types_and_tests() {
+    fn connect_screen_types_and_arms_the_probe() {
         let mut screen = Tools::new();
         screen.install_fn = fake_install;
         screen.setup = Some(SearxngSetup::with_paths(
@@ -1537,13 +1590,18 @@ mod tests {
             }
             other => panic!("expected Connect, got {other:?}"),
         }
-        // Ctrl+T starts the test (and marks the phase in flight).
-        screen.handle_key(ctrl('t'), &mut shared);
-        assert!(screen.setup_in_flight());
+        // DC-114: typing arms the debounced, advisory probe (no key press
+        // starts a test on the UI thread).
+        assert!(
+            screen.setup_in_flight(),
+            "an address edit arms the debounced probe"
+        );
     }
 
+    /// DC-114: Enter on the connect screen saves the typed address — the
+    /// reachability check is advisory, never a gate.
     #[test]
-    fn connect_enter_without_a_passing_test_continues_without_web_search() {
+    fn connect_enter_saves_the_typed_address() {
         let mut screen = Tools::new();
         screen.install_fn = fake_install;
         screen.setup = Some(SearxngSetup::with_paths(
@@ -1556,13 +1614,20 @@ mod tests {
             None,
             false,
         ));
-        let mut shared = shared_searxng(true);
+        let mut shared = shared_searxng(false);
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
             Flow::Stay
         );
-        assert!(screen.setup.is_none(), "the sub-flow closed");
-        assert!(!shared.config.tools.searxng.enabled, "web search is off");
+        assert!(shared.config.tools.searxng.enabled, "web search is on");
+        assert_eq!(
+            shared.config.tools.searxng.base_url.as_deref(),
+            Some("http://localhost:8888")
+        );
+        assert!(matches!(
+            screen.setup.as_ref().map(|s| &s.phase),
+            Some(SetupPhase::Success { managed: false, .. })
+        ));
     }
 
     #[test]

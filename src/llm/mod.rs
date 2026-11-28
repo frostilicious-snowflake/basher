@@ -756,6 +756,22 @@ impl LlmClient {
         }
         Ok(body)
     }
+
+    /// A **reachability** probe: GET `{base_url}/models` **without** the API
+    /// key and report whether the endpoint answered at all (card 164, DC-114).
+    ///
+    /// Any HTTP response — a `200`, a `401`, a `404` — counts as *reachable*:
+    /// the automatic probe only answers "is the server there?", never "is the
+    /// key valid?", and it must never transmit the key. A transport failure
+    /// (connect refused, timeout) is the only "not reachable".
+    pub fn reachable(&self) -> Result<String, AppError> {
+        let url = format!("{}/models", self.base_url);
+        let response = self.http.get(&url).send().map_err(map_transport_error)?;
+        Ok(crate::i18n::ta(
+            "mod-reachable-status",
+            &[("status", format!("{}", response.status()))],
+        ))
+    }
 }
 
 /// Turn a reqwest transport error into a human-readable message.

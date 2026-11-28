@@ -323,6 +323,7 @@ mod-message-wanted-is-not-in-the-model = { $message } · '{ $wanted }' finns int
 mod-the-endpoint-did-not-return-a-chat = endpointen returnerade inget innehåll för chat-completion
 mod-could-not-reach-the-endpoint-timed-out = kunde inte nå slutpunkten (tidsgränsen nåddes)
 mod-could-not-reach-the-endpoint = kunde inte nå endpointen
+mod-reachable-status = nåbar · HTTP { $status }
 mod-request-failed-err = begäran misslyckades: { $err }
 mod-endpoint-returned-status-hint = endpointen returnerade { $status }{ $hint }
 mod-the-endpoint-did-not-return-a-model = endpointen returnerade ingen modellista

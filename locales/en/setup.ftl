@@ -46,6 +46,8 @@ setup-fetch-connected = connected to { $url } — { $message }
 # ── Shared across both flows ────────────────────────────────────────────────
 setup-preparing = preparing
 setup-type-address-first = type an address first
+setup-searxng-saved-untested = saved — not checked yet
+setup-fetch-saved-untested = saved — not checked yet
 setup-progress-starting = starting…
 setup-progress-done = done
 setup-progress-retrying = retrying…

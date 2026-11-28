@@ -221,6 +221,10 @@ pub struct WizardShared {
     /// backend to use. `None` in the pure constructors (the tests), where the
     /// defaults stay as they were.
     pub detection: Option<&'static crate::sidecar::gpu::Detection>,
+    /// The debounced, keyless reachability probe of the endpoint (card 164,
+    /// DC-114): armed on commit and fired between frames. Its result lands in
+    /// [`WizardShared::llm_test`].
+    pub endpoint_probe: crate::setup::probe::Debounce,
 }
 
 impl WizardShared {
@@ -256,6 +260,7 @@ impl WizardShared {
             context_auto: false,
             llm_test: AsyncJob::new(),
             model_fetch: AsyncJob::new(),
+            endpoint_probe: crate::setup::probe::Debounce::new(),
         }
     }
 
@@ -483,6 +488,7 @@ impl Wizard {
         self.install_in_flight()
             || self.shared.llm_test.running().is_some()
             || self.shared.model_fetch.running().is_some()
+            || self.shared.endpoint_probe.pending()
             || self.llm.downloading()
     }
 
@@ -504,6 +510,20 @@ impl Wizard {
     /// LLM connection test, the model fetch (both consumed by the LLM screen)
     /// and the SearXNG setup sub-flow. A no-op while nothing is in flight.
     fn tick(&mut self) {
+        // DC-114: fire the debounced, keyless reachability probe once the
+        // endpoint field has been quiet. It never sends the API key and never
+        // blocks a save; its result lands in `llm_test` and paints the
+        // Connection line.
+        if let Some(url) = self.shared.endpoint_probe.take_due(Instant::now()) {
+            self.shared
+                .llm_test
+                .start(url.clone(), move || {
+                    match crate::setup::llm::reachability(&url) {
+                        Ok(message) => TestLine::ok(message),
+                        Err(message) => TestLine::failed(message),
+                    }
+                });
+        }
         self.shared.llm_test.poll();
         self.shared.model_fetch.poll();
         self.llm.tick(&mut self.shared);
