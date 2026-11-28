@@ -27,7 +27,7 @@ keeps `main` releasable while they land together (CONVENTIONS § Sprints).
 Landed (one version bump per card):
 
 - [x] 133 — `[sidecar]` fix the inverted dead-code guard on `Vendor` (0.29.4)
-- [ ] 135
+- [x] 135 — `[llm]` give the compaction summary a generation-sized budget (0.29.5)
 - [ ] 127
 - [ ] 128
 - [ ] 129

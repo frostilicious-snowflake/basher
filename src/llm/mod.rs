@@ -23,6 +23,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// agent turns, slow reasoning models) need minutes, not seconds; the
 /// connect phase keeps the short budget so a dead endpoint fails fast.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(600);
+/// Total budget for a non-streaming *generation* (the context-compaction
+/// summary, card 135). A summary is a real generation — up to
+/// `SUMMARY_MAX_TOKENS` tokens over a multi-thousand-token transcript — so
+/// the one-shot [`TOTAL_TIMEOUT`] (5 s) is far too short. It is
+/// deliberately *not* [`STREAM_TIMEOUT`] (600 s): a summary must not hang a
+/// worker for ten minutes, but it must outlast a slow-but-live endpoint.
+const GENERATION_TIMEOUT: Duration = Duration::from_secs(120);
 /// How many characters of an error body to keep in the surfaced message.
 const ERROR_SNIPPET_LEN: usize = 300;
 
@@ -529,6 +536,10 @@ pub struct LlmClient {
     /// Separate client for streaming chat: same connect budget, a long total
     /// budget (see [`STREAM_TIMEOUT`]).
     stream_http: reqwest::blocking::Client,
+    /// Separate client for non-streaming generations (the compaction
+    /// summary): same connect budget, a generation-length total budget (see
+    /// [`GENERATION_TIMEOUT`]).
+    generation_http: reqwest::blocking::Client,
 }
 
 impl LlmClient {
@@ -548,12 +559,18 @@ impl LlmClient {
             .timeout(STREAM_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let generation_http = reqwest::blocking::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(GENERATION_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
         Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key,
             model: String::new(),
             http,
             stream_http,
+            generation_http,
         }
     }
 
@@ -658,9 +675,40 @@ impl LlmClient {
     /// This is the client path for short, single-shot calls (e.g. the
     /// ghost-text translation, task 018) that do not need streaming. It uses
     /// the short [`TOTAL_TIMEOUT`] budget — not the streaming one — because
-    /// the whole response is expected to arrive in one body.
+    /// the whole response is expected to arrive in one body. For a real
+    /// non-streaming *generation* (the compaction summary) use
+    /// [`LlmClient::chat_generation`], which allows a generation-length
+    /// budget.
     pub fn chat(
         &self,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+        temperature: f32,
+    ) -> Result<String, AppError> {
+        self.chat_with(&self.http, messages, max_tokens, temperature)
+    }
+
+    /// A single non-streaming chat completion with a generation-length budget
+    /// ([`GENERATION_TIMEOUT`], card 135). Wire-identical to
+    /// [`LlmClient::chat`]; only the total timeout differs. Use it for a call
+    /// that is a real generation over a large transcript (the context
+    /// compaction summary) — the one-shot [`TOTAL_TIMEOUT`] would abort it
+    /// client-side before a slow-but-live endpoint answers.
+    pub fn chat_generation(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+        temperature: f32,
+    ) -> Result<String, AppError> {
+        self.chat_with(&self.generation_http, messages, max_tokens, temperature)
+    }
+
+    /// The shared non-streaming `POST /chat/completions` path. `http` selects
+    /// the timeout budget — the caller picks the short or the generation
+    /// client.
+    fn chat_with(
+        &self,
+        http: &reqwest::blocking::Client,
         messages: &[ChatMessage],
         max_tokens: u32,
         temperature: f32,
@@ -674,7 +722,7 @@ impl LlmClient {
         let body = Self::chat_body(&self.model, messages, max_tokens, temperature)?;
 
         let url = format!("{}/chat/completions", self.base_url);
-        let mut request = self.http.post(&url).json(&body);
+        let mut request = http.post(&url).json(&body);
         if let Some(key) = &self.api_key {
             request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"));
         }
@@ -1406,6 +1454,23 @@ mod tests {
         assert_eq!(body["temperature"], serde_json::Value::from(0.0f32));
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "hello");
+    }
+
+    #[test]
+    fn timeout_budgets_are_ordered_short_generation_stream() {
+        // The summary (a real non-streaming generation) must outlast the
+        // one-shot 5 s budget — card 135's whole point — while staying well
+        // under the 10-minute streaming budget so a stuck summary cannot hang
+        // a worker for ten minutes.
+        assert!(
+            TOTAL_TIMEOUT < GENERATION_TIMEOUT,
+            "the generation budget must exceed the one-shot budget"
+        );
+        assert!(
+            GENERATION_TIMEOUT < STREAM_TIMEOUT,
+            "the generation budget must stay under the streaming budget"
+        );
+        assert_eq!(GENERATION_TIMEOUT, Duration::from_secs(120));
     }
 
     #[test]
