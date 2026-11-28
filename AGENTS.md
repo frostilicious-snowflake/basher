@@ -1,25 +1,33 @@
 # Basher — AI Agent Entry Point
 
-> This is the entry point for AI agents working on this project. It lists what
-> to read and where key files live, and it is kept current: when it disagrees
-> with `CONVENTIONS.md` (process) or `DECISIONS.md` (architecture), those win.
+> This is the contract for agents working on Basher. It says what to read, what
+> never to break, and where each fact lives. At conflict, `CONVENTIONS.md` wins
+> for process and `DECISIONS.md` wins for architecture.
 
-## Reading Order
+## Reading Contract
 
-1. **This file** — the repo entry point
-2. `CONVENTIONS.md` — workflow, hard rules, definition of done
-3. `DECISIONS.md` — binding decisions (DC-xxx)
-4. `README.md` — project vision and architecture
-5. Relevant plan in `plans/` or task card in `tasks/`
+| When | Read |
+|---|---|
+| **Always** | This file; `CONVENTIONS.md`; the current state in `DECISIONS.md`; the task card or plan you are working on |
+| **As needed** | The ADR for the area you are touching; the `README.md` or `docs/` page for user-facing behaviour; recent entries in `CHANGELOG.md` |
+| **Never end-to-end** | `README.md`, `DECISIONS-ARCHIVE.md`, the full `CHANGELOG.md` |
+
+`README.md` is the user-facing front page, not onboarding. `DECISIONS.md` is the
+current architecture and the binding decisions at a glance;
+`DECISIONS-ARCHIVE.md` holds the full ADR for every DC number, including new
+ones. If code and a current decision disagree, the decision wins until a new ADR
+changes it.
 
 ## What Lives Where
 
 | File / Directory | Purpose |
 |---|---|
-| `AGENTS.md` | This entry point — reading order, file map, portability, versioning, tokens |
-| `README.md` | Project vision, architecture, features, full configuration reference |
-| `CONVENTIONS.md` | Workflow, hard rules, sprints (a card series on one branch), token tracking, definition of done |
-| `DECISIONS.md` | Binding architectural decisions with steelman reasoning |
+| `AGENTS.md` | This contract — reading order, invariants, file map |
+| `CONVENTIONS.md` | Workflow, hard rules, sprints, definition of done, token tracking |
+| `DECISIONS.md` | Current architecture and binding decisions, by area |
+| `DECISIONS-ARCHIVE.md` | The full ADR ledger, by DC number — history and rationale |
+| `README.md` | User-facing front page: pitch, quick start, documentation map |
+| `docs/` | Architecture, features, configuration, keyboard, building, troubleshooting, UX, i18n |
 | `CHANGELOG.md` | User-facing changes + session summaries (`[Unreleased]`) |
 | `tasks/NNN-*.md` | Active task cards (sequential numbering) |
 | `tasks/done/` | Completed task cards |
@@ -33,15 +41,26 @@
 | `dist/` | Built self-contained binaries (gitignored) |
 | `data/` | Generated/runtime data, `tokens.json` (gitignored) |
 
+## Non-Negotiables
+
+- **One LLM client path**: all AI calls go through a single abstraction (OpenAI-compatible `/chat/completions`). No direct HTTP calls to LLM providers from app code.
+- **Route before the shell**: the line router decides first — a command goes to the real shell, prose goes to the assistant, and only an ambiguous line asks. The `command not found` (127) seam remains as a safety net (DC-044).
+- **Configuration parity**: anything the wizard can set must be editable from `:settings` afterwards, unless it is deliberately file-only and documented as such (DC-050).
+- **Portable core, named seams**: OS-specific code lives in an explicit seam — `src/terminal/pty.rs`, `src/config`, `src/hud`, `src/clipboard.rs` (DC-075/DC-109), `src/sidecar/guard.rs` (DC-110). Never inline `/proc` reads, `~/.config` paths, or POSIX shell assumptions elsewhere.
+- **No secrets in git**: API keys and endpoints live in config (`~/.config/basher/config.json`) or the environment. `.env` is gitignored; `.env.example` is the template.
+- **Failures are data**: log the exact error and how it was resolved in the session summary.
+- **Rust safety**: no `.unwrap()` or `.expect()` in production code paths. Use `?`, `Result`, and proper error types. Panics are only acceptable in unrecoverable initialization.
+- **Bug intake**: capture a report in `BUG_REPORTS.md` before investigating (see below).
+- **Token tracking**: run `python3 scripts/tokens.py` at the end of each session or after each commit (details in `CONVENTIONS.md`).
+
 ## Portability Rules
 
-Basher targets Linux as tier 1, and macOS and Windows as tier 2 (both must compile and pass their unit tests; Windows runs PowerShell through ConPTY, with the cwd reported over OSC 7 and a `cmd.exe` fallback whose `cwd()` is `None`) — see `DECISIONS.md` DC-025 for the full decision.
+Basher targets Linux as tier 1, and macOS and Windows as tier 2 (both must compile and pass their unit tests; Windows runs PowerShell through ConPTY, with the cwd reported over OSC 7 and a `cmd.exe` fallback whose `cwd()` is `None`) — see DC-025, DC-056 and DC-098.
 
-- **Portable core, named seams**: all OS-specific code lives in an explicit seam — `src/terminal/pty.rs` (shell spawn profile, cwd query), `src/config` (paths via the `dirs` crate; use `config::config_dir()` rather than calling `dirs::config_dir()` directly), `src/hud` (metrics), `src/clipboard.rs` (the copy path: the OSC 52 escape plus the platform pasteboard, `pbcopy` on macOS — DC-075/DC-109), `src/sidecar/guard.rs` (sidecar process-group spawn, the parent-death guard, and the descendant/orphan teardown — DC-110). Never inline `/proc` reads, `~/.config` paths, or POSIX shell assumptions elsewhere.
 - **Shell-agnostic output parsing**: seams that read shell output must match substrings that hold across shells (bash and zsh at minimum), not exact bash strings. Per-shell quirks stay inside the seam.
-- **A chord must be one the target's *default* terminal can send**: macOS composes `Option` into text (`⌥B` is `∫`), never forwards `Cmd`, and without the extended keyboard protocol collapses `Ctrl+Shift+letter` into the plain control byte. Chords and their user-facing text live in `src/input`'s `Chord` policy (DC-078); never hardcode a chord in a label, a notice or a catalogue; platform-agnostic text is the default and platform-specific text is the exception.
+- **A chord must be one the target's *default* terminal can send**: macOS composes `Option` into text (`⌥B` is `∫`), never forwards `Cmd`, and without the extended keyboard protocol collapses `Ctrl+Shift+letter` into the plain control byte. Chords and their user-facing text live in `src/input`'s `Chord` policy (DC-078); never hardcode a chord in a label, a notice or a catalogue.
 - **zsh matters**: macOS defaults to zsh; changes to PTY spawn, cwd tracking, prompt capture, or quote/echo handling must at least not assume bash-only behavior. Add zsh to the E2E matrix when touching these.
-- When a change adds a new OS dependency (syscall, path convention, shell behavior), put it behind the existing seam or create one, and note the portability impact in the commit message.
+- **New OS dependencies go behind a seam**: a syscall, path convention or shell behavior gets the existing seam or a new one, and the portability impact is noted in the commit message.
 
 ## Versioning
 
@@ -59,19 +78,12 @@ Basher targets Linux as tier 1, and macOS and Windows as tier 2 (both must compi
 > When a change is both (a fix that arrives with a new capability), bump the
 > higher digit once — one commit gets one bump, not two. The version lives in
 > `Cargo.toml` (and `Cargo.lock`) only: the HUD, the splash, the CLI and the
-> `basher/…` user agent all read it from `CARGO_PKG_VERSION`, so one edit is the
-> whole bump.
+> `basher/…` user agent all read it from `CARGO_PKG_VERSION`.
 
 Record the bump in `CHANGELOG.md` (`### Changed`, first bullet: "**Basher
 x.y.z.**" with one sentence on why) and state the new version in the session
 summary. `dist/` artifacts and an installed copy are rebuilt/refreshed by hand
 after the bump; the release binary is what the smoke harnesses run.
-
-## Decision Rule
-
-When in doubt about process: read `CONVENTIONS.md` first.
-When in doubt about architecture: check `DECISIONS.md`. If no decision exists yet, make one and write it as a DC-xxx entry.
-Adding a configurable option? It must land in the settings panel too — configuration parity is a hard rule (`CONVENTIONS.md`); see DC-050.
 
 ## Bug Intake
 
@@ -90,9 +102,17 @@ Adding a configurable option? It must land in the settings panel too — configu
 
 ## Token Tracking
 
-> **Run `python3 scripts/tokens.py` at the end of each session or after each git commit.** This is non-optional — it tracks cost awareness and model usage. The script reads opencode's SQLite storage and updates `data/tokens.json`. It is idempotent (overwrites on each run).
+Run `python3 scripts/tokens.py` at the end of each session or after each git
+commit. It reads opencode's SQLite storage and writes `data/tokens.json`; it is
+idempotent. The full schema and provider classification are in
+`CONVENTIONS.md` § Token Tracking.
 
-## Decision Rule
+## When in Doubt
 
-When in doubt about process: read `CONVENTIONS.md` first.
-When in doubt about architecture: check `DECISIONS.md`. If no decision exists yet, make one and write it as a DC-xxx entry.
+- **Process** → `CONVENTIONS.md` first.
+- **Architecture** → the current state in `DECISIONS.md`; find the full ADR by
+  DC number in `DECISIONS-ARCHIVE.md`.
+- **No decision exists** → write the ADR in `DECISIONS-ARCHIVE.md` with the next
+  DC number, then add its one-line current state to `DECISIONS.md`.
+- **Adding a configurable option** → it must land in the settings panel too
+  (DC-050).
