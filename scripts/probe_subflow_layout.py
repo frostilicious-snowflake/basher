@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""PTY probe for task 071: the settings sub-flow rows stop colliding.
+"""PTY probe for DC-114 / card 165: the settings sub-flows render as ordinary
+panel rows, not a separate mini-app.
 
 One session: open `:settings`, enter the page-fetching sub-flow. Checks:
 
-  1. Each mode option's note sits on the row directly below its label, and
-     the next option starts two rows further down — no note lands on the
-     next line's row (the old garble).
-  2. No `URL: …` meta line and no internal endpoint (`/md`) in the copy.
-  3. The connect screen keeps its two fields (Address, API key — the port
-     row is gone, the address is one full URL field) and the plain "not
-     tested yet (Ctrl+T)" status.
+  1. The chooser is the panel body — the panel title ("basher — settings")
+     persists and the three fetch options are rows in it.
+  2. One legend, no bare-key dialect: the panel's footer legend is shown and
+     there is no `(s)`, no `c — connect`, and no `Ctrl+T` anywhere.
+  3. The connect screen keeps its two field rows (Address, API key — the
+     address is one full URL field, no port row).
 """
 import fcntl
 import json
 import os
 import pty
-import re
 import select
 import shutil
 import struct
@@ -112,6 +111,13 @@ class Session:
     def text(self):
         return "\n".join(self.rows())
 
+    def focused(self, needle):
+        """True when a row carries the focus marker `>` before `needle`."""
+        for r in self.rows():
+            if needle in r and ">" in r and r.index(">") < r.index(needle):
+                return True
+        return False
+
     def wait_for(self, predicate, timeout=25.0, interval=0.2):
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -139,73 +145,67 @@ def main():
         session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
         session.send(":settings\r")
         opened = session.wait_for(lambda s: "basher — settings" in s.text(), timeout=10)
-        # Walk down until the page-fetching setup row is focused (the panel
-        # marks the focused row with `>` at column 2), then open the
-        # sub-flow.
+        # Walk down until the page-fetching row is focused, then open it.
         for _ in range(40):
-            if any(
-                len(r) > 4 and r[2] == ">" and "Page fetching" in r
-                for r in session.rows()
-            ):
+            if session.focused("Page fetching"):
                 break
             session.send("\x1b[B")
             session.pump(0.15)
         session.send("\r")
-        in_subflow = session.wait_for(lambda s: "basher — page fetching" in s.text(), timeout=10)
+        in_subflow = session.wait_for(
+            lambda s: "how should Basher fetch pages?" in s.text(), timeout=10
+        )
         checks.append(
-            ("setup: the sub-flow opens", opened and in_subflow, session.text())
+            ("setup: the page-fetching row opens the sub-flow in the panel",
+             opened and in_subflow, session.text()[-400:])
         )
 
-        # 1. Option/notes layout: every option label is followed by its note
-        # row, and the next option label is exactly two rows below.
+        # 1. The chooser is the panel body: the panel title persists and the
+        #    three options are rows in it.
         rows = session.rows()
-        option_rows = [
-            i for i, r in enumerate(rows) if re.match(r"^\s*[> ] (Let Basher|Connect to|Don't)", r)
-        ]
-        pairs_ok = True
-        detail = []
-        for idx, i in enumerate(option_rows):
-            label = rows[i]
-            note = rows[i + 1] if i + 1 < len(rows) else ""
-            if not note.strip() or note.strip().startswith(("Let Basher", "Connect to", "Don't")):
-                pairs_ok = False
-                detail.append(f"label row {i} {label!r} has no note row")
-                continue
-            if idx + 1 < len(option_rows):
-                if option_rows[idx + 1] != i + 2:
-                    pairs_ok = False
-                    detail.append(
-                        f"option at {i} + next at {option_rows[idx + 1]} (expected {i + 2})"
-                    )
+        option_labels = (
+            "Let Basher install its own fetcher",
+            "Connect to a crawl4ai server",
+            "Don't fetch pages",
+        )
+        options_present = all(any(lbl in r for r in rows) for lbl in option_labels)
         checks.append(
-            ("1: each option's note owns the row below; the next option is 2 rows down",
-             pairs_ok and len(option_rows) == 3,
-             f"option rows: {option_rows}; {detail}; screen:\n" + "\n".join(rows[:16]))
+            ("1: the chooser renders as panel rows (title persists)",
+             "basher — settings" in session.text() and options_present,
+             "\n".join(rows[:16]))
         )
 
-        # 2. No URL: meta line, no /md jargon on the chooser.
-        chooser_text = session.text()
+        # 2. One legend, no bare-key dialect.
+        text = session.text()
+        no_bare = (
+            "Ctrl+T" not in text
+            and "(s)" not in text
+            and "— s ·" not in text
+            and "c — connect" not in text
+        )
         checks.append(
-            ("2: no `URL:` line and no `/md` jargon in the sub-flow",
-             "URL:" not in chooser_text and "/md" not in chooser_text,
-             chooser_text[:500])
+            ("2: one legend; no bare `s`/`c` and no `Ctrl+T`",
+             no_bare and "Enter choose / continue" in text,
+             text[-400:])
         )
 
-        # 3. The connect screen: the two fields (address + API key, no port)
-        #    and the plain untested status.
-        session.send("\x1b[B")  # down to "Connect to a crawl4ai server…"
-        session.pump(0.15)
+        # 3. The connect screen: the two field rows (Address + API key).
+        for _ in range(6):
+            if session.focused("Connect to a crawl4ai server"):
+                break
+            session.send("\x1b[B")
+            session.pump(0.15)
         session.send("\r")
-        connect = session.wait_for(lambda s: "connect to a crawl4ai server" in s.text(), timeout=10)
-        screen = session.text()
-        has_fields = all(lab in screen for lab in ("Address:", "API key:")) and "Port:" not in screen
-        untested_plain = (
-            "not tested yet (Ctrl+T)" in screen and "/md" not in screen and "URL:" not in screen
+        on_connect = session.wait_for(
+            lambda s: "connect to a crawl4ai server" in s.text()
+            and "Address" in s.text(),
+            timeout=10,
         )
+        screen = session.text()
+        has_fields = "Address" in screen and "API key" in screen and "Port:" not in screen
         checks.append(
-            ("3: the connect screen keeps its fields and plain copy",
-             connect and has_fields and untested_plain,
-             screen[:600])
+            ("3: the connect screen keeps its two field rows",
+             on_connect and has_fields, screen[-400:])
         )
     finally:
         session.quit()

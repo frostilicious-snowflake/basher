@@ -31,6 +31,17 @@ pub fn fetch_models(base_url: &str, api_key: Option<String>) -> Result<Vec<Model
     client.list_models().map_err(|err| err.to_string())
 }
 
+/// A **reachability** probe: is the endpoint up at all? (card 164, DC-114.)
+///
+/// This is the *advisory, automatic* check: it runs in the background on
+/// commit, never sends the API key (a client with no key), and only reports
+/// whether the server answered. The manual `[Test]` chip still runs the full,
+/// authenticated [`test_connection`].
+pub fn reachability(base_url: &str) -> Result<String, String> {
+    let client = LlmClient::new(base_url, None);
+    client.reachable().map_err(|err| err.to_string())
+}
+
 /// The model the context size should be auto-filled from after a fetch: the
 /// model the draft already names when the list contains it, else the only
 /// model when the endpoint serves exactly one. `None` when the list has

@@ -48,7 +48,6 @@ _LIVE_PROCS = []
 DOWN = "\x1b[B"
 ENTER = "\r"
 BACKSPACE = "\x7f"
-CTRL_T = "\x14"
 
 
 def reap_children():
@@ -357,7 +356,7 @@ def main():
         session.send(ENTER)
         session.pump(0.5)
         subflow = session.wait_for(
-            lambda s: "basher — page fetching" in s.text(), timeout=10
+            lambda s: "how should Basher fetch pages?" in s.text(), timeout=10
         )
         checks.append(
             (
@@ -387,7 +386,7 @@ def main():
         session.pump(0.3)
 
         # ---- C: the connect test runs the real POST /md. ----
-        session.send(CTRL_T)
+        # DC-114: no `Ctrl+T` — the debounced probe fires on the next tick.
         tested = session.wait_for(
             lambda s: "fetched example.com" in s.text() and "✓" in s.text(),
             timeout=15,
@@ -409,7 +408,8 @@ def main():
         )
         session.send(ENTER)
         closed = session.wait_for(
-            lambda s: "basher — page fetching" not in s.text()
+            lambda s: "how should Basher fetch pages?" not in s.text()
+            and "connect to a crawl4ai server" not in s.text()
             and "basher — settings" in s.text(),
             timeout=10,
         )

@@ -31,11 +31,13 @@ owner of the table.
 | Key | Does |
 |-----|------|
 | `↑` / `↓`, `Tab` / `Shift+Tab` | Move focus between rows (identical; `Tab` is the next row, never "jump to the end") |
+| `Home` / `End` | Jump to the first / last row |
 | `←` / `→` | Change the focused row's value (a toggle or a cycle); a choice row ignores it |
 | `Enter` | Activate the focused row — edit a field, open a picker/sub-flow, choose the highlighted option, or save |
 | `Space` | Toggle an on/off row |
 | `Esc` | Back / close / cancel (settings: nothing is saved) |
 | `Ctrl+S` | Save the settings draft |
+| `Ctrl+Q` | Quit Basher from the panel |
 
 A reachability test (endpoint, SearXNG, crawl4ai) is **advisory**: it is a normal
 action, its result is shown, and it never blocks a save.

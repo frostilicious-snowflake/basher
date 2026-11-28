@@ -1,23 +1,25 @@
 //! The LLM screen: how Basher should talk to a model, the endpoint fields, the
 //! model picker, the managed local model (card 041, DC-053), the context size,
-//! and an asynchronous connection test.
+//! and an advisory reachability check.
 //!
 //! `Enter` continues (card 037: it never has a side effect, except that a local
-//! model must be downloaded before the wizard can finish). `Ctrl+T` runs the
-//! connection test and `d` opens the model picker (endpoint) or starts/cancels
-//! the model download (local); both run in the background and report through a
-//! spinner/progress line, so the event loop never blocks.
+//! model must be downloaded before the wizard can finish). `d` opens the model
+//! picker (endpoint) or starts/cancels the model download (local); both run in
+//! the background. The endpoint reachability check is a **debounced, keyless
+//! background probe** armed on commit (card 164, DC-114) — there is no
+//! `Ctrl+T`, and the result is a warning, never a wall.
 //!
 //! The mode is three focusable rows (task 075, DC-064): an OpenAI-compatible
 //! endpoint, a local model Basher runs itself (`LlmMode::Native`), or no AI at
-//! all (`LlmMode::Disabled`). `↑/↓` walks them like any other field and `Enter`
-//! picks the focused one — no hidden `←/→` step. `←/→` still cycles the mode as
-//! a shortcut.
+//! all (`LlmMode::Disabled`). `↑/↓` and `Tab`/`Shift+Tab` all walk the focus
+//! between rows and `Enter` picks the focused mode — no jump-to-end, no hidden
+//! `←/→` step (DC-114). `Home`/`End` jump to the first/last row.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -36,7 +38,7 @@ use crate::widgets::combobox::Combobox;
 use super::{
     continue_row, dim_style, draw, draw_footer, draw_header, draw_truncated, draw_wrapped,
     error_style, focused_style, plain_style, spinner, text_field_row_at, value_column,
-    wrapped_rows, Flow, Screen, TestLine, WizardShared, LABEL_COLUMN, VALUE_COLUMN,
+    wrapped_rows, Flow, Screen, WizardShared, LABEL_COLUMN, VALUE_COLUMN,
 };
 
 /// The LLM screen's fields. Which ones are reachable depends on the mode
@@ -112,20 +114,17 @@ pub fn focused_fields(mode: LlmMode) -> Vec<Field> {
 /// The footer legend; the entry at [`PRIMARY_CONTINUE`] is rendered bright.
 fn llm_hints() -> Vec<(&'static str, String)> {
     vec![
-        ("↑/↓", t("wizard-hint-field")),
-        ("←/→", t("wizard-hint-change")),
-        ("Ctrl+T", t("wizard-hint-test")),
+        // DC-114: `Tab`/`Shift+Tab` and `↑/↓` are the same walk — the legend
+        // spells out both so neither is a surprise. There is no `←/→` change:
+        // every row here is a choice, a text field or an action (card 163).
+        ("↑/↓/Tab", t("wizard-hint-field")),
         ("⏎", t("wizard-hint-select-continue")),
         ("Esc", t("wizard-hint-back")),
     ]
 }
 
 /// Index of the footer hint that continues the flow.
-const PRIMARY_CONTINUE: usize = 3;
-
-/// The key that runs the connection test (a bare `t` would be swallowed by
-/// the address and key fields; card 037).
-const TEST_KEY: &str = "Ctrl+T";
+const PRIMARY_CONTINUE: usize = 1;
 
 /// The state of the model fetch relative to the current base URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,67 +337,42 @@ impl LlmScreen {
             return Flow::Abort;
         }
 
-        // Ctrl+T tests the connection from any row and in any state: a bare
-        // `t` stays available to the address and key fields.
-        if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
-            self.start_test(shared);
-            return Flow::Stay;
-        }
-
         // While the dropdown is open, the combobox owns the keys.
         if self.focus == Field::Model && self.model_box.is_open() {
             return self.handle_dropdown_key(key, shared);
         }
 
         match key.code {
-            KeyCode::Up => {
-                if !self.move_local_model_cursor(-1, shared) {
-                    self.move_focus(-1, shared);
-                }
-                Flow::Stay
-            }
-            KeyCode::Down => {
-                if !self.move_local_model_cursor(1, shared) {
-                    self.move_focus(1, shared);
-                }
-                Flow::Stay
-            }
-            // Task 096 (DC-082): a default terminal delivers Shift+Tab as
-            // `BackTab` (`ESC[Z`), not `Tab` + the SHIFT modifier, so both
-            // spellings walk the focus back.
-            KeyCode::BackTab => {
-                self.move_focus(-1, shared);
+            // DC-114: `↑`/`↓` and `Tab`/`Shift+Tab` all walk the focus between
+            // rows — identical meaning, wrapping, no jump-to-end. A default
+            // terminal delivers Shift+Tab as `BackTab` (`ESC[Z`), not `Tab` +
+            // the SHIFT modifier, so both spellings walk back (DC-078).
+            KeyCode::Up | KeyCode::BackTab => {
+                self.walk(-1, shared);
                 Flow::Stay
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.move_focus(-1, shared);
+                self.walk(-1, shared);
                 Flow::Stay
             }
-            // Tab jumps straight to the screen's action row (the wizard's
-            // "get me to the end" key); `↑/↓` walks the fields.
-            KeyCode::Tab => {
-                self.focus = Field::Continue;
-                self.model_box.close();
+            KeyCode::Down | KeyCode::Tab => {
+                self.walk(1, shared);
                 Flow::Stay
             }
-            // `←/→` stays a shortcut for the mode rows; `Enter` picks one. The
-            // cursor follows the mode, so the two markers never disagree (press
-            // `←` twice and the cursor sits on `No AI`, not on `Endpoint` with
-            // `No AI` selected — task 075).
-            KeyCode::Left | KeyCode::Right if field_mode(self.focus).is_some() => {
-                cycle_mode(shared);
-                self.focus = mode_field(shared.config.llm.mode);
-                self.error = None;
+            // Home/End jump straight to the first/last row — DC-114's one-key
+            // jump, replacing the old `Tab`-to-end.
+            KeyCode::Home => {
+                self.focus_edge(false, shared);
                 Flow::Stay
             }
-            KeyCode::Left | KeyCode::Right if self.focus == Field::LocalModel => {
-                cycle_local_model(shared);
-                // The shortcut drags the cursor with the selection, so the two
-                // markers never disagree (the mode radios' rule).
-                self.sync_local_model_cursor(shared);
-                self.error = None;
+            KeyCode::End => {
+                self.focus_edge(true, shared);
                 Flow::Stay
             }
+            // DC-114: a choice group has ONE selector. The mode radios and the
+            // local-model list are choice rows — `↑`/`↓` (and `Tab`) move the
+            // highlight and `Enter` commits it; `←`/`→` is not a second
+            // selector, so it does nothing here.
             // `d` on the endpoint's model row opens the picker (fetching if
             // needed); on the local model/download rows it starts or cancels
             // the managed download (card 041).
@@ -467,6 +441,15 @@ impl LlmScreen {
         }
     }
 
+    /// Walk the focus one row in `delta`'s direction — the shared `↑`/`↓` and
+    /// `Tab`/`Shift+Tab` path (DC-114). Inside the local-model list it moves
+    /// the list cursor; at either end of the list it moves the field focus.
+    fn walk(&mut self, delta: isize, shared: &mut WizardShared) {
+        if !self.move_local_model_cursor(delta, shared) {
+            self.move_focus(delta, shared);
+        }
+    }
+
     /// Move the focus one field (wrapping); entering the Model field fetches
     /// the model list when needed, and entering the local-model list lands the
     /// cursor on the selected model.
@@ -474,7 +457,26 @@ impl LlmScreen {
         let order = focused_fields(shared.config.llm.mode);
         let index = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         let next = (index as isize + delta).rem_euclid(order.len() as isize) as usize;
+        self.leave_base_url(shared);
         self.focus = order[next];
+        self.enter_field(shared);
+    }
+
+    /// Jump the focus to the first (`last = false`) or last (`last = true`)
+    /// row — the `Home`/`End` jump (DC-114).
+    fn focus_edge(&mut self, last: bool, shared: &mut WizardShared) {
+        let order = focused_fields(shared.config.llm.mode);
+        let Some(target) = (if last { order.last() } else { order.first() }).copied() else {
+            return;
+        };
+        self.leave_base_url(shared);
+        self.focus = target;
+        self.enter_field(shared);
+    }
+
+    /// The side effects of landing on a field: warm/close the model dropdown
+    /// and keep the local-model cursor on the selected model.
+    fn enter_field(&mut self, shared: &mut WizardShared) {
         match self.focus {
             Field::Model => self.on_model_focus(shared),
             Field::LocalModel => {
@@ -530,14 +532,7 @@ impl LlmScreen {
             .find(|field| field_mode(**field).is_none())
             .copied()
             .unwrap_or(Field::Continue);
-        match self.focus {
-            Field::Model => self.on_model_focus(shared),
-            Field::LocalModel => {
-                self.sync_local_model_cursor(shared);
-                self.model_box.close();
-            }
-            _ => self.model_box.close(),
-        }
+        self.enter_field(shared);
     }
 
     /// Gained focus on the Model field: fetch the model list for the current
@@ -571,8 +566,8 @@ impl LlmScreen {
     }
 
     /// Enter: on a mode radio, pick that mode; on the download row, start the
-    /// install; anywhere else validate the draft and continue. `Ctrl+T` tests
-    /// the connection, `d` opens the model picker (card 037).
+    /// install; anywhere else validate the draft and continue. `d` opens the
+    /// model picker (card 037); the reachability check is automatic (DC-114).
     fn on_enter(&mut self, shared: &mut WizardShared) -> Flow {
         // A mode radio: Enter picks a *different* choice and steps into its
         // fields (task 075). On the radio that is already active it falls
@@ -682,9 +677,10 @@ impl LlmScreen {
             Field::ModeEndpoint | Field::ModeLocal | Field::ModeOff => {}
             Field::BaseUrl => {
                 shared.config.llm.base_url.push(c);
-                // An address change invalidates the last test (card 037): the
-                // connection line must never describe a URL that is gone.
+                // An address change invalidates the last result and re-arms the
+                // debounced probe (card 164, DC-114).
                 shared.llm_test.clear();
+                self.schedule_probe(shared);
             }
             Field::ApiKey => shared.config.llm.api_key.push(c),
             Field::Model => match shared.fetch_state() {
@@ -712,6 +708,7 @@ impl LlmScreen {
             Field::BaseUrl => {
                 shared.config.llm.base_url.pop();
                 shared.llm_test.clear();
+                self.schedule_probe(shared);
             }
             Field::ApiKey => {
                 shared.config.llm.api_key.pop();
@@ -737,38 +734,25 @@ impl LlmScreen {
         }
     }
 
-    /// `Ctrl+T`: run the connection test on a background thread (card 037).
-    /// The spinner line renders while it runs; the result replaces it.
-    fn start_test(&mut self, shared: &mut WizardShared) {
-        self.error = None;
-        if shared.config.llm.mode == LlmMode::Disabled {
-            shared
-                .llm_test
-                .set(TestLine::failed(&t("wizard-llm-test-no-ai")));
-            return;
-        }
-        if shared.config.llm.mode == LlmMode::Native {
-            shared
-                .llm_test
-                .set(TestLine::failed(&t("wizard-llm-test-managed")));
-            return;
-        }
+    /// Arm the debounced, keyless reachability probe for the current base URL
+    /// (card 164, DC-114). Empty URLs cancel it. The probe itself is fired by
+    /// the wizard loop's `tick`; its result paints the Connection line.
+    fn schedule_probe(&self, shared: &mut WizardShared) {
         let url = shared.config.llm.base_url.trim().to_owned();
         if url.is_empty() {
-            shared
-                .llm_test
-                .set(TestLine::failed(&t("wizard-llm-need-base-url")));
-            return;
+            shared.endpoint_probe.cancel();
+            shared.llm_test.clear();
+        } else {
+            shared.endpoint_probe.schedule(url, Instant::now());
         }
-        let key = api_key_for_request(shared);
-        let model = shared.config.llm.model.trim().to_owned();
-        shared.llm_test.start(
-            url.clone(),
-            move || match crate::setup::llm::test_connection(&url, key, &model) {
-                Ok(message) => TestLine::ok(message),
-                Err(message) => TestLine::failed(message),
-            },
-        );
+    }
+
+    /// Schedule the probe when the focus is about to leave the base-URL field —
+    /// the "field blur" commit (DC-114).
+    fn leave_base_url(&self, shared: &mut WizardShared) {
+        if self.focus == Field::BaseUrl {
+            self.schedule_probe(shared);
+        }
     }
 
     /// `d`: open the model picker, fetching the list first when needed.
@@ -1387,12 +1371,13 @@ impl LlmScreen {
 
         let mut y: u16 = 9;
         if self.model_box.is_open() {
-            let visible = shared.models.len().min(8) as u16;
-            self.model_box.render(
-                f,
-                Rect::new(4, 8, area.width.saturating_sub(4), 1 + visible),
-            );
-            y = 8 + 1 + visible;
+            // The framed dropdown aligns with the value column (DC-114, card
+            // 166) and sizes itself to its filtered list.
+            let height = self.model_box.outer_height();
+            let x = value_x.min(area.width.saturating_sub(10));
+            self.model_box
+                .render(f, Rect::new(x, 8, area.width.saturating_sub(x), height));
+            y = 8 + height;
         } else {
             text_field_row_at(
                 f,
@@ -1456,8 +1441,9 @@ impl LlmScreen {
         }
         y = y.saturating_add(2);
 
-        // The connection line (card 037): a spinner while the test runs, the
-        // result afterwards — never a frozen screen.
+        // The connection line (card 164, DC-114): the reachability check is
+        // advisory — it runs in the background and its result is shown, never
+        // required. A spinner while it runs; the result afterwards.
         match shared.llm_test.running() {
             Some(in_flight) => {
                 let text = ta(
@@ -1476,17 +1462,13 @@ impl LlmScreen {
                     draw_truncated(f, 2, y, &text, Style::default().fg(theme::ansi(2)));
                 }
                 Some(line) => {
-                    draw_truncated(f, 2, y, &t("wizard-llm-test-failed"), error_style());
+                    // A warning, not a wall: the address still saves.
+                    let warn = Style::default().fg(theme::ansi(3));
+                    draw_truncated(f, 2, y, &t("wizard-llm-test-failed"), warn);
                     let width = area.width.saturating_sub(6).max(1);
-                    draw_wrapped(f, 6, y + 1, width, &line.message, error_style());
+                    draw_wrapped(f, 6, y + 1, width, &line.message, warn);
                 }
-                None => draw_truncated(
-                    f,
-                    2,
-                    y,
-                    &ta("wizard-llm-test-untested", &[("key", TEST_KEY.to_string())]),
-                    dim_style(),
-                ),
+                None => draw_truncated(f, 2, y, &t("wizard-llm-test-untested"), dim_style()),
             },
         }
 
@@ -1540,17 +1522,6 @@ pub fn select_mode(shared: &mut WizardShared, mode: LlmMode) {
     }
 }
 
-/// Cycle the mode: endpoint → local model → no AI → endpoint. The `←/→`
-/// shortcut on the mode rows; `Enter` picks a row through [`select_mode`].
-pub fn cycle_mode(shared: &mut WizardShared) {
-    let next = match shared.config.llm.mode {
-        LlmMode::OpenAiCompatible => LlmMode::Native,
-        LlmMode::Native => LlmMode::Disabled,
-        LlmMode::Disabled => LlmMode::OpenAiCompatible,
-    };
-    select_mode(shared, next);
-}
-
 /// The detected backend's name ("Metal", "Vulkan", "CPU").
 fn backend_name() -> &'static str {
     gpu::detection().flavor.backend()
@@ -1580,22 +1551,6 @@ fn runtime_clause() -> String {
             ("size", llamacpp::display_size(release::asset(flavor).bytes)),
         ],
     )
-}
-
-/// Cycle the selected curated model (wizard models only; a settings-only
-/// model such as the 9B stays selected until the user changes it).
-pub fn cycle_local_model(shared: &mut WizardShared) {
-    let models: Vec<&'static CuratedModel> = llamacpp::wizard_models().collect();
-    if models.is_empty() {
-        return;
-    }
-    let current = selected_local_model(shared).map(|model| model.id);
-    let index = models
-        .iter()
-        .position(|model| Some(model.id) == current)
-        .unwrap_or(0);
-    let next = (index + 1) % models.len();
-    shared.config.llm.local_model = Some(models[next].id.to_owned());
 }
 
 /// The curated model named by the draft, if any.
@@ -1738,10 +1693,6 @@ mod tests {
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    fn ctrl(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::CONTROL)
     }
 
     fn shared_with_url() -> WizardShared {
@@ -1921,10 +1872,10 @@ mod tests {
     }
 
     #[test]
-    fn mode_cycle_visits_all_three_honest_modes() {
+    fn select_mode_visits_all_three_honest_modes() {
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
-        cycle_mode(&mut shared);
+        select_mode(&mut shared, LlmMode::Native);
         assert_eq!(shared.config.llm.mode, LlmMode::Native);
         // Entering the local mode seeds the recommended model and 8k context.
         assert_eq!(
@@ -1932,54 +1883,67 @@ mod tests {
             Some("gemma-4-e4b")
         );
         assert_eq!(shared.context_text, "8192");
-        cycle_mode(&mut shared);
+        select_mode(&mut shared, LlmMode::Disabled);
         assert_eq!(shared.config.llm.mode, LlmMode::Disabled);
-        cycle_mode(&mut shared);
+        select_mode(&mut shared, LlmMode::OpenAiCompatible);
         assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
     }
 
+    /// DC-114: a choice group has ONE selector. `←`/`→` is not a second way to
+    /// pick a mode — `↑`/`↓` move the highlight and `Enter` commits it.
     #[test]
-    fn left_right_cycle_the_mode_on_focus() {
+    fn arrows_do_not_change_the_mode() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         assert_eq!(screen.focus, Field::ModeEndpoint);
         screen.handle_key(press(KeyCode::Left), &mut shared);
-        assert_eq!(shared.config.llm.mode, LlmMode::Native);
-        screen.handle_key(press(KeyCode::Left), &mut shared);
-        assert_eq!(shared.config.llm.mode, LlmMode::Disabled);
-        screen.handle_key(press(KeyCode::Right), &mut shared);
-        assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
-    }
-
-    #[test]
-    fn left_right_cycle_the_local_model() {
-        let mut screen = LlmScreen::new();
-        let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        cycle_mode(&mut shared);
-        screen.focus = Field::LocalModel;
-        screen.handle_key(press(KeyCode::Right), &mut shared);
-        // E4B → E2B (wizard order), then wraps.
         assert_eq!(
-            shared.config.llm.local_model.as_deref(),
-            Some("gemma-4-e2b")
+            shared.config.llm.mode,
+            LlmMode::OpenAiCompatible,
+            "← does nothing"
         );
         screen.handle_key(press(KeyCode::Right), &mut shared);
         assert_eq!(
+            shared.config.llm.mode,
+            LlmMode::OpenAiCompatible,
+            "→ does nothing"
+        );
+        // The highlight is unchanged too.
+        assert_eq!(screen.focus, Field::ModeEndpoint);
+    }
+
+    /// DC-114: the local-model list is a choice group with one selector —
+    /// `←`/`→` does not change the selection.
+    #[test]
+    fn arrows_do_not_change_the_local_model() {
+        let mut screen = LlmScreen::new();
+        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        select_mode(&mut shared, LlmMode::Native); // E4B selected
+        screen.focus = Field::LocalModel;
+        screen.handle_key(press(KeyCode::Right), &mut shared);
+        assert_eq!(
             shared.config.llm.local_model.as_deref(),
-            Some("gemma-4-e4b")
+            Some("gemma-4-e4b"),
+            "→ does not cycle the model"
+        );
+        screen.handle_key(press(KeyCode::Left), &mut shared);
+        assert_eq!(
+            shared.config.llm.local_model.as_deref(),
+            Some("gemma-4-e4b"),
+            "← does not cycle the model"
         );
     }
 
     /// The Gemma list is a list of rows, like the mode radios (the owner's
     /// report: `↓` jumped straight to the context field instead of moving
     /// between the two Gemmas). `↑/↓` walks the cursor — which may sit on a
-    /// model that is not selected — `Enter` picks it, and `←/→` stays a
-    /// shortcut that drags the cursor along.
+    /// model that is not selected — and `Enter` picks it (DC-114: one
+    /// selector; `←/→` is unbound).
     #[test]
     fn the_local_model_rows_walk_with_the_arrows() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        cycle_mode(&mut shared); // endpoint → native (E4B selected)
+        select_mode(&mut shared, LlmMode::Native); // endpoint → native (E4B selected)
         screen.focus = Field::LocalModel;
         screen.sync_local_model_cursor(&shared);
         assert_eq!(screen.local_model_cursor, 1, "the cursor starts on E4B");
@@ -2016,21 +1980,13 @@ mod tests {
         assert_eq!(screen.local_model_cursor, 0);
         screen.handle_key(press(KeyCode::Up), &mut shared);
         assert_eq!(screen.focus, Field::ModeOff);
-
-        // `←/→` stays a shortcut: it cycles the selection and drags the cursor.
-        screen.focus = Field::LocalModel;
-        screen.handle_key(press(KeyCode::Right), &mut shared);
-        assert_eq!(
-            shared.config.llm.local_model.as_deref(),
-            Some("gemma-4-e4b")
-        );
-        assert_eq!(screen.local_model_cursor, 1);
     }
 
-    /// Card 037 + task 075: `Enter` never starts a test (`Ctrl+T` does). On a
-    /// mode radio it picks the mode; anywhere else it validates and continues.
+    /// Card 037 + task 075 + DC-114: `Enter` never runs a probe — the
+    /// reachability check is automatic. On a mode radio it picks the mode;
+    /// anywhere else it validates and continues.
     #[test]
-    fn enter_validates_without_starting_a_test() {
+    fn enter_never_runs_a_probe() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         // Enter on the mode radio picks the (already active) mode.
@@ -2040,6 +1996,7 @@ mod tests {
         );
         assert!(shared.llm_test.running().is_none());
         assert!(shared.llm_test.last().is_none());
+        assert!(!shared.endpoint_probe.pending());
 
         // The draft is incomplete: Enter below the radios reports the problem
         // and stays.
@@ -2050,7 +2007,6 @@ mod tests {
         );
         assert!(screen.error.is_some());
         assert!(shared.llm_test.running().is_none());
-        assert!(shared.llm_test.last().is_none());
 
         // A complete draft advances.
         shared.config.llm.base_url = "http://127.0.0.1:11434/v1".to_owned();
@@ -2076,7 +2032,7 @@ mod tests {
 
     #[test]
     fn a_bare_t_still_types_into_the_address_field() {
-        // `Ctrl+T` tests; `t` must keep working in URLs (card 037).
+        // There is no `Ctrl+T` any more; `t` must still work in URLs.
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         // `↓` walks the three mode radios first, then the endpoint fields
@@ -2092,29 +2048,40 @@ mod tests {
         );
     }
 
-    /// `Ctrl+T` with nothing to test reports at once (no thread, no network).
+    /// DC-114: editing the base URL arms the debounced, keyless probe (and
+    /// clears the previous result); nothing runs on the UI thread.
     #[test]
-    fn ctrl_t_without_a_url_reports_immediately() {
+    fn editing_the_base_url_arms_the_reachability_probe() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
         shared.config.llm.base_url.clear();
-        let flow = screen.handle_key(ctrl(KeyCode::Char('t')), &mut shared);
-        assert_eq!(flow, Flow::Stay);
-        assert!(shared.llm_test.running().is_none());
-        let line = shared.llm_test.last().expect("a result");
-        assert!(!line.ok);
-        assert!(line.message.contains("base URL"), "was: {}", line.message);
+        screen.focus = Field::BaseUrl;
+        screen.handle_key(press(KeyCode::Char('h')), &mut shared);
+        assert!(
+            shared.endpoint_probe.pending(),
+            "a keystroke arms the probe"
+        );
+        assert!(
+            shared.llm_test.running().is_none(),
+            "nothing on the UI thread"
+        );
+
+        // Clearing the URL cancels it.
+        shared.config.llm.base_url.clear();
+        screen.handle_key(press(KeyCode::Backspace), &mut shared);
+        assert!(!shared.endpoint_probe.pending(), "an empty URL cancels");
     }
 
+    /// DC-114: leaving the base-URL field (the "field blur" commit) arms the
+    /// probe too, so a prefilled-untouched URL is still checked.
     #[test]
-    fn ctrl_t_in_no_ai_mode_says_there_is_nothing_to_test() {
+    fn leaving_the_base_url_arms_the_probe() {
         let mut screen = LlmScreen::new();
-        let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        shared.config.llm.mode = LlmMode::Disabled;
-        screen.handle_key(ctrl(KeyCode::Char('t')), &mut shared);
-        let line = shared.llm_test.last().expect("a result");
-        assert!(!line.ok);
-        assert!(line.message.contains("no AI"), "was: {}", line.message);
+        let mut shared = shared_with_url();
+        screen.focus = Field::BaseUrl;
+        screen.handle_key(press(KeyCode::Down), &mut shared);
+        assert!(shared.endpoint_probe.pending());
+        assert_ne!(screen.focus, Field::BaseUrl);
     }
 
     /// `d` on the model row asks for the list without blocking the UI.
@@ -2268,27 +2235,26 @@ mod tests {
         assert_eq!(field_mode(Field::BaseUrl), None);
     }
 
-    /// Task 075: the arrows cycle the mode *and* move the cursor with it, so
-    /// the `>` and the `(•)` never point at different rows — and a following
-    /// `Enter` then simply continues (which is what the old flow relied on).
+    /// DC-114: `←/→` is not a second selector, so it neither cycles the mode
+    /// nor drags the cursor. On the radio that is already active, `Enter`
+    /// simply continues (the wizard's `Enter` moves forward).
     #[test]
-    fn the_arrows_cycle_the_mode_and_the_cursor_follows() {
+    fn the_arrows_do_not_cycle_the_mode_and_enter_on_the_active_row_continues() {
         let mut screen = LlmScreen::new();
-        let mut shared = WizardShared::from_prefill(&Config::default(), true);
+        let mut shared = shared_with_url();
         assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
         screen.focus = Field::ModeEndpoint;
         screen.handle_key(press(KeyCode::Left), &mut shared);
-        assert_eq!(shared.config.llm.mode, LlmMode::Native);
-        assert_eq!(screen.focus, Field::ModeLocal);
-        screen.handle_key(press(KeyCode::Left), &mut shared);
-        assert_eq!(shared.config.llm.mode, LlmMode::Disabled);
-        assert_eq!(screen.focus, Field::ModeOff);
+        assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
+        assert_eq!(screen.focus, Field::ModeEndpoint);
+        screen.handle_key(press(KeyCode::Right), &mut shared);
+        assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
         // On the radio that is already active, Enter continues (no re-pick).
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
             Flow::Next
         );
-        assert_eq!(shared.config.llm.mode, LlmMode::Disabled);
+        assert_eq!(shared.config.llm.mode, LlmMode::OpenAiCompatible);
     }
 
     #[test]
@@ -2358,26 +2324,29 @@ mod tests {
         assert!(!screen.model_box.is_open());
     }
 
+    /// DC-114: `Tab` is the next row, `↑/↓` is the next row — the same walk
+    /// (the old `Tab`-to-action-row is gone), and `Home`/`End` jump to the
+    /// first/last row. Shift+Tab (delivered as `BackTab`) steps back one row.
     #[test]
-    fn tab_reaches_the_action_row_and_arrows_walk_the_fields() {
+    fn tab_walks_the_fields_like_the_arrows() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        // Tab jumps straight to the screen's action row.
+        // Tab from the first row lands on the second, exactly as `↓` does.
+        assert_eq!(screen.focus, Field::ModeEndpoint);
         screen.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut shared);
-        assert_eq!(screen.focus, Field::Continue);
-        // `↓` walks the fields from the top: the three radios, then the body.
-        screen.focus = Field::ModeEndpoint;
-        screen.handle_key(press(KeyCode::Down), &mut shared);
         assert_eq!(screen.focus, Field::ModeLocal);
-        screen.handle_key(press(KeyCode::Down), &mut shared);
+        // A fresh screen: `↓` agrees.
+        let mut down = LlmScreen::new();
+        down.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(down.focus, screen.focus, "Tab and ↓ must agree");
+        // Tab keeps walking (wrapping at the end) — it never jumps to the
+        // action row.
+        screen.handle_key(press(KeyCode::Tab), &mut shared);
         assert_eq!(screen.focus, Field::ModeOff);
-        screen.handle_key(press(KeyCode::Down), &mut shared);
+        screen.handle_key(press(KeyCode::Tab), &mut shared);
         assert_eq!(screen.focus, Field::BaseUrl);
-        // Shift+Tab arrives as `BackTab` (`ESC[Z`) from a default terminal.
-        screen.handle_key(
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
-            &mut shared,
-        );
+        // Shift+Tab arrives as `BackTab` (`ESC[Z`).
+        screen.handle_key(press(KeyCode::BackTab), &mut shared);
         assert_eq!(screen.focus, Field::ModeOff);
         // The SHIFT-modifier spelling (extended-keyboard terminals) agrees.
         screen.handle_key(
@@ -2385,6 +2354,35 @@ mod tests {
             &mut shared,
         );
         assert_eq!(screen.focus, Field::ModeLocal);
+        // Home/End jump to the first/last row.
+        screen.handle_key(press(KeyCode::Home), &mut shared);
+        assert_eq!(screen.focus, Field::ModeEndpoint);
+        screen.handle_key(press(KeyCode::End), &mut shared);
+        assert_eq!(screen.focus, Field::Continue);
+    }
+
+    /// DC-114: `Tab` and `↓` walk identically on every mode — the endpoint
+    /// body and the local-model body included.
+    #[test]
+    fn tab_and_down_walk_identically_in_every_mode() {
+        for mode in [
+            LlmMode::OpenAiCompatible,
+            LlmMode::Native,
+            LlmMode::Disabled,
+        ] {
+            let mut shared = WizardShared::from_prefill(&Config::default(), true);
+            shared.config.llm.mode = mode;
+            let mut tab = LlmScreen::new();
+            tab.focus_mode(mode);
+            let mut down = LlmScreen::new();
+            down.focus_mode(mode);
+            // Walk the whole focus order both ways and compare at each step.
+            for _ in 0..focused_fields(mode).len() + 1 {
+                tab.handle_key(press(KeyCode::Tab), &mut shared);
+                down.handle_key(press(KeyCode::Down), &mut shared);
+                assert_eq!(tab.focus, down.focus, "mode {mode:?}");
+            }
+        }
     }
 
     /// Paint the LLM screen and return its rows as text (one string per row).

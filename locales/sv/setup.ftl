@@ -46,6 +46,8 @@ setup-fetch-connected = ansluten till { $url } — { $message }
 # ── Shared across both flows ────────────────────────────────────────────────
 setup-preparing = förbereder
 setup-type-address-first = skriv in en adress först
+setup-searxng-saved-untested = sparad — inte kontrollerad än
+setup-fetch-saved-untested = sparad — inte kontrollerad än
 setup-progress-starting = startar…
 setup-progress-done = klar
 setup-progress-retrying = försöker igen…

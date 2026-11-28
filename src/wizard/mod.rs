@@ -221,6 +221,10 @@ pub struct WizardShared {
     /// backend to use. `None` in the pure constructors (the tests), where the
     /// defaults stay as they were.
     pub detection: Option<&'static crate::sidecar::gpu::Detection>,
+    /// The debounced, keyless reachability probe of the endpoint (card 164,
+    /// DC-114): armed on commit and fired between frames. Its result lands in
+    /// [`WizardShared::llm_test`].
+    pub endpoint_probe: crate::setup::probe::Debounce,
 }
 
 impl WizardShared {
@@ -256,6 +260,7 @@ impl WizardShared {
             context_auto: false,
             llm_test: AsyncJob::new(),
             model_fetch: AsyncJob::new(),
+            endpoint_probe: crate::setup::probe::Debounce::new(),
         }
     }
 
@@ -483,6 +488,7 @@ impl Wizard {
         self.install_in_flight()
             || self.shared.llm_test.running().is_some()
             || self.shared.model_fetch.running().is_some()
+            || self.shared.endpoint_probe.pending()
             || self.llm.downloading()
     }
 
@@ -504,6 +510,20 @@ impl Wizard {
     /// LLM connection test, the model fetch (both consumed by the LLM screen)
     /// and the SearXNG setup sub-flow. A no-op while nothing is in flight.
     fn tick(&mut self) {
+        // DC-114: fire the debounced, keyless reachability probe once the
+        // endpoint field has been quiet. It never sends the API key and never
+        // blocks a save; its result lands in `llm_test` and paints the
+        // Connection line.
+        if let Some(url) = self.shared.endpoint_probe.take_due(Instant::now()) {
+            self.shared
+                .llm_test
+                .start(url.clone(), move || {
+                    match crate::setup::llm::reachability(&url) {
+                        Ok(message) => TestLine::ok(message),
+                        Err(message) => TestLine::failed(message),
+                    }
+                });
+        }
         self.shared.llm_test.poll();
         self.shared.model_fetch.poll();
         self.llm.tick(&mut self.shared);
@@ -842,41 +862,17 @@ pub(crate) fn draw_truncated(f: &mut ratatui::Frame, x: u16, y: u16, text: &str,
     draw(f, x, y, &format!("{clipped}…"), style);
 }
 
-/// Break `text` into display lines of at most `width` columns, wrapping on
-/// spaces and hard-breaking a single word that is wider than a line.
+/// Break `text` into display lines of at most `width` columns (the shared
+/// rule — `crate::widgets::layout`, DC-114 card 166).
 fn wrap_lines(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut lines = Vec::new();
-    for line in text.split('\n') {
-        let mut current = String::new();
-        for word in line.split_inclusive(' ') {
-            if !current.is_empty() && current.chars().count() + word.chars().count() > width {
-                lines.push(current.trim_end().to_owned());
-                current = word.trim_start().to_owned();
-            } else {
-                current.push_str(word);
-            }
-            // A single word wider than the row: hard-break it.
-            while current.chars().count() > width {
-                let cut: String = current.chars().take(width).collect();
-                lines.push(cut);
-                current = current.chars().skip(width).collect();
-            }
-        }
-        if !current.trim().is_empty() {
-            lines.push(current.trim_end().to_owned());
-        } else if line.is_empty() {
-            lines.push(String::new());
-        }
-    }
-    lines
+    crate::widgets::layout::wrap_lines(text, width)
 }
 
 /// The rows [`draw_wrapped`] will use for `text` in `width` columns — so a
 /// caller can reserve space before drawing (BR-028).
 #[must_use]
 pub(crate) fn wrapped_rows(text: &str, width: u16) -> u16 {
-    wrap_lines(text, width as usize).len() as u16
+    crate::widgets::layout::wrapped_rows(text, width)
 }
 
 /// Word-wrap `text` starting at (x, y), fitting each line into `width`
@@ -952,12 +948,10 @@ pub(crate) const LABEL_COLUMN: u16 = 4;
 /// makes the column a consequence of the copy instead of a guess about it.
 #[must_use]
 pub(crate) fn value_column<S: AsRef<str>>(prefixes: &[S], min: u16) -> u16 {
-    let widest = prefixes
-        .iter()
-        .map(|prefix| prefix.as_ref().chars().count() as u16)
-        .max()
-        .unwrap_or(0);
-    min.max(widest.saturating_add(4))
+    // The one rule lives in `crate::widgets::layout` (DC-114, card 166); the
+    // wizard's prefixes already carry their two leading columns, so the gap is
+    // four columns past a prefix drawn from x=0.
+    crate::widgets::layout::value_column_after(prefixes, 0, 4, min)
 }
 
 /// A row whose value is typed: `label  [ value▊ ]` (task 044). The brackets

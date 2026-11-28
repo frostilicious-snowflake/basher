@@ -3,3 +3,6 @@
 # modules are converted to `i18n::t(...)`.
 yes = Yes
 no = No
+
+# The model picker: how many more matches are hidden below the fold (card 166).
+combobox-more = +{ $count } more

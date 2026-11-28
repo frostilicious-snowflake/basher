@@ -12,10 +12,10 @@
 //!
 //! Two rules from the owner shape everything:
 //!
-//! * **A configured instance must work.** `Enter` in the connect screen
-//!   confirms only after a passing test; on a failed or untested connection
-//!   it means "continue without web search" — the tool is explicitly
-//!   disabled, never left pointing at something dead.
+//! * **A configured instance must work — but the check is advisory.** `Enter`
+//!   in the connect screen saves the address the user typed; the reachability
+//!   check runs in the background and its result is shown, never required
+//!   (DC-114). `s` is the explicit way to leave web search off.
 //! * **Web search is optional.** `s` skips it from every phase (DC-035), and
 //!   the private install is one path only — no docker-vs-pip question
 //!   (DC-037 owns the recipe).
@@ -506,10 +506,9 @@ impl SearxngSetup {
 pub enum SetupIntent {
     /// Move the option/field focus.
     MoveFocus(isize),
-    /// Confirm the focused thing: run a mode option, confirm the connect
-    /// screen (only with a passing test — otherwise this means "continue
-    /// without web search"), consent to the install, or close a terminal
-    /// phase.
+    /// Confirm the focused thing: run a mode option, save the connect screen's
+    /// address (the reachability check is advisory — DC-114), consent to the
+    /// install, or close a terminal phase.
     Activate,
     /// Run the connect test (host spawns the probe thread).
     Test,
@@ -757,27 +756,35 @@ fn handle_connect(
             };
             SetupHostAction::None
         }
-        // Enter confirms only with a passing test; anything else means
-        // "continue without web search" (the tool is explicitly disabled).
-        SetupIntent::Activate => match test {
-            Some(ProbeOutcome::Up { sample }) => {
-                let Some(url) = compose() else {
-                    config.tools.searxng.enabled = false;
-                    return SetupHostAction::Close;
-                };
-                wire_connected(config, &url);
-                setup.phase = SetupPhase::Success {
-                    base_url: normalize(&url),
-                    managed: false,
-                    sample,
-                };
-                SetupHostAction::None
-            }
-            _ => {
-                config.tools.searxng.enabled = false;
-                SetupHostAction::Close
-            }
-        },
+        // DC-114: the reachability check is ADVISORY, never a gate. Enter saves
+        // the address the user typed — carrying the test's sample when the
+        // probe happened to pass, or a plain "saved, not tested" note
+        // otherwise. A failed or absent test never blocks the save; the
+        // explicit "skip" (`s`) stays the way to leave web search off.
+        SetupIntent::Activate => {
+            let Some(url) = compose() else {
+                // Nothing to save yet: report and stay.
+                set_connect(setup, &|phase| {
+                    if let SetupPhase::Connect { test, .. } = phase {
+                        *test = Some(ProbeOutcome::Down {
+                            reason: t("setup-type-address-first"),
+                        });
+                    }
+                });
+                return SetupHostAction::None;
+            };
+            let sample = match test {
+                Some(ProbeOutcome::Up { sample }) => sample,
+                _ => t("setup-searxng-saved-untested"),
+            };
+            wire_connected(config, &url);
+            setup.phase = SetupPhase::Success {
+                base_url: normalize(&url),
+                managed: false,
+                sample,
+            };
+            SetupHostAction::None
+        }
         _ => SetupHostAction::None,
     }
 }
@@ -1230,10 +1237,14 @@ mod tests {
             }
             other => panic!("expected Connect, got {other:?}"),
         }
-        // ...and Enter with no test means "continue without web search".
+        // ...and Enter saves the typed address (DC-114: the check is advisory).
         let action = setup_handle(&mut setup, &mut config, key(SetupIntent::Activate));
-        assert_eq!(action, SetupHostAction::Close);
-        assert!(!config.tools.searxng.enabled);
+        assert_eq!(action, SetupHostAction::None);
+        assert!(config.tools.searxng.enabled);
+        assert_eq!(
+            config.tools.searxng.base_url.as_deref(),
+            Some("http://box:8080")
+        );
     }
 
     #[test]
@@ -1265,35 +1276,13 @@ mod tests {
         }
     }
 
+    /// DC-114: the reachability check is advisory — Enter on the connect screen
+    /// saves the typed address whether or not a test ran or passed.
     #[test]
-    fn connect_confirm_requires_a_passing_test() {
+    fn connect_saves_the_typed_address_without_a_test() {
+        // Untested → still saves.
         let mut setup = connect_setup("http://localhost:8888");
         let mut config = Config::default();
-        // Untested → continue without web search.
-        let action = setup_handle(&mut setup, &mut config, key(SetupIntent::Activate));
-        assert_eq!(action, SetupHostAction::Close);
-        assert!(!config.tools.searxng.enabled);
-
-        // Tested and failing → same.
-        let mut setup = connect_setup("http://localhost:8888");
-        let mut config = Config::default();
-        if let SetupPhase::Connect { test, .. } = &mut setup.phase {
-            *test = Some(ProbeOutcome::Down {
-                reason: "nothing is listening".to_owned(),
-            });
-        }
-        let action = setup_handle(&mut setup, &mut config, key(SetupIntent::Activate));
-        assert_eq!(action, SetupHostAction::Close);
-        assert!(!config.tools.searxng.enabled);
-
-        // Tested and passing → wire and succeed.
-        let mut setup = connect_setup("http://localhost:8888");
-        let mut config = Config::default();
-        if let SetupPhase::Connect { test, .. } = &mut setup.phase {
-            *test = Some(ProbeOutcome::Up {
-                sample: "hit — http://x".to_owned(),
-            });
-        }
         let action = setup_handle(&mut setup, &mut config, key(SetupIntent::Activate));
         assert_eq!(action, SetupHostAction::None);
         assert!(config.tools.searxng.enabled);
@@ -1306,6 +1295,58 @@ mod tests {
             setup.phase,
             SetupPhase::Success { managed: false, .. }
         ));
+
+        // Tested and failing → still saves (a warning to weigh, not a wall).
+        let mut setup = connect_setup("http://localhost:8888");
+        let mut config = Config::default();
+        if let SetupPhase::Connect { test, .. } = &mut setup.phase {
+            *test = Some(ProbeOutcome::Down {
+                reason: "nothing is listening".to_owned(),
+            });
+        }
+        let action = setup_handle(&mut setup, &mut config, key(SetupIntent::Activate));
+        assert_eq!(action, SetupHostAction::None);
+        assert!(config.tools.searxng.enabled);
+        assert_eq!(
+            config.tools.searxng.base_url.as_deref(),
+            Some("http://localhost:8888")
+        );
+
+        // Tested and passing → saves, carrying the test's sample.
+        let mut setup = connect_setup("http://localhost:8888");
+        let mut config = Config::default();
+        if let SetupPhase::Connect { test, .. } = &mut setup.phase {
+            *test = Some(ProbeOutcome::Up {
+                sample: "hit — http://x".to_owned(),
+            });
+        }
+        let action = setup_handle(&mut setup, &mut config, key(SetupIntent::Activate));
+        assert_eq!(action, SetupHostAction::None);
+        assert!(config.tools.searxng.enabled);
+        match setup.phase {
+            SetupPhase::Success { sample, .. } => assert_eq!(sample, "hit — http://x"),
+            other => panic!("expected Success, got {other:?}"),
+        }
+    }
+
+    /// DC-114: an EMPTY address has nothing to save — Enter reports and stays
+    /// (never silently turns web search off).
+    #[test]
+    fn connect_enter_with_no_address_stays() {
+        let mut setup = connect_setup("");
+        let mut config = Config::default();
+        config.tools.searxng.enabled = true;
+        let action = setup_handle(&mut setup, &mut config, key(SetupIntent::Activate));
+        assert_eq!(action, SetupHostAction::None);
+        assert!(config.tools.searxng.enabled, "an empty save is not an off");
+        match &setup.phase {
+            SetupPhase::Connect { test, .. } => {
+                assert!(
+                    matches!(test, Some(ProbeOutcome::Down { reason }) if reason.contains("address"))
+                );
+            }
+            other => panic!("expected Connect, got {other:?}"),
+        }
     }
 
     #[test]

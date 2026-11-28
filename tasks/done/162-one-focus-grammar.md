@@ -78,15 +78,15 @@ selector — is card 163; the advisory test is card 164.)
 
 ## Definition of done
 
-- [ ] Code written and run (smoke test verified)
-- [ ] All affected tests pass; `cargo fmt --check` clean
-- [ ] Relevant `scripts/smoke_*.py` harnesses run for the touched surfaces
-- [ ] `CONVENTIONS.md` rules respected (no `unwrap`, single LLM client)
-- [ ] Owning docs updated; DC-114 applied
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Crate version bumped
-- [ ] Task card moved to `tasks/done/`
-- [ ] Working tree clean (`git status --short` empty; ignored runtime dirs
+- [x] Code written and run (smoke test verified)
+- [x] All affected tests pass; `cargo fmt --check` clean
+- [x] Relevant `scripts/smoke_*.py` harnesses run for the touched surfaces
+- [x] `CONVENTIONS.md` rules respected (no `unwrap`, single LLM client)
+- [x] Owning docs updated; DC-114 applied
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Crate version bumped
+- [x] Task card moved to `tasks/done/`
+- [x] Working tree clean (`git status --short` empty; ignored runtime dirs
       excepted)
 
 ## References

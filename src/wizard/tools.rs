@@ -14,6 +14,7 @@
 //! renders the wizard skin.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
@@ -36,7 +37,8 @@ use super::{
 /// The footer legend of the plain Tools rows.
 fn tools_hints() -> Vec<(&'static str, String)> {
     vec![
-        ("↑/↓", t("wizard-hint-row")),
+        // DC-114: `Tab`/`Shift+Tab` and `↑/↓` are the same walk.
+        ("↑/↓/Tab", t("wizard-hint-row")),
         ("←/→", t("wizard-hint-on-off")),
         ("⏎", t("wizard-hint-setup-continue")),
         ("Esc", t("wizard-hint-back")),
@@ -93,6 +95,11 @@ pub struct Tools {
     fetch_setup: Option<crate::setup::fetch::FetchSetup>,
     /// The install-thread spawner.
     install_fn: InstallFn,
+    /// The debounced, advisory reachability probe of the web-search connect
+    /// screen (card 164, DC-114): armed on address edits, fired between frames.
+    search_probe: crate::setup::probe::Debounce,
+    /// The same, for the page-fetching connect screen.
+    fetch_probe: crate::setup::probe::Debounce,
 }
 
 // The in-flight connect probe's result (task 050): its worker and the shared
@@ -110,6 +117,8 @@ impl Tools {
             setup: None,
             fetch_setup: None,
             install_fn: searxng::spawn_private_install,
+            search_probe: crate::setup::probe::Debounce::new(),
+            fetch_probe: crate::setup::probe::Debounce::new(),
         }
     }
 
@@ -149,9 +158,9 @@ impl Tools {
         }
 
         match key.code {
-            // Task 096 (DC-082): Tab moves forward, Shift+Tab (delivered as
-            // `BackTab`, `ESC[Z`) moves back. The previous form had them
-            // inverted — a plain Tab walked the rows *backwards*.
+            // DC-114: Tab/Shift+Tab and ↑/↓ all walk the focus between rows —
+            // identical meaning, wrapping, never a jump to the action row. A
+            // default terminal delivers Shift+Tab as `BackTab` (`ESC[Z`).
             KeyCode::Up | KeyCode::BackTab => {
                 self.move_focus(-1);
                 Flow::Stay
@@ -160,13 +169,16 @@ impl Tools {
                 self.move_focus(-1);
                 Flow::Stay
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Tab => {
                 self.move_focus(1);
                 Flow::Stay
             }
-            // Tab jumps straight to the screen's action row (the wizard's
-            // "get me to the end" key); `↑/↓` walks the rows.
-            KeyCode::Tab => {
+            // Home/End jump straight to the first/last row (DC-114).
+            KeyCode::Home => {
+                self.focus = Self::search_row();
+                Flow::Stay
+            }
+            KeyCode::End => {
                 self.focus = Self::continue_row();
                 Flow::Stay
             }
@@ -278,9 +290,29 @@ impl Tools {
             KeyCode::Up | KeyCode::BackTab => Intent::MoveFocus(-1),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => Intent::MoveFocus(-1),
             KeyCode::Down | KeyCode::Tab => Intent::MoveFocus(1),
+            // Home/End jump to the first/last option (or field) — DC-114.
+            KeyCode::Home => match self.fetch_setup.as_ref().map(|s| &s.phase) {
+                Some(flow::Phase::Choosing { focus }) => Intent::MoveFocus(-(*focus as isize)),
+                Some(flow::Phase::Connect { focus, .. }) => match focus {
+                    flow::Field::Address => Intent::None,
+                    flow::Field::Token => Intent::MoveFocus(-1),
+                },
+                _ => Intent::None,
+            },
+            KeyCode::End => match self.fetch_setup.as_ref().map(|s| &s.phase) {
+                Some(flow::Phase::Choosing { focus }) => {
+                    Intent::MoveFocus(flow::MODES.len() as isize - 1 - *focus as isize)
+                }
+                Some(flow::Phase::Connect { focus, .. }) => match focus {
+                    flow::Field::Address => Intent::MoveFocus(1),
+                    flow::Field::Token => Intent::None,
+                },
+                _ => Intent::None,
+            },
             KeyCode::Enter => Intent::Activate,
             KeyCode::Backspace => Intent::Backspace,
-            KeyCode::Char('t') | KeyCode::Char('T') if ctrl => Intent::Test,
+            // DC-114: the reachability check is a debounced, automatic probe —
+            // there is no `Ctrl+T`. Typing re-arms it; the result is advisory.
             // On the connect screen the fields own the keyboard: a letter is
             // *input*. Otherwise the token `homelab_secret_token` would have
             // triggered the `s` (skip) and `c` (connect instead) shortcuts and
@@ -292,10 +324,22 @@ impl Tools {
             }
             _ => Intent::None,
         };
+        let edited = matches!(intent, Intent::Input(_) | Intent::Backspace);
         let Some(setup) = self.fetch_setup.as_mut() else {
             return Flow::Stay;
         };
-        match flow::handle(setup, &mut shared.config, intent) {
+        let action = flow::handle(setup, &mut shared.config, intent);
+        if edited {
+            if let flow::Phase::Connect { address, .. } = &setup.phase {
+                let url = flow::base_url(address);
+                if url.is_empty() {
+                    self.fetch_probe.cancel();
+                } else {
+                    self.fetch_probe.schedule(url, Instant::now());
+                }
+            }
+        }
+        match action {
             flow::HostAction::None => {}
             flow::HostAction::Close => self.close_fetch_setup(),
             flow::HostAction::StartInstall => crate::setup::fetch::spawn_install(setup),
@@ -337,10 +381,21 @@ impl Tools {
             return Flow::Stay;
         }
         let intent = self.setup_intent(key);
+        let edited = matches!(intent, SetupIntent::Input(_) | SetupIntent::Backspace);
         let Some(setup) = self.setup.as_mut() else {
             return Flow::Stay;
         };
-        match searxng::setup_handle(setup, &mut shared.config, intent) {
+        let action = searxng::setup_handle(setup, &mut shared.config, intent);
+        // DC-114: an address edit re-arms the debounced, advisory probe.
+        if edited {
+            if let SetupPhase::Connect { address, .. } = &setup.phase {
+                match searxng::base_url(address) {
+                    Some(url) => self.search_probe.schedule(url, Instant::now()),
+                    None => self.search_probe.cancel(),
+                }
+            }
+        }
+        match action {
             searxng::SetupHostAction::None => {}
             searxng::SetupHostAction::Close => self.close_setup(),
             searxng::SetupHostAction::StartPrivate { dir } => {
@@ -394,20 +449,26 @@ impl Tools {
                     SetupIntent::Noop
                 }
             }
-            Some(SetupPhase::Mode { .. }) => match key.code {
+            Some(SetupPhase::Mode { found, focus, .. }) => match key.code {
                 KeyCode::Up | KeyCode::BackTab => SetupIntent::MoveFocus(-1),
                 KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     SetupIntent::MoveFocus(-1)
                 }
                 KeyCode::Down | KeyCode::Tab => SetupIntent::MoveFocus(1),
+                // Home/End jump to the first/last option (DC-114).
+                KeyCode::Home => SetupIntent::MoveFocus(-(*focus as isize)),
+                KeyCode::End => {
+                    let count = searxng::mode_options(found.as_ref()).len() as isize;
+                    SetupIntent::MoveFocus(count - 1 - *focus as isize)
+                }
                 KeyCode::Enter => SetupIntent::Activate,
                 _ if skip => SetupIntent::Skip,
                 _ => SetupIntent::Noop,
             },
             Some(SetupPhase::Connect { .. }) => {
-                if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
-                    return SetupIntent::Test;
-                }
+                // DC-114: no `Ctrl+T` — the reachability check is a debounced,
+                // automatic probe (armed on edits, fired by `tick`). `Ctrl+S`
+                // still skips.
                 if ctrl && skip {
                     return SetupIntent::Skip;
                 }
@@ -450,6 +511,31 @@ impl Tools {
     /// Apply the background threads' reports between frames (called by the
     /// wizard loop every iteration; a no-op while no thread runs).
     pub fn tick(&mut self, shared: &mut WizardShared) {
+        // DC-114: fire the debounced, advisory connect probe once the address
+        // has been quiet. It never blocks Enter (which saves the address); a
+        // failing result is a warning shown on the screen.
+        if self.search_probe.take_due(Instant::now()).is_some() {
+            if let Some(setup) = self.setup.as_mut() {
+                if let searxng::SetupHostAction::TestConnect { url } =
+                    searxng::setup_handle(setup, &mut shared.config, SetupIntent::Test)
+                {
+                    searxng::start_connect_test(setup, url);
+                }
+            }
+        }
+        if self.fetch_probe.take_due(Instant::now()).is_some() {
+            if let Some(setup) = self.fetch_setup.as_mut() {
+                if let crate::setup::fetch::HostAction::TestConnect { url, token } =
+                    crate::setup::fetch::handle(
+                        setup,
+                        &mut shared.config,
+                        crate::setup::fetch::Intent::Test,
+                    )
+                {
+                    crate::setup::fetch::spawn_test(url, token);
+                }
+            }
+        }
         if let Some(setup) = self.setup.as_mut() {
             searxng::setup_tick(setup, &mut shared.config);
         }
@@ -474,6 +560,8 @@ impl Tools {
                 .fetch_setup
                 .as_ref()
                 .is_some_and(crate::setup::fetch::in_flight)
+            || self.search_probe.pending()
+            || self.fetch_probe.pending()
     }
 
     fn move_focus(&mut self, delta: isize) {
@@ -682,11 +770,10 @@ impl Tools {
                     f,
                     &[
                         ("↑/↓", t("wizard-hint-field")),
-                        ("Ctrl+T", t("wizard-hint-test")),
                         ("⏎", t("wizard-tools-hint-next-use")),
                         ("Esc", t("wizard-hint-back")),
                     ],
-                    2,
+                    1,
                 );
             }
             Phase::Consent { dir } => {
@@ -962,11 +1049,10 @@ impl Tools {
                 draw_footer(
                     f,
                     &[
-                        ("Ctrl+T", t("wizard-hint-test")),
                         ("⏎", t("wizard-tools-hint-continue-untested")),
                         ("Esc", t("wizard-hint-back")),
                     ],
-                    2,
+                    0,
                 );
             }
             SetupPhase::Consent { dir } => {
@@ -1118,10 +1204,6 @@ mod tests {
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    fn ctrl(c: char) -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
     fn shared_searxng(on: bool) -> WizardShared {
@@ -1336,33 +1418,56 @@ mod tests {
         assert!(!text.contains("Open Terminal"), "{text}");
     }
 
-    /// Tab jumps straight to the action row (the wizard's "get me to the end"
-    /// key); `↑/↓` walk the rows, and Shift+Tab (delivered as `BackTab`) steps
-    /// back one row. Task 096 (DC-082) fixed the old inverted pair.
+    /// DC-114: `Tab` walks the rows exactly like `↓` (the old `Tab`-to-action
+    /// is gone); Shift+Tab (delivered as `BackTab`) steps back one row, and
+    /// `Home`/`End` jump to the first/last row.
     #[test]
-    fn tab_reaches_the_action_row_and_arrows_walk_the_rows() {
+    fn tab_walks_the_rows_like_the_arrows() {
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
-        // Tab from anywhere lands on the continue action.
         screen.focus = Tools::search_row();
+        // Tab from the first row lands on the next, same as `↓`.
+        screen.handle_key(press(KeyCode::Tab), &mut shared);
+        assert_eq!(screen.focus, Tools::fetch_row());
+        let mut down = Tools::new();
+        down.focus = Tools::search_row();
+        down.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(down.focus, screen.focus, "Tab and ↓ must agree");
+        // Tab wraps at the end rather than jumping to the action.
         screen.handle_key(press(KeyCode::Tab), &mut shared);
         assert_eq!(screen.focus, Tools::continue_row());
-        // `↓`/`↑` walk the rows (wrapping).
-        screen.handle_key(press(KeyCode::Down), &mut shared);
+        screen.handle_key(press(KeyCode::Tab), &mut shared);
         assert_eq!(screen.focus, Tools::search_row());
-        screen.handle_key(press(KeyCode::Down), &mut shared);
-        assert_eq!(screen.focus, Tools::fetch_row());
-        screen.handle_key(press(KeyCode::Up), &mut shared);
-        assert_eq!(screen.focus, Tools::search_row());
-        // `BackTab` is Shift+Tab: it steps back one row.
+        // `BackTab` is Shift+Tab: it steps back one row (wrapping).
         screen.handle_key(press(KeyCode::BackTab), &mut shared);
         assert_eq!(screen.focus, Tools::continue_row());
-        // The SHIFT-modifier spelling (extended-keyboard terminals) agrees.
+        // The SHIFT-modifier spelling agrees.
         screen.handle_key(
             KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
             &mut shared,
         );
         assert_eq!(screen.focus, Tools::fetch_row());
+        // Home/End jump to the first/last row.
+        screen.handle_key(press(KeyCode::Home), &mut shared);
+        assert_eq!(screen.focus, Tools::search_row());
+        screen.handle_key(press(KeyCode::End), &mut shared);
+        assert_eq!(screen.focus, Tools::continue_row());
+    }
+
+    /// DC-114: `Tab` and `↓` walk identically on the Tools screen too — the
+    /// pin the card asks for.
+    #[test]
+    fn tab_and_down_walk_identically_on_tools() {
+        let mut tab = Tools::new();
+        let mut down = Tools::new();
+        let mut shared = shared_searxng(false);
+        tab.focus = Tools::search_row();
+        down.focus = Tools::search_row();
+        for _ in 0..Tools::row_count() + 1 {
+            tab.handle_key(press(KeyCode::Tab), &mut shared);
+            down.handle_key(press(KeyCode::Down), &mut shared);
+            assert_eq!(tab.focus, down.focus);
+        }
     }
 
     #[test]
@@ -1455,12 +1560,12 @@ mod tests {
         assert!(text.contains("Address"), "{text}");
         assert!(!text.contains("Port"), "one field, no port row: {text}");
         assert!(text.contains("URL: http://localhost:8888"), "{text}");
-        assert!(text.contains("not tested yet"), "{text}");
-        assert!(text.contains("Ctrl+T"), "{text}");
+        assert!(text.contains("not checked yet"), "{text}");
+        assert!(!text.contains("Ctrl+T"), "no Ctrl+T any more: {text}");
     }
 
     #[test]
-    fn connect_screen_types_and_tests() {
+    fn connect_screen_types_and_arms_the_probe() {
         let mut screen = Tools::new();
         screen.install_fn = fake_install;
         screen.setup = Some(SearxngSetup::with_paths(
@@ -1485,13 +1590,18 @@ mod tests {
             }
             other => panic!("expected Connect, got {other:?}"),
         }
-        // Ctrl+T starts the test (and marks the phase in flight).
-        screen.handle_key(ctrl('t'), &mut shared);
-        assert!(screen.setup_in_flight());
+        // DC-114: typing arms the debounced, advisory probe (no key press
+        // starts a test on the UI thread).
+        assert!(
+            screen.setup_in_flight(),
+            "an address edit arms the debounced probe"
+        );
     }
 
+    /// DC-114: Enter on the connect screen saves the typed address — the
+    /// reachability check is advisory, never a gate.
     #[test]
-    fn connect_enter_without_a_passing_test_continues_without_web_search() {
+    fn connect_enter_saves_the_typed_address() {
         let mut screen = Tools::new();
         screen.install_fn = fake_install;
         screen.setup = Some(SearxngSetup::with_paths(
@@ -1504,13 +1614,20 @@ mod tests {
             None,
             false,
         ));
-        let mut shared = shared_searxng(true);
+        let mut shared = shared_searxng(false);
         assert_eq!(
             screen.handle_key(press(KeyCode::Enter), &mut shared),
             Flow::Stay
         );
-        assert!(screen.setup.is_none(), "the sub-flow closed");
-        assert!(!shared.config.tools.searxng.enabled, "web search is off");
+        assert!(shared.config.tools.searxng.enabled, "web search is on");
+        assert_eq!(
+            shared.config.tools.searxng.base_url.as_deref(),
+            Some("http://localhost:8888")
+        );
+        assert!(matches!(
+            screen.setup.as_ref().map(|s| &s.phase),
+            Some(SetupPhase::Success { managed: false, .. })
+        ));
     }
 
     #[test]

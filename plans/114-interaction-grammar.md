@@ -1,12 +1,13 @@
 # Plan 114 — One interaction grammar for the wizard, `:settings` and the sub-flows
 
-> **Status: READY — decisions closed 2026-11-28.** The interaction grammar is
+> **Status: LANDED on `sprint/interaction-grammar` — cards 162–167 all in; branch
+> frozen for the owner's cross-platform check.** The interaction grammar is
 > **standard form** and the reachability check is **advisory (debounced
 > background probe)**; the four open questions were closed and are recorded in
 > **DC-114** (`DECISIONS-ARCHIVE.md`; current state in `DECISIONS.md`) and in
 > §Decisions below. The documentation amendment (DC-114 + `docs/ux-overview.md`
-> §9 + `docs/keyboard.md`) is already in. Lock the card order and run it as a
-> sprint (`sprint/interaction-grammar`).
+> §9 + `docs/keyboard.md`) is in. When the owner verifies across
+> Linux/macOS/Windows, this plan moves to `plans/done/`.
 
 Owner request 2026-11-28: *"Even after several rounds of UX improvements both
 wizard and settings are still subpar. Particularly SearXNG and web fetch are
@@ -58,12 +59,12 @@ toggle → `←`/`→`/`Space`; cycle → `←`/`→`; text → `Enter` edits; a
 
 | # | Card | Scope |
 |---|------|-------|
-| **162** | One focus grammar | `Tab`/`↑`/`↓` walk rows on every surface; undo the wizard's `Tab`-to-end (`src/wizard/llm.rs`, `tools.rs`); **add `Home`/`End`** (first/last row) as the one-key jump; legends. **Written.** |
-| **163** | A choice row has one selector | Mode radios + local-model list + tool rows: `↑`/`↓` highlight, `Enter` commits; remove `←`/`→` as a second selector (`src/wizard/llm.rs`, `tools.rs`, `src/settings/mod.rs`). |
-| **164** | The reachability check is advisory and debounced | Remove the save gate in `setup/searxng.rs` + `setup/fetch.rs`; drop the global `Ctrl+T`; check in the **background on commit** (off-thread, cancellable, one in flight, **no API key in the probe**) and show the result on the row; a failure never blocks save; rewrite `an_untested_address_never_saves` and the "confirms only with a passing test" tests. |
-| **165** | Fold the sub-flows into the panel body | Render the SearXNG/fetch phases as ordinary panel rows (keep the shared state machines, DC-050); no overlay, no bare `s`/`c`; the wizard keeps its guided screens but takes the same grammar. |
-| **166** | The picker and the text layout | Frame + solid-background the model picker (`src/widgets/combobox.rs`), scroll it with a "+N more" count, fix its column alignment; unify the value column across the wizard (`VALUE_COLUMN`) and the panel (`value_column_x`); wrap hints instead of clipping; fix the toggle renderer's clipped-value advance (`src/settings/mod.rs:2619`). |
-| **167** | Copy, docs and harness sweep | Legends/help in `en` + `sv`; regenerate `docs/ux-overview.md`'s captured screens and `docs/keyboard.md`; update `probe_wizard_settings_ia.py`, `smoke_wizard_*`, `smoke_settings_parity.py`, `scripts/i18n_check.py` parity. |
+| **162** | One focus grammar | `Tab`/`↑`/`↓` walk rows on every surface; undo the wizard's `Tab`-to-end (`src/wizard/llm.rs`, `tools.rs`); **add `Home`/`End`** (first/last row) as the one-key jump; legends. **Landed (0.28.2).** |
+| **163** | A choice row has one selector | Mode radios + local-model list + tool rows: `↑`/`↓` highlight, `Enter` commits; remove `←`/`→` as a second selector (`src/wizard/llm.rs`, `tools.rs`, `src/settings/mod.rs`). **Landed (0.28.3) — wizard AI screen only; tools/settings already conform.** |
+| **164** | The reachability check is advisory and debounced | Remove the save gate in `setup/searxng.rs` + `setup/fetch.rs`; drop the global `Ctrl+T`; check in the **background on commit** (off-thread, cancellable, one in flight, **no API key in the probe**) and show the result on the row; a failure never blocks save; rewrite `an_untested_address_never_saves` and the "confirms only with a passing test" tests. **Landed (0.29.0).** |
+| **165** | Fold the sub-flows into the panel body | Render the SearXNG/fetch phases as ordinary panel rows (keep the shared state machines, DC-050); no overlay, no bare `s`/`c`; the wizard keeps its guided screens but takes the same grammar. **Landed (0.29.1).** |
+| **166** | The picker and the text layout | Frame + solid-background the model picker (`src/widgets/combobox.rs`), scroll it with a "+N more" count, fix its column alignment; unify the value column across the wizard (`VALUE_COLUMN`) and the panel (`value_column_x`); wrap hints instead of clipping; fix the toggle renderer's clipped-value advance (`src/settings/mod.rs:2619`). **Landed (0.29.2).** |
+| **167** | Copy, docs and harness sweep | Legends/help in `en` + `sv`; regenerate `docs/ux-overview.md`'s captured screens and `docs/keyboard.md`; update `probe_wizard_settings_ia.py`, `smoke_wizard_*`, `smoke_settings_parity.py`, `scripts/i18n_check.py` parity. **Landed (0.29.3).** |
 
 Order: **162 → 163 → 164 → 165 → 166 → 167.** 162 and 163 share
 `wizard/llm.rs` and must land in order; 164 and 165/166 are independent; 167 is

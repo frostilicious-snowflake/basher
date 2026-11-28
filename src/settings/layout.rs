@@ -17,6 +17,11 @@ pub enum RowKind {
     Text,
     /// A one-shot action ("Set up SearXNG…", "Save", "Cancel").
     Action,
+    /// A choice option in a group (the mode radios, a sub-flow's option
+    /// list): the whole row is the label (option lists run longer than the
+    /// label column), the note follows dimmed, and `Enter` commits it
+    /// (DC-114: `↑`/`↓` highlight, `Enter` chooses — `←`/`→` does nothing).
+    Choice,
     /// A read-only status line (not focusable).
     Info,
 }
@@ -78,6 +83,23 @@ pub enum RowAction {
     /// confirm all → auto). Task 109, DC-096: the persistent form of `:go`,
     /// saved with the rest of the draft and applied on Save.
     CycleApprovalPolicy,
+    /// Sub-flow (DC-114, card 165): a choice option — `Enter` commits option
+    /// `usize` of the open machine's option list.
+    SubflowOption(usize),
+    /// Sub-flow: a text field — typing edits field `usize` of the open
+    /// machine (the panel routes characters to the machine's `Input`).
+    SubflowField(usize),
+    /// Sub-flow: the phase's primary action (`Enter`) — install, save the
+    /// typed address, retry, or finish.
+    SubflowPrimary,
+    /// Sub-flow: leave the tool off ("Turn web search off"); the visible
+    /// equivalent of the old bare `s`.
+    SubflowSkip,
+    /// Sub-flow: connect to a server instead of installing; the visible
+    /// equivalent of the old bare `c`.
+    SubflowConnectInstead,
+    /// Sub-flow: leave the sub-flow, back to the panel.
+    SubflowClose,
     /// Save the draft (hot-reload, no restart).
     Save,
     /// Cancel: discard the draft.
@@ -245,32 +267,66 @@ pub enum HitTarget {
     None,
 }
 
+/// The label column starts here (after the focus marker and a space).
+const LABEL_X: u16 = 4;
+/// The gap between the longest label and the value column.
+const LABEL_GAP: u16 = 1;
+/// Columns kept for the value + hint on the right of the label column.
+const VALUE_RESERVE: u16 = 24;
+
 /// The x where the value column starts: clear of the model's longest label.
 ///
 /// Derived from the model's own labels, so a longer catalogue (Swedish labels
 /// run longer than English) moves the column right instead of colliding with
 /// it — and a locale-neutral test does not need to know the longest string.
 /// Clamped so the value/hint column keeps room on a narrow terminal (the label
-/// is then the thing that clips, never the value).
+/// is then the thing that clips, never the value). The one rule lives in
+/// `crate::widgets::layout` (DC-114, card 166); the wizard shares it.
 fn value_column_x(rows: &[SettingsRow], width: u16) -> u16 {
-    /// The label column starts here (after the focus marker and a space).
-    const LABEL_X: u16 = 4;
-    /// The gap between the longest label and the value column.
-    const LABEL_GAP: u16 = 1;
-    /// Columns kept for the value + hint on the right of the label column.
-    const VALUE_RESERVE: u16 = 24;
-    let longest = rows
+    let labels: Vec<&str> = rows
         .iter()
-        .map(|row| row.label.chars().count() as u16)
-        .max()
-        .unwrap_or(0);
-    (LABEL_X + longest + LABEL_GAP)
+        // A Choice row is the whole line (its label is an option, not a
+        // label-column entry), so it never drives the value column.
+        .filter(|row| row.kind != RowKind::Choice)
+        .map(|row| row.label.as_str())
+        .collect();
+    crate::widgets::layout::value_column_after(&labels, LABEL_X, LABEL_GAP, 0)
         .min(width.saturating_sub(VALUE_RESERVE))
         .max(LABEL_X + 1)
 }
 
+/// How many rows a content item needs. A title or gap is one row; a row is one
+/// row, plus the rows of a wrapped hint when the hint does not fit beside the
+/// value (card 166: wrap hints instead of clipping them).
+#[must_use]
+pub(crate) fn row_height(row: &SettingsRow, value_x: u16, width: u16) -> u16 {
+    let Some(hint) = &row.hint else {
+        return 1;
+    };
+    if hint.is_empty() {
+        return 1;
+    }
+    // Where the hint starts on the row's line: after the value (a Toggle draws
+    // its chip first, a Choice draws its label inline), then two columns.
+    let (start, value_len) = match row.kind {
+        RowKind::Toggle => (value_x.saturating_add(8), row.value.chars().count() as u16),
+        RowKind::Choice => (LABEL_X + row.label.chars().count() as u16 + 3, 0),
+        _ => (value_x, row.value.chars().count() as u16),
+    };
+    let inline_x = start.saturating_add(value_len);
+    if inline_x.saturating_add(hint.chars().count() as u16) <= width {
+        1
+    } else {
+        1 + crate::widgets::layout::wrapped_rows(hint, width.saturating_sub(LABEL_X))
+    }
+}
+
 /// Compute the panel geometry. Pure: same model + size + scroll, same
 /// layout — consumed by the renderer, the hit-test, and the focus logic.
+///
+/// `scroll` is in item units (the index of the first content item at the top);
+/// each item's row offset comes from its height ([`row_height`]), so a wrapped
+/// hint pushes the items below it instead of colliding with them.
 #[must_use]
 pub fn layout(width: u16, height: u16, model: &PanelModel, scroll: u16) -> PanelLayout {
     let button_y = height.saturating_sub(2);
@@ -279,24 +335,38 @@ pub fn layout(width: u16, height: u16, model: &PanelModel, scroll: u16) -> Panel
     // Content viewport: the rows between the title (row 0) and the
     // button row (height-2) / hint row (height-1).
     let viewport_h = height.saturating_sub(5);
+    let rows = model.flat_rows();
+    let value_x = value_column_x(&rows, width);
     let items = model.content_items();
     let max_scroll = items.len().saturating_sub(viewport_h as usize) as u16;
     let scroll = scroll.min(max_scroll);
 
-    let mut item_y = vec![None; items.len()];
-    for (i, _) in items.iter().enumerate() {
-        if (i as u16) >= scroll && (i as u16) < scroll.saturating_add(viewport_h) {
-            item_y[i] = Some(viewport_top + (i as u16) - scroll);
-        }
-    }
-
-    let rows = model.flat_rows();
-    let mut row_rects = vec![None; rows.len()];
+    // Each item's row offset (cumulative heights, in rows).
+    let mut offsets = vec![0u16; items.len() + 1];
     for (i, item) in items.iter().enumerate() {
+        let h = match item {
+            ContentItem::Row(r) => row_height(&rows[*r], value_x, width),
+            _ => 1,
+        };
+        offsets[i + 1] = offsets[i].saturating_add(h);
+    }
+    let scroll_rows = offsets[scroll as usize];
+
+    let mut item_y = vec![None; items.len()];
+    let mut row_rects = vec![None; rows.len()];
+    let viewport_bottom = viewport_top.saturating_add(viewport_h);
+    for (i, item) in items.iter().enumerate() {
+        let top_row = offsets[i].saturating_sub(scroll_rows);
+        let y = viewport_top.saturating_add(top_row);
+        if i < scroll as usize || y >= viewport_bottom {
+            continue;
+        }
+        item_y[i] = Some(y);
         if let ContentItem::Row(r) = item {
-            if let Some(y) = item_y[i] {
-                row_rects[*r] = Some(Rect::new(0, y, width, 1));
-            }
+            // The row owns its rows, clamped at the viewport's bottom.
+            let h = offsets[i + 1].saturating_sub(offsets[i]);
+            let visible_h = h.min(viewport_bottom.saturating_sub(y)).max(1);
+            row_rects[*r] = Some(Rect::new(0, y, width, visible_h));
         }
     }
 
@@ -326,9 +396,7 @@ pub fn layout(width: u16, height: u16, model: &PanelModel, scroll: u16) -> Panel
     PanelLayout {
         item_y,
         scroll,
-        // The label column runs x4..(value_x-2); value_x clears the model's
-        // longest label (derived, so it adapts to the language) with a gap.
-        value_x: value_column_x(&rows, width),
+        value_x,
         test_rects,
         save_rect,
         cancel_rect,
@@ -666,5 +734,37 @@ mod tests {
             "value column {} must clear the longest Swedish label {longest:?}",
             lay.value_x
         );
+    }
+
+    /// Card 166: a hint that does not fit beside the value wraps to a
+    /// continuation row (`row_height` > 1) instead of clipping; a short hint
+    /// keeps the row at one row.
+    #[test]
+    fn a_long_hint_wraps_to_a_continuation_row() {
+        let hint = |text: &str| {
+            SettingsRow::new(
+                "Label",
+                RowKind::Text,
+                Some(RowAction::EditModel),
+                "v",
+                Some(text.to_owned()),
+                false,
+            )
+        };
+        assert_eq!(row_height(&hint("short"), 26, 80), 1);
+        let long = "x".repeat(200);
+        assert!(row_height(&hint(&long), 26, 80) > 1, "a long hint wraps");
+    }
+
+    /// Card 166: the wrapped hint grows the layout — the items below it move
+    /// down, and the wrapped row's rect is taller than one row.
+    #[test]
+    fn wrapped_hints_push_the_following_rows_down() {
+        let mut m = model();
+        m.sections[0].rows[0].hint = Some("word ".repeat(40)); // far too long
+        let lay = layout(80, 24, &m, 0);
+        // Row 0 is a Text row; its rect is now multi-row.
+        let rect = lay.row_rects[0].expect("row 0 visible");
+        assert!(rect.height > 1, "the wrapped row owns several rows");
     }
 }

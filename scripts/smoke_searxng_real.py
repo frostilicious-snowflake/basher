@@ -187,13 +187,19 @@ def main():
         session.wait_for(lambda s: "takes about a minute" in s.text(), timeout=20)
         session.send("\r")
         session.wait_for(lambda s: "OpenAI-compatible" in s.text(), timeout=10)
-        # Select "No AI" — but a re-run against a root whose saved config is
-        # already "No AI" would toggle the other way, so only press when it is
-        # not selected yet.
+        # Select "No AI" — a re-run against a root whose saved config is
+        # already "No AI" is fine: `Home` normalizes to the first radio, then
+        # `↓`/`↓` walk to No AI and `Enter` picks it (DC-114; no `←/→`).
         if "( ) No AI" in session.text():
-            session.send("\x1b[D")  # Left → No AI
+            session.send("\x1b[H")  # Home → first mode radio
+            session.pump(0.2)
+            session.send("\x1b[B")  # ↓ → local-model radio
+            session.pump(0.2)
+            session.send("\x1b[B")  # ↓ → No AI radio
             session.pump(0.3)
-        session.send("\r")
+            session.send("\r")  # Enter picks No AI (steps into the body)
+            session.pump(0.3)
+        session.send("\r")  # Continue (or the already-active radio) → Tools
         tools_up = session.wait_for(lambda s: "Web search" in s.text(), timeout=10)
         checks.append(("wizard: reached the Tools screen", tools_up, session.text()[-300:]))
 

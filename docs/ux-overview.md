@@ -51,6 +51,7 @@ through the same shared helpers (`setup::llm`, `setup::searxng`, `setup::fetch`)
 | Key | Meaning everywhere |
 |-----|--------------------|
 | `↑`/`↓` or `Tab`/`Shift+Tab` | Move focus between rows. The two pairs are identical; `Tab`/`Shift+Tab` is the form-familiar spelling, `↑`/`↓` the list-familiar one. There is no "jump to the end" — `Tab` is the next row, not the action row. |
+| `Home`/`End` | Jump to the first / last row. |
 | `←`/`→` | Change the focused row's **value**, and only rows that carry a cycling value (an on/off toggle, a theme/language/approval cycle, a model cycle). A text field, a choice row and an action row ignore them. |
 | `Enter` | Activate the focused row: begin editing a field, open a picker or a sub-flow, choose the highlighted option, or press an action row. Never silently changes a value. |
 | `Space` | Mirror of `←`/`→` on an on/off toggle (the checkbox affordance). |
@@ -202,7 +203,7 @@ basher — settings
     Text width         100
     Read-only          [ OFF ]
                                           [ Save ]  [ Cancel ]
-↑/↓ move · Enter edit · d pick model · Ctrl+T test · Tab next section · Esc = cancel (nothing saved)
+↑/↓/Tab move · ←/→ change · Enter edit · d pick model · Esc = cancel (nothing saved)
 ```
 
 Problems: no overview; section titles scroll away; `DC-xxx`/bare values;
@@ -237,7 +238,7 @@ AI endpoint   Tools 4 on   Appearance tokyo-night   General read-write
   General
     Read-only          [ OFF ] the AI answers, but never runs a command
                                           [ Save ]  [ Cancel ]
-↑/↓ move · ←/→ change · Enter edit · Tab section · 1..4 jump · / search · ? keys · Esc cancel
+↑/↓/Tab move · ←/→ change · Enter edit · 1..4 jump · / search · ? keys · Esc cancel
 ```
 
 Section bar (overview), unsaved marker, clear labels/hints, jump/search/help.
@@ -257,20 +258,20 @@ filter: ram   (/ edit · Esc clear)
 `/` search: type "ram" and only rows mentioning RAM stay.
 
 ```
-                          ┌────────────────────────────────────────────┐
-                          │ basher — settings · keys                   │
-                          │ ↑ / ↓       move between rows              │
-                          │ Tab / ⇧Tab  next / previous section        │
-                          │ 1 .. 4      jump straight to a section     │
-                          │ ← / →       change the focused value       │
-                          │ Enter       edit a field, open a setup, or save │
-                          │ /           search the rows                │
-                          │ d           pick a model (on the Model row)│
-                          │ Ctrl+T      test the endpoint              │
-                          │ Ctrl+S      save the draft                 │
-                          │ Esc         cancel — nothing is saved      │
-                          │ any key closes                             │
-                          └────────────────────────────────────────────┘
+                        ┌──────────────────────────────────────────────────────┐
+                        │ basher — settings · keys                             │
+                        │ ↑ / ↓       move between rows                        │
+                        │ Tab / ⇧Tab  next / previous row                      │
+                        │ ← / →       change the focused value (on/off, next …) │
+                        │ Enter       edit a field, open a tool's setup, save  │
+                        │ type        on the Model row: filter the models      │
+                        │ d           on the Model row: open the model picker  │
+                        │ /           search the rows                          │
+                        │ [Test]      re-check the row's reachability (advisory)│
+                        │ Ctrl+S      save the draft                           │
+                        │ Esc         cancel — nothing is saved                │
+                        │ any key closes                                       │
+                        └──────────────────────────────────────────────────────┘
 ```
 
 `?` help overlay.
@@ -289,7 +290,7 @@ Basher setup  › AI                      1 Welcome · 2 AI · 3 Tools · 4 Appe
       Context size:  131072 (auto)
   Connection: ✓ reachable · 34 models
   ▸ Continue
-↑/↓ field · ←/→ change · Ctrl+T test · ⏎ continue · Esc back        Ctrl+← / Ctrl+→ step
+↑/↓/Tab field · ⏎ select · continue · Esc back        Ctrl+← / Ctrl+→ step
 ```
 
 ### Wizard — Review (grouped)
@@ -397,19 +398,19 @@ blank rows trimmed.
   Basher setup   › LLM                                       1 Welcome · 2 AI · 3 Tools · 4 Review
 ────────────────────────────────────────────────────────────────────────────────────────────────────
   How should Basher talk to a model?
-  > (•) An OpenAI-compatible endpoint       your own server
-    ( ) A local model                       Basher runs it for you
-    ( ) No AI                               shell only
-    Base URL          [ https://api.openai.com/v1 ]
-    API key           [  ]
-    Model             [ gpt-4o ]
-    Context size      [  ]
+  > (•) An OpenAI-compatible endpoint  your own server
+    ( ) A local model                  Basher runs it for you
+    ( ) No AI                          shell only
+    Base URL                           [ https://api.openai.com/v1 ]
+    API key                            [  ]
+    Model                              [ gpt-4o ]
+    Context size                       [  ]
       required — the compressor needs an accurate value
-  Connection: — not tested yet  (Ctrl+T tests it)
+  Connection: — not checked yet
 
     Continue
 ────────────────────────────────────────────────────────────────────────────────────────────────────
-  ↑/↓  field     ←/→  change     Ctrl+T  test     ⏎  select · continue     Esc  back
+  ↑/↓/Tab  field     ⏎  select · continue     Esc  back
 ```
 
 ### Wizard — the Tools step: one row per tool
@@ -429,7 +430,7 @@ blank rows trimmed.
 
   ▸ Continue
 ────────────────────────────────────────────────────────────────────────────────────────────────────
-  ↑/↓  row     ←/→  on/off     ⏎  set up / continue     Esc  back
+  ↑/↓/Tab  row     ←/→  on/off     ⏎  set up / continue     Esc  back
 ```
 
 ### Wizard — Review: the active mode only
@@ -480,12 +481,12 @@ blank rows trimmed.
     Read-only             [ OFF ]   the AI answers, but never runs a command
 
                                                                                   [ Save ][ Cancel ]
-  ←/→ on/off · Enter changes the kind · ↑/↓ move · Tab section · Esc cancel
+  ←/→ on/off · Enter changes the kind · ↑/↓/Tab move · Esc cancel
 ```
 
 Note what is *not* there: no section bar, no `Set up …` rows, no terminal row,
 no endpoint/key/model rows while the assistant is off. The note row is the
-terminal's single mention; `Tab`/`⇧Tab` jumps sections, `/` searches rows.
+terminal's single mention; `Tab`/`⇧Tab` is the next row, `/` searches rows.
 
 ### Settings — `←` on the AI row turns it on (endpoint)
 
@@ -508,7 +509,7 @@ terminal's single mention; `Tab`/`⇧Tab` jumps sections, `/` searches rows.
 
 Typing on the **Model** row opens the picker and filters it (the list the
 wizard could reach and the panel could not); `Enter` writes the highlighted
-name; `Ctrl+T` tests the endpoint.
+name; the row's `[Test]` chip re-checks the endpoint (advisory).
 
 ### Settings — `Enter` changes the kind (local)
 
@@ -551,6 +552,7 @@ panel and the sub-flows alike.
 | Key | Does |
 |---|---|
 | `↑`/`↓`, `Tab`/`Shift+Tab` | Move focus between rows. Identical meaning; **no jump-to-end**. |
+| `Home`/`End` | Jump to the first / last row. |
 | `←`/`→` | Change the focused row's value (a toggle, a cycle). |
 | `Enter` | Activate the focused row (edit, open, choose, save). |
 | `Space` | Toggle an on/off row. |
@@ -579,6 +581,6 @@ take the same keys and row vocabulary; the bare `s`/`c` shortcuts become visible
 action rows, and the hints come from the one legend rule. The wizard keeps its
 guided screens for onboarding and uses the same grammar.
 
-*The captured screens in §5 and §8 predate DC-114 — their footer legends
-(`Tab next`, `Tab section`, `Ctrl+T test`) are the old grammar and are
-regenerated by plan 114.*
+*The §8 screens are captured from the real renderer at 100×30 by
+`scripts/probe_wizard_settings_ia.py`; the §5 mockups are the earlier DC-054
+shapes. Both now carry the DC-114 legend (`↑`/`↓`/`Tab` move — no `Ctrl+T`).*

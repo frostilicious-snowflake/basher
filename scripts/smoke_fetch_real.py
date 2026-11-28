@@ -107,8 +107,11 @@ def main():
         wait_for(lambda: "takes about a minute" in text(), timeout=20)
         send("\r")  # Welcome → AI
         wait_for(lambda: "OpenAI-compatible" in text(), timeout=10)
-        send("\x1b[D")  # → No AI (no model needed)
-        send("\r")
+        send("\x1b[H")  # Home → the first mode radio (DC-114)
+        send("\x1b[B")  # ↓ → local-model radio
+        send("\x1b[B")  # ↓ → No AI radio
+        send("\r")  # Enter picks No AI (steps into the body)
+        send("\r")  # Continue → Tools
         wait_for(lambda: "Page fetching" in text(), timeout=10)
         checks.append(("tools: the page-fetching row is on the Tools step", True, ""))
         # Focus starts on Continue (the last row); the page-fetching row is the

@@ -42,7 +42,7 @@ ESC = "\x1b"
 ALT_S = "\x1bs"
 
 PALETTE_HEADER = "commands — type to filter"
-SETTINGS_MARKER = "Tab section"
+SETTINGS_MARKER = "basher — settings"
 STOPPED = "· stopped"
 STOP_REFUSAL = "Esc stops it first"
 TURN_SEGMENT = "assistant: working"
