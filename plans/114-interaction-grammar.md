@@ -58,7 +58,7 @@ toggle → `←`/`→`/`Space`; cycle → `←`/`→`; text → `Enter` edits; a
 
 | # | Card | Scope |
 |---|------|-------|
-| **162** | One focus grammar | `Tab`/`↑`/`↓` walk rows on every surface; undo the wizard's `Tab`-to-end (`src/wizard/llm.rs`, `tools.rs`); **add `Home`/`End`** (first/last row) as the one-key jump; legends. **Written.** |
+| **162** | One focus grammar | `Tab`/`↑`/`↓` walk rows on every surface; undo the wizard's `Tab`-to-end (`src/wizard/llm.rs`, `tools.rs`); **add `Home`/`End`** (first/last row) as the one-key jump; legends. **Landed (0.28.2).** |
 | **163** | A choice row has one selector | Mode radios + local-model list + tool rows: `↑`/`↓` highlight, `Enter` commits; remove `←`/`→` as a second selector (`src/wizard/llm.rs`, `tools.rs`, `src/settings/mod.rs`). |
 | **164** | The reachability check is advisory and debounced | Remove the save gate in `setup/searxng.rs` + `setup/fetch.rs`; drop the global `Ctrl+T`; check in the **background on commit** (off-thread, cancellable, one in flight, **no API key in the probe**) and show the result on the row; a failure never blocks save; rewrite `an_untested_address_never_saves` and the "confirms only with a passing test" tests. |
 | **165** | Fold the sub-flows into the panel body | Render the SearXNG/fetch phases as ordinary panel rows (keep the shared state machines, DC-050); no overlay, no bare `s`/`c`; the wizard keeps its guided screens but takes the same grammar. |

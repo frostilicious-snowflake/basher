@@ -36,7 +36,8 @@ use super::{
 /// The footer legend of the plain Tools rows.
 fn tools_hints() -> Vec<(&'static str, String)> {
     vec![
-        ("↑/↓", t("wizard-hint-row")),
+        // DC-114: `Tab`/`Shift+Tab` and `↑/↓` are the same walk.
+        ("↑/↓/Tab", t("wizard-hint-row")),
         ("←/→", t("wizard-hint-on-off")),
         ("⏎", t("wizard-hint-setup-continue")),
         ("Esc", t("wizard-hint-back")),
@@ -149,9 +150,9 @@ impl Tools {
         }
 
         match key.code {
-            // Task 096 (DC-082): Tab moves forward, Shift+Tab (delivered as
-            // `BackTab`, `ESC[Z`) moves back. The previous form had them
-            // inverted — a plain Tab walked the rows *backwards*.
+            // DC-114: Tab/Shift+Tab and ↑/↓ all walk the focus between rows —
+            // identical meaning, wrapping, never a jump to the action row. A
+            // default terminal delivers Shift+Tab as `BackTab` (`ESC[Z`).
             KeyCode::Up | KeyCode::BackTab => {
                 self.move_focus(-1);
                 Flow::Stay
@@ -160,13 +161,16 @@ impl Tools {
                 self.move_focus(-1);
                 Flow::Stay
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Tab => {
                 self.move_focus(1);
                 Flow::Stay
             }
-            // Tab jumps straight to the screen's action row (the wizard's
-            // "get me to the end" key); `↑/↓` walks the rows.
-            KeyCode::Tab => {
+            // Home/End jump straight to the first/last row (DC-114).
+            KeyCode::Home => {
+                self.focus = Self::search_row();
+                Flow::Stay
+            }
+            KeyCode::End => {
                 self.focus = Self::continue_row();
                 Flow::Stay
             }
@@ -278,6 +282,25 @@ impl Tools {
             KeyCode::Up | KeyCode::BackTab => Intent::MoveFocus(-1),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => Intent::MoveFocus(-1),
             KeyCode::Down | KeyCode::Tab => Intent::MoveFocus(1),
+            // Home/End jump to the first/last option (or field) — DC-114.
+            KeyCode::Home => match self.fetch_setup.as_ref().map(|s| &s.phase) {
+                Some(flow::Phase::Choosing { focus }) => Intent::MoveFocus(-(*focus as isize)),
+                Some(flow::Phase::Connect { focus, .. }) => match focus {
+                    flow::Field::Address => Intent::None,
+                    flow::Field::Token => Intent::MoveFocus(-1),
+                },
+                _ => Intent::None,
+            },
+            KeyCode::End => match self.fetch_setup.as_ref().map(|s| &s.phase) {
+                Some(flow::Phase::Choosing { focus }) => {
+                    Intent::MoveFocus(flow::MODES.len() as isize - 1 - *focus as isize)
+                }
+                Some(flow::Phase::Connect { focus, .. }) => match focus {
+                    flow::Field::Address => Intent::MoveFocus(1),
+                    flow::Field::Token => Intent::None,
+                },
+                _ => Intent::None,
+            },
             KeyCode::Enter => Intent::Activate,
             KeyCode::Backspace => Intent::Backspace,
             KeyCode::Char('t') | KeyCode::Char('T') if ctrl => Intent::Test,
@@ -394,12 +417,18 @@ impl Tools {
                     SetupIntent::Noop
                 }
             }
-            Some(SetupPhase::Mode { .. }) => match key.code {
+            Some(SetupPhase::Mode { found, focus, .. }) => match key.code {
                 KeyCode::Up | KeyCode::BackTab => SetupIntent::MoveFocus(-1),
                 KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     SetupIntent::MoveFocus(-1)
                 }
                 KeyCode::Down | KeyCode::Tab => SetupIntent::MoveFocus(1),
+                // Home/End jump to the first/last option (DC-114).
+                KeyCode::Home => SetupIntent::MoveFocus(-(*focus as isize)),
+                KeyCode::End => {
+                    let count = searxng::mode_options(found.as_ref()).len() as isize;
+                    SetupIntent::MoveFocus(count - 1 - *focus as isize)
+                }
                 KeyCode::Enter => SetupIntent::Activate,
                 _ if skip => SetupIntent::Skip,
                 _ => SetupIntent::Noop,
@@ -1336,33 +1365,56 @@ mod tests {
         assert!(!text.contains("Open Terminal"), "{text}");
     }
 
-    /// Tab jumps straight to the action row (the wizard's "get me to the end"
-    /// key); `↑/↓` walk the rows, and Shift+Tab (delivered as `BackTab`) steps
-    /// back one row. Task 096 (DC-082) fixed the old inverted pair.
+    /// DC-114: `Tab` walks the rows exactly like `↓` (the old `Tab`-to-action
+    /// is gone); Shift+Tab (delivered as `BackTab`) steps back one row, and
+    /// `Home`/`End` jump to the first/last row.
     #[test]
-    fn tab_reaches_the_action_row_and_arrows_walk_the_rows() {
+    fn tab_walks_the_rows_like_the_arrows() {
         let mut screen = Tools::new();
         let mut shared = shared_searxng(false);
-        // Tab from anywhere lands on the continue action.
         screen.focus = Tools::search_row();
+        // Tab from the first row lands on the next, same as `↓`.
+        screen.handle_key(press(KeyCode::Tab), &mut shared);
+        assert_eq!(screen.focus, Tools::fetch_row());
+        let mut down = Tools::new();
+        down.focus = Tools::search_row();
+        down.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(down.focus, screen.focus, "Tab and ↓ must agree");
+        // Tab wraps at the end rather than jumping to the action.
         screen.handle_key(press(KeyCode::Tab), &mut shared);
         assert_eq!(screen.focus, Tools::continue_row());
-        // `↓`/`↑` walk the rows (wrapping).
-        screen.handle_key(press(KeyCode::Down), &mut shared);
+        screen.handle_key(press(KeyCode::Tab), &mut shared);
         assert_eq!(screen.focus, Tools::search_row());
-        screen.handle_key(press(KeyCode::Down), &mut shared);
-        assert_eq!(screen.focus, Tools::fetch_row());
-        screen.handle_key(press(KeyCode::Up), &mut shared);
-        assert_eq!(screen.focus, Tools::search_row());
-        // `BackTab` is Shift+Tab: it steps back one row.
+        // `BackTab` is Shift+Tab: it steps back one row (wrapping).
         screen.handle_key(press(KeyCode::BackTab), &mut shared);
         assert_eq!(screen.focus, Tools::continue_row());
-        // The SHIFT-modifier spelling (extended-keyboard terminals) agrees.
+        // The SHIFT-modifier spelling agrees.
         screen.handle_key(
             KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
             &mut shared,
         );
         assert_eq!(screen.focus, Tools::fetch_row());
+        // Home/End jump to the first/last row.
+        screen.handle_key(press(KeyCode::Home), &mut shared);
+        assert_eq!(screen.focus, Tools::search_row());
+        screen.handle_key(press(KeyCode::End), &mut shared);
+        assert_eq!(screen.focus, Tools::continue_row());
+    }
+
+    /// DC-114: `Tab` and `↓` walk identically on the Tools screen too — the
+    /// pin the card asks for.
+    #[test]
+    fn tab_and_down_walk_identically_on_tools() {
+        let mut tab = Tools::new();
+        let mut down = Tools::new();
+        let mut shared = shared_searxng(false);
+        tab.focus = Tools::search_row();
+        down.focus = Tools::search_row();
+        for _ in 0..Tools::row_count() + 1 {
+            tab.handle_key(press(KeyCode::Tab), &mut shared);
+            down.handle_key(press(KeyCode::Down), &mut shared);
+            assert_eq!(tab.focus, down.focus);
+        }
     }
 
     #[test]

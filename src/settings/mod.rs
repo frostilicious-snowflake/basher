@@ -1135,6 +1135,17 @@ impl SettingsPanel {
         self.ensure_visible(self.focus);
     }
 
+    /// Jump the focus to the first (`last = false`) or last (`last = true`)
+    /// focusable row — the `Home`/`End` jump (DC-114).
+    fn focus_edge(&mut self, last: bool) {
+        let rows = self.focusable_rows();
+        let Some(&target) = (if last { rows.last() } else { rows.first() }) else {
+            return;
+        };
+        self.focus = target;
+        self.ensure_visible(target);
+    }
+
     /// After a `/` filter is applied, land the focus on the first row that
     /// survived (or the last row when nothing matched).
     fn focus_on_first_match(&mut self) {
@@ -1431,6 +1442,9 @@ impl SettingsPanel {
             KeyCode::BackTab => self.move_focus(-1),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.move_focus(-1),
             KeyCode::Tab => self.move_focus(1),
+            // Home/End jump to the first/last row (DC-114).
+            KeyCode::Home => self.focus_edge(false),
+            KeyCode::End => self.focus_edge(true),
             KeyCode::Enter => return self.activate(self.focus),
             // `?` opens the key legend; `/` searches the rows by label/value.
             KeyCode::Char('?') => self.help = true,
@@ -1720,12 +1734,18 @@ impl SettingsPanel {
                     SetupIntent::Noop
                 }
             }
-            Some(SetupPhase::Mode { .. }) => match key.code {
+            Some(SetupPhase::Mode { found, focus, .. }) => match key.code {
                 KeyCode::Up | KeyCode::BackTab => SetupIntent::MoveFocus(-1),
                 KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     SetupIntent::MoveFocus(-1)
                 }
                 KeyCode::Down | KeyCode::Tab => SetupIntent::MoveFocus(1),
+                // Home/End jump to the first/last option (DC-114).
+                KeyCode::Home => SetupIntent::MoveFocus(-(*focus as isize)),
+                KeyCode::End => {
+                    let count = searxng::mode_options(found.as_ref()).len() as isize;
+                    SetupIntent::MoveFocus(count - 1 - *focus as isize)
+                }
                 KeyCode::Enter => SetupIntent::Activate,
                 _ if skip => SetupIntent::Skip,
                 _ => SetupIntent::Noop,
@@ -1798,6 +1818,25 @@ impl SettingsPanel {
                 fetch::Intent::MoveFocus(-1)
             }
             KeyCode::Down | KeyCode::Tab => fetch::Intent::MoveFocus(1),
+            // Home/End jump to the first/last option (or field) — DC-114.
+            KeyCode::Home => match &phase {
+                fetch::Phase::Choosing { focus } => fetch::Intent::MoveFocus(-(*focus as isize)),
+                fetch::Phase::Connect { focus, .. } => match focus {
+                    fetch::Field::Address => fetch::Intent::None,
+                    fetch::Field::Token => fetch::Intent::MoveFocus(-1),
+                },
+                _ => fetch::Intent::None,
+            },
+            KeyCode::End => match &phase {
+                fetch::Phase::Choosing { focus } => {
+                    fetch::Intent::MoveFocus(fetch::MODES.len() as isize - 1 - *focus as isize)
+                }
+                fetch::Phase::Connect { focus, .. } => match focus {
+                    fetch::Field::Address => fetch::Intent::MoveFocus(1),
+                    fetch::Field::Token => fetch::Intent::None,
+                },
+                _ => fetch::Intent::None,
+            },
             KeyCode::Enter => fetch::Intent::Activate,
             KeyCode::Backspace => fetch::Intent::Backspace,
             KeyCode::Char('t') | KeyCode::Char('T') if ctrl => fetch::Intent::Test,
@@ -3638,6 +3677,34 @@ mod tests {
         // The SHIFT-modifier spelling (extended-keyboard terminals) agrees.
         let _ = p.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
         assert_eq!(p.focus, focusable[focusable.len() - 2]);
+    }
+
+    /// DC-114: Home/End jump to the first/last focusable row (the one-key
+    /// jump the grammar promises).
+    #[test]
+    fn home_and_end_jump_to_the_first_and_last_row() {
+        let mut p = panel();
+        let focusable: Vec<usize> = p
+            .model()
+            .flat_rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.action.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        let first = *focusable.first().expect("focusable rows");
+        let last = *focusable.last().expect("focusable rows");
+        // End jumps to the last row (Cancel), Home back to the first.
+        press(&mut p, KeyCode::End);
+        assert_eq!(p.focus, last);
+        press(&mut p, KeyCode::Home);
+        assert_eq!(p.focus, first);
+        // Home/End agree with a full walk.
+        let mut walked = panel();
+        for _ in 0..focusable.len() {
+            press(&mut walked, KeyCode::Tab);
+        }
+        assert_eq!(walked.focus, first, "Tab wraps back to Home's row");
     }
 
     #[test]

@@ -10,9 +10,9 @@
 //!
 //! The mode is three focusable rows (task 075, DC-064): an OpenAI-compatible
 //! endpoint, a local model Basher runs itself (`LlmMode::Native`), or no AI at
-//! all (`LlmMode::Disabled`). `↑/↓` walks them like any other field and `Enter`
-//! picks the focused one — no hidden `←/→` step. `←/→` still cycles the mode as
-//! a shortcut.
+//! all (`LlmMode::Disabled`). `↑/↓` and `Tab`/`Shift+Tab` all walk the focus
+//! between rows and `Enter` picks the focused mode — no jump-to-end, no hidden
+//! `←/→` step (DC-114). `Home`/`End` jump to the first/last row.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -112,7 +112,9 @@ pub fn focused_fields(mode: LlmMode) -> Vec<Field> {
 /// The footer legend; the entry at [`PRIMARY_CONTINUE`] is rendered bright.
 fn llm_hints() -> Vec<(&'static str, String)> {
     vec![
-        ("↑/↓", t("wizard-hint-field")),
+        // DC-114: `Tab`/`Shift+Tab` and `↑/↓` are the same walk — the legend
+        // spells out both so neither is a surprise.
+        ("↑/↓/Tab", t("wizard-hint-field")),
         ("←/→", t("wizard-hint-change")),
         ("Ctrl+T", t("wizard-hint-test")),
         ("⏎", t("wizard-hint-select-continue")),
@@ -351,34 +353,30 @@ impl LlmScreen {
         }
 
         match key.code {
-            KeyCode::Up => {
-                if !self.move_local_model_cursor(-1, shared) {
-                    self.move_focus(-1, shared);
-                }
-                Flow::Stay
-            }
-            KeyCode::Down => {
-                if !self.move_local_model_cursor(1, shared) {
-                    self.move_focus(1, shared);
-                }
-                Flow::Stay
-            }
-            // Task 096 (DC-082): a default terminal delivers Shift+Tab as
-            // `BackTab` (`ESC[Z`), not `Tab` + the SHIFT modifier, so both
-            // spellings walk the focus back.
-            KeyCode::BackTab => {
-                self.move_focus(-1, shared);
+            // DC-114: `↑`/`↓` and `Tab`/`Shift+Tab` all walk the focus between
+            // rows — identical meaning, wrapping, no jump-to-end. A default
+            // terminal delivers Shift+Tab as `BackTab` (`ESC[Z`), not `Tab` +
+            // the SHIFT modifier, so both spellings walk back (DC-078).
+            KeyCode::Up | KeyCode::BackTab => {
+                self.walk(-1, shared);
                 Flow::Stay
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.move_focus(-1, shared);
+                self.walk(-1, shared);
                 Flow::Stay
             }
-            // Tab jumps straight to the screen's action row (the wizard's
-            // "get me to the end" key); `↑/↓` walks the fields.
-            KeyCode::Tab => {
-                self.focus = Field::Continue;
-                self.model_box.close();
+            KeyCode::Down | KeyCode::Tab => {
+                self.walk(1, shared);
+                Flow::Stay
+            }
+            // Home/End jump straight to the first/last row — DC-114's one-key
+            // jump, replacing the old `Tab`-to-end.
+            KeyCode::Home => {
+                self.focus_edge(false, shared);
+                Flow::Stay
+            }
+            KeyCode::End => {
+                self.focus_edge(true, shared);
                 Flow::Stay
             }
             // `←/→` stays a shortcut for the mode rows; `Enter` picks one. The
@@ -467,6 +465,15 @@ impl LlmScreen {
         }
     }
 
+    /// Walk the focus one row in `delta`'s direction — the shared `↑`/`↓` and
+    /// `Tab`/`Shift+Tab` path (DC-114). Inside the local-model list it moves
+    /// the list cursor; at either end of the list it moves the field focus.
+    fn walk(&mut self, delta: isize, shared: &mut WizardShared) {
+        if !self.move_local_model_cursor(delta, shared) {
+            self.move_focus(delta, shared);
+        }
+    }
+
     /// Move the focus one field (wrapping); entering the Model field fetches
     /// the model list when needed, and entering the local-model list lands the
     /// cursor on the selected model.
@@ -475,6 +482,23 @@ impl LlmScreen {
         let index = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         let next = (index as isize + delta).rem_euclid(order.len() as isize) as usize;
         self.focus = order[next];
+        self.enter_field(shared);
+    }
+
+    /// Jump the focus to the first (`last = false`) or last (`last = true`)
+    /// row — the `Home`/`End` jump (DC-114).
+    fn focus_edge(&mut self, last: bool, shared: &mut WizardShared) {
+        let order = focused_fields(shared.config.llm.mode);
+        let Some(target) = (if last { order.last() } else { order.first() }).copied() else {
+            return;
+        };
+        self.focus = target;
+        self.enter_field(shared);
+    }
+
+    /// The side effects of landing on a field: warm/close the model dropdown
+    /// and keep the local-model cursor on the selected model.
+    fn enter_field(&mut self, shared: &mut WizardShared) {
         match self.focus {
             Field::Model => self.on_model_focus(shared),
             Field::LocalModel => {
@@ -530,14 +554,7 @@ impl LlmScreen {
             .find(|field| field_mode(**field).is_none())
             .copied()
             .unwrap_or(Field::Continue);
-        match self.focus {
-            Field::Model => self.on_model_focus(shared),
-            Field::LocalModel => {
-                self.sync_local_model_cursor(shared);
-                self.model_box.close();
-            }
-            _ => self.model_box.close(),
-        }
+        self.enter_field(shared);
     }
 
     /// Gained focus on the Model field: fetch the model list for the current
@@ -2358,26 +2375,29 @@ mod tests {
         assert!(!screen.model_box.is_open());
     }
 
+    /// DC-114: `Tab` is the next row, `↑/↓` is the next row — the same walk
+    /// (the old `Tab`-to-action-row is gone), and `Home`/`End` jump to the
+    /// first/last row. Shift+Tab (delivered as `BackTab`) steps back one row.
     #[test]
-    fn tab_reaches_the_action_row_and_arrows_walk_the_fields() {
+    fn tab_walks_the_fields_like_the_arrows() {
         let mut screen = LlmScreen::new();
         let mut shared = WizardShared::from_prefill(&Config::default(), true);
-        // Tab jumps straight to the screen's action row.
+        // Tab from the first row lands on the second, exactly as `↓` does.
+        assert_eq!(screen.focus, Field::ModeEndpoint);
         screen.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut shared);
-        assert_eq!(screen.focus, Field::Continue);
-        // `↓` walks the fields from the top: the three radios, then the body.
-        screen.focus = Field::ModeEndpoint;
-        screen.handle_key(press(KeyCode::Down), &mut shared);
         assert_eq!(screen.focus, Field::ModeLocal);
-        screen.handle_key(press(KeyCode::Down), &mut shared);
+        // A fresh screen: `↓` agrees.
+        let mut down = LlmScreen::new();
+        down.handle_key(press(KeyCode::Down), &mut shared);
+        assert_eq!(down.focus, screen.focus, "Tab and ↓ must agree");
+        // Tab keeps walking (wrapping at the end) — it never jumps to the
+        // action row.
+        screen.handle_key(press(KeyCode::Tab), &mut shared);
         assert_eq!(screen.focus, Field::ModeOff);
-        screen.handle_key(press(KeyCode::Down), &mut shared);
+        screen.handle_key(press(KeyCode::Tab), &mut shared);
         assert_eq!(screen.focus, Field::BaseUrl);
-        // Shift+Tab arrives as `BackTab` (`ESC[Z`) from a default terminal.
-        screen.handle_key(
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
-            &mut shared,
-        );
+        // Shift+Tab arrives as `BackTab` (`ESC[Z`).
+        screen.handle_key(press(KeyCode::BackTab), &mut shared);
         assert_eq!(screen.focus, Field::ModeOff);
         // The SHIFT-modifier spelling (extended-keyboard terminals) agrees.
         screen.handle_key(
@@ -2385,6 +2405,35 @@ mod tests {
             &mut shared,
         );
         assert_eq!(screen.focus, Field::ModeLocal);
+        // Home/End jump to the first/last row.
+        screen.handle_key(press(KeyCode::Home), &mut shared);
+        assert_eq!(screen.focus, Field::ModeEndpoint);
+        screen.handle_key(press(KeyCode::End), &mut shared);
+        assert_eq!(screen.focus, Field::Continue);
+    }
+
+    /// DC-114: `Tab` and `↓` walk identically on every mode — the endpoint
+    /// body and the local-model body included.
+    #[test]
+    fn tab_and_down_walk_identically_in_every_mode() {
+        for mode in [
+            LlmMode::OpenAiCompatible,
+            LlmMode::Native,
+            LlmMode::Disabled,
+        ] {
+            let mut shared = WizardShared::from_prefill(&Config::default(), true);
+            shared.config.llm.mode = mode;
+            let mut tab = LlmScreen::new();
+            tab.focus_mode(mode);
+            let mut down = LlmScreen::new();
+            down.focus_mode(mode);
+            // Walk the whole focus order both ways and compare at each step.
+            for _ in 0..focused_fields(mode).len() + 1 {
+                tab.handle_key(press(KeyCode::Tab), &mut shared);
+                down.handle_key(press(KeyCode::Down), &mut shared);
+                assert_eq!(tab.focus, down.focus, "mode {mode:?}");
+            }
+        }
     }
 
     /// Paint the LLM screen and return its rows as text (one string per row).
