@@ -34,7 +34,7 @@ Landed (one version bump per card):
 - [x] 155 — `[app]` settle a bursted stale Enter before asking (0.29.9)
 - [x] 161 — `[ai]` always tell the model the current working directory (0.29.10)
 - [x] 130 — `[app]` cache the panel's committed-history compose once per change (0.29.11)
-- [ ] 136
+- [x] 136 — `[sidecar]` refuse a managed download that cannot fit the disk (0.30.0)
 
 Order notes:
 

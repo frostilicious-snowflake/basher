@@ -83,14 +83,55 @@ figures (the `CuratedModel` numbers plus KV cache + graph are the basis).
 
 ## Definition of done
 
-- [ ] Code written and run (smoke verified; a fixture test for the seam)
-- [ ] All affected tests pass
-- [ ] CONVENTIONS.md rules respected (portable seams; no `unwrap`)
-- [ ] New options reachable from `:settings` if any are added (DC-050)
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bumped (feature → `y`)
-- [ ] ADR for the preflight policy
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run (smoke verified; a fixture test for the seam)
+- [x] All affected tests pass
+- [x] CONVENTIONS.md rules respected (portable seams; no `unwrap`)
+- [x] New options reachable from `:settings` if any are added (DC-050 — none added)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bumped (feature → `y`: 0.29.11 → 0.30.0)
+- [x] ADR for the preflight policy (DC-115)
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (as built, 2026-11-28)
+
+- **The seam is `src/sidecar/disk.rs`** (new; declared in `sidecar/mod.rs`, added to
+  the DC-025 named-seam list in `DECISIONS.md` §10). `free_bytes(path)` walks up to
+  the nearest existing ancestor and returns the bytes available to the caller —
+  `statvfs` (`f_bavail × f_frsize`, falling back to `f_bsize`) on unix,
+  `GetDiskFreeSpaceExW`'s `lpFreeBytesAvailableToCaller` on Windows — or `None`
+  ("the host cannot answer") elsewhere. The rule is the pure `decide(needed, margin,
+  free)`; `check(path, needed, label)` formats the refusal. Unit-tested against
+  fixture bytes (the `gpu.rs` `parse_*` pattern): the boundary, the exact deficit,
+  saturation at `u64::MAX`, unknown-free is never a refusal, and the ancestor walk.
+- **The call site is `download_file`** (`src/sidecar/llamacpp.rs`), right after the
+  `.part`-promotion early return and before the client is built — the single choke
+  point behind both the curated model (`download_from_url`) and the runtime archive
+  (`release::install`). `needed` is `bytes.saturating_sub(start)`: a resumed `.part`
+  already occupies its bytes, so only the remainder is still needed.
+- **Policy (owner, 2026-11-28): refuse, don't warn; no RAM/VRAM gate.** The margin is
+  the fixed `DOWNLOAD_MARGIN_BYTES = 512 MiB` (covers the runtime unpack, peak ≈ twice
+  the archive, plus slack); no v1 configurable option, so DC-050 is untouched. A host
+  that cannot report free space degrades to today's behaviour — never a refusal.
+- **Message**: `locales/{en,sv}/app.ftl` key
+  `disk-not-enough-space-for-label-needed-free-deficit` names the artifact, the size
+  needed, the space free and the exact deficit. The wizard already renders it through
+  its download-error line (`LlamaDownload`/`RuntimeDownload` show `err.to_string()`),
+  so no wizard change was needed.
+- **Cargo**: `windows-sys` gains the `Win32_Storage_FileSystem` feature (target-scoped;
+  the unix build neither resolves nor links it).
+- **Verified**: `cargo fmt --check` clean; `cargo build`/`--release` warning-free for
+  this change (the pre-existing `src/hud/ram.rs:202 sum_tree` warning remains);
+  `cargo test --bin basher` → 1602 passed / 1 failed / 4 ignored (the 1 is the known
+  environment-only `sidecar::tests::sweep_reaps_an_orphaned_registry_entry`; +6 new
+  `sidecar::disk` tests, all green); `scripts/i18n_check.py` OK (2 locales, 932 keys);
+  `scripts/smoke_settings_parity.py` 15/15 passed. `scripts/smoke_model_cache_delete.py`
+  B1/C1/C2 fail identically on the clean tree (verified via `git stash` + rebuild) —
+  pre-existing and unrelated. No PTY smoke exercises the download itself (it needs a
+  live HF/runtime server); the seam's fixture tests are the coverage.
+- **Residual**: a *cached* runtime archive is unpacked without re-checking free space
+  (the archive was verified at download time and the unpack is tens of MB); disk growth
+  from another process mid-transfer is not predicted (the transfer's own size
+  enforcement still catches a truncated stream). Both are recorded in DC-115.
 
 ## References
 

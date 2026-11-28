@@ -29,6 +29,11 @@ archive (Metal on macOS, Vulkan on Linux/Windows, CPU when there is no GPU) and
 runs it in place. The wizard's AI step and `:settings` do the download (13–38
 MB, digest-verified, resumable and cancellable) — `cargo build --release` alone
 never needs CMake, and a machine without a GPU still works on the CPU build.
+Before either download starts, Basher checks that the destination filesystem
+can hold the artifact plus a small margin and **refuses up front** with the
+exact shortfall when it cannot (a host that cannot report its free space is
+never refused), so a full disk fails fast rather than after the transfer
+(DC-115).
 The curated **GGUF models** (2.6–6.6 GB) live under the state directory's
 `llama/models/` (`~/Library/Application Support/basher/llama/models` on macOS)
 and are downloaded on demand; `:settings`' local-model section has a **Cached

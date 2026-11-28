@@ -388,6 +388,7 @@ mod-failed-to-send-sigterm-to-pid-pid = misslyckades med att skicka SIGTERM till
 mod-could-not-open-pid-pid-to-terminate = kunde inte öppna pid { $pid } för att avsluta den (åtkomst nekad)
 mod-could-not-terminate-pid-pid-access-denied = kunde inte avsluta pid { $pid } (åtkomst nekad)
 mod-failed-to-send-sigterm-to-the-process = misslyckades med att skicka SIGTERM till processgruppen { $pid }: { $err }
+disk-not-enough-space-for-label-needed-free-deficit = inte tillräckligt med diskutrymme för { $label }: { $needed } behövs, { $free } ledigt — frigör minst { $deficit } och försök igen
 policy-no-model-is-available-to-run-locally = ingen modell finns tillgänglig att köra lokalt
 policy-gb-of-gpu-memory-fits-at-128k = { $arg1 } GB GPU-minne — { $arg2 } får plats vid 128k
 policy-no-gpu-the-cpu-build-runs = ingen GPU — CPU-versionen kör { $arg1 }

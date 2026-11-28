@@ -328,6 +328,7 @@ mod-failed-to-send-sigterm-to-pid-pid = failed to send SIGTERM to pid { $pid }: 
 mod-could-not-open-pid-pid-to-terminate = could not open pid { $pid } to terminate it (access denied)
 mod-could-not-terminate-pid-pid-access-denied = could not terminate pid { $pid } (access denied)
 mod-failed-to-send-sigterm-to-the-process = failed to send SIGTERM to the process group { $pid }: { $err }
+disk-not-enough-space-for-label-needed-free-deficit = not enough disk space for { $label }: { $needed } needed, { $free } free — free at least { $deficit } and try again
 policy-no-model-is-available-to-run-locally = no model is available to run locally
 policy-gb-of-gpu-memory-fits-at-128k = { $arg1 } GB of GPU memory — { $arg2 } fits at 128k
 policy-no-gpu-the-cpu-build-runs = no GPU — the CPU build runs { $arg1 }
