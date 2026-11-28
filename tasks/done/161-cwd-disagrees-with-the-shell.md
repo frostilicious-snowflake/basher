@@ -118,18 +118,74 @@ Reproduce with instrumentation, not by guessing:
 - **Reproduction-first stands:** if no value is shown to be wrong, close as a
   dismissal with the experiment recorded.
 
+## Reproduction (2026-11-28)
+
+Established with a PTY harness (a stub LLM that records every request body, so
+the exact user message the model receives can be read), comparing the three
+"here" values:
+
+| Value | Source | Verdict |
+|---|---|---|
+| `Pty::cwd()` / the strip | `src/terminal/pty.rs`, HUD `strip_cwd` | **Correct.** A `cd /tmp` moves both the strip and `Pty::cwd()` to `/tmp` (and the existing `cwd_resolves_and_tracks_the_shell_directory` test passes). |
+| The sidecar per-session cwd | `set_session_cwd`, "harmonize locations" | **Consistent.** Re-synced synchronously to the same `pty_cwd` every turn, before `agent.run`. |
+| The model's belief | `inject_shell_context` (`src/ai/session.rs`) | **Wrong — the defect.** |
+
+The decisive asymmetry (one session, AI mode so the router is out of the way):
+
+- Prose ask with **no** shell command since the previous turn →
+  `user content = 'what is in this folder?'` — **no directory at all**.
+- After `cd /tmp` → `user content = '(Since the previous turn, the user ran
+  these shell commands:\n$ cd /tmp\nCurrent shell directory: /tmp)\n\nwhat is
+  here?'` — the directory is present.
+
+So the directory reached the model **only** when the shell log was non-empty:
+`inject_shell_context` returned the input byte-identical on an empty log, and
+the system prompt (`src/agent/prompt.rs`) never states the cwd (its only `cwd`
+consumer is the notes-index filter). On the owner's prose ask the model was
+never told "here" and invented `~/Downloads`. This matches DC-021's own
+decision text — "the shell lines the user ran since the previous AI turn **and
+the current cwd** are injected as context" — which the code did not honour.
+**No new ADR**: this restores the behaviour DC-021 already specifies.
+
+Sidecar-restart gap (card's Resolved, second bullet): the per-turn sync is
+already synchronous, before the first tool call of every turn (the "harmonize
+locations" block runs ahead of `agent.run`), so the first turn after a sidecar
+restart re-syncs the cwd. The two genuine residuals stay **documented in the
+code comment**, not silent: a `cd` inside a `run_command` is not tracked by the
+sidecar's session cwd, and a mid-turn sidecar restart loses the session cwd
+until the next turn's sync.
+
+## Implementation notes (as built, 2026-11-28)
+
+- `src/ai/session.rs` — `inject_shell_context` now emits the directory
+  independently of the log: the `(…)` block is built as an optional
+  "Since the previous turn…" sentence (only with lines) plus a `Current shell
+  directory: …` line (only with a known cwd). An unknown cwd adds nothing, and
+  only a completely empty context (no lines **and** no cwd) returns the input
+  byte-identical. The call site (`src/app.rs`, `start_turn_inner`) already
+  passed the per-turn `pty_cwd`, so no app change was needed.
+- Tests: `the_cwd_is_injected_even_with_an_empty_shell_log` (empty log + cwd →
+  names the directory; empty log + no cwd → unchanged) replaces the old
+  `an_empty_shell_log_leaves_the_input_unchanged` Some-case assertion.
+  `the_shell_log_is_prefixed_with_the_cwd`, `the_cwd_line_is_omitted_without_a_cwd`
+  and `only_the_last_30_shell_lines_are_injected` are unchanged and green.
+- Version `z` (0.29.10): the context *shape* is unchanged — the same
+  `Current shell directory:` line the log path already emitted — so this is a
+  bugfix restoring DC-021's contract, not a new line in the model's context.
+
 ## Definition of done
 
-- [ ] Reproduction recorded (the three cwds compared), then the confirmed defect
+- [x] Reproduction recorded (the three cwds compared), then the confirmed defect
       fixed at its owner
-- [ ] All affected tests pass; `cargo fmt --check` clean
-- [ ] Relevant `scripts/smoke_*.py` harnesses run for the touched surfaces
-- [ ] `CONVENTIONS.md` rules respected (no `unwrap`, single LLM client)
-- [ ] Owning docs updated; ADR written if a decision changed
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Crate version bumped
-- [ ] Task card moved to `tasks/done/`
-- [ ] Working tree clean (`git status --short` empty; ignored runtime dirs
+- [x] All affected tests pass; `cargo fmt --check` clean
+- [x] Relevant `scripts/smoke_*.py` harnesses run for the touched surfaces
+      (`smoke_notes`, `smoke_persistent_conv`, `smoke_human_lane`)
+- [x] `CONVENTIONS.md` rules respected (no `unwrap`, single LLM client)
+- [x] Owning docs updated; no ADR (DC-021 already specifies this behaviour)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Crate version bumped
+- [x] Task card moved to `tasks/done/`
+- [x] Working tree clean (`git status --short` empty; ignored runtime dirs
       excepted)
 
 ## References
