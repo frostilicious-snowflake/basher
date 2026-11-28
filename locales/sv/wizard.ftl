@@ -5,7 +5,6 @@
 # (`⏎`, `Esc`, `↑/↓`, …) is never translated; only the label is.
 wizard-hint-back = bakåt
 wizard-hint-field = fält
-wizard-hint-change = ändra
 wizard-hint-row = rad
 wizard-hint-on-off = på/av
 wizard-hint-test = testa

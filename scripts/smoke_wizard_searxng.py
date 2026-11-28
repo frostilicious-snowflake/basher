@@ -174,13 +174,15 @@ def main():
         )
         checks.append(("llm: the LLM screen is up (Mode row visible)", llm_up,
                        session.text()[-400:]))
-        # The three honest modes cycle in one direction: endpoint → local →
-        # no AI, so reaching "No AI" takes two presses.
-        session.send("\x1b[D")  # Left → local model
+        # DC-114: a choice group has one selector — `↓` walks the mode rows and
+        # `Enter` picks the focused one (there is no `←/→` cycle any more).
+        session.send("\x1b[B")  # ↓ → local-model radio
         session.pump(0.3)
-        session.send("\x1b[D")  # Left → No AI
+        session.send("\x1b[B")  # ↓ → No AI radio
         session.pump(0.3)
-        session.send("\r")  # No AI advances without fields → Tools
+        session.send("\r")  # Enter picks No AI → steps into the body (Continue)
+        session.pump(0.3)
+        session.send("\r")  # Continue → Tools
 
         # ---- 3. Tools screen: open the SearXNG setup. ----
         tools_up = session.wait_for(

@@ -184,13 +184,14 @@ def main():
         session.wait_for(lambda s: "about a minute" in s.text(), timeout=20)
         session.send("\r")  # Welcome → LLM
         session.wait_for(lambda s: "OpenAI-compatible" in s.text(), timeout=10)
-        # The modes cycle in one direction (endpoint → local → no AI), so two
-        # presses reach "No AI".
-        session.send("\x1b[D")  # → local model
+        # DC-114: `↓` walks the mode rows and `Enter` picks one (no `←/→`).
+        session.send("\x1b[B")  # ↓ → local-model radio
         session.pump(0.3)
-        session.send("\x1b[D")  # → No AI
+        session.send("\x1b[B")  # ↓ → No AI radio
         session.pump(0.3)
-        session.send("\r")  # → Tools
+        session.send("\r")  # Enter picks No AI → steps into the body (Continue)
+        session.pump(0.3)
+        session.send("\r")  # Continue → Tools
         tools_up = session.wait_for(
             lambda s: "Web search" in s.text() and "Page fetching" in s.text(),
             timeout=10,

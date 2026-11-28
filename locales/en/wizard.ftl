@@ -5,7 +5,6 @@
 # (`⏎`, `Esc`, `↑/↓`, …) is never translated; only the label is.
 wizard-hint-back = back
 wizard-hint-field = field
-wizard-hint-change = change
 wizard-hint-row = row
 wizard-hint-on-off = on/off
 wizard-hint-test = test
