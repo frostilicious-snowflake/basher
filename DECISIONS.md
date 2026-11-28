@@ -191,6 +191,14 @@ and documented (today only the journal caps and
 `tools.open_terminal.base_url`). Both surfaces drive the same behaviour engines,
 so they cannot drift. — DC-026, DC-050, DC-054, DC-064.
 
+The wizard, the panel and the SearXNG/fetch sub-flows share **one interaction
+grammar** (`docs/ux-overview.md` owns the table): `↑`/`↓` and `Tab`/`Shift+Tab`
+move focus between rows, `←`/`→` change the focused row's value, `Enter`
+activates the focused row, `Space` toggles, `Esc` goes back. A choice group is
+drawn as rows but has one selector (`↑`/`↓` move the highlight, `Enter`
+commits). A reachability test is **advisory, never a save gate**, and there is no
+global `Ctrl+T`. — DC-114.
+
 Notable settings: `llm.mode` (`openai_compatible` / `native` / `disabled`),
 `ui.theme`, `ui.language`, `ui.text_width`, `ui.ghost`, `ui.splash` (a bool),
 `ui.banner`, `ui.animations` (master) plus one switch per effect, and
@@ -219,10 +227,12 @@ the release copies through the OSC 52 escape first and the platform pasteboard
 second, and the host terminal's state is restored on every exit path. — DC-075,
 DC-077, DC-109.
 
-Pickers and modal surfaces wear one frame vocabulary; `Tab` walks every
-focusable row and `Shift+Tab` walks back; `↑`/`↓` recall is one list of
-everything typed; a `:`-listing opens a scrollable overlay rather than a
-one-line notice. — DC-082, DC-104, DC-105.
+Pickers and modal surfaces wear one frame vocabulary. Basher's own surfaces —
+the wizard, the panel, the sub-flows — share one interaction grammar: `↑`/`↓`
+and `Tab`/`Shift+Tab` move focus between rows, `←`/`→` change the focused row's
+value, `Enter` activates it; `↑`/`↓` recall is one list of everything typed; a
+`:`-listing opens a scrollable overlay rather than a one-line notice.
+— DC-082, DC-104, DC-105, DC-114.
 
 Motion is a registry with one master switch and one switch per effect (panel,
 transcript, clear, output, modal, prompt). Every effect is paint-only and never
@@ -303,10 +313,13 @@ end of each chain; the full reasoning is in the archive.
 | DC-075 → DC-109 | OSC 52 only → OSC 52 plus the platform pasteboard |
 | DC-093 → DC-097 | Page keys always Basher's → an alt-screen app keeps them |
 | DC-034 → DC-059 | `dist/basher` → `basher-<os>-<arch>` |
+| DC-039 → DC-064 → DC-082 → DC-114 | The wizard is a form → one row per thing → `Tab` walks rows → one interaction grammar everywhere (no `Tab`-to-end; a test is advisory) |
 
 Amendments worth knowing: DC-025 (Windows promoted to tier 2), DC-084/DC-088
 (animation timings retuned), DC-095 (built-in dispatch at submit), DC-103
-(wrapper-aware undo classifier), DC-112 (prompt anchor in every mode).
+(wrapper-aware undo classifier), DC-112 (prompt anchor in every mode), DC-114
+(one interaction grammar; the wizard's `Tab`-to-end is undone and a
+reachability test is advisory).
 
 ## ADR index by area
 
@@ -319,8 +332,8 @@ Amendments worth knowing: DC-025 (Windows promoted to tier 2), DC-084/DC-088
 | Undo, journal, memory | 024, 027, 065, 103 |
 | Skills and notes | 023, 049, 079 |
 | Local model and sidecars | 034, 037, 043, 053, 062, 063, 081, 110 |
-| Configuration and settings | 006, 018, 026, 050, 054, 058, 064, 084 |
-| UI, rendering, chrome | 012, 038, 042, 046, 055, 057, 060, 075, 077, 082, 084–091, 099, 102, 104, 105, 107, 108, 111 |
+| Configuration and settings | 006, 018, 026, 050, 054, 058, 064, 084, 114 |
+| UI, rendering, chrome | 012, 038, 042, 046, 055, 057, 060, 075, 077, 082, 084–091, 099, 102, 104, 105, 107, 108, 111, 114 |
 | Portability and distribution | 025, 034, 056, 059, 066, 078, 100, 109 |
 | Diagnostics and performance | 041, 051, 106 |
 | Documentation and process | 009, 106 |

@@ -11,6 +11,7 @@ and this project adheres to semantic versioning.
 
 - **Basher 0.28.1.** Crystallized the project documentation: one owner per fact across `AGENTS.md`, `CONVENTIONS.md`, `DECISIONS.md` and `README.md`; the full ADR ledger moved to `DECISIONS-ARCHIVE.md`; and the README's detailed material moved to `docs/`.
 - Docs: added `plans/done/` to mirror `tasks/done/` and moved the eleven implemented/superseded plans into it, leaving only the live `113-windows-bash-shell` plan in `plans/`. The workflow is updated in `AGENTS.md`, `CONVENTIONS.md` and `README.md`; no version bump (docs-only).
+- Docs: recorded **DC-114** — the wizard, `:settings` and the SearXNG/page-fetch sub-flows share one interaction grammar (`↑`/`↓` and `Tab`/`Shift+Tab` move focus, `←`/`→` change a row's value, `Enter` activates), and a reachability check is **advisory** (a debounced background probe; no `Ctrl+T`). **Plan 114** queues cards 162–167, and BR-033's card is rewritten to the rule. `docs/ux-overview.md` §9 owns the grammar; `docs/keyboard.md` and `docs/features.md` follow. No code yet; no version bump (docs-only).
 
 ### Session — 2026-11-28 (docs crystallization: one owner per fact, a current-state DECISIONS, and a short README)
 

@@ -21,3 +21,21 @@ Every Basher chord, plus the built-in `:` commands. Chord availability follows t
 | `Ctrl+Q` | Quit Basher (at the shell prompt; inside a full-screen app it is the app's key) |
 | `Ctrl+Alt+B` (or `F12` on macOS) | Open/close the AI side panel — at the shell prompt, in AI mode, over a full-screen app (where it is the one key the app never receives) and while a turn runs. On macOS a default terminal composes `⌥`, so the panel also answers a plain `F12` (and `Ctrl+Shift+B` where the terminal reports the shifted form); the topbar's `Panel(…)` item is clickable either way (DC-078) |
 | `PageUp` / `PageDown` (panel) | Scroll the side panel's conversation |
+
+## Inside the wizard and `:settings` (DC-114)
+
+Basher's own surfaces — the setup wizard, the `:settings` panel and the SearXNG
+/ page-fetch sub-flows — share one grammar; `docs/ux-overview.md` §9 is the
+owner of the table.
+
+| Key | Does |
+|-----|------|
+| `↑` / `↓`, `Tab` / `Shift+Tab` | Move focus between rows (identical; `Tab` is the next row, never "jump to the end") |
+| `←` / `→` | Change the focused row's value (a toggle or a cycle); a choice row ignores it |
+| `Enter` | Activate the focused row — edit a field, open a picker/sub-flow, choose the highlighted option, or save |
+| `Space` | Toggle an on/off row |
+| `Esc` | Back / close / cancel (settings: nothing is saved) |
+| `Ctrl+S` | Save the settings draft |
+
+A reachability test (endpoint, SearXNG, crawl4ai) is **advisory**: it is a normal
+action, its result is shown, and it never blocks a save.

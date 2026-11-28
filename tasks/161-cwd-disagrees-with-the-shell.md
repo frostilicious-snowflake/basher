@@ -1,0 +1,135 @@
+# 161 — Basher's idea of "here" can disagree with the shell's cwd
+
+- **Type**: research → bugfix once the mechanism is confirmed
+- **Phase**: Phase 3 — the assistant's tool context and the cwd seam.
+- **Severity**: `unknown` in the inbox; triage to `S2` if a tool acts on the
+  wrong directory (the assistant does something other than what it says), or
+  `S3` if it is only the assistant's *explanation* that is misdirected. The
+  owner's report describes a concrete wrong answer, so start at `S2` unless the
+  reproduction shows only a wording problem.
+- **Origin**: `BR-031` (2026-11-25) — the owner, `cd`'d into
+  `~/dev/basher/entry/bilder`, "asked to convert the `.mov` files 'in the
+  folder'", and the assistant answered about files in `~/Downloads` instead.
+
+## Description
+
+The owner's shell was at `~/dev/basher/entry/bilder`, but the assistant acted
+on `~/Downloads`. Two different "here" values exist in the system and they can
+disagree:
+
+1. **The cwd the tools resolve against.** The Open Terminal sidecar keeps a
+   per-session cwd (keyed by `X-Session-Id`); `run_command` / `read_file` /
+   `list_dir` / `search` resolve *relative* paths against it. It is re-synced
+   from the shell's cwd (`Pty::cwd()`) once per turn, **best-effort**
+   (`src/app.rs`, the "harmonize locations" block).
+2. **The cwd the model is *told*.** Today the model learns the directory only
+   through `inject_shell_context` (`src/ai/session.rs`), and that function
+   **returns the input byte-identical when the shell log is empty** — the
+   `Current shell directory: …` line is only appended when at least one shell
+   line was captured. The system prompt (`src/agent/prompt.rs`) never names the
+   cwd either. So on a turn where the owner simply typed prose (no shell command
+   since the previous turn), the model is **never told the directory** and can
+   invent one.
+
+That last point is the strongest lead and matches the report: "in the folder"
+was a prose ask, the model had to guess "here", and it guessed `~/Downloads`.
+The card must *establish* which of the two values was wrong before fixing
+anything: it is just as possible that `Pty::cwd()` itself returned a stale or
+wrong path, which would move the bug into the seam.
+
+Reproduce with instrumentation, not by guessing:
+
+- Run under `BASHER_TRACE=1` (DC-041) and compare the directory the strip shows
+  (`strip_cwd`, refreshed on the HUD tick) with the shell's own prompt and with
+  the exact text the assistant received.
+- Ask a prose question that forces "here" with **no** preceding shell command
+  (e.g. "what is in this folder?"), then ask one **after** running a real
+  command, and compare the two — the asymmetry is the fingerprint of lead (2).
+- Check the sidecar session cwd directly (the `POST /files/cwd` sync) and
+  confirm the session id the sync used is the one the tools use
+  (`ToolContext.session_id`).
+
+## Architecture
+
+- `src/terminal/pty.rs` — `Pty::cwd()`: `/proc/<pid>/cwd` on Linux, `libproc`
+  (`proc_pidinfo`) on macOS, OSC 7 (`src/terminal/shell_integration.rs`) on
+  Windows; the DC-025 cwd seam. Confirm the pid is the shell, not a wrapper.
+- `src/app.rs` — the turn-start capture `let pty_cwd = self.pty.cwd();`, the
+  per-turn sidecar session-cwd sync ("harmonize locations"), `with_cwd(pty_cwd)`
+  on the `Agent`, and `strip_cwd` (the HUD cwd, refreshed on the tick).
+- `src/ai/session.rs` — `inject_shell_context` (the early return when `log` is
+  empty, and the `Current shell directory:` line).
+- `src/agent/prompt.rs` — `system_prompt_with_skills_and_notes`: the only
+  consumer of `cwd` there is the notes index filter; the prompt does **not**
+  state the working directory.
+- `src/tools/open_terminal.rs` — `set_session_cwd` (per-session cwd) and the
+  tools' relative-path resolution (`list_dir`/`search` default to `.`).
+- Decisions: DC-021 (shell-context injection), DC-025 (the cwd seam), DC-098
+  (the resolved shell), DC-109/DC-110 (the sidecar seams).
+
+## Requirements
+
+1. **Reproduction recorded first.** A trace or transcript that shows *which*
+   value was wrong (the model's belief, the sidecar session cwd, or
+   `Pty::cwd()`) — written into this card before any code changes. If the
+   mechanism cannot be reproduced, close the card as a dismissal with the
+   experiment recorded, and say so in the commit message.
+2. **The model always knows "here".** Whether or not a shell line ran, the
+   assistant's context must name the current working directory (the system
+   prompt and/or the per-turn context — pick one owner; do not add a second
+   drifting copy of the fact).
+3. **The tool cwd and the reported cwd agree.** The directory the tools resolve
+   relative paths against must equal the directory the model is told and the
+   directory the strip shows, for the same prompt. Where they can differ
+   (a failed best-effort sync, a `cd` inside a `run_command` that the sidecar
+   does not track), that must be a *documented* residual, not a silent one.
+4. No regression in the shell-context injection tests or the sidecar cwd tests;
+   a product fix bumps the crate version (`z`, or `y` if the model's context
+   contract gains a genuinely new line).
+
+## Implementation plan
+
+1. Instrument and reproduce (trace the three values); record the finding here.
+2. Fix the confirmed defect at its owner:
+   - if the model simply is not told the cwd → make "here" part of the prompt
+     context on every turn (a single owner, empty-safe, so an unknown cwd never
+     prints a bogus path);
+   - if `Pty::cwd()` is wrong → fix the seam (`src/terminal/pty.rs`) and add a
+     platform test beside the existing `cwd_resolves_and_tracks_the_shell_directory`.
+3. Add tests: the prose-only turn names the cwd; the injection is still
+   byte-identical for an empty log if that is the chosen design (reconcile the
+   two — do not leave both behaviours).
+4. Update the owning docs, CHANGELOG `[Unreleased]`, bump the version, move the
+   card to `tasks/done/`.
+
+## Open questions
+
+- Is the model's cwd statement a property of the **system prompt** (stable, one
+  per conversation) or the **per-turn injected context** (follows `cd`)? The
+  per-turn form matches the shell as it moves; the system-prompt form avoids
+  re-sending. Default: per-turn, beside the existing shell-context injection.
+- Does the sidecar's per-session cwd survive a sidecar restart? If not, the first
+  turn after a restart can run one command in the wrong directory before the
+  sync lands — confirm and, if so, make the sync synchronous before the first
+  tool call.
+
+## Definition of done
+
+- [ ] Reproduction recorded (the three cwds compared), then the confirmed defect
+      fixed at its owner
+- [ ] All affected tests pass; `cargo fmt --check` clean
+- [ ] Relevant `scripts/smoke_*.py` harnesses run for the touched surfaces
+- [ ] `CONVENTIONS.md` rules respected (no `unwrap`, single LLM client)
+- [ ] Owning docs updated; ADR written if a decision changed
+- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [ ] Crate version bumped
+- [ ] Task card moved to `tasks/done/`
+- [ ] Working tree clean (`git status --short` empty; ignored runtime dirs
+      excepted)
+
+## References
+
+- `BR-031` (deleted from `BUG_REPORTS.md` when this card was written)
+- `DECISIONS.md` DC-021, DC-025, DC-098, DC-109, DC-110
+- `src/terminal/pty.rs`, `src/ai/session.rs`, `src/agent/prompt.rs`,
+  `src/app.rs`, `src/tools/open_terminal.rs`

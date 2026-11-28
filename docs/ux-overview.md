@@ -3,9 +3,12 @@
 A whole-interface map, the conventions every surface follows, and the concrete
 navigation/copy/overview improvements made in these passes (settings + wizard).
 
-Status: current as of the wizard/settings information-architecture pass (task
-075, DC-064; it follows the settings/wizard UX pass, task 065, DC-054, whose
-section bar it removes — see §8).
+Status: current as of the **DC-114 interaction-grammar pass** (§9). It follows
+the wizard/settings information-architecture pass (task 075, DC-064) and the
+settings/wizard UX pass (task 065, DC-054, whose section bar task 075 removed —
+see §8). DC-114 supersedes the `Tab` rules those passes left behind: the wizard,
+the panel and the sub-flows now share **one** grammar, and a reachability test is
+advisory rather than a save gate.
 
 ---
 
@@ -43,16 +46,29 @@ through the same shared helpers (`setup::llm`, `setup::searxng`, `setup::fetch`)
 
 ## 2. Cross-cutting conventions
 
-**Keys**
+**Keys** — one grammar, every surface (wizard, panel and sub-flows), DC-114
 
 | Key | Meaning everywhere |
 |-----|--------------------|
-| `↑/↓` or `Tab`/`Shift+Tab` | Move focus (rows; in settings `Tab` = next section) |
-| `←/→` | Change the focused value (toggles, cycles, pickers) |
-| `Enter` | Activate: edit a field, open a sub-flow, advance a step, save |
-| `Esc` | Back / close / cancel (settings: *nothing is saved*) |
-| `Ctrl+Q` | Quit (in app mode it is the app's key) |
-| `Ctrl+C` | Abort/cancel the current modal |
+| `↑`/`↓` or `Tab`/`Shift+Tab` | Move focus between rows. The two pairs are identical; `Tab`/`Shift+Tab` is the form-familiar spelling, `↑`/`↓` the list-familiar one. There is no "jump to the end" — `Tab` is the next row, not the action row. |
+| `←`/`→` | Change the focused row's **value**, and only rows that carry a cycling value (an on/off toggle, a theme/language/approval cycle, a model cycle). A text field, a choice row and an action row ignore them. |
+| `Enter` | Activate the focused row: begin editing a field, open a picker or a sub-flow, choose the highlighted option, or press an action row. Never silently changes a value. |
+| `Space` | Mirror of `←`/`→` on an on/off toggle (the checkbox affordance). |
+| `Esc` | Back / close / cancel (settings: *nothing is saved*). |
+| `Ctrl+S` | Save the settings draft (panel only). |
+| `Ctrl+Q` | Quit (in app mode it is the app's key). |
+| `Ctrl+C` | Abort/cancel the current modal. |
+
+**Choice rows have one selector.** An option list (`(•) endpoint / ( ) local /
+( ) No AI`; the local-model list) is drawn as rows so the choice is visible, but
+`↑`/`↓` move the highlight and `Enter` commits it — the marker shows what is
+chosen, the focus bar shows where you are. `←`/`→` is *not* a second way to pick
+the same option.
+
+**A reachability test is advisory.** Connecting to an endpoint, a SearXNG server
+or a crawl4ai server never *requires* a passing probe: you can always save the
+address you typed. The test is a normal action whose result is shown; a failure
+is a warning, not a wall. There is no global `Ctrl+T`.
 
 **Chrome**
 
@@ -60,8 +76,8 @@ through the same shared helpers (`setup::llm`, `setup::searxng`, `setup::fetch`)
   header carries a numbered step bar; the settings panel's header carries the
   `● unsaved` marker. (The settings panel had a *section bar* under the header
   until task 075/DC-064 removed it: each section heading now carries its own
-  state, so `AI — off` / `Tools — 2 on` are read in place, and `Tab`/`⇧Tab`
-  still jump between sections.)
+  state, so `AI — off` / `Tools — 2 on` are read in place. `Tab`/`⇧Tab` is just
+  the next/previous row (DC-114) — it does not jump between sections.)
 - Status is always a glyph + word: `✓` ok, `✗` failed, `⚠` warning,
   `⟳`/spinner in flight, `●` unsaved. Never a bare color.
 - Colors come from the active theme; red/amber/green are reserved for
@@ -520,3 +536,49 @@ an action.)
 switch. Both are how the owner asked for it: "man lätt kan stänga och sätta på
 när man 'går in i' ett menyval" — from the row, and from inside the sub-flow,
 whose own `Turn web search off` / `Don't fetch pages` entries are unchanged.
+
+---
+
+## 9. The one interaction grammar (DC-114)
+
+Four passes tried to fix the wizard and the panel, and each **added** a path
+rather than converging, so three grammars coexisted — the **form** model
+(DC-039), the **list/menu** model (DC-064) and the wizard's **`Tab`-to-end**
+(0.27.2). The same key did different things on different rows, and the same
+choice had two keys. DC-114 settles it with one grammar, used by the wizard, the
+panel and the sub-flows alike.
+
+| Key | Does |
+|---|---|
+| `↑`/`↓`, `Tab`/`Shift+Tab` | Move focus between rows. Identical meaning; **no jump-to-end**. |
+| `←`/`→` | Change the focused row's value (a toggle, a cycle). |
+| `Enter` | Activate the focused row (edit, open, choose, save). |
+| `Space` | Toggle an on/off row. |
+| `Esc` | Back / close / cancel. |
+
+Each row kind has exactly one action:
+
+| Row | What the keys do |
+|---|---|
+| Choice (`(•)` / `( )`) | `↑`/`↓` move the highlight, `Enter` commits it. `←`/`→` does nothing. |
+| Toggle (`[ ON ]`) | `←`/`→` or `Space` flips it. |
+| Cycle (theme, language, approval policy) | `←`/`→` cycles the value. |
+| Text field | `Enter` edits; arrows move the caret inside; `Enter` commits, `Esc` cancels. |
+| Action (`Continue`, `Save`) | `Enter` presses it. |
+| Tool row (Web search, Page fetching) | `←`/`→` flips the switch, `Enter` opens its setup. |
+
+**A reachability test is advisory.** There is no `Ctrl+T`. The check runs as a
+**debounced background probe** on commit (off-thread, cancellable, one in
+flight, and it never sends the API key), its result is shown on the row, and you
+can always save the address you typed; a failed check is a warning, not a wall.
+The mouse `[Test]` chip is the manual re-check.
+
+**The sub-flows are rows, not mini-apps.** In the panel, SearXNG and page-fetch
+setup render as ordinary panel rows (the shared state machine, no overlay) and
+take the same keys and row vocabulary; the bare `s`/`c` shortcuts become visible
+action rows, and the hints come from the one legend rule. The wizard keeps its
+guided screens for onboarding and uses the same grammar.
+
+*The captured screens in §5 and §8 predate DC-114 — their footer legends
+(`Tab next`, `Tab section`, `Ctrl+T test`) are the old grammar and are
+regenerated by plan 114.*
