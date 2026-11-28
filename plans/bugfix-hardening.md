@@ -24,6 +24,18 @@ keeps `main` releasable while they land together (CONVENTIONS § Sprints).
 | 130 | The panel must compose its body once per change | perf | `src/app.rs`, `src/app/panel.rs` |
 | 136 | Check free disk before a model download | feature | `src/sidecar/`, `src/wizard/` |
 
+Landed (one version bump per card):
+
+- [x] 133 — `[sidecar]` fix the inverted dead-code guard on `Vendor` (0.29.4)
+- [ ] 135
+- [ ] 127
+- [ ] 128
+- [ ] 129
+- [ ] 155
+- [ ] 161
+- [ ] 130
+- [ ] 136
+
 Order notes:
 
 - **133 and 135** are isolated and can go first.
