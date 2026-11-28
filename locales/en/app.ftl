@@ -387,7 +387,7 @@ app-dangerous-commands-can-t-be-trusted-with = dangerous commands can't be trust
 app-auto-on-the-assistant-runs-its-commands = AUTO on: the assistant runs its commands without asking — `:go off` stops it, Esc still stops a turn
 intent-that-reads-like-a-sentence-run-in = that reads like a sentence: run `{ $arg1 }` in the shell, or send it to the assistant? [y = assistant · ⏎/n = shell]
 intent-that-could-be-a-sentence-for-the = that could be a sentence for the assistant rather than a `{ $arg1 }` command: send it to the assistant, or run it in the shell? [y = assistant · ⏎/n = shell]
-intent-the-line-could-not-be-read-back = the line could not be read back from the terminal — it may be incomplete: send it to the assistant, or run it in the shell? [y = assistant · ⏎/n = shell]
+intent-the-line-could-not-be-read-back = the line could not be read back from the terminal — it may be incomplete: { $line } — send it to the assistant, or run it in the shell? [y = assistant · ⏎/n = shell]
 notes-notes-empty-the-ai-saves-durable-facts = notes: empty — the AI saves durable facts with its remember tool; add one with :note <text>
 llamacpp-the-local-model-is-not-installed-expected = the local model "{ $arg1 }" is not installed (expected { $arg2 } at { $arg3 })
 llamacpp-label-has-an-unexpected-size-expected-expected = { $label } has an unexpected size (expected { $expected } bytes, server sent { $remaining }); delete { $arg1 } and retry

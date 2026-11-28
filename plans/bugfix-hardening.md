@@ -29,7 +29,7 @@ Landed (one version bump per card):
 - [x] 133 — `[sidecar]` fix the inverted dead-code guard on `Vendor` (0.29.4)
 - [x] 135 — `[llm]` give the compaction summary a generation-sized budget (0.29.5)
 - [x] 127 — `[input]` route a mid-turn paste to the lane or refuse it with a notice (0.29.6)
-- [ ] 128
+- [x] 128 — `[input]` show the exact text in the stale-Enter ask gate (0.29.7)
 - [ ] 129
 - [ ] 155
 - [ ] 161

@@ -1932,16 +1932,11 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                     // ask with the best-known text rather than
                                     // forward it blind (DC-080's gate, task
                                     // 107). The Enter is withheld, exactly as
-                                    // the quote stop withholds it.
+                                    // the quote stop withholds it, and the gate
+                                    // shows the exact text it would send (card
+                                    // 128, BR-003) so accepting is never blind.
                                     if let InputAction::Raw(enter) = crate::input::from_key(key) {
-                                        app.quote_choice = Some(QuoteChoice {
-                                            prompt: crate::input::intent::ask_line(
-                                                crate::input::intent::AskReason::Unsure,
-                                                &mirrored,
-                                            ),
-                                            line: mirrored.clone(),
-                                            release: enter,
-                                        });
+                                        app.quote_choice = Some(unsure_choice(&mirrored, enter));
                                         app.dirty = true;
                                         intercepted = true;
                                     }
@@ -2278,6 +2273,24 @@ pub fn quote_choice_line(line: &str) -> String {
         "app-unterminated-quote-line-talk-to-the-assistant",
         &[("line", format!("{line}"))],
     )
+}
+
+/// The ask gate for a `Stale` Enter whose line could not be read back from the
+/// grid (task 107, DC-092; card 128, `BR-003`).
+///
+/// The prompt **shows the exact text** it would send — the mirror's best-known
+/// line, the same one the grid read just failed to confirm — so accepting the
+/// assistant path is a confirmed choice, never a blind forward of text the
+/// owner has not seen. Declining still hands the intercepted Enter to the
+/// shell. The line wraps to the surface width (DC-091 head rules), so it is
+/// never silently truncated.
+#[must_use]
+pub fn unsure_choice(line: &str, release: Vec<u8>) -> QuoteChoice {
+    QuoteChoice {
+        prompt: crate::input::intent::ask_line(crate::input::intent::AskReason::Unsure, line),
+        line: line.to_owned(),
+        release,
+    }
 }
 
 /// The words that ask Basher to quit when they are typed in AI mode (task
@@ -10090,6 +10103,36 @@ mod tests {
         );
         // At 80 it is one line.
         assert_eq!(wrapped_reasoning_lines(&prompt, 80).len(), 1);
+    }
+
+    /// Card 128 (`BR-003`): the stale-Enter gate must show the exact text it
+    /// will send. Accepting an `Unsure` gate hands `choice.line` to the
+    /// assistant, so the prompt must contain that same line — otherwise the
+    /// assistant can receive a prompt the owner never saw. The line wraps to
+    /// the surface (DC-091 head rules), never a silent truncation.
+    #[test]
+    fn the_unsure_gate_shows_the_text_it_will_send() {
+        let line = "cargo build --release --features full";
+        let choice = unsure_choice(line, b"\r".to_vec());
+        assert!(
+            choice.prompt.contains(line),
+            "the gate shows the exact line it would send: {}",
+            choice.prompt
+        );
+        assert!(
+            choice.prompt.contains("could not be read back"),
+            "{}",
+            choice.prompt
+        );
+        assert!(choice.prompt.contains("y = assistant"), "{}", choice.prompt);
+        // The accepted line is exactly the text the gate showed.
+        assert_eq!(choice.line, line);
+        // Wrapping keeps the whole line visible instead of clipping it.
+        let wrapped = wrapped_reasoning_lines(&choice.prompt, 44);
+        assert!(
+            wrapped.iter().any(|row| row.contains("features")),
+            "{wrapped:?}"
+        );
     }
 
     /// The owner's decision: the ring lives only in the bottom strip, and an

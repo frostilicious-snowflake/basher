@@ -100,13 +100,47 @@ Acceptance criteria:
 
 ## Definition of done
 
-- [ ] Code written and run (smoke verified)
-- [ ] All affected tests pass
-- [ ] CONVENTIONS.md rules respected (no `unwrap`)
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bumped (bugfix)
-- [ ] ADR if the gate's contract changes (record it as a DC-092 refinement)
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run (smoke verified)
+- [x] All affected tests pass
+- [x] CONVENTIONS.md rules respected (no `unwrap`)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bumped (bugfix)
+- [x] ADR if the gate's contract changes (record it as a DC-092 refinement) — **not needed**: the contract ("never a silent forward"; the Enter withheld until the user answers) is unchanged. Card 128 only made the existing gate *show the text it would send*, which is what DC-092 already intended; no new rule, surface or reversal.
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (as built, 2026-11-28)
+
+- **Show-and-confirm, the card's `## Resolved`.** `ask_line(AskReason::Unsure, line)`
+  now embeds the line: `src/input/intent.rs` returns
+  `crate::i18n::ta("intent-the-line-could-not-be-read-back", &[("line", …)])`
+  instead of the fixed sentence, and the `en`/`sv` catalogues carry the
+  `{ $line }` placeholder (the same shape as the unterminated-quote gate,
+  `app-unterminated-quote-line-talk-to-the-assistant`). The `[y = assistant ·
+  ⏎/n = shell]` suffix is kept.
+- **One owner for the gate.** A new `pub fn unsure_choice(line, release) -> QuoteChoice`
+  (`src/app.rs`) builds the `None`-arm gate; the stale-Enter resolve now calls it
+  (`app.quote_choice = Some(unsure_choice(&mirrored, enter))`) instead of
+  constructing the `QuoteChoice` inline, so the gate's text is unit-testable.
+- **Never silently truncated.** The overlay wraps the prompt to the surface width
+  (`wrapped_reasoning_lines`, DC-091 head rules) rather than clipping it; the
+  helper's doc comment says so.
+- **Tests:** `input::intent::tests::the_unsure_prompt_says_the_line_could_not_be_read_back`
+  now also asserts the prompt contains the exact line; a new
+  `app::tests::the_unsure_gate_shows_the_text_it_will_send` builds the gate and
+  asserts the prompt carries the line, the accept path's `choice.line` equals the
+  shown text, and the prompt wraps (the line stays visible).
+- **Verification:** `cargo fmt --check` clean; `cargo test --bin basher` → the
+  known pre-existing `sidecar::tests::sweep_reaps_an_orphaned_registry_entry`
+  failure only; `scripts/i18n_check.py` → OK (2 locales, 931 keys, placeholders
+  match). `scripts/smoke_zsh.py` is the only harness that references the gate
+  ("could not be read back" must **not** appear — the string is unchanged) and it
+  needs zsh, which is not installed here; skipped. `scripts/smoke_undo_drift.py`
+  has no stale-Enter family to extend (its docstring is undo-drift only).
+  `scripts/smoke_ai_output.py`'s two `[FAIL]` checks (B1/B3) reproduce
+  identically on the clean tree — pre-existing, not this card.
+- **Version 0.29.7** (`z`). Incidental fix: card 127's commit bumped
+  `Cargo.toml` to `0.29.6` but left `Cargo.lock` at `0.29.5`; this card's bump
+  commits `Cargo.lock` (now `0.29.7`), closing the gap.
 
 ## References
 
