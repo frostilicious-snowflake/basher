@@ -66,4 +66,4 @@ checks** agree with it:
 
 - `DECISIONS.md` / `DECISIONS-ARCHIVE.md` DC-114
 - `docs/ux-overview.md` §9 (the grammar table), `docs/keyboard.md`
-- `plans/114-interaction-grammar.md`
+- `plans/done/114-interaction-grammar.md`

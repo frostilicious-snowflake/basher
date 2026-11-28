@@ -84,4 +84,4 @@ fetch}` state machines are untouched (DC-050).
 - `DECISIONS.md` / `DECISIONS-ARCHIVE.md` DC-114; `DECISIONS.md` DC-039,
   DC-050
 - `docs/ux-overview.md` §9 (the grammar table)
-- `plans/114-interaction-grammar.md`
+- `plans/done/114-interaction-grammar.md`

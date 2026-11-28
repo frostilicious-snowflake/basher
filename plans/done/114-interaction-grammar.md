@@ -1,13 +1,12 @@
 # Plan 114 — One interaction grammar for the wizard, `:settings` and the sub-flows
 
-> **Status: LANDED on `sprint/interaction-grammar` — cards 162–167 all in; branch
-> frozen for the owner's cross-platform check.** The interaction grammar is
-> **standard form** and the reachability check is **advisory (debounced
-> background probe)**; the four open questions were closed and are recorded in
-> **DC-114** (`DECISIONS-ARCHIVE.md`; current state in `DECISIONS.md`) and in
-> §Decisions below. The documentation amendment (DC-114 + `docs/ux-overview.md`
-> §9 + `docs/keyboard.md`) is in. When the owner verifies across
-> Linux/macOS/Windows, this plan moves to `plans/done/`.
+> **Status: LANDED 2026-11-28.** The sprint `sprint/interaction-grammar` is
+> merged to `main` (cards 162–167, versions 0.28.2–0.29.3) and the branch is
+> deleted. The interaction grammar is **standard form** and the reachability
+> check is **advisory (debounced background probe)**; the decisions are recorded
+> in **DC-114** (`DECISIONS-ARCHIVE.md`; current state in `DECISIONS.md`) and in
+> §Decisions below. `docs/ux-overview.md` §9 owns the grammar. The owner's
+> Linux/macOS/Windows verification was the landing gate.
 
 Owner request 2026-11-28: *"Even after several rounds of UX improvements both
 wizard and settings are still subpar. Particularly SearXNG and web fetch are
@@ -116,6 +115,6 @@ last (it regenerates captures the earlier cards change).
 - `DECISIONS.md` DC-114 (current state); `DECISIONS-ARCHIVE.md` DC-114 (full
   ADR), DC-039, DC-050, DC-054, DC-064, DC-078, DC-082
 - `docs/ux-overview.md` (§2 conventions, §9 the grammar), `docs/keyboard.md`
-- `tasks/162-one-focus-grammar.md`
+- `tasks/done/162-one-focus-grammar.md`
 - `src/wizard/{llm,tools}.rs`, `src/settings/{mod,subflow}.rs`,
   `src/setup/{llm,searxng,fetch}.rs`

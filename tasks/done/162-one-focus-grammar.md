@@ -95,4 +95,4 @@ selector — is card 163; the advisory test is card 164.)
 - `DECISIONS.md` / `DECISIONS-ARCHIVE.md` DC-114; `DECISIONS.md` DC-039, DC-050,
   DC-064, DC-078, DC-082
 - `docs/ux-overview.md` §9 (the grammar table)
-- `plans/114-interaction-grammar.md`
+- `plans/done/114-interaction-grammar.md`

@@ -88,4 +88,4 @@ under the cursor. The download row stays its own action (`Field::Download`).
 - `DECISIONS.md` / `DECISIONS-ARCHIVE.md` DC-114; `DECISIONS.md` DC-039,
   DC-064
 - `docs/ux-overview.md` §9 (the grammar table)
-- `plans/114-interaction-grammar.md`
+- `plans/done/114-interaction-grammar.md`

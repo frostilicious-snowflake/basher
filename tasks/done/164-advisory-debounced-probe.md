@@ -85,4 +85,4 @@ shown on the row. The mouse `[Test]` chip stays the manual re-check.
 - `DECISIONS.md` / `DECISIONS-ARCHIVE.md` DC-114; `DECISIONS.md` DC-037,
   DC-050
 - `docs/ux-overview.md` §9 (the grammar table)
-- `plans/114-interaction-grammar.md`
+- `plans/done/114-interaction-grammar.md`

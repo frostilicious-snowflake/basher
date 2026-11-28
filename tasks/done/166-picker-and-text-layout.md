@@ -77,4 +77,4 @@ DC-114 folds the picker and the text layout into the one surface grammar.
 
 - `DECISIONS.md` / `DECISIONS-ARCHIVE.md` DC-114; `DECISIONS.md` DC-064
 - `docs/ux-overview.md` §9 (the grammar)
-- `plans/114-interaction-grammar.md`
+- `plans/done/114-interaction-grammar.md`
