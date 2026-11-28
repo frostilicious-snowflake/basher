@@ -7,6 +7,38 @@ and this project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- **Basher 0.28.1.** Crystallized the project documentation: one owner per fact across `AGENTS.md`, `CONVENTIONS.md`, `DECISIONS.md` and `README.md`; the full ADR ledger moved to `DECISIONS-ARCHIVE.md`; and the README's detailed material moved to `docs/`.
+
+### Session — 2026-11-28 (docs crystallization: one owner per fact, a current-state DECISIONS, and a short README)
+
+The doc set had four overlapping owners: reading order and the file map lived in
+both `AGENTS.md` and `CONVENTIONS.md`, token tracking lived in both, the Decision
+Rule appeared twice in `AGENTS.md`, and `README.md` was a product manual,
+architecture note, configuration reference and build guide in one 498-line file.
+`DECISIONS.md` had grown to 1,083 lines and 112 ADRs with no current-state view,
+so an agent could read all of it and still not know what was true today.
+
+This pass gives each fact one owner. `AGENTS.md` is now the reading contract and
+the file map: it says what to read always, what to consult as needed, and what
+never to read end-to-end, and it keeps the invariants (one LLM client path, route
+before shell, configuration parity, the named portability seams, versioning, bug
+intake, tokens). `CONVENTIONS.md` owns process, adds a Doc Hygiene section and a
+documentation check to the Definition of Done, and no longer repeats the reading
+order or the file tree. `DECISIONS.md` is a ~250-line current-state document
+grouped by area, with a controlled status vocabulary, the main supersession
+chains and an ADR index. The full 112-ADR ledger moved verbatim to
+`DECISIONS-ARCHIVE.md` (numbers unchanged, so code and README citations still
+resolve). `README.md` is now a short front page; architecture, features,
+configuration, keyboard, building/distribution, troubleshooting and the roadmap
+live in `docs/` and `ROADMAP.md`. The five non-public synaps/saldo references
+were rewritten as generic rationale.
+
+Verified: `cargo fmt --check` clean; `cargo test --bin basher` 1572 passed, 1
+pre-existing failure (`sidecar::tests::sweep_reaps_an_orphaned_registry_entry`,
+also failing on clean 0.28.0), 4 ignored; all local documentation links resolve.
+
 ### Session — 2026-11-25 (task 160: the local model's load becomes visible, the RAM badge tells the truth, and the shutdown says goodbye — BR-032)
 
 Task 160 (0.28.0), the owner's four asks in one card. **The startup load is now
