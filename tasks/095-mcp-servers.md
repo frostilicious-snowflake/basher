@@ -2,7 +2,7 @@
 
 - **Type**: feature
 - **Phase**: Phase 3 — tool integration, the bucket DC-005 already called "the
-  MCP-style tool registry" (see `plans/initial-architecture-and-tasks.md`
+  MCP-style tool registry" (see `plans/done/initial-architecture-and-tasks.md`
   § Phase 3). Already on the README roadmap ("MCP tool server protocol support").
 - **Status**: **Scoped and locked — no implementation.** One gate before code:
   the MCP wire-protocol research session (the owner will schedule it). Every

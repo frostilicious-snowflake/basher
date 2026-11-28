@@ -1,7 +1,7 @@
 # Basher i18n glossary
 
 > Terminology the Swedish translation must keep consistent (task 078/079,
-> `plans/078-localization.md`). Feed this to the translator alongside the
+> `plans/done/078-localization.md`). Feed this to the translator alongside the
 > worklist. English is the source language; keep the English term in
 > parentheses the first time a translation is non-obvious only if it helps.
 

@@ -63,5 +63,5 @@ Owner test report on the task-015 settings flow: five root causes confirmed
 (no mouse in the wizard; config saved but never hot-applied; prompt advertises
 unregistered tools; SearXNG detection too narrow + the stock 403 JSON-API trap;
 hostile linear flow for quick tweaks). Task 026 = functional fixes (do first);
-task 027 = the approved single-page settings redesign (plans/027). These slot
+task 027 = the approved single-page settings redesign (plans/done/027). These slot
 ahead of the Phase B cards.

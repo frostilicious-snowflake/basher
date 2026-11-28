@@ -285,7 +285,7 @@ lands last (it runs a build).
 - DC-025 (portability tiers, named seams), DC-098 (the shell is resolved once;
   the agent knows its tool shell), DC-050 (settings parity), DC-034 (single
   self-contained artifact), DC-014 (sidecar).
-- `plans/060-cross-platform-builds.md` (the Windows tier-3 card this extends).
+- `plans/done/060-cross-platform-builds.md` (the Windows tier-3 card this extends).
 - `src/terminal/pty.rs` (the shell seam), `src/terminal/shell_integration.rs`
   (OSC 7), `src/sidecar/mod.rs` (`ai_shell_dialect`), `src/agent/prompt.rs`
   (the `shell_block`).

@@ -58,7 +58,7 @@ For the build prerequisites, the Windows alpha path, and shipping a binary to an
 - [`DECISIONS.md`](DECISIONS.md) — the current architecture and binding decisions at a glance.
 - [`DECISIONS-ARCHIVE.md`](DECISIONS-ARCHIVE.md) — the full ADR history, by DC number.
 - [`CHANGELOG.md`](CHANGELOG.md) — user-facing changes and session summaries.
-- [`tasks/`](tasks/) and [`plans/`](plans/) — active work items and feature plans.
+- [`tasks/`](tasks/) and [`plans/`](plans/) — active work items and feature plans; completed ones move to [`tasks/done/`](tasks/done/) and [`plans/done/`](plans/done/).
 - [`BUG_REPORTS.md`](BUG_REPORTS.md) — the bug inbox.
 
 ## License

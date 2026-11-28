@@ -231,7 +231,7 @@ separate idea), trace/`basher.log` lines, JSON keys, and shell command strings.
 > source, comments, FTL keys and dev artifacts — DC-007 governs *development*
 > language and is explicitly **not** a constraint on user-facing translations.
 > Alternatives (gettext, `rust-i18n`, `fluent-i18n`, `i18n-embed`) and why they
-> lose are recorded in `plans/078-localization.md`.
+> lose are recorded in `plans/done/078-localization.md`.
 
 (Write DC-066 when this slice lands — `DECISIONS.md` is not touched by the
 planning commit.)

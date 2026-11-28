@@ -20,7 +20,7 @@
 ## Sprints (a card series that shares one plan)
 
 A **sprint** is how a connected *series* of cards — a plan with a queue, like the
-card-142 extraction set (`plans/readability-audit.md`, cards 143–152) — lands
+card-142 extraction set (`plans/done/readability-audit.md`, cards 143–152) — lands
 without one large conflict at the end. One branch holds the whole series; `main`
 stays releasable, and unrelated work may continue on it.
 
@@ -50,7 +50,8 @@ stays releasable, and unrelated work may continue on it.
    sprint/<slug>`).
 7. **Record the sprint in its plan.** The `plans/<name>.md` doc that queued it
    carries the branch name, the card order and a checkbox per card; the plan is
-   the sprint board, updated as each card lands.
+   the sprint board, updated as each card lands. When the last card is in and the
+   series has merged to `main`, move the plan to `plans/done/`.
 
 **Nothing is suspended by a sprint.** One version bump per change (`AGENTS.md` §
 Versioning — the branch's individual bumps land together in the final merge), the
@@ -64,7 +65,7 @@ branch.
 
 ## Hard Rules
 
-- **Large work is scoped**: work affecting multiple files or a roadmap item is documented as a task card in `tasks/`; completed cards move to `tasks/done/`.
+- **Large work is scoped**: work affecting multiple files or a roadmap item is documented as a task card in `tasks/`; completed cards move to `tasks/done/`. A larger work item may carry a feature plan in `plans/`; when its cards are all done (or it is superseded), the plan moves to `plans/done/`.
 - **One LLM client path**: all AI calls go through a single abstraction (OpenAI-compatible `/chat/completions`). No direct HTTP calls to LLM providers from app code.
 - **Route before the shell**: the line router decides first — a command goes to the real shell, prose goes straight to the assistant, and only a command-shaped sentence or an unterminated quote asks. The real shell is still the executor for commands and the `command not found` (127) seam remains as a safety net (DC-044). This supersedes the original "always try the shell first" framing (DC-003).
 - **Configuration parity**: anything the onboarding wizard can set up must be editable from `:settings` afterwards. The wizard is the guided first-run path; the panel is the permanent surface. A new configurable option is not done until it has a `:settings` row/action, unless it is deliberately file-only and documented as such. See DC-050.
@@ -95,6 +96,7 @@ branch.
       feature bumps `y` and resets `z`)
 - [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
 - [ ] Task card moved to `tasks/done/`
+- [ ] If the card completed its plan, the plan is moved to `plans/done/`
 - [ ] **Working tree clean** — `git status --short` prints nothing when the
       session ends (the ignored runtime dirs `data/`, `dist/`, `target/`,
       `entry/`, `__pycache__/` do not count). A ticked checkbox on an already

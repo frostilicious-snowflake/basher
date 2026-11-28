@@ -10,6 +10,7 @@ and this project adheres to semantic versioning.
 ### Changed
 
 - **Basher 0.28.1.** Crystallized the project documentation: one owner per fact across `AGENTS.md`, `CONVENTIONS.md`, `DECISIONS.md` and `README.md`; the full ADR ledger moved to `DECISIONS-ARCHIVE.md`; and the README's detailed material moved to `docs/`.
+- Docs: added `plans/done/` to mirror `tasks/done/` and moved the eleven implemented/superseded plans into it, leaving only the live `113-windows-bash-shell` plan in `plans/`. The workflow is updated in `AGENTS.md`, `CONVENTIONS.md` and `README.md`; no version bump (docs-only).
 
 ### Session — 2026-11-28 (docs crystallization: one owner per fact, a current-state DECISIONS, and a short README)
 
