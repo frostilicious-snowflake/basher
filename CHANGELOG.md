@@ -9,6 +9,7 @@ and this project adheres to semantic versioning.
 
 ### Changed
 
+- **Basher 0.29.1.** The settings panel's SearXNG and page-fetching sub-flows are no longer separate mini-apps (plan 114, DC-114): they render as ordinary panel rows with the panel's own row vocabulary, focus grammar and one footer legend, and the bare `s`/`c` shortcuts are now visible action rows ("Turn web search off", "Connect to a server instead"). The shared `setup/{searxng,fetch}` state machines are unchanged.
 - **Basher 0.29.0.** The reachability check is now advisory and automatic (plan 114, DC-114): the global `Ctrl+T` is gone, a config you typed can always be saved (the connect screens and the panel gained an explicit save-anyway path), and a **debounced, keyless background probe** runs on commit and paints its result on the row — a failure is a warning, never a wall. The mouse `[Test]` chip remains the manual re-check.
 - **Basher 0.28.3.** A choice group has one selector (plan 114, DC-114): the wizard's mode radios and local-model list no longer respond to `←`/`→` — `↑`/`↓` (and `Tab`) move the highlight and `Enter` commits it.
 - **Basher 0.28.2.** One focus grammar, part 1 (plan 114, DC-114): `Tab`/`Shift+Tab` and `↑`/`↓` now walk the focus between rows on every surface (the wizard's `Tab`-to-end is undone), and `Home`/`End` jump to the first/last row.

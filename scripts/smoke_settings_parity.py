@@ -357,7 +357,7 @@ def main():
         session.send(ENTER)
         session.pump(0.5)
         subflow = session.wait_for(
-            lambda s: "basher — page fetching" in s.text(), timeout=10
+            lambda s: "how should Basher fetch pages?" in s.text(), timeout=10
         )
         checks.append(
             (
@@ -409,7 +409,8 @@ def main():
         )
         session.send(ENTER)
         closed = session.wait_for(
-            lambda s: "basher — page fetching" not in s.text()
+            lambda s: "how should Basher fetch pages?" not in s.text()
+            and "connect to a crawl4ai server" not in s.text()
             and "basher — settings" in s.text(),
             timeout=10,
         )

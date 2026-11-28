@@ -192,10 +192,6 @@ pub struct SettingsPanel {
     fetch_debounce: Debounce,
     /// The open sub-flow (`None` = the main view).
     subflow: Option<Subflow>,
-    /// The hovered sub-flow element (an option index).
-    subflow_hovered: Option<usize>,
-    /// The sub-flow scroll offset.
-    subflow_scroll: u16,
     /// The live context usage (used, total) for the usage ring.
     usage: Option<(usize, usize)>,
     /// The sidecar port when the service is running (Open Terminal row).
@@ -314,8 +310,6 @@ impl SettingsPanel {
             fetch_status: None,
             fetch_debounce: Debounce::new(),
             subflow: None,
-            subflow_hovered: None,
-            subflow_scroll: 0,
             usage,
             terminal_status,
             cached_bytes: llamacpp::real_cached_model_bytes(),
@@ -352,6 +346,12 @@ impl SettingsPanel {
     /// single source of truth for the renderer, the hit-test, and the keys).
     #[must_use]
     fn model(&self) -> PanelModel {
+        // DC-114 (card 165): a sub-flow is not a separate overlay — it is the
+        // panel's row model for as long as it is open, rendered and walked by
+        // the same renderer and grammar as the rest of the panel.
+        if let Some(subflow) = &self.subflow {
+            return subflow::model(subflow);
+        }
         let ai_on = self.draft.llm.mode != LlmMode::Disabled;
         let masked = "●".repeat(self.draft.llm.api_key.len().min(16));
         let key_hint = self.env_api_key.is_some().then(|| t("settings-env-key"));
@@ -769,6 +769,11 @@ impl SettingsPanel {
     /// The section is identified by its fixed index (0 AI, 1 Tools, 2
     /// Appearance, 3 General) so the titles stay localizable.
     fn section_state(&self, si: usize) -> Option<String> {
+        // A sub-flow's section title is a phase header, not a panel section —
+        // it carries no state word.
+        if self.subflow.is_some() {
+            return None;
+        }
         match si {
             0 => Some(match self.draft.llm.mode {
                 LlmMode::OpenAiCompatible => t("settings-state-endpoint"),
@@ -841,6 +846,16 @@ impl SettingsPanel {
             Some(RowAction::EditApiKey | RowAction::EditContext | RowAction::EditTextWidth) => {
                 t("settings-footer-edit")
             }
+            // The sub-flows share the panel's one legend (DC-114): the keys are
+            // the panel's, not a per-screen dialect.
+            Some(
+                RowAction::SubflowOption(_)
+                | RowAction::SubflowField(_)
+                | RowAction::SubflowPrimary
+                | RowAction::SubflowSkip
+                | RowAction::SubflowConnectInstead
+                | RowAction::SubflowClose,
+            ) => t("settings-sub-footer"),
             Some(RowAction::Save) => t("settings-footer-save"),
             Some(RowAction::Cancel) => t("settings-footer-cancel"),
             None => t("settings-footer-default"),
@@ -1323,18 +1338,42 @@ impl SettingsPanel {
                 self.draft.agent.approval_policy = self.draft.agent.approval_policy.cycle();
                 None
             }
+            // The sub-flow rows (DC-114, card 165): the panel's own `activate`
+            // dispatches them to the shared machine, so keys and mouse share
+            // one path exactly as they do on the main view.
+            Some(RowAction::SubflowOption(_))
+            | Some(RowAction::SubflowField(_))
+            | Some(RowAction::SubflowPrimary) => {
+                self.subflow_activate();
+                None
+            }
+            Some(RowAction::SubflowSkip) => {
+                self.subflow_intent(SetupIntent::Skip, fetch::Intent::Skip);
+                None
+            }
+            Some(RowAction::SubflowConnectInstead) => {
+                self.subflow_intent(SetupIntent::ConnectInstead, fetch::Intent::ConnectInstead);
+                self.subflow_focus_from_machine();
+                None
+            }
+            Some(RowAction::SubflowClose) => {
+                self.close_subflow();
+                None
+            }
             Some(RowAction::Save) => Some(self.save_outcome()),
             Some(RowAction::Cancel) => Some(SettingsOutcome::Cancelled),
             None => None,
         }
     }
 
-    /// Open a sub-flow: reset its hover/scroll and focus stays where it was
-    /// (the row that opened it).
+    /// Open a sub-flow: land the focus on the machine's current element (or
+    /// the first row) and scroll to the top. The panel owns the cursor; the
+    /// machine is told where it is before it is asked to act (DC-114, card
+    /// 165).
     fn open_subflow(&mut self, subflow: Subflow) {
         self.subflow = Some(subflow);
-        self.subflow_hovered = None;
-        self.subflow_scroll = 0;
+        self.scroll = 0;
+        self.subflow_focus_from_machine();
     }
 
     /// The focused row's action, if any.
@@ -1690,7 +1729,6 @@ impl SettingsPanel {
             None => return,
         };
         self.subflow = None;
-        self.subflow_hovered = None;
         let row = self
             .model()
             .flat_rows()
@@ -1702,14 +1740,46 @@ impl SettingsPanel {
         }
     }
 
-    /// Translate a sub-flow key into the shared intent and apply it, routing
-    /// to the open machine.
+    /// Keys of the open sub-flow. The sub-flow takes the panel's own grammar
+    /// (DC-114, card 165): `↑`/`↓`/`Tab`/`Home`/`End` walk its rows, `Enter`
+    /// activates the focused one, typing edits a focused text field, and `Esc`
+    /// steps back (or leaves). There is no bare-letter shortcut and no
+    /// per-screen hint dialect.
     fn handle_subflow_key(&mut self, key: KeyEvent) -> Option<SettingsOutcome> {
-        match &self.subflow {
-            Some(Subflow::Searxng(_)) => self.handle_searxng_key(key),
-            Some(Subflow::Fetch(_)) => self.handle_fetch_key(key),
-            None => None,
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc {
+            self.subflow_escape();
+            return None;
         }
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => {
+                self.move_focus(-1);
+                self.subflow_sync_machine_focus();
+            }
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.move_focus(-1);
+                self.subflow_sync_machine_focus();
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                self.move_focus(1);
+                self.subflow_sync_machine_focus();
+            }
+            KeyCode::Home => {
+                self.focus_edge(false);
+                self.subflow_sync_machine_focus();
+            }
+            KeyCode::End => {
+                self.focus_edge(true);
+                self.subflow_sync_machine_focus();
+            }
+            KeyCode::Enter => return self.activate(self.focus),
+            KeyCode::Backspace if self.subflow_field_focused() => self.subflow_input(None),
+            KeyCode::Char(c) if !ctrl && self.subflow_field_focused() => {
+                self.subflow_input(Some(c));
+            }
+            _ => {}
+        }
+        None
     }
 
     /// The immutable web-search machine, when it is the open sub-flow.
@@ -1728,166 +1798,73 @@ impl SettingsPanel {
         }
     }
 
-    /// Keys of the web-search sub-flow.
-    fn handle_searxng_key(&mut self, key: KeyEvent) -> Option<SettingsOutcome> {
-        if key.code == KeyCode::Esc {
-            // In the connect screen Esc steps back to the mode screen; every
-            // other phase leaves the sub-flow.
-            if matches!(
-                self.searxng_setup().map(|setup| &setup.phase),
-                Some(SetupPhase::Connect { .. })
-            ) {
-                self.apply_subflow_intent(SetupIntent::Back);
-            } else {
-                self.close_subflow();
-            }
-            return None;
+    /// `Esc` in a sub-flow: step back on an inner screen (the machine's own
+    /// `Back`), else leave the sub-flow.
+    fn subflow_escape(&mut self) {
+        let back = match &self.subflow {
+            Some(Subflow::Searxng(setup)) => matches!(setup.phase, SetupPhase::Connect { .. }),
+            Some(Subflow::Fetch(setup)) => matches!(
+                setup.phase,
+                fetch::Phase::Connect { .. } | fetch::Phase::Consent { .. }
+            ),
+            None => false,
+        };
+        if back {
+            self.subflow_intent(SetupIntent::Back, fetch::Intent::Back);
+            self.subflow_focus_from_machine();
+        } else {
+            self.close_subflow();
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let skip = matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'));
-        let intent = match self.searxng_setup().map(|setup| &setup.phase) {
-            Some(SetupPhase::Detecting) => {
-                if skip {
-                    SetupIntent::Skip
-                } else {
-                    SetupIntent::Noop
-                }
-            }
-            Some(SetupPhase::Mode { found, focus, .. }) => match key.code {
-                KeyCode::Up | KeyCode::BackTab => SetupIntent::MoveFocus(-1),
-                KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    SetupIntent::MoveFocus(-1)
-                }
-                KeyCode::Down | KeyCode::Tab => SetupIntent::MoveFocus(1),
-                // Home/End jump to the first/last option (DC-114).
-                KeyCode::Home => SetupIntent::MoveFocus(-(*focus as isize)),
-                KeyCode::End => {
-                    let count = searxng::mode_options(found.as_ref()).len() as isize;
-                    SetupIntent::MoveFocus(count - 1 - *focus as isize)
-                }
-                KeyCode::Enter => SetupIntent::Activate,
-                _ if skip => SetupIntent::Skip,
-                _ => SetupIntent::Noop,
-            },
-            Some(SetupPhase::Connect { .. }) => {
-                // DC-114: no `Ctrl+T` — the connect probe is automatic
-                // (debounced, armed on edits, fired by `tick`). `Ctrl+S` skips.
-                if ctrl && skip {
-                    SetupIntent::Skip
-                } else {
-                    match key.code {
-                        KeyCode::Enter => SetupIntent::Activate,
-                        KeyCode::Backspace => SetupIntent::Backspace,
-                        // One address field: every character belongs to it.
-                        KeyCode::Char(c) => SetupIntent::Input(c),
-                        _ => SetupIntent::Noop,
+    }
+
+    /// Apply an intent to whichever machine is open — one state machine per
+    /// tool, shared by keys and mouse (DC-050).
+    fn subflow_intent(&mut self, searxng: SetupIntent, fetch_i: fetch::Intent) {
+        match &self.subflow {
+            Some(Subflow::Searxng(_)) => self.apply_subflow_intent(searxng),
+            Some(Subflow::Fetch(_)) => self.apply_fetch_intent(fetch_i),
+            None => {}
+        }
+    }
+
+    /// `Enter` on a sub-flow row: point the machine at the focused row, run its
+    /// primary action, then re-land the focus on the new phase's own element (a
+    /// phase change makes a different row current).
+    fn subflow_activate(&mut self) {
+        self.subflow_sync_machine_focus();
+        self.subflow_intent(SetupIntent::Activate, fetch::Intent::Activate);
+        self.subflow_focus_from_machine();
+    }
+
+    /// Whether the focused sub-flow row is a text field (typing goes to it).
+    fn subflow_field_focused(&self) -> bool {
+        matches!(self.focused_action(), Some(RowAction::SubflowField(_)))
+    }
+
+    /// Route a character (`Some`) or a backspace (`None`) to the focused
+    /// sub-flow field, pointing the machine at it first, then re-arm the
+    /// debounced, advisory reachability probe (DC-114, card 164).
+    fn subflow_input(&mut self, c: Option<char>) {
+        self.subflow_sync_machine_focus();
+        match c {
+            Some(c) => self.subflow_intent(SetupIntent::Input(c), fetch::Intent::Input(c)),
+            None => self.subflow_intent(SetupIntent::Backspace, fetch::Intent::Backspace),
+        }
+        self.subflow_rearm_debounce();
+    }
+
+    /// Re-arm the debounced background probe from the connect field's value.
+    fn subflow_rearm_debounce(&mut self) {
+        match &self.subflow {
+            Some(Subflow::Searxng(setup)) => {
+                if let SetupPhase::Connect { address, .. } = &setup.phase {
+                    match searxng::base_url(address) {
+                        Some(url) => self.search_debounce.schedule(url, Instant::now()),
+                        None => self.search_debounce.cancel(),
                     }
                 }
             }
-            Some(SetupPhase::Consent { .. }) => match key.code {
-                KeyCode::Enter => SetupIntent::Activate,
-                _ if skip => SetupIntent::Skip,
-                _ => SetupIntent::Noop,
-            },
-            Some(SetupPhase::Installing { .. }) => {
-                if skip {
-                    SetupIntent::Skip
-                } else {
-                    SetupIntent::Noop
-                }
-            }
-            Some(SetupPhase::Success { .. }) => match key.code {
-                KeyCode::Enter => SetupIntent::Activate,
-                _ if skip => SetupIntent::Skip,
-                _ => SetupIntent::Noop,
-            },
-            Some(SetupPhase::Failed { .. }) => match key.code {
-                KeyCode::Enter => SetupIntent::Activate,
-                KeyCode::Char('c') | KeyCode::Char('C') => SetupIntent::ConnectInstead,
-                _ if skip => SetupIntent::Skip,
-                _ => SetupIntent::Noop,
-            },
-            None => SetupIntent::Noop,
-        };
-        let edited = matches!(intent, SetupIntent::Input(_) | SetupIntent::Backspace);
-        self.apply_subflow_intent(intent);
-        // DC-114: an address edit re-arms the debounced, advisory probe.
-        if edited {
-            let url = match &self.subflow {
-                Some(Subflow::Searxng(setup)) => match &setup.phase {
-                    SetupPhase::Connect { address, .. } => searxng::base_url(address),
-                    _ => None,
-                },
-                _ => None,
-            };
-            match url {
-                Some(url) => self.search_debounce.schedule(url, Instant::now()),
-                None => self.search_debounce.cancel(),
-            }
-        }
-        None
-    }
-
-    /// Keys of the page-fetching sub-flow.
-    fn handle_fetch_key(&mut self, key: KeyEvent) -> Option<SettingsOutcome> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let phase = self.fetch_setup()?.phase.clone();
-        // Whether the connect screen's text fields have the keyboard.
-        let typing_fields = matches!(phase, fetch::Phase::Connect { .. });
-        let intent = match key.code {
-            // Esc steps back out of the inner screens and leaves the sub-flow
-            // from the chooser (as the web-search sub-flow does).
-            KeyCode::Esc => {
-                if matches!(
-                    phase,
-                    fetch::Phase::Connect { .. } | fetch::Phase::Consent { .. }
-                ) {
-                    fetch::Intent::Back
-                } else {
-                    fetch::Intent::Close
-                }
-            }
-            KeyCode::Up | KeyCode::BackTab => fetch::Intent::MoveFocus(-1),
-            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                fetch::Intent::MoveFocus(-1)
-            }
-            KeyCode::Down | KeyCode::Tab => fetch::Intent::MoveFocus(1),
-            // Home/End jump to the first/last option (or field) — DC-114.
-            KeyCode::Home => match &phase {
-                fetch::Phase::Choosing { focus } => fetch::Intent::MoveFocus(-(*focus as isize)),
-                fetch::Phase::Connect { focus, .. } => match focus {
-                    fetch::Field::Address => fetch::Intent::None,
-                    fetch::Field::Token => fetch::Intent::MoveFocus(-1),
-                },
-                _ => fetch::Intent::None,
-            },
-            KeyCode::End => match &phase {
-                fetch::Phase::Choosing { focus } => {
-                    fetch::Intent::MoveFocus(fetch::MODES.len() as isize - 1 - *focus as isize)
-                }
-                fetch::Phase::Connect { focus, .. } => match focus {
-                    fetch::Field::Address => fetch::Intent::MoveFocus(1),
-                    fetch::Field::Token => fetch::Intent::None,
-                },
-                _ => fetch::Intent::None,
-            },
-            KeyCode::Enter => fetch::Intent::Activate,
-            KeyCode::Backspace => fetch::Intent::Backspace,
-            // DC-114: no `Ctrl+T` — the connect probe is automatic.
-            // On the connect screen the fields own the keyboard, so a letter is
-            // *input* — otherwise a token like `homelab_secret_token` would
-            // trip the `s`/`c` shortcuts and close the flow mid-typing.
-            KeyCode::Char('s') | KeyCode::Char('S') if !typing_fields => fetch::Intent::Skip,
-            KeyCode::Char('c') | KeyCode::Char('C') if !typing_fields => {
-                fetch::Intent::ConnectInstead
-            }
-            KeyCode::Char(c) if !ctrl => fetch::Intent::Input(c),
-            _ => fetch::Intent::None,
-        };
-        let edited = matches!(intent, fetch::Intent::Input(_) | fetch::Intent::Backspace);
-        self.apply_fetch_intent(intent);
-        if edited {
-            if let Some(setup) = self.fetch_setup() {
+            Some(Subflow::Fetch(setup)) => {
                 if let fetch::Phase::Connect { address, .. } = &setup.phase {
                     let url = fetch::base_url(address);
                     if url.is_empty() {
@@ -1897,8 +1874,107 @@ impl SettingsPanel {
                     }
                 }
             }
+            None => {}
         }
-        None
+    }
+
+    /// Point the open machine's own focus at the focused panel row. The panel
+    /// owns the cursor; the machine is told where it is before it acts — one
+    /// selector, not two (DC-114).
+    fn subflow_sync_machine_focus(&mut self) {
+        let Some(action) = self.focused_action() else {
+            return;
+        };
+        let delta: Option<isize> = match (&self.subflow, action) {
+            (Some(Subflow::Searxng(setup)), RowAction::SubflowOption(target)) => {
+                match &setup.phase {
+                    SetupPhase::Mode { found, focus, .. } => {
+                        let count = searxng::mode_options(found.as_ref()).len().max(1) as isize;
+                        Some((target as isize - *focus as isize).rem_euclid(count))
+                    }
+                    _ => None,
+                }
+            }
+            (Some(Subflow::Fetch(setup)), RowAction::SubflowOption(target)) => match &setup.phase {
+                fetch::Phase::Choosing { focus } => {
+                    let count = fetch::MODES.len() as isize;
+                    Some((target as isize - *focus as isize).rem_euclid(count))
+                }
+                _ => None,
+            },
+            (Some(Subflow::Fetch(setup)), RowAction::SubflowField(target)) => match &setup.phase {
+                fetch::Phase::Connect { focus, .. } => {
+                    let current = match focus {
+                        fetch::Field::Address => 0isize,
+                        fetch::Field::Token => 1,
+                    };
+                    Some(target as isize - current)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(delta) = delta {
+            if delta != 0 {
+                self.subflow_intent(
+                    SetupIntent::MoveFocus(delta),
+                    fetch::Intent::MoveFocus(delta),
+                );
+            }
+        }
+    }
+
+    /// Land the panel focus on the open machine's current element (its option
+    /// or field), falling back to the first focusable row. A no-op when no
+    /// sub-flow is open.
+    fn subflow_focus_from_machine(&mut self) {
+        if self.subflow.is_none() {
+            return;
+        }
+        let Some(target) = self.subflow_machine_row() else {
+            self.subflow_focus_first();
+            return;
+        };
+        let rows = self.model().flat_rows();
+        match rows.iter().position(|row| row.action == Some(target)) {
+            Some(r) => {
+                self.focus = r;
+                self.ensure_visible(r);
+            }
+            None => self.subflow_focus_first(),
+        }
+    }
+
+    /// The row action that mirrors the open machine's own focus (its option or
+    /// field), or `None` for a phase with no machine focus.
+    fn subflow_machine_row(&self) -> Option<RowAction> {
+        match &self.subflow {
+            Some(Subflow::Searxng(setup)) => match &setup.phase {
+                SetupPhase::Mode { focus, .. } => Some(RowAction::SubflowOption(*focus)),
+                _ => None,
+            },
+            Some(Subflow::Fetch(setup)) => match &setup.phase {
+                fetch::Phase::Choosing { focus } => Some(RowAction::SubflowOption(*focus)),
+                fetch::Phase::Connect { focus, .. } => Some(RowAction::SubflowField(match focus {
+                    fetch::Field::Address => 0,
+                    fetch::Field::Token => 1,
+                })),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Focus the first focusable row of the open sub-flow (a no-op when none).
+    fn subflow_focus_first(&mut self) {
+        if self.subflow.is_none() {
+            return;
+        }
+        let rows = self.model().flat_rows();
+        if let Some(r) = rows.iter().position(|row| row.action.is_some()) {
+            self.focus = r;
+            self.ensure_visible(r);
+        }
     }
 
     /// Apply a shared intent to the web-search machine (keys and mouse share
@@ -1960,96 +2036,6 @@ impl SettingsPanel {
                 }
             }
             fetch::HostAction::TestConnect { url, token } => fetch::spawn_test(url, token),
-        }
-    }
-
-    /// Click on a sub-flow option: sync the machine's focus to it, then
-    /// activate. Routes to the open machine.
-    fn subflow_click_option(&mut self, option: usize) {
-        match &self.subflow {
-            Some(Subflow::Searxng(_)) => self.subflow_click_searxng_option(option),
-            Some(Subflow::Fetch(_)) => self.subflow_click_fetch_option(option),
-            None => {}
-        }
-    }
-
-    /// Click on a web-search option row.
-    fn subflow_click_searxng_option(&mut self, option: usize) {
-        if let Some(Subflow::Searxng(setup)) = self.subflow.as_mut() {
-            if let SetupPhase::Mode { found, focus, .. } = &setup.phase {
-                let count = searxng::mode_options(found.as_ref()).len().max(1);
-                if *focus != option {
-                    let delta = (option as isize - *focus as isize).rem_euclid(count as isize);
-                    searxng::setup_handle(setup, &mut self.draft, SetupIntent::MoveFocus(delta));
-                }
-            }
-        }
-        self.apply_subflow_intent(SetupIntent::Activate);
-    }
-
-    /// Click on a page-fetching option row. The fetch machine's `MoveFocus`
-    /// moves one place at a time, so walk to the clicked option (`MODES` is
-    /// three long).
-    fn subflow_click_fetch_option(&mut self, option: usize) {
-        for _ in 0..fetch::MODES.len() {
-            if self.focused_fetch_option() == Some(option) {
-                break;
-            }
-            self.apply_fetch_intent(fetch::Intent::MoveFocus(1));
-        }
-        self.apply_fetch_intent(fetch::Intent::Activate);
-    }
-
-    /// The focused option of the page-fetching chooser, if it is open.
-    fn focused_fetch_option(&self) -> Option<usize> {
-        match &self.subflow {
-            Some(Subflow::Fetch(setup)) => match &setup.phase {
-                fetch::Phase::Choosing { focus } => Some(*focus),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// The focused field of the page-fetching connect screen (0 = address,
-    /// 1 = API key).
-    fn focused_fetch_field(&self) -> Option<usize> {
-        match &self.subflow {
-            Some(Subflow::Fetch(setup)) => match &setup.phase {
-                fetch::Phase::Connect { focus, .. } => Some(match focus {
-                    fetch::Field::Address => 0,
-                    fetch::Field::Token => 1,
-                }),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// Click on a sub-flow connect field: focus it.
-    fn subflow_click_field(&mut self, index: usize) {
-        match &self.subflow {
-            // The web-search connect screen has one field, which always has
-            // the focus.
-            Some(Subflow::Searxng(_)) => {}
-            Some(Subflow::Fetch(_)) => {
-                for _ in 0..2 {
-                    if self.focused_fetch_field() == Some(index) {
-                        break;
-                    }
-                    self.apply_fetch_intent(fetch::Intent::MoveFocus(1));
-                }
-            }
-            None => {}
-        }
-    }
-
-    /// Click on the skip row: leave the tool off, from either machine.
-    fn subflow_skip(&mut self) {
-        match &self.subflow {
-            Some(Subflow::Searxng(_)) => self.apply_subflow_intent(SetupIntent::Skip),
-            Some(Subflow::Fetch(_)) => self.apply_fetch_intent(fetch::Intent::Skip),
-            None => {}
         }
     }
 
@@ -2268,9 +2254,9 @@ impl SettingsPanel {
     /// over the same target — the topbar dirty-repaint convention).
     #[must_use]
     pub fn handle_mouse(&mut self, event: &MouseEvent) -> MouseResult {
-        if self.subflow.is_some() {
-            return self.handle_subflow_mouse(event);
-        }
+        // One path for every surface: `model()` already returns the open
+        // sub-flow's rows, so a sub-flow click is focus + activate, exactly as
+        // on the main view (DC-114, card 165).
         let model = self.model();
         let lay = layout::layout(self.size.0, self.size.1, &model, self.scroll);
         // The layout is computed for the frame's inner rect (the border takes
@@ -2311,70 +2297,6 @@ impl SettingsPanel {
                 let hovered = lay.hover(x, y);
                 if hovered != self.hovered {
                     self.hovered = hovered;
-                    MouseResult::Changed
-                } else {
-                    MouseResult::Unchanged
-                }
-            }
-            _ => MouseResult::Unchanged,
-        }
-    }
-
-    /// Translate a mouse event while a sub-flow is open (routes to the open
-    /// machine through the panel-owned [`Subflow`]).
-    fn handle_subflow_mouse(&mut self, event: &MouseEvent) -> MouseResult {
-        let Some(subflow) = self.subflow.as_ref() else {
-            return MouseResult::Unchanged;
-        };
-        let lines = subflow::build_lines(subflow);
-        let lay = subflow::layout_subflow(self.size.0, self.size.1, &lines, self.subflow_scroll);
-        // The sub-flow lays out in the frame's inner rect too (the border
-        // takes one column and one row on each side).
-        let x = event.column.saturating_sub(1);
-        let y = event.row.saturating_sub(1);
-        match event.kind {
-            MouseEventKind::ScrollUp => {
-                self.subflow_scroll = self.subflow_scroll.saturating_sub(2);
-                MouseResult::Changed
-            }
-            MouseEventKind::ScrollDown => {
-                self.subflow_scroll = self.subflow_scroll.saturating_add(2);
-                MouseResult::Changed
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                match lay.hit_test(&lines, x, y) {
-                    subflow::SubflowHit::Cancel => {
-                        self.close_subflow();
-                        MouseResult::Changed
-                    }
-                    // The skip row: same effect as `s`.
-                    subflow::SubflowHit::Skip => {
-                        self.subflow_skip();
-                        MouseResult::Changed
-                    }
-                    // An option row: click = focus + activate (the key
-                    // equivalent is ↑/↓ + Enter).
-                    subflow::SubflowHit::Option(i) => {
-                        self.subflow_hovered = None;
-                        self.subflow_click_option(i);
-                        MouseResult::Changed
-                    }
-                    // A connect field: clicking it focuses it.
-                    subflow::SubflowHit::Field(i) => {
-                        self.subflow_click_field(i);
-                        MouseResult::Changed
-                    }
-                    subflow::SubflowHit::None => MouseResult::Unchanged,
-                }
-            }
-            MouseEventKind::Moved => {
-                let hit = lay.hit_test(&lines, x, y);
-                let hovered = match hit {
-                    subflow::SubflowHit::Option(i) => Some(i),
-                    _ => None,
-                };
-                if hovered != self.subflow_hovered {
-                    self.subflow_hovered = hovered;
                     MouseResult::Changed
                 } else {
                     MouseResult::Unchanged
@@ -2517,22 +2439,6 @@ impl SettingsPanel {
         let (block, inner) = panel_frame(area);
         f.render_widget(block, area);
         self.size = (inner.width, inner.height);
-
-        if let Some(subflow) = &self.subflow {
-            let lines = subflow::build_lines(subflow);
-            let lay =
-                subflow::layout_subflow(inner.width, inner.height, &lines, self.subflow_scroll);
-            subflow::render_subflow(
-                f,
-                subflow,
-                &lines,
-                &lay,
-                self.subflow_hovered,
-                inner.x,
-                inner.y,
-            );
-            return;
-        }
 
         let model = self.model();
         let rows = model.flat_rows();
@@ -2697,9 +2603,13 @@ impl SettingsPanel {
             base,
         );
         // Clip the label to its column so a long label never runs into the
-        // value/hint column (task 059 added wider labels).
-        let label_max = lay.value_x.saturating_sub(5) as usize;
-        draw_clipped(f, x0.saturating_add(4), y + y0, &row.label, label_max, base);
+        // value/hint column (task 059 added wider labels). A Choice row is the
+        // whole line (its label is an option), so it draws its own label in the
+        // match below.
+        if row.kind != RowKind::Choice {
+            let label_max = lay.value_x.saturating_sub(5) as usize;
+            draw_clipped(f, x0.saturating_add(4), y + y0, &row.label, label_max, base);
+        }
         // A row with a `[Test]` button ends at its left edge: the value and the
         // hint must stop short of it, or the two collide (task 075). The edge
         // is the frame's inner right when the row carries no button.
@@ -2707,6 +2617,21 @@ impl SettingsPanel {
             .test_rect(r)
             .map_or(inner_width, |rect| rect.x.saturating_sub(2));
         match row.kind {
+            RowKind::Choice => {
+                // A choice option (DC-114): the label spans the row — option
+                // lists run wider than the label column — and the note follows,
+                // dimmed. `Enter` commits it; the focus bar is the highlight.
+                let x = x0.saturating_add(4);
+                let max = text_right.saturating_sub(4) as usize;
+                draw_clipped(f, x, y + y0, &row.label, max, base);
+                if let Some(note) = &row.hint {
+                    let nx = 4u16
+                        .saturating_add(row.label.chars().count() as u16)
+                        .saturating_add(3);
+                    let nmax = text_right.saturating_sub(nx) as usize;
+                    draw_clipped(f, x0.saturating_add(nx), y + y0, note, nmax, dim_style());
+                }
+            }
             RowKind::Toggle => {
                 let chip = if row.on {
                     t("settings-toggle-on")
@@ -3936,7 +3861,10 @@ mod tests {
     }
 
     #[test]
-    fn fetch_subflow_skip_disables_from_every_phase() {
+    fn fetch_subflow_turn_off_row_disables_from_every_phase() {
+        // DC-114: the old bare `s` is a visible "Turn page fetching off" row
+        // now — the last focusable row in every phase (or the `Off` option on
+        // the chooser). `End` lands on it; `Enter` disables and closes.
         for phase in [
             fetch::Phase::Choosing { focus: 0 },
             fetch::Phase::Consent {
@@ -3963,7 +3891,8 @@ mod tests {
                     progress: None,
                 },
             );
-            press(&mut p, KeyCode::Char('s'));
+            press(&mut p, KeyCode::End);
+            press(&mut p, KeyCode::Enter);
             assert!(p.subflow.is_none(), "phase {phase:?} did not close");
             assert!(!p.draft.tools.fetch.enabled, "phase {phase:?}");
         }
@@ -4081,7 +4010,8 @@ mod tests {
     }
 
     #[test]
-    fn subflow_skip_closes_and_disables_from_every_phase() {
+    fn subflow_turn_off_row_closes_and_disables_from_every_phase() {
+        // DC-114: the old bare `s` is the visible "Turn web search off" row.
         for phase in [
             SetupPhase::Detecting,
             SetupPhase::Consent {
@@ -4104,7 +4034,8 @@ mod tests {
             let mut p = panel();
             p.draft.tools.searxng.enabled = true;
             open_searxng(&mut p, SearxngSetup::with_paths(phase.clone(), None, false));
-            press(&mut p, KeyCode::Char('s'));
+            press(&mut p, KeyCode::End);
+            press(&mut p, KeyCode::Enter);
             assert!(p.subflow.is_none(), "phase {phase:?} did not close");
             assert!(!p.draft.tools.searxng.enabled, "phase {phase:?}");
         }

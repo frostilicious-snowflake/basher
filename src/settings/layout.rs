@@ -17,6 +17,11 @@ pub enum RowKind {
     Text,
     /// A one-shot action ("Set up SearXNG…", "Save", "Cancel").
     Action,
+    /// A choice option in a group (the mode radios, a sub-flow's option
+    /// list): the whole row is the label (option lists run longer than the
+    /// label column), the note follows dimmed, and `Enter` commits it
+    /// (DC-114: `↑`/`↓` highlight, `Enter` chooses — `←`/`→` does nothing).
+    Choice,
     /// A read-only status line (not focusable).
     Info,
 }
@@ -78,6 +83,23 @@ pub enum RowAction {
     /// confirm all → auto). Task 109, DC-096: the persistent form of `:go`,
     /// saved with the rest of the draft and applied on Save.
     CycleApprovalPolicy,
+    /// Sub-flow (DC-114, card 165): a choice option — `Enter` commits option
+    /// `usize` of the open machine's option list.
+    SubflowOption(usize),
+    /// Sub-flow: a text field — typing edits field `usize` of the open
+    /// machine (the panel routes characters to the machine's `Input`).
+    SubflowField(usize),
+    /// Sub-flow: the phase's primary action (`Enter`) — install, save the
+    /// typed address, retry, or finish.
+    SubflowPrimary,
+    /// Sub-flow: leave the tool off ("Turn web search off"); the visible
+    /// equivalent of the old bare `s`.
+    SubflowSkip,
+    /// Sub-flow: connect to a server instead of installing; the visible
+    /// equivalent of the old bare `c`.
+    SubflowConnectInstead,
+    /// Sub-flow: leave the sub-flow, back to the panel.
+    SubflowClose,
     /// Save the draft (hot-reload, no restart).
     Save,
     /// Cancel: discard the draft.
@@ -261,6 +283,9 @@ fn value_column_x(rows: &[SettingsRow], width: u16) -> u16 {
     const VALUE_RESERVE: u16 = 24;
     let longest = rows
         .iter()
+        // A Choice row is the whole line (its label is an option, not a
+        // label-column entry), so it never drives the value column.
+        .filter(|row| row.kind != RowKind::Choice)
         .map(|row| row.label.chars().count() as u16)
         .max()
         .unwrap_or(0);
