@@ -48,11 +48,11 @@ Order notes:
 
 ## Definition of done (plan)
 
-- [ ] Each card implemented and verified (`cargo test --bin basher`,
+- [x] Each card implemented and verified (`cargo test --bin basher`,
       `cargo fmt --check`, the touched `scripts/smoke_*.py`), committed with its
       version bump and CHANGELOG `[Unreleased]` bullet, and its card moved to
       `tasks/done/`.
-- [ ] The branch pushed after every card, and `main` merged into it per card
+- [x] The branch pushed after every card, and `main` merged into it per card
       (CONVENTIONS § Sprints).
 - [ ] The owner verifies on Linux; macOS/Windows deferred to the tier-2 gate.
 - [ ] Plan moved to `plans/done/` when the series lands on `main`.
