@@ -99,6 +99,7 @@ app-ai-is-not-configured-2 = AI är inte konfigurerad
 app-the-terminal-is-too-narrow-for-the-2 = terminalen är för smal för sidopanelen (behöver { $PANEL_MIN_TERMINAL_COLS } kolumner)
 app-answer-the-approval-first-y-n-d = svara på godkännandet först (y/N/d/a)
 app-a-turn-is-already-running-wait-for = en tur körs redan — vänta tills den är klar
+app-nothing-can-take-a-paste-right-now = inget kan ta emot en inklistring just nu — ingen prompt har fokus
 app-unknown-built-in-command-name-press-f1 = okänt inbyggt kommando '{ $name }' — tryck F1 för kommandolistan
 app-that-command-belongs-to-the-shell-prompt = det kommandot tillhör shell-prompten — Esc återgår till appen
 app-a-turn-is-running-esc-stops-it-2 = en tur körs — Esc stoppar den först, sedan öppnas inställningar

@@ -89,12 +89,41 @@ Acceptance criteria:
 
 ## Definition of done
 
-- [ ] Code written and run (smoke verified)
-- [ ] All affected tests pass
-- [ ] CONVENTIONS.md rules respected (no `unwrap`)
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bumped (bugfix)
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run (smoke verified)
+- [x] All affected tests pass
+- [x] CONVENTIONS.md rules respected (no `unwrap`)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bumped (bugfix)
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (as built, 2026-11-28)
+
+- **One pure policy.** The `Event::Paste` branch is now a single decision,
+  `input::paste_target(gates_open, panel_focused, owner, turn_running, ai_mode)`
+  → `PasteTarget`, added in `src/input/mod.rs` beside `from_paste` and
+  `key_ownership`. It mirrors the key router's precedence: an open gate
+  (`Swallowed`), the focused panel (`Panel`), then the tty's owner — an app or a
+  foreground program gets raw bytes (`Raw`, no mirror), the shell line gets raw
+  bytes + a mirror (`ShellLine`), AI mode its editor (`AiEditor`), and during a
+  turn the human lane (`Lane`). The event loop in `src/app.rs` matches on it.
+- **The turn target.** During a turn Basher owns the prompt row, so the paste
+  lands in `app.human.editor` (task 110). A turn running over a full-screen app
+  or a foreground program has no surface that can take the paste, so it is
+  **refused with a notice** (`app-nothing-can-take-a-paste-right-now`, en + sv)
+  rather than written into a program the user is not interacting with — the
+  card's `## Resolved` choice ("else a notice"), and never silent (`BR-002`).
+- **No regression.** The gate list is unchanged (exit/go/quote/approval-deferred
+  swallow); app mode, a foreground program and the shell line behave exactly as
+  before (the tests spell out the whole table).
+- **Tests.** `input::tests::the_paste_target_mirrors_the_key_ownership` covers
+  every row. `scripts/smoke_human_lane.py` gained session E (`run_session_paste`):
+  a bracketed paste (`ESC [ 200 ~ … ESC [ 201 ~`) mid-turn lands in the lane with
+  its CRLF collapsed to one space, and never reaches the shell's line — 18/18
+  checks pass on Linux (no sidecar needed; the turn is a plain prose ask).
+- **Pre-existing, not chased:** `scripts/smoke_interactive.py`'s tab-completion
+  check fails on this environment on the clean tree too (the harness runs against
+  the real shell, whose completion differs from `PROMPT>`).
+
 
 ## References
 

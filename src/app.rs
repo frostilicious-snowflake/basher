@@ -1977,46 +1977,63 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     }
                 }
                 Event::Paste(text) => {
-                    if app.exit_choice.is_some()
-                        || app.go_choice.is_some()
-                        || app.quote_choice.is_some()
-                        || app.approval_deferred
-                    {
-                        // An open choice owns the keyboard (DC-020, task 084),
-                        // and a deferred gate must not let pasted text confirm
-                        // something inside a program or an app (task 108,
-                        // DC-093): text pasted under either must not land in
-                        // the shell line, the AI editor or the owner's PTY.
-                    } else if app.turn.is_none() {
-                        if app.panel_open && app.panel_focus == PaneFocus::Panel {
+                    // One policy decides where the paste lands (task 127,
+                    // DC-095): the same precedence the key router uses, so a
+                    // paste and a keystroke never disagree about who owns the
+                    // keyboard. A paste during a turn lands in the human lane
+                    // (BR-002) instead of being silently discarded.
+                    match crate::input::paste_target(
+                        app.exit_choice.is_some()
+                            || app.go_choice.is_some()
+                            || app.quote_choice.is_some()
+                            || app.approval_deferred,
+                        app.panel_open && app.panel_focus == PaneFocus::Panel,
+                        app.tty_owner(),
+                        app.turn.is_some(),
+                        app.ai_mode,
+                    ) {
+                        crate::input::PasteTarget::Swallowed => {
+                            // An open choice owns the keyboard (DC-020, task
+                            // 084), and a deferred gate must not let pasted
+                            // text confirm something inside a program or an
+                            // app (task 108, DC-093): text pasted under
+                            // either must not land in the shell line, the AI
+                            // editor or the owner's PTY.
+                        }
+                        crate::input::PasteTarget::Panel => {
                             // The panel has focus (task 058): the paste goes
                             // into its prompt, never into the app's PTY.
                             app.panel_editor.insert_paste(&text);
                             app.dirty = true;
-                        } else if app.app_owns_screen {
-                            // A full-screen app owns the screen (task 057):
-                            // the paste is raw app input, never AI-editor
-                            // text — even when AI mode was left on before
-                            // the app started. No ghost bookkeeping either.
-                            if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
-                                writer.write(&bytes)?;
-                            }
-                        } else if !app.shell_foreground {
-                            // A foreground program owns the tty (task 098):
-                            // the paste is its input — forward it verbatim
-                            // and mirror nothing, so a pasted password can
-                            // never reach the assistant (neither the router
-                            // nor ghost text).
-                            if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
-                                writer.write(&bytes)?;
-                            }
-                        } else if app.ai_mode {
+                        }
+                        crate::input::PasteTarget::Lane => {
+                            // A turn is running (task 127, DC-095): the paste
+                            // lands in the human lane, the surface that owns
+                            // the keyboard while the turn works. Newlines
+                            // collapse to spaces (task 110).
+                            app.human.editor.insert_paste(&text);
+                            app.dirty = true;
+                        }
+                        crate::input::PasteTarget::AiEditor => {
                             // AI mode: the paste goes into the editor, not
                             // the shell (newlines collapse to spaces).
                             app.editor.insert_paste(&text);
                             app.dirty = true;
-                        } else if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
-                            writer.write(&bytes)?;
+                        }
+                        crate::input::PasteTarget::Raw => {
+                            // A full-screen app (task 057) or a foreground
+                            // program (task 098) owns the tty: the paste is
+                            // its input, forwarded verbatim and mirrored
+                            // nowhere, so a pasted password can never reach
+                            // the assistant. No ghost bookkeeping either.
+                            if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
+                                writer.write(&bytes)?;
+                            }
+                        }
+                        crate::input::PasteTarget::ShellLine => {
+                            if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
+                                writer.write(&bytes)?;
+                            }
                             // A bracketed paste is text the shell's readline
                             // inserts at the cursor: mirror it so the
                             // pre-shell intent routing (DC-044) sees the
@@ -2026,6 +2043,17 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             // A paste reaches the shell (task 018): dismiss
                             // any suggestion and cancel an in-flight one.
                             app.ghost_input_changed();
+                        }
+                        crate::input::PasteTarget::Refused => {
+                            // Nothing can take the paste right now (a turn is
+                            // running over an app or a foreground program):
+                            // refuse it with a notice rather than swallow it
+                            // (BR-002). The user re-pastes once focused.
+                            app.notice = Some((
+                                crate::i18n::t("app-nothing-can-take-a-paste-right-now").to_owned(),
+                                Instant::now(),
+                            ));
+                            app.dirty = true;
                         }
                     }
                 }

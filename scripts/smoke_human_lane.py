@@ -10,11 +10,13 @@ agent's `run_command` waits for, and a stop keeps the queue.
 Four sessions, one per surface:
 
   A. The lane itself: typing during a turn echoes in the lane and the PTY
-     receives nothing until Enter (a); the shell command typed in the lane
-     runs *during* the turn (b); the lease makes the agent's next command
-     wait for the user's own (e) — proved with a file only the user's command
-     creates, which the agent's `cat` reads; two assistant lines are queued,
-     counted in the strip, and run after the commit in order (c).
+     receives nothing until Enter (a); a bracketed paste during the turn
+     lands in the lane with its newlines collapsed (h, task 127); the shell
+     command typed in the lane runs *during* the turn (b); the lease makes
+     the agent's next command wait for the user's own (e) — proved with a
+     file only the user's command creates, which the agent's `cat` reads; two
+     assistant lines are queued, counted in the strip, and run after the
+     commit in order (c).
   B. A stop: the queue survives it and is offered (`│ queued: …` + the strip
      count), `Esc` never kills the command the *user* is running (d), and a
      `:`-command typed into the active lane runs its built-in instead of
@@ -23,6 +25,8 @@ Four sessions, one per surface:
      the commit writes.
   D. The lane used and emptied: the *same* rows as C, byte for byte — the
      lane's text never leaks into the commit (f).
+  E. A bracketed paste during a turn: the text lands in the lane with its
+     newlines collapsed, and never reaches the shell's line (h, task 127).
 
 Needs the pinned service to be installable (network on the first run, uv cache
 afterwards) — the lease only exists for the sidecar's `run_command`. Stub LLM
@@ -475,6 +479,52 @@ def run_session_b(checks):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def run_session_paste(checks):
+    """(h) A bracketed paste during a turn lands in the human lane, its
+    newlines collapsed (task 127, BR-002) — never silently dropped.
+
+    Needs no sidecar: the turn is a plain prose ask the stub answers with
+    text, so the lane is the only surface the paste can reach."""
+    root = tempfile.mkdtemp(prefix="basher-human-lane-paste-")
+    stub = LaneStub([("delay", 12.0), ("text", "PASTE-TURN-DONE")])
+    session = session_for(os.path.join(root, "p"), stub)
+    try:
+        session.wait_for(lambda s: "PROMPT>" in s.text(), timeout=15)
+        session.send("do the thing\r")
+        session.wait_for(lambda s: "▌ do the thing" in s.text(), timeout=20)
+
+        # A bracketed paste (Ctrl+Shift+V) mid-turn: the CRLF inside collapses
+        # to one space, and the text appears in the lane rather than vanishing.
+        session.send("\x1b[200~pasted-line-one\r\npasted-line-two\x1b[201~")
+        pasted = session.wait_for(
+            lambda s: "▌ you: pasted-line-one pasted-line-two" in s.text(),
+            timeout=10,
+        )
+        text = session.text()
+        checks.append(
+            (
+                "h: a bracketed paste during a turn lands in the lane",
+                pasted,
+                text[-500:],
+            )
+        )
+        # The PTY never saw the pasted text (it is the lane's, not the shell's).
+        checks.append(
+            (
+                "h: the pasted text never reached the shell's line",
+                "PROMPT> pasted-line-one" not in text,
+                text[-500:],
+            )
+        )
+    finally:
+        try:
+            session.quit()
+        except OSError:
+            pass
+        stub.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def scripted_turn_rows(root, use_lane):
     """One identical scripted turn, with or without the lane in use; returns
     the rows its commit wrote."""
@@ -544,6 +594,7 @@ def main():
     checks = []
     run_session_a(checks)
     run_session_b(checks)
+    run_session_paste(checks)
     run_control_sessions(checks)
 
     ok = True

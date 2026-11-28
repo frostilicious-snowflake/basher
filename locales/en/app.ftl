@@ -83,6 +83,7 @@ app-ai-is-not-configured-2 = AI is not configured
 app-the-terminal-is-too-narrow-for-the-2 = the terminal is too narrow for the side panel (needs { $PANEL_MIN_TERMINAL_COLS } columns)
 app-answer-the-approval-first-y-n-d = answer the approval first (y/N/d/a)
 app-a-turn-is-already-running-wait-for = a turn is already running — wait for it to finish
+app-nothing-can-take-a-paste-right-now = nothing can take a paste right now — no prompt has focus
 app-unknown-built-in-command-name-press-f1 = unknown built-in command '{ $name }' — press F1 for the command list
 app-that-command-belongs-to-the-shell-prompt = that command belongs to the shell prompt — Esc returns to the app
 app-a-turn-is-running-esc-stops-it-2 = a turn is running — Esc stops it first, then settings opens
