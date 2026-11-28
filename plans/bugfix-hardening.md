@@ -30,7 +30,7 @@ Landed (one version bump per card):
 - [x] 135 — `[llm]` give the compaction summary a generation-sized budget (0.29.5)
 - [x] 127 — `[input]` route a mid-turn paste to the lane or refuse it with a notice (0.29.6)
 - [x] 128 — `[input]` show the exact text in the stale-Enter ask gate (0.29.7)
-- [ ] 129
+- [x] 129 — `[app]` harden the grid-recovery fallback anchor against a wrapped continuation (0.29.8)
 - [ ] 155
 - [ ] 161
 - [ ] 130

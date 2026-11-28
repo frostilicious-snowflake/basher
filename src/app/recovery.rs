@@ -5,6 +5,7 @@
 
 use std::time::Instant;
 
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::cell::Flags;
 
 use crate::input::editor::char_width;
@@ -133,7 +134,9 @@ pub(crate) struct RecoveredLine {
 /// in wrap order, prompt prefix stripped, taken up to the cursor — are the
 /// line bash is about to execute. The anchor is the settled prompt captured in
 /// every mode (task 159, DC-112) when it is known, otherwise the nearest row at
-/// or above the cursor that carries a shell-prompt marker (`$`, `%`, `>`, `#`).
+/// or above the cursor that both carries a shell-prompt marker (`$`, `%`, `>`,
+/// `#`) and begins the logical line (task 129) — a wrapped continuation row is
+/// never a prompt row.
 ///
 /// Nothing here is authoritative when the anchor cannot be found: the caller
 /// must ask rather than forward (`anchor_found == false`, or an empty `text`).
@@ -143,6 +146,7 @@ pub(crate) fn recover_line_from_grid(
 ) -> RecoveredLine {
     let term = state.term();
     let offset = term.grid().display_offset();
+    let term_width = term.grid().columns();
     // `input_needs_wrap` is readline's wrap-pending bit: with it set the
     // cursor sits *on* the last printed cell of the row (the next char wraps),
     // so that cell is part of the line.
@@ -190,11 +194,16 @@ pub(crate) fn recover_line_from_grid(
             }
         }
     }
-    // Fallback anchor: the nearest row at or above the cursor with a shell
-    // prompt marker.
+    // Fallback anchor: the nearest row at or above the cursor that carries a
+    // shell prompt marker, provided that row *begins* the logical line (task
+    // 129): a wrapped continuation row whose typed text contains a `$ `/`% `/
+    // `> `/`# ` sequence must not mis-anchor and drop the head of the line.
     if anchor.is_none() {
         for r in (0..=cursor_row).rev() {
-            if let Some(prefix) = prompt_prefix_len(&row_text(&rows[r])) {
+            let prev = r.checked_sub(1).map(|p| row_text(&rows[p]));
+            if let Some(prefix) =
+                prompt_anchor_prefix(&row_text(&rows[r]), prev.as_deref(), term_width)
+            {
                 anchor = Some((r, prefix, false));
                 break;
             }
@@ -244,4 +253,35 @@ pub(crate) fn prompt_prefix_len(row: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether a grid row's visible content reaches the terminal's last column: the
+/// terminal only auto-wraps a row once it is full, so a row that fills the
+/// width is continued on the next one.
+fn row_fills_width(row: &str, width: usize) -> bool {
+    row.trim_end().chars().map(char_width).sum::<usize>() >= width
+}
+
+/// The char index just past a shell-prompt marker on `row`, when `row`
+/// plausibly **begins** a fresh prompt line (task 129, DC-092).
+///
+/// The nearest row above the cursor that merely *contains* a `$ `/`% `/`> `/`# `
+/// sequence is not necessarily the prompt: a wrapped continuation row can hold
+/// one inside typed text (the report's `echo "$ x"`), and anchoring there drops
+/// the head of the line. A continuation row is one whose row above filled the
+/// terminal width (`prev_row`, `width`); such a row is skipped, and the caller
+/// keeps scanning upward for the row that does begin the logical line.
+///
+/// `None` when the row is a wrapped continuation, or carries no prompt marker.
+pub(crate) fn prompt_anchor_prefix(
+    row: &str,
+    prev_row: Option<&str>,
+    width: usize,
+) -> Option<usize> {
+    if let Some(prev) = prev_row {
+        if row_fills_width(prev, width) {
+            return None;
+        }
+    }
+    prompt_prefix_len(row)
 }

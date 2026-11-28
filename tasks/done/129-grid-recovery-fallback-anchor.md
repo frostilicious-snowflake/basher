@@ -119,13 +119,49 @@ requirement 1–2 harden what is left of it.
 
 ## Definition of done
 
-- [ ] Code written and run (smoke verified)
-- [ ] All affected tests pass
-- [ ] CONVENTIONS.md rules respected (no `unwrap`)
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bumped (bugfix)
-- [ ] ADR only if the anchor rule changes the DC-092 contract
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run (smoke verified)
+- [x] All affected tests pass
+- [x] CONVENTIONS.md rules respected (no `unwrap`)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bumped (bugfix)
+- [x] ADR only if the anchor rule changes the DC-092 contract — it does **not**:
+      the contract (never a silent forward; the grid read only at a `Stale`
+      Enter) is unchanged; the fallback heuristic is only tightened, and it
+      over-approximates toward the `Unsure` gate. No new ADR.
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (as built, 2026-11-28)
+
+- **Option (a), as resolved.** A new `prompt_anchor_prefix(row, prev_row, width)`
+  in `src/app/recovery.rs` returns `None` when `prev_row` filled the terminal
+  width (`row_fills_width`, display-width via the existing `char_width` helper),
+  i.e. the row is a wrapped continuation of the one above; otherwise it defers to
+  `prompt_prefix_len`. The fallback loop in `recover_line_from_grid` feeds each
+  candidate row with its row above and keeps scanning upward, so a marker inside
+  typed text on a continuation row no longer anchors; when no row *begins* the
+  logical line, the read reports `anchor_found: false` and the `Unsure` gate
+  (card 128) fires. The terminal width comes from `term.grid().columns()`
+  (`alacritty_terminal::grid::Dimensions`, now imported).
+- **Never over-approximates toward a truncated read.** The conservative
+  direction is a miss → ask; a genuine prompt row still recovers.
+- **The settled-prompt path is untouched** — the fallback only runs when
+  `settled_prompt` matched nothing, and the DC-092 primary anchor remains first.
+- **This closes DC-092's recorded residual** ("a `$ `/`% ` sequence inside the
+  typed text of a wrapped continuation row could mis-anchor the prompt-character
+  fallback"). The contract did not change, so no new DC; recorded here.
+- Tests: `a_marker_inside_a_wrapped_continuation_does_not_mis_anchor`,
+  `a_greater_than_inside_a_wrapped_continuation_does_not_mis_anchor`,
+  `a_wrapped_continuation_without_a_prompt_row_is_not_recovered`, and the pure
+  `the_fallback_anchor_rejects_a_wrapped_continuation_row` (all in `src/app.rs`).
+- Verified: `cargo fmt --check` clean; `cargo build`/`--release` only the
+  pre-existing `src/hud/ram.rs:202 sum_tree` warning; `cargo test --bin basher`
+  **1591 passed / 1 failed / 4 ignored** — the one failure is the known
+  environment-only `sidecar::tests::sweep_reaps_an_orphaned_registry_entry`.
+  `scripts/smoke_interactive.py` (the Tab-completion / Stale-Enter surface)
+  fails its completion check on the clean tree too (real bash vs the harness's
+  `PROMPT>` assumption), and `scripts/smoke_intent_routing.py` shows the same 3
+  environmental failures before and after — reproduced by stashing this change
+  and rebuilding. No new config.
 
 ## References
 

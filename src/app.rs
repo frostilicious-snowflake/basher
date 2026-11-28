@@ -9840,6 +9840,47 @@ mod tests {
         assert_eq!(recovered.text, "ls -la");
     }
 
+    /// Task 129 (BR-004): a `$ ` inside the typed text of a wrapped
+    /// continuation row must not mis-anchor the fallback and drop the head of
+    /// the line. At 10 columns `$ abc echo "$ x"` wraps after `echo`; the `$`
+    /// in `"$ x"` sits on the continuation row. The recovery must keep the
+    /// whole line (never a truncated head).
+    #[test]
+    fn a_marker_inside_a_wrapped_continuation_does_not_mis_anchor() {
+        let mut state = TerminalState::new(24, 10);
+        state.feed(b"$ abc echo \"$ x\"");
+        let recovered = recover_line_from_grid(&mut state, "");
+        assert!(recovered.anchor_found);
+        assert!(!recovered.settled_anchor, "the fallback anchored it");
+        assert_eq!(recovered.text, "abc echo \"$ x\"");
+    }
+
+    /// …and a `>` in a wrapped continuation is likewise not a prompt: the
+    /// anchor lands on the row that begins the logical line, so the whole line
+    /// reads back.
+    #[test]
+    fn a_greater_than_inside_a_wrapped_continuation_does_not_mis_anchor() {
+        let mut state = TerminalState::new(24, 10);
+        state.feed(b"$ abcdefgh > x");
+        let recovered = recover_line_from_grid(&mut state, "");
+        assert!(recovered.anchor_found);
+        assert_eq!(recovered.text, "abcdefgh > x");
+    }
+
+    /// When the only marker row is a wrapped continuation and the row that
+    /// begins the logical line carries no marker, nothing anchors: the caller
+    /// asks rather than forwards a headless recovery (task 129 requirement 2).
+    #[test]
+    fn a_wrapped_continuation_without_a_prompt_row_is_not_recovered() {
+        // `abcdefghij` fills row 0 (no marker); the `$ ` is typed text on the
+        // continuation row, and the head has no prompt character at all.
+        let mut state = TerminalState::new(24, 10);
+        state.feed(b"abcdefghij$ z");
+        let recovered = recover_line_from_grid(&mut state, "");
+        assert!(!recovered.anchor_found, "no prompt row to anchor on");
+        assert!(recovered.text.is_empty());
+    }
+
     /// No prompt anchor at all: the read fails, and the caller must ask.
     #[test]
     fn a_grid_without_a_prompt_anchor_is_not_recovered() {
@@ -10237,6 +10278,27 @@ mod tests {
         assert!(prompt_capture_plausible("中> ", 5));
         // A partially redrawn row: the cursor is mid-row, old text beyond it.
         assert!(!prompt_capture_plausible("PROMPT> old-prompt", 8));
+    }
+
+    /// Task 129 (BR-004): the fallback anchor rejects a row that merely
+    /// continues the row above (a wrap), so a `$ `/`>` inside typed text is not
+    /// mistaken for the prompt; a row that begins the logical line still
+    /// anchors.
+    #[test]
+    fn the_fallback_anchor_rejects_a_wrapped_continuation_row() {
+        // Row above filled the width → this row is a wrap, not a prompt.
+        assert_eq!(
+            prompt_anchor_prefix(" \"$ x\"", Some("$ abc echo"), 10),
+            None
+        );
+        // The row above did not fill the width → a genuine prompt row.
+        assert_eq!(prompt_anchor_prefix("user@host:~ $ ls", None, 80), Some(13));
+        assert_eq!(
+            prompt_anchor_prefix("user@host:~ $ ls", Some("some output"), 80),
+            Some(13)
+        );
+        // A row with no marker never anchors, wrap or not.
+        assert_eq!(prompt_anchor_prefix("just text", None, 80), None);
     }
 
     /// The post-commit freeze keeps the pre-turn prompt (the shell redraws
