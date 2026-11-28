@@ -83,6 +83,65 @@ impl PromptCapture {
     }
 }
 
+/// The stale-line settle gate (card 155, BR-020): [`PromptCapture`]'s shape,
+/// applied to the line read back at a `Stale` Enter whose first grid read came
+/// back empty.
+///
+/// A burst of input (a lagging link, scripted keys, a fast typeahead) can
+/// outrun the shell's echo: Basher forwards the whole line and its Enter before
+/// the shell has painted the echo, so the grid read is empty even though the
+/// owner typed a line. Rather than ask at once (the spurious confirmation
+/// BR-020 reports), the caller re-reads the grid over a short, bounded window
+/// and routes the line once a non-empty read **repeats** — a repeat means the
+/// echo has finished, so a half-painted line is never taken for the whole.
+/// Past the window the caller raises the `Unsure` gate (card 128), which shows
+/// `mirrored`, the best-known text.
+#[derive(Debug)]
+pub(crate) struct PendingStale {
+    /// The mirror's best-known text — what the `Unsure` gate shows if the
+    /// settle fails.
+    pub(crate) mirrored: String,
+    /// The withheld Enter, handed to the shell on decline (or written when the
+    /// settled line turns out to be a command).
+    pub(crate) enter: Vec<u8>,
+    /// The previous non-empty read, awaiting a confirming one.
+    candidate: Option<String>,
+    /// When the wait began (the settle deadline clock).
+    since: Instant,
+}
+
+impl PendingStale {
+    /// Begin settling a stale line whose first grid read was empty.
+    pub(crate) fn new(mirrored: String, enter: Vec<u8>) -> Self {
+        Self {
+            mirrored,
+            enter,
+            candidate: None,
+            since: Instant::now(),
+        }
+    }
+
+    /// Observe one grid read; returns `Some(settled)` the first time a
+    /// non-empty read repeats (the echo has finished). An empty read never
+    /// settles.
+    pub(crate) fn observe(&mut self, text: &str) -> Option<String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if self.candidate.as_deref() == Some(text) {
+            return Some(text.to_owned());
+        }
+        self.candidate = Some(text.to_owned());
+        None
+    }
+
+    /// Whether the settle window has expired (the `Unsure` gate fires).
+    pub(crate) fn expired(&self) -> bool {
+        self.since.elapsed() >= super::STALE_SETTLE_LIMIT
+    }
+}
+
 /// Whether a captured prompt row lines up with the grid cursor: the cursor
 /// sits at or after the prompt's **display** end.
 ///
@@ -284,4 +343,37 @@ pub(crate) fn prompt_anchor_prefix(
         }
     }
     prompt_prefix_len(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Card 155 (BR-020): the settle only accepts the line once the echo has
+    /// finished — an empty read never settles, and a non-empty read must
+    /// repeat, so a half-painted line is never routed as if it were whole.
+    #[test]
+    fn the_stale_settle_accepts_only_a_stable_non_empty_read() {
+        let mut pending = PendingStale::new("echo hi".to_owned(), b"\r".to_vec());
+        // An empty read (the burst outran the echo) never settles.
+        assert_eq!(pending.observe(""), None);
+        assert_eq!(pending.observe("   "), None);
+        // The first non-empty read is only a candidate: the echo may still be
+        // painting the rest of the line.
+        assert_eq!(pending.observe("echo h"), None);
+        assert_eq!(pending.observe("echo hi"), None);
+        // The second identical read is the settled line.
+        assert_eq!(pending.observe("echo hi").as_deref(), Some("echo hi"));
+    }
+
+    /// The settle is bounded: past [`STALE_SETTLE_LIMIT`] the caller asks
+    /// (card 128's `Unsure` gate) instead of waiting forever.
+    #[test]
+    fn the_stale_settle_expires_after_the_window() {
+        let mut pending = PendingStale::new("ls".to_owned(), b"\r".to_vec());
+        assert!(!pending.expired());
+        pending.since = Instant::now() - crate::app::STALE_SETTLE_LIMIT - Duration::from_millis(1);
+        assert!(pending.expired());
+    }
 }

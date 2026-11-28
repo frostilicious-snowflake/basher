@@ -142,6 +142,12 @@ const PROMPT_SETTLE_LIMIT: Duration = Duration::from_secs(1);
 /// prompt right then, and a mid-redraw capture would garble the AI-mode
 /// editor row with an erased cell (`khas hayar@host:~ $`).
 const PROMPT_FREEZE: Duration = Duration::from_millis(500);
+/// The stale-Enter settle window (card 155, BR-020): a burst of input can
+/// outrun the shell's echo, so a `Stale` Enter whose first grid read comes
+/// back empty is re-read for this long (the echo lands via the wake pipe)
+/// before the `Unsure` gate fires. It is [`PROMPT_SETTLE_LIMIT`]'s idea — a
+/// settle window, never a poll — applied to the stale line.
+const STALE_SETTLE_LIMIT: Duration = Duration::from_millis(500);
 /// How long the load badge's "model ready" flash stays up (card 160): a
 /// confirmation, not a stain — gone after a couple of seconds.
 const LOAD_READY_DISPLAY: Duration = Duration::from_millis(2000);
@@ -644,6 +650,11 @@ struct App {
     /// capture would garble the AI-mode editor row. The pre-turn prompt is
     /// still correct (the shell receives no input in AI mode).
     settled_prompt_frozen_until: Option<Instant>,
+    /// A `Stale` Enter whose first grid read came back empty (card 155,
+    /// BR-020): the line is re-read over a short, bounded window before the
+    /// `Unsure` gate fires, so a burst of input that outran the shell's echo
+    /// does not raise a spurious confirmation. See [`PendingStale`].
+    pending_stale: Option<PendingStale>,
     /// The AI-mode line editor (the Basher-owned input line).
     editor: AiEditor,
     /// The shell lines run since the previous AI turn (the context
@@ -987,6 +998,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         settled_prompt: String::new(),
         prompt_capture: PromptCapture::default(),
         settled_prompt_frozen_until: None,
+        pending_stale: None,
         editor: AiEditor::new(),
         shell_log: Vec::new(),
         hovered: None,
@@ -1173,6 +1185,16 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         if !flushed.is_empty() {
             app.feed_grid(&flushed);
             app.dirty = true;
+        }
+
+        // Card 155 (BR-020): a `Stale` Enter whose first grid read was empty
+        // settles here — the shell's echo has landed (the wake pipe drained it
+        // just above) or the window has expired. Routing the settled line, or
+        // raising the `Unsure` gate, happens off the key path, so the settle
+        // never blocks the loop.
+        if app.resolve_pending_stale() {
+            app.cleanup();
+            return Ok(());
         }
 
         // Full-screen app ownership (task 057, DC-047): the alt-screen bit
@@ -1794,16 +1816,23 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         let mut submitted: Option<String> = None;
                         if let Some(sub) = app.watcher.take_submitted_line() {
                             let mirrored = sub.line;
+                            // The raw Enter bytes the key produced (`Some`
+                            // for the Enter this branch handles), reused by
+                            // every arm below.
+                            let enter = match crate::input::from_key(key) {
+                                InputAction::Raw(bytes) => Some(bytes),
+                                _ => None,
+                            };
                             // Task 107 (DC-092): an `Exact` mirror is
                             // trusted; a `Stale` one may not hold what the
                             // shell does, so it is reconciled with the grid
-                            // *before* anything is routed. `None` means the
-                            // stale line could not be read back — never a
-                            // silent forward (the ask gate below).
-                            let route_line: Option<String> = if sub.confidence
+                            // *before* anything is routed. An empty read means
+                            // the line is not on the grid yet — never a silent
+                            // forward (the ask gate below).
+                            let resolved = if sub.confidence
                                 == crate::input::builtins::Confidence::Exact
                             {
-                                Some(mirrored.clone())
+                                StaleResolve::Line(mirrored.clone())
                             } else {
                                 crate::trace::log(format!(
                                     "mirror: Enter at Stale confidence ({} mirrored chars)",
@@ -1816,118 +1845,39 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                     !recovered.settled_anchor,
                                     recovered.text.chars().count()
                                 ));
-                                if recovered.text.trim().is_empty() {
+                                if !recovered.text.trim().is_empty() {
+                                    StaleResolve::Line(recovered.text)
+                                } else if let Some(enter) = enter.clone() {
+                                    // Card 155 (BR-020): a burst of input can
+                                    // outrun the shell's echo. Settle over a
+                                    // short, bounded window (the loop re-reads
+                                    // it) before asking; the Enter stays
+                                    // withheld in the meantime.
+                                    crate::trace::log(
+                                        "mirror: stale line not on the grid yet — settling before asking",
+                                    );
+                                    app.pending_stale =
+                                        Some(PendingStale::new(mirrored.clone(), enter));
+                                    app.dirty = true;
+                                    StaleResolve::Deferred
+                                } else {
                                     crate::trace::log(
                                         "mirror: stale line not readable — asking, never forwarding",
                                     );
-                                    None
-                                } else {
-                                    Some(recovered.text)
+                                    StaleResolve::Gate
                                 }
                             };
-                            match route_line {
-                                Some(line) => {
-                                    // BR-016: every submitted line (a shell
-                                    // command, a prose turn, or a `:`-line
-                                    // recovered at a stale Enter) joins the ↑/↓
-                                    // recall.
-                                    app.record_recall(&line);
-                                    // BR-019: a `:`-line reconciled from the
-                                    // grid is a built-in exactly as an exact one
-                                    // is, so parse it *before* the router —
-                                    // otherwise `intent::route` hands any
-                                    // `:`-line to bash (`:notes: command not
-                                    // found`), which is what made the built-ins
-                                    // look flaky after an unmodelled key (↑
-                                    // history recall, Tab) degraded the mirror.
-                                    if let Some(builtin) = crate::input::builtins::parse_line(&line)
-                                    {
-                                        // The same swallow the exact path does:
-                                        // erase the half-typed line, re-arm the
-                                        // mirror at the now-empty prompt, run it.
-                                        let _ = app.pty.writer().write(KILL_LINE);
-                                        app.ghost.abort();
-                                        app.ghost_input_at = None;
-                                        app.ghost_pending_at = None;
-                                        app.ghost_remembered = false;
-                                        app.ghost_stale = false;
-                                        app.watcher.rearm_at_prompt();
-                                        app.dirty = true;
-                                        if app.run_builtin(builtin) {
-                                            app.cleanup();
-                                            return Ok(());
-                                        }
-                                        intercepted = true;
-                                    } else {
-                                        app.pending.submit(&line);
-                                        // A definition typed at the prompt changes
-                                        // the shell's command set: keep the router
-                                        // in step for the next line (DC-067).
-                                        crate::input::shell_defs::learn(
-                                            &line,
-                                            &mut app.known_commands,
-                                        );
-                                        // Intent routing (task 051): decide where
-                                        // the line goes *before* the shell sees
-                                        // it. A phrase never costs a bash round
-                                        // trip (or a `command not found` flash), a
-                                        // command-shaped sentence asks (Enter = the
-                                        // shell), and with the assistant off every
-                                        // line is the shell's, as before.
-                                        let ai_on =
-                                            AiAvailability::from_config(&app.config).is_enabled();
-                                        let route = crate::input::intent::route(
-                                            &line,
-                                            &|word| app.known_commands.contains(word),
-                                            crate::input::intent::Context {
-                                                ai_enabled: ai_on,
-                                                after_ai: app.last_was_ai,
-                                            },
-                                        );
-                                        let enter = match crate::input::from_key(key) {
-                                            InputAction::Raw(bytes) => Some(bytes),
-                                            _ => None,
-                                        };
-                                        match (route, enter) {
-                                            (crate::input::intent::Route::Ai, Some(_)) => {
-                                                // Straight to the assistant: the
-                                                // line never reaches bash, so
-                                                // erase the half-typed text it
-                                                // echoed and start the turn on a
-                                                // clean prompt.
-                                                app.pending.take();
-                                                let _ = app.pty.writer().write(KILL_LINE);
-                                                app.watcher.rearm_at_prompt();
-                                                app.ghost.abort();
-                                                app.dirty = true;
-                                                app.start_turn(line.clone());
-                                                intercepted = true;
-                                            }
-                                            (
-                                                crate::input::intent::Route::Ask(reason),
-                                                Some(enter),
-                                            ) => {
-                                                // The Enter is withheld until the
-                                                // user answers; declining hands it
-                                                // over, so the shell behaviour is
-                                                // one keypress away and never a
-                                                // surprise.
-                                                app.quote_choice = Some(QuoteChoice {
-                                                    prompt: crate::input::intent::ask_line(
-                                                        reason, &line,
-                                                    ),
-                                                    line: line.clone(),
-                                                    release: enter,
-                                                });
-                                                app.dirty = true;
-                                                intercepted = true;
-                                            }
-                                            _ => {}
-                                        }
-                                        submitted = Some(line);
+                            match resolved {
+                                StaleResolve::Line(line) => {
+                                    let routed = app.route_line(line.clone(), enter);
+                                    if routed.quit {
+                                        app.cleanup();
+                                        return Ok(());
                                     }
+                                    intercepted = routed.intercepted;
+                                    submitted = Some(line);
                                 }
-                                None => {
+                                StaleResolve::Gate => {
                                     // The stale line could not be reconciled:
                                     // ask with the best-known text rather than
                                     // forward it blind (DC-080's gate, task
@@ -1935,12 +1885,18 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                     // the quote stop withholds it, and the gate
                                     // shows the exact text it would send (card
                                     // 128, BR-003) so accepting is never blind.
-                                    if let InputAction::Raw(enter) = crate::input::from_key(key) {
+                                    if let Some(enter) = enter {
                                         app.quote_choice = Some(unsure_choice(&mirrored, enter));
                                         app.dirty = true;
                                         intercepted = true;
                                     }
                                     submitted = Some(mirrored);
+                                }
+                                StaleResolve::Deferred => {
+                                    // The Enter is withheld while the settle
+                                    // runs; `resolve_pending_stale` routes the
+                                    // settled line or raises the `Unsure` gate.
+                                    intercepted = true;
                                 }
                             }
                         }
@@ -2291,6 +2247,28 @@ pub fn unsure_choice(line: &str, release: Vec<u8>) -> QuoteChoice {
         line: line.to_owned(),
         release,
     }
+}
+
+/// How a submitted line resolves at the Enter (task 107, DC-092; card 155).
+enum StaleResolve {
+    /// Route this line: the trusted (`Exact`) mirror, or the line recovered
+    /// from the grid at a `Stale` Enter.
+    Line(String),
+    /// The stale line could not be read back at all: ask (the `Unsure` gate),
+    /// never a silent forward.
+    Gate,
+    /// The stale line is not on the grid yet (a burst outran the echo): settle
+    /// over a bounded window before asking (card 155, `BR-020`).
+    Deferred,
+}
+
+/// The outcome of [`App::route_line`]: whether the Enter was consumed (the key
+/// never reached the shell) and whether the caller must tear down (a built-in
+/// that re-enters a modal, per [`App::run_builtin`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RoutedLine {
+    intercepted: bool,
+    quit: bool,
 }
 
 /// The words that ask Basher to quit when they are typed in AI mode (task
@@ -5002,6 +4980,139 @@ impl App {
     /// of forwarding.
     fn recover_prompt_line(&mut self) -> RecoveredLine {
         recover_line_from_grid(&mut self.state, &self.settled_prompt)
+    }
+
+    /// Route one submitted line — a shell command, a prose turn, or a
+    /// `:`-line — once it is trusted (task 107, DC-092). One path serves the
+    /// exact mirror, the line recovered at a stale Enter, and the deferred
+    /// stale settle (card 155), so they cannot drift.
+    ///
+    /// `enter` is the raw Enter bytes the key produced (`Some` for a real
+    /// Enter): a command forwards them to the shell below, a prose turn erases
+    /// the echoed line and starts the assistant, and the ask gate withholds
+    /// them. Returns whether the key was consumed and whether the caller must
+    /// tear down (a built-in that re-enters a modal, per [`App::run_builtin`]).
+    fn route_line(&mut self, line: String, enter: Option<Vec<u8>>) -> RoutedLine {
+        // BR-016: every submitted line (a shell command, a prose turn, or a
+        // `:`-line recovered at a stale Enter) joins the ↑/↓ recall.
+        self.record_recall(&line);
+        // BR-019: a `:`-line reconciled from the grid is a built-in exactly as
+        // an exact one is, so parse it *before* the router — otherwise
+        // `intent::route` hands any `:`-line to bash (`:notes: command not
+        // found`), which is what made the built-ins look flaky after an
+        // unmodelled key (↑ history recall, Tab) degraded the mirror.
+        if let Some(builtin) = crate::input::builtins::parse_line(&line) {
+            // The same swallow the exact path does: erase the half-typed line,
+            // re-arm the mirror at the now-empty prompt, run it.
+            let _ = self.pty.writer().write(KILL_LINE);
+            self.ghost.abort();
+            self.ghost_input_at = None;
+            self.ghost_pending_at = None;
+            self.ghost_remembered = false;
+            self.ghost_stale = false;
+            self.watcher.rearm_at_prompt();
+            self.dirty = true;
+            let quit = self.run_builtin(builtin);
+            return RoutedLine {
+                intercepted: true,
+                quit,
+            };
+        }
+        self.pending.submit(&line);
+        // A definition typed at the prompt changes the shell's command set:
+        // keep the router in step for the next line (DC-067).
+        crate::input::shell_defs::learn(&line, &mut self.known_commands);
+        // Intent routing (task 051): decide where the line goes *before* the
+        // shell sees it. A phrase never costs a bash round trip (or a
+        // `command not found` flash), a command-shaped sentence asks (Enter =
+        // the shell), and with the assistant off every line is the shell's, as
+        // before.
+        let ai_on = AiAvailability::from_config(&self.config).is_enabled();
+        let route = crate::input::intent::route(
+            &line,
+            &|word| self.known_commands.contains(word),
+            crate::input::intent::Context {
+                ai_enabled: ai_on,
+                after_ai: self.last_was_ai,
+            },
+        );
+        let mut intercepted = false;
+        match (route, enter) {
+            (crate::input::intent::Route::Ai, Some(_)) => {
+                // Straight to the assistant: the line never reaches bash, so
+                // erase the half-typed text it echoed and start the turn on a
+                // clean prompt.
+                self.pending.take();
+                let _ = self.pty.writer().write(KILL_LINE);
+                self.watcher.rearm_at_prompt();
+                self.ghost.abort();
+                self.dirty = true;
+                self.start_turn(line.clone());
+                intercepted = true;
+            }
+            (crate::input::intent::Route::Ask(reason), Some(enter)) => {
+                // The Enter is withheld until the user answers; declining
+                // hands it over, so the shell behaviour is one keypress away
+                // and never a surprise.
+                self.quote_choice = Some(QuoteChoice {
+                    prompt: crate::input::intent::ask_line(reason, &line),
+                    line: line.clone(),
+                    release: enter,
+                });
+                self.dirty = true;
+                intercepted = true;
+            }
+            _ => {}
+        }
+        RoutedLine {
+            intercepted,
+            quit: false,
+        }
+    }
+
+    /// Advance the deferred stale-Enter settle (card 155, BR-020): re-read the
+    /// grid, route the line once a non-empty read repeats (the echo has
+    /// finished), or raise the `Unsure` gate once the settle window expires.
+    /// Off the key path, so the settle never blocks the loop; the echo that
+    /// resolves it arrives via the wake pipe, which drains into the grid just
+    /// before this is called.
+    ///
+    /// Returns `true` when a settled line ran a built-in the caller must tear
+    /// down for (a re-entered modal), matching the key path.
+    fn resolve_pending_stale(&mut self) -> bool {
+        if self.pending_stale.is_none() {
+            return false;
+        }
+        let recovered = self.recover_prompt_line();
+        let settled = match self.pending_stale.as_mut() {
+            Some(pending) => pending.observe(&recovered.text),
+            None => None,
+        };
+        if let Some(text) = settled {
+            let Some(pending) = self.pending_stale.take() else {
+                return false;
+            };
+            let routed = self.route_line(text.clone(), Some(pending.enter.clone()));
+            if !routed.intercepted {
+                // A command: record the human line and hand the withheld Enter
+                // to the shell, exactly as the key path does.
+                self.note_human_command(&text);
+                let _ = self.pty.writer().write(&pending.enter);
+            }
+            self.dirty = true;
+            return routed.quit;
+        }
+        if self
+            .pending_stale
+            .as_ref()
+            .is_some_and(PendingStale::expired)
+        {
+            if let Some(pending) = self.pending_stale.take() {
+                self.quote_choice = Some(unsure_choice(&pending.mirrored, pending.enter));
+                self.dirty = true;
+            }
+        }
+        false
     }
 }
 

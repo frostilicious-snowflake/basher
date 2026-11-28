@@ -31,7 +31,7 @@ Landed (one version bump per card):
 - [x] 127 — `[input]` route a mid-turn paste to the lane or refuse it with a notice (0.29.6)
 - [x] 128 — `[input]` show the exact text in the stale-Enter ask gate (0.29.7)
 - [x] 129 — `[app]` harden the grid-recovery fallback anchor against a wrapped continuation (0.29.8)
-- [ ] 155
+- [x] 155 — `[app]` settle a bursted stale Enter before asking (0.29.9)
 - [ ] 161
 - [ ] 130
 - [ ] 136
