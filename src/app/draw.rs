@@ -284,9 +284,13 @@ impl App {
                 f.buffer_mut().set_style(bottom_gap, terminal_bg);
                 // The short-lived notice (BR-034) rides the gap row above the
                 // status strip: the full row width, and never over the prompt
-                // (it used to draw over the grid's last row).
+                // (it used to draw over the grid's last row). The whole row
+                // takes the chrome background (card 169) so it reads as
+                // Basher's chrome, not as terminal output.
                 if let Some((kind, text, _)) = &self.notice {
                     let style = kind.style();
+                    f.buffer_mut()
+                        .set_style(bottom_gap, Style::default().bg(theme::bar_bg()));
                     let label = format!("{} {text}", kind.glyph());
                     f.buffer_mut().set_stringn(
                         bottom_gap.x,

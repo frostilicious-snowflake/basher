@@ -50,7 +50,10 @@ impl NoticeKind {
 
     /// The notice style: bold, coloured by kind — the theme text colour for
     /// info, amber [`theme::warn`] for a warning, the contrast-checked
-    /// [`theme::alert`] for a failure (BR-034).
+    /// [`theme::alert`] for a failure (BR-034). The background is the chrome
+    /// [`theme::bar_bg`] (card 169), so the notice reads as Basher's chrome
+    /// and not as terminal output; it is also the background the colours are
+    /// contrast-tested against.
     #[must_use]
     pub fn style(self) -> Style {
         let fg = match self {
@@ -58,7 +61,7 @@ impl NoticeKind {
             NoticeKind::Warn => theme::warn(),
             NoticeKind::Error => theme::alert(),
         };
-        Style::default().fg(fg).bg(theme::bg()).bold()
+        Style::default().fg(fg).bg(theme::bar_bg()).bold()
     }
 }
 
@@ -570,6 +573,15 @@ mod tests {
             queued: 0,
             human_busy: false,
             approval_pending: false,
+        }
+    }
+
+    #[test]
+    fn notice_kinds_pick_their_colour_on_the_chrome_background() {
+        for kind in [NoticeKind::Info, NoticeKind::Warn, NoticeKind::Error] {
+            let style = kind.style();
+            assert_eq!(style.bg, Some(theme::bar_bg()), "the notice row is chrome");
+            assert_ne!(style.bg, Some(theme::bg()), "never the grid background");
         }
     }
 
