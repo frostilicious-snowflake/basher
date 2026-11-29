@@ -196,8 +196,9 @@ pub fn sum_roots(entries: &[ProcEntry], root: u32, managed: &[u32]) -> usize {
 }
 
 /// Sum the resident memory of the process tree rooted at `root` (the root
-/// included) — the pre-adopted-services form of [`sum_roots`].
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// included) — the pre-adopted-services form of [`sum_roots`]. Used by the
+/// tests only, so it is dead in a non-test build.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn sum_tree(entries: &[ProcEntry], root: u32) -> usize {
     sum_roots(entries, root, &[])
