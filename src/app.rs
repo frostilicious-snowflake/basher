@@ -53,7 +53,7 @@ use crate::ai::trust::{describe_messages, sanitize_description, TrustRules, DESC
 use crate::brand;
 use crate::config::{BannerMode, Config, LlmMode};
 use crate::error::AppError;
-use crate::hud::{self, TopbarAction};
+use crate::hud::{self, strip::NoticeKind, TopbarAction};
 // The spinner frames live in `crate::hud` (the top-row badges animate with
 // the same rhythm); re-exported here so `app/draw.rs` and `app/turn_render.rs`
 // can keep importing them from `crate::app`.
@@ -576,9 +576,10 @@ struct App {
     /// The line that was in the shell when a browse started; restored on ↓ past
     /// the newest entry (readline's behaviour).
     recall_stash: String,
-    /// A one-line notice (text + when it was set). It stays until the next key
-    /// event clears it (BR-017) — no timer expiry.
-    notice: Option<(String, Instant)>,
+    /// A one-line notice (its kind, text + when it was set). It stays until
+    /// the next key event clears it (BR-017) — no timer expiry. The kind
+    /// picks the strip's notice colour (BR-034).
+    notice: Option<(NoticeKind, String, Instant)>,
     dirty: bool,
     last_hud: Instant,
     /// When the reasoning spinner last advanced (its animation tick clock).
@@ -1178,6 +1179,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     spawn_llama_prewarm(&mut app, candidate, ctx, flavor);
                 } else {
                     app.notice = Some((
+                        NoticeKind::Info,
                         crate::i18n::ta(
                             "app-local-model-not-installed-open-settings-to",
                             &[("arg1", format!("{}", candidate.label))],
@@ -1188,6 +1190,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
             }
         } else {
             app.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::t("app-local-model-mode-is-on-but-no").to_owned(),
                 Instant::now(),
             ));
@@ -1496,6 +1499,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     // minimum); the app gets its full width back.
                     if app.panel_open && panel_width(w).is_none() {
                         app.notice = Some((
+                            NoticeKind::Info,
                             crate::i18n::ta(
                                 "app-the-terminal-is-too-narrow-for-the",
                                 &[(
@@ -2070,6 +2074,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             // refuse it with a notice rather than swallow it
                             // (BR-002). The user re-pastes once focused.
                             app.notice = Some((
+                                NoticeKind::Info,
                                 crate::i18n::t("app-nothing-can-take-a-paste-right-now").to_owned(),
                                 Instant::now(),
                             ));
@@ -2913,6 +2918,7 @@ impl App {
             // over the app. It is kept for the side panel — say so once.
             if self.turn.is_some() && !self.panel_open {
                 self.notice = Some((
+                    NoticeKind::Info,
                     crate::i18n::ta(
                         "app-a-full-screen-app-took-the-screen",
                         &[("arg1", format!("{}", crate::input::Chord::Panel.label()))],
@@ -3042,6 +3048,7 @@ impl App {
                 // keyboard chord is already the app's; the click refuses too.
                 if self.app_owns_screen {
                     self.notice = Some((
+                        NoticeKind::Warn,
                         crate::i18n::t("app-ai-mode-stays-off-while-a-full").to_owned(),
                         Instant::now(),
                     ));
@@ -3053,6 +3060,7 @@ impl App {
                 // cannot.
                 if self.turn.is_some() {
                     self.notice = Some((
+                        NoticeKind::Warn,
                         crate::i18n::t("app-a-turn-is-running-ctrl-space-toggles").to_owned(),
                         Instant::now(),
                     ));
@@ -3108,6 +3116,7 @@ impl App {
             .or_else(|| self.state.selection_text().filter(|text| !text.is_empty()));
         let Some(text) = text else {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-nothing-is-selected-drag-over-the-text").to_owned(),
                 Instant::now(),
             ));
@@ -3127,7 +3136,7 @@ impl App {
             ),
             Err(err) => err,
         };
-        self.notice = Some((notice, Instant::now()));
+        self.notice = Some((NoticeKind::Info, notice, Instant::now()));
         self.dirty = true;
         true
     }
@@ -3266,6 +3275,7 @@ impl App {
     fn reset_terminal(&mut self) {
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-esc-stops-it").to_owned(),
                 Instant::now(),
             ));
@@ -3280,6 +3290,7 @@ impl App {
         ));
         if let Err(err) = self.pty.writer().write(sequence) {
             self.notice = Some((
+                NoticeKind::Error,
                 crate::i18n::ta("app-reset-err", &[("err", format!("{err}"))]),
                 Instant::now(),
             ));
@@ -3300,6 +3311,7 @@ impl App {
         self.pending.take();
         self.scrollback_new_lines = 0;
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::ta(
                 "app-reset-interrupted-the-foreground-job-and-reset",
                 &[("arg1", format!("{}", crate::input::Chord::Reset.label()))],
@@ -3508,6 +3520,7 @@ impl App {
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-ai-is-not-configured-2").to_owned(),
                 Instant::now(),
             ));
@@ -3516,6 +3529,7 @@ impl App {
         }
         if panel_width(self.size.0).is_none() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::ta(
                     "app-the-terminal-is-too-narrow-for-the-2",
                     &[(
@@ -3585,6 +3599,7 @@ impl App {
             .is_some_and(|turn| turn.approval_pending.is_some())
         {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-answer-the-approval-first-y-n-d").to_owned(),
                 Instant::now(),
             ));
@@ -3656,6 +3671,7 @@ impl App {
     fn submit_panel_line(&mut self) {
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-already-running-wait-for").to_owned(),
                 Instant::now(),
             ));
@@ -3683,7 +3699,7 @@ impl App {
                 // full-screen app without leaving the app is the point.
                 crate::input::builtins::Builtin::Kill { target, force } => {
                     let line = self.kill_commands(target.as_deref(), force);
-                    self.notice = Some((line, Instant::now()));
+                    self.notice = Some((NoticeKind::Info, line, Instant::now()));
                 }
                 // Task 088: `:copy` reads the selection and writes the
                 // clipboard — the app pane is exactly where the text to copy
@@ -3701,6 +3717,7 @@ impl App {
                 }
                 crate::input::builtins::Builtin::Unknown(name) => {
                     self.notice = Some((
+                        NoticeKind::Error,
                         crate::i18n::ta(
                             "app-unknown-built-in-command-name-press-f1",
                             &[("name", format!("{name}"))],
@@ -3710,6 +3727,7 @@ impl App {
                 }
                 _ => {
                     self.notice = Some((
+                        NoticeKind::Warn,
                         crate::i18n::t("app-that-command-belongs-to-the-shell-prompt").to_owned(),
                         Instant::now(),
                     ));
@@ -4292,6 +4310,7 @@ impl App {
         // numerator — refresh both, not just the total (BR-026).
         self.refresh_context_meter();
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::t("app-settings-saved-the-new-config-is-active").to_owned(),
             Instant::now(),
         ));
@@ -4358,6 +4377,7 @@ impl App {
         // eating `y`/`n`. Refuse it with a notice, like `:settings`.
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-esc-stops-it-3").to_owned(),
                 Instant::now(),
             ));
@@ -4391,7 +4411,7 @@ impl App {
         match crate::journal::restore::restore(&journal, &op, crate::journal::Author::Human) {
             Ok(report) if report.ok() => {
                 self.undo_view = None;
-                self.notice = Some((report.summary(), Instant::now()));
+                self.notice = Some((NoticeKind::Info, report.summary(), Instant::now()));
                 self.dirty = true;
             }
             Ok(report) => self.undo_error(report.summary()),
@@ -4481,6 +4501,7 @@ impl App {
         {
             self.resume_view = None;
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::t("app-already-in-this-conversation").to_owned(),
                 Instant::now(),
             ));
@@ -4543,6 +4564,7 @@ impl App {
             .set_session_cwd(&record.id, std::path::Path::new(cwd))
             {
                 self.notice = Some((
+                    NoticeKind::Error,
                     crate::i18n::ta(
                         "app-could-not-restore-the-session-cwd-err",
                         &[("err", format!("{err}"))],
@@ -4562,6 +4584,7 @@ impl App {
                 .set(self.panel_history_serial.get() + 1);
             self.panel_screen_lines = 0;
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::t("app-resumed-a-saved-conversation-panel-history-reset").to_owned(),
                 Instant::now(),
             ));
@@ -4720,6 +4743,7 @@ impl App {
                 &[("pids", format!("{pids}"))],
             ));
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::ta(
                     "app-stopped-cancelling-first-command-the-terminal-service",
                     &[
@@ -4787,6 +4811,7 @@ impl App {
         }
         if failed.is_empty() {
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::ta(
                     "app-stopped-cancelling-first-command",
                     &[("first_command", format!("{first_command}"))],
@@ -4795,6 +4820,7 @@ impl App {
             ));
         } else {
             self.notice = Some((
+                NoticeKind::Error,
                 crate::i18n::ta(
                     "app-stopped-cancelling-first-command-kill-failed",
                     &[
@@ -4843,6 +4869,7 @@ impl App {
                 ],
             ));
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::ta(
                     "app-turn-ended-command-s-still-running-pids",
                     &[
@@ -4892,6 +4919,7 @@ impl App {
                 &[("pids", format!("{pids}"))],
             ));
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::ta(
                     "app-turn-ended-pids-left-running-the-terminal",
                     &[("pids", format!("{pids}"))],
@@ -4928,6 +4956,7 @@ impl App {
         let first = &pending[0].1;
         if failed.is_empty() {
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::ta(
                     "app-turn-ended-stopped-stopped-command-s-started",
                     &[
@@ -4939,6 +4968,7 @@ impl App {
             ));
         } else {
             self.notice = Some((
+                NoticeKind::Error,
                 crate::i18n::ta(
                     "app-turn-ended-killing-first-failed",
                     &[
@@ -5312,6 +5342,7 @@ impl App {
         // explain refuses); this is the backstop.
         if self.app_owns_screen && panel_prompt.is_none() {
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::ta(
                     "app-a-full-screen-app-owns-the-screen",
                     &[("arg1", format!("{}", crate::input::Chord::Panel.label()))],
@@ -5976,6 +6007,7 @@ impl App {
     fn queue_line(&mut self, line: String) {
         if !self.human.push(line) {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::ta(
                     "app-the-prompt-queue-is-full-queue-max",
                     &[("QUEUE_MAX", format!("{QUEUE_MAX}"))],
@@ -6253,6 +6285,7 @@ impl App {
         };
         let Some(plan) = crate::agent::compaction::plan(&session.state, keep_turns) else {
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::t("app-nothing-to-compact-yet-the-conversation-is").to_owned(),
                 Instant::now(),
             ));
@@ -6267,6 +6300,7 @@ impl App {
         // network round-trip, so without this the user sees nothing at all
         // until the completion note lands. `pump_compaction` clears it.
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::t("app-compressing-the-context").to_owned(),
             Instant::now(),
         ));
@@ -6326,6 +6360,7 @@ impl App {
                 }
                 Err(err) => {
                     self.notice = Some((
+                        NoticeKind::Error,
                         crate::i18n::ta("app-compaction-failed-err", &[("err", format!("{err}"))]),
                         Instant::now(),
                     ));
@@ -6461,7 +6496,7 @@ impl App {
             } else {
                 crate::i18n::t("app-auto-is-still-on-nothing-ran-on").to_owned()
             };
-            self.notice = Some((line, Instant::now()));
+            self.notice = Some((NoticeKind::Info, line, Instant::now()));
         }
         self.ai = state.map(|state| AiSession {
             state,
@@ -6497,6 +6532,7 @@ impl App {
                     if self.app_owns_screen {
                         self.deferred_action = Some(AppAction::Quit);
                         self.notice = Some((
+                            NoticeKind::Info,
                             crate::i18n::t("app-the-assistant-asked-to-quit-confirm-when")
                                 .to_owned(),
                             Instant::now(),
@@ -6511,6 +6547,7 @@ impl App {
                     // modal later would be worse than a notice now).
                     if self.app_owns_screen {
                         self.notice = Some((
+                            NoticeKind::Info,
                             crate::i18n::t("app-the-assistant-asked-to-open-settings-exit")
                                 .to_owned(),
                             Instant::now(),
@@ -6778,6 +6815,7 @@ impl App {
         // the gate. `:go off` stays live — it removes a mode, never adds one.
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-esc-stops-it-5").to_owned(),
                 Instant::now(),
             ));
@@ -6786,6 +6824,7 @@ impl App {
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-ai-is-not-configured-go-needs-it").to_owned(),
                 Instant::now(),
             ));
@@ -6794,6 +6833,7 @@ impl App {
         }
         if self.go_mode() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-auto-is-already-on-go-off-turns").to_owned(),
                 Instant::now(),
             ));
@@ -6819,6 +6859,7 @@ impl App {
         self.go_choice = None;
         if !self.go_mode() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-auto-is-already-off").to_owned(),
                 Instant::now(),
             ));
@@ -6828,6 +6869,7 @@ impl App {
         let policy = ApprovalPolicy::from(self.config.agent.approval_policy);
         self.set_approval_policy(policy);
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::ta(
                 "app-auto-off-back-to-commands-ask-again",
                 &[("arg1", format!("{}", self.policy_label()))],
@@ -6841,6 +6883,7 @@ impl App {
         self.go_choice = None;
         self.set_approval_policy(ApprovalPolicy::AutoApprove);
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::t("app-auto-on-the-assistant-runs-its-commands").to_owned(),
             Instant::now(),
         ));

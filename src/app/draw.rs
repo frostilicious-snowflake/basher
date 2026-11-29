@@ -10,7 +10,7 @@ use alacritty_terminal::vte::ansi::CursorShape;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders};
 
@@ -282,6 +282,20 @@ impl App {
                 let terminal_bg = Style::default().bg(theme::bg());
                 f.buffer_mut().set_style(top_gap, terminal_bg);
                 f.buffer_mut().set_style(bottom_gap, terminal_bg);
+                // The short-lived notice (BR-034) rides the gap row above the
+                // status strip: the full row width, and never over the prompt
+                // (it used to draw over the grid's last row).
+                if let Some((kind, text, _)) = &self.notice {
+                    let style = kind.style();
+                    let label = format!("{} {text}", kind.glyph());
+                    f.buffer_mut().set_stringn(
+                        bottom_gap.x,
+                        bottom_gap.y,
+                        &label,
+                        label.len(),
+                        style,
+                    );
+                }
                 // Task 058: the column between the app pane and the panel is
                 // terminal background — the vertical twin of DC-046's gaps.
                 if let Some(panel) = panel_area {
@@ -364,26 +378,9 @@ impl App {
                 // of mode, context, usage and cwd.
                 hud::strip::draw(f, strip_area, &strip_state);
 
-                // Short-lived one-line notice, bottom-left (e.g. an unknown
-                // built-in `:`-command).
-                if let Some((msg, _)) = &self.notice {
-                    let text_width = msg.chars().count() as u16;
-                    let width = (text_width + 2).min(main_area.width);
-                    let y = main_area.y + main_area.height.saturating_sub(1);
-                    let area = Rect::new(main_area.x, y, width, 1);
-                    let style = Style::default()
-                        .fg(theme::ansi(1))
-                        .bg(theme::bg())
-                        .add_modifier(Modifier::DIM);
-                    // Left/right borders only: a one-row box has no room for
-                    // top/bottom borders.
-                    let block = Block::default()
-                        .borders(Borders::LEFT | Borders::RIGHT)
-                        .style(style);
-                    let inner = block.inner(area);
-                    f.render_widget(block, area);
-                    f.render_widget(ratatui::widgets::Paragraph::new(msg.as_str()), inner);
-                }
+                // The short-lived notice (BR-034) is no longer drawn here: it
+                // rides the bottom strip (`strip_state`), so it can never
+                // overprint the prompt.
 
                 // Animations (task 097, DC-084): the last pass over the
                 // composed frame, so an effect can mask or overdraw any

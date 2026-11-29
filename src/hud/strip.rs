@@ -24,6 +24,44 @@ const SEP: usize = 2;
 const AMBER_PERCENT: usize = 70;
 const RED_PERCENT: usize = 90;
 
+/// How loud a short-lived notice is (BR-034). The notice rides the gap row
+/// above the status strip, so the colour and the glyph are read at a glance —
+/// colour is never the only channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// A plain status line (`:notes`, "AI mode on — …").
+    Info,
+    /// Something to notice that is not a failure (e.g. "a turn is running").
+    Warn,
+    /// A failure or a refusal (an unknown command, a failed export).
+    Error,
+}
+
+impl NoticeKind {
+    /// The leading glyph: a second channel beside the colour.
+    #[must_use]
+    pub fn glyph(self) -> &'static str {
+        match self {
+            NoticeKind::Info => "i",
+            NoticeKind::Warn => "!",
+            NoticeKind::Error => "✗",
+        }
+    }
+
+    /// The notice style: bold, coloured by kind — the theme text colour for
+    /// info, amber [`theme::warn`] for a warning, the contrast-checked
+    /// [`theme::alert`] for a failure (BR-034).
+    #[must_use]
+    pub fn style(self) -> Style {
+        let fg = match self {
+            NoticeKind::Info => theme::fg(),
+            NoticeKind::Warn => theme::warn(),
+            NoticeKind::Error => theme::alert(),
+        };
+        Style::default().fg(fg).bg(theme::bg()).bold()
+    }
+}
+
 /// Everything the strip shows, in one place.
 #[derive(Debug, Clone, Default)]
 pub struct StripState {
