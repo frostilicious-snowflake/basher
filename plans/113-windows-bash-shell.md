@@ -1,9 +1,8 @@
 # Plan 113 — Windows shell styles: bash and PowerShell
 
-> **Status: QUESTIONS CLOSED (2026-11-28)** — every open question is resolved and
-> the plan is ready to implement. The working card labels are **113a–113e**;
-> they receive real `tasks/NNN-*.md` numbers (the next free block, 168+) at
-> kickoff. **DC-113** is recorded in `DECISIONS.md` and
+> **Status: CARDS CREATED (2026-11-29)** — every open question is resolved and
+> the work is carded as **tasks/170–174** (was 113a–113e: 113a→170, 113b→171,
+> 113c→172, 113d→173, 113e→174). **DC-113** is recorded in `DECISIONS.md` and
 > `DECISIONS-ARCHIVE.md` at implementation kickoff (the section at the bottom is
 > its final text).
 >
@@ -14,7 +13,7 @@
 >    label **"Windows shell"**.
 > 3. **Bash provisioning** — resolve in order: `ui.windows_bash_path` override →
 >    a real bash on `PATH` (Git-for-Windows / MSYS2; **not** WSL's
->    `System32\bash.exe`) → a **Basher-managed MinGit** install (card 113e) →
+>    `System32\bash.exe`) → a **Basher-managed MinGit** install (card 174) →
 >    fall back to PowerShell with a one-time notice. When bash is absent the UI
 >    offers **both** "install Git for Windows" (notice + link) and "let Basher
 >    install bash" (managed).
@@ -144,9 +143,9 @@ Resolution order, preserving the "never fail the spawn" contract (DC-098):
    2. a **real bash on `PATH`** (Git-for-Windows / MSYS2 `usr/bin`). **Skip**
       WSL's `C:\Windows\System32\bash.exe`: it is a Linux VM, not a
       POSIX-on-Windows shell, and WSL is out of scope (below);
-   3. a **Basher-managed MinGit** install (card 113e), when present.
+   3. a **Basher-managed MinGit** install (card 174), when present.
    Found → `ShellProfile { program: <bash.exe>, args: <interactive + integration>,
-   osc7: true }`. **Not found** → offer the install choices (card 113e) and fall
+   osc7: true }`. **Not found** → offer the install choices (card 174) and fall
    back to **PowerShell** (the default) with a one-time notice ("bash not found —
    install Git for Windows; using PowerShell").
 2. Style = **PowerShell**: the current PowerShell-first resolver (`pwsh.exe` on
@@ -163,7 +162,7 @@ converts it to a Windows-style URI (`cygpath -w "$PWD"` → `file:///C:/Users/�
 before emitting — the existing scanner then yields `C:\Users\…` unchanged. The
 PowerShell branch keeps the existing `shell-integration.ps1` verbatim.
 
-### Bash provisioning (card 113e)
+### Bash provisioning (card 174)
 
 When bash is not already on `PATH`, the user is offered **both** routes, from the
 wizard and from `:settings` (parity, DC-050):
@@ -210,34 +209,34 @@ unavailable.
 
 ## The work (cards)
 
-> Working labels 113a–113e; real `tasks/NNN-*.md` numbers (168+) at kickoff.
+> The work is carded as **tasks/170–174** (was 113a–113e).
 
 | Card | What | Files |
 |---|---|---|
-| 113a | **Windows shell selector + bash branch** — `ui.windows_shell` (`"bash"` \| `"powershell"`), the `shell_profile()` bash branch (override → `PATH` → managed → fallback) + not-found fallback to PowerShell, `write_integration_script()` gains the bash `shell-integration.sh`, the `chpwd`/`cygpath` cwd→URI conversion (the PowerShell branch is unchanged) | `src/terminal/pty.rs`, `src/terminal/shell_integration.rs`, `src/config/mod.rs` |
-| 113b | **Settings + wizard parity (DC-050)** — a `:settings` row (and wizard step) for the Windows shell style; the choice feeds `shell_profile()` | `src/settings/`, `src/wizard/`, `locales/{en,sv}/settings.ftl` |
-| 113c | **Agent awareness** — `ai_shell_dialect()` style-aware; the `shell_block` per-style paragraphs (bash / PowerShell, both with the `powershell` escape hatch); make the "never PowerShell" wording shell-conditional | `src/sidecar/mod.rs`, `src/agent/prompt.rs` |
-| 113d | **Docs + smoke** — README Windows section (two styles, bash requires Git for Windows/MSYS2, powershell reachability, cmd reachable but not a style); a `scripts/smoke_windows_bash.py` (ConPTY: bash prompt, `cd` + OSC 7 cwd, `powershell -Command` from bash) | `README.md`, `scripts/` |
-| 113e | **Bash provisioning** — the install-bash flow: detect bash (override → `PATH` → managed), offer "install Git for Windows" (notice + link) and "let Basher install bash" (managed **MinGit**), reusing the `sidecar/release` download → sha256 → extract → promote flow; expose both from the wizard + `:settings` (DC-050) | `src/terminal/pty.rs`, `src/config/mod.rs`, `src/sidecar/`, `src/wizard/`, `src/settings/` |
+| **170** (113a) | **Windows shell selector + bash branch** — `ui.windows_shell` (`"bash"` \| `"powershell"`), the `shell_profile()` bash branch (override → `PATH` → managed → fallback) + not-found fallback to PowerShell, `write_integration_script()` gains the bash `shell-integration.sh`, the `chpwd`/`cygpath` cwd→URI conversion (the PowerShell branch is unchanged) | `src/terminal/pty.rs`, `src/terminal/shell_integration.rs`, `src/config/mod.rs` |
+| **171** (113b) | **Settings + wizard parity (DC-050)** — a `:settings` row (and wizard step) for the Windows shell style; the choice feeds `shell_profile()` | `src/settings/`, `src/wizard/`, `locales/{en,sv}/settings.ftl` |
+| **172** (113c) | **Agent awareness** — `ai_shell_dialect()` style-aware; the `shell_block` per-style paragraphs (bash / PowerShell, both with the `powershell` escape hatch); make the "never PowerShell" wording shell-conditional | `src/sidecar/mod.rs`, `src/agent/prompt.rs` |
+| **173** (113d) | **Docs + smoke** — README Windows section (two styles, bash requires Git for Windows/MSYS2, powershell reachability, cmd reachable but not a style); a `scripts/smoke_windows_bash.py` (ConPTY: bash prompt, `cd` + OSC 7 cwd, `powershell -Command` from bash) | `README.md`, `scripts/` |
+| **174** (113e) | **Bash provisioning** — the install-bash flow: detect bash (override → `PATH` → managed), offer "install Git for Windows" (notice + link) and "let Basher install bash" (managed **MinGit**), reusing the `sidecar/release` download → sha256 → extract → promote flow; expose both from the wizard + `:settings` (DC-050) | `src/terminal/pty.rs`, `src/config/mod.rs`, `src/sidecar/`, `src/wizard/`, `src/settings/` |
 
 ## Sequencing
 
 ```
-113a (selector + bash branch + integration script)
-   ├─► 113e (bash provisioning)          ┐
-   ├─► 113b (settings/wizard parity)     ├ can run in parallel
-   └─► 113c (agent awareness)            ┘
-   └─► 113d (docs + smoke) — last, needs a build
+170 (selector + bash branch + integration script)
+   ├─► 174 (bash provisioning)           ┐
+   ├─► 171 (settings/wizard parity)      ├ can run in parallel
+   └─► 172 (agent awareness)             ┘
+   └─► 173 (docs + smoke) — last, needs a build
 ```
 
-113a is the prerequisite; 113b, 113c and 113e are independent of each other
-(113e touches the same seam as 113a, so it follows it); 113d lands last (it runs
+170 is the prerequisite; 171, 172 and 174 are independent of each other
+(174 touches the same seam as 170, so it follows it); 173 lands last (it runs
 a build).
 
 ## Risks and unknowns
 
 - **MSYS2 / Git for Windows is a new dependency for the bash style.** Addressed
-  by card 113e: the user may point Basher at an existing bash, install Git for
+  by card 174: the user may point Basher at an existing bash, install Git for
   Windows themselves, or let Basher fetch MinGit into its managed sidecar dir
   (nothing is bundled, so DC-034's single artifact is preserved). The not-found
   fallback to PowerShell keeps the app fully usable without any of it. Treat the
@@ -262,7 +261,7 @@ a build).
 
 - Bundling MSYS2 (or MinGit) into the distribution artifact (would break the
   single-self-contained-binary model, DC-034). Downloading MinGit at runtime into
-  the managed sidecar dir (card 113e) is *not* bundling and is in scope.
+  the managed sidecar dir (card 174) is *not* bundling and is in scope.
 - WSL as a shell style (a full Linux userspace; a different, heavier
   integration — a future plan).
 - A bash→PowerShell transpiler (route C from the discussion): rejected — a real
@@ -274,11 +273,11 @@ a build).
 
 ## Definition of done (plan)
 
+- [x] Cards created: **tasks/170–174** (was 113a–113e); each has its own DoD.
 - [ ] `plans/113-windows-bash-shell.md` recorded; **DC-113** added to
       `DECISIONS.md` and `DECISIONS-ARCHIVE.md` at implementation kickoff (the
       decision section below is final).
-- [ ] Cards 113a–113e created (`tasks/NNN-*.md`, next free numbers) and complete
-      (each has its own DoD).
+- [ ] Cards 170–174 complete.
 - [ ] On Windows, `ui.windows_shell = "bash"` spawns a real bash (from the
       override, `PATH`, or the managed MinGit install) with live OSC 7 cwd
       tracking; `= "powershell"` is byte-for-byte the current PowerShell
