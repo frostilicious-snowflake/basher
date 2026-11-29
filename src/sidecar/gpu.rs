@@ -20,19 +20,27 @@ use std::path::{Path, PathBuf};
 /// Only the vendors a *host* probe can construct are live code on that host;
 /// the rest exist for the parsers, which are unit-tested everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub enum Vendor {
     Nvidia,
     Amd,
     Intel,
+    /// Constructed **only on macOS** (`macos_gpu` reports the SoC as Apple);
+    /// no Linux or Windows probe builds it, so it is dead code there. It stays
+    /// in the enum because the device-list parsers must still be able to name
+    /// it, and they are unit-tested on every host.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Apple,
     Unknown,
 }
 
 impl Vendor {
     /// The short label the settings/wizard rows show.
+    ///
+    /// The label is composed into a device name **only by the Linux probe**
+    /// (`linux_gpus`), so on macOS and Windows it is dead code — hence the
+    /// `not(linux)` guard rather than a bare attribute (which would warn there).
     #[must_use]
-    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Nvidia => "NVIDIA",

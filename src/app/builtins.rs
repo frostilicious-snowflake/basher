@@ -15,6 +15,7 @@ use crate::ai::session::{AiAvailability, PendingLine};
 use crate::ai::trust::TrustRules;
 use crate::config::Config;
 use crate::error::AppError;
+use crate::hud::strip::NoticeKind;
 use crate::input::{self, builtins};
 use crate::settings;
 
@@ -26,6 +27,7 @@ impl App {
         match builtin {
             builtins::Builtin::Unknown(name) => {
                 self.notice = Some((
+                    NoticeKind::Error,
                     crate::i18n::ta(
                         "app-unknown-built-in-command-name-press-f1-2",
                         &[("name", format!("{name}"))],
@@ -79,7 +81,7 @@ impl App {
                 // asked.
                 let line = crate::journal::stats_line()
                     .unwrap_or_else(|| crate::i18n::t("app-journal-not-initialized-3").to_owned());
-                self.notice = Some((line, Instant::now()));
+                self.notice = Some((NoticeKind::Info, line, Instant::now()));
                 self.dirty = true;
             }
             builtins::Builtin::Undo => {
@@ -121,7 +123,7 @@ impl App {
                         ),
                         None => crate::i18n::t("app-memory-no-such-entry").to_owned(),
                     };
-                    self.notice = Some((line, Instant::now()));
+                    self.notice = Some((NoticeKind::Info, line, Instant::now()));
                     self.dirty = true;
                 } else {
                     self.open_info(self.memory.render_lines());
@@ -135,6 +137,7 @@ impl App {
                 let notes = crate::notes::load_current();
                 if !notes.is_enabled() {
                     self.notice = Some((
+                        NoticeKind::Error,
                         crate::i18n::t("app-notes-unavailable-no-config-directory").to_owned(),
                         Instant::now(),
                     ));
@@ -153,7 +156,7 @@ impl App {
                             &[("target", format!("{target}"))],
                         ),
                     };
-                    self.notice = Some((line, Instant::now()));
+                    self.notice = Some((NoticeKind::Info, line, Instant::now()));
                     self.dirty = true;
                 } else {
                     self.open_info(crate::notes::render_lines(&notes.entries()));
@@ -189,7 +192,7 @@ impl App {
                         Err(err) => crate::i18n::ta("app-notes-err", &[("err", format!("{err}"))]),
                     }
                 };
-                self.notice = Some((line, Instant::now()));
+                self.notice = Some((NoticeKind::Info, line, Instant::now()));
                 self.dirty = true;
             }
             builtins::Builtin::Trust { clear } => {
@@ -223,7 +226,7 @@ impl App {
                         .map(|r| r.render_report(&policy, auto))
                         .unwrap_or_else(|| TrustRules::new().render_report(&policy, auto))
                 };
-                self.notice = Some((line, Instant::now()));
+                self.notice = Some((NoticeKind::Info, line, Instant::now()));
                 self.dirty = true;
             }
             builtins::Builtin::Go { off } => {
@@ -269,7 +272,7 @@ impl App {
                 // `:kill` (task 087): the terminal service's running commands
                 // — one line, never a silent no-op.
                 let line = self.kill_commands(target.as_deref(), force);
-                self.notice = Some((line, Instant::now()));
+                self.notice = Some((NoticeKind::Info, line, Instant::now()));
                 self.dirty = true;
             }
             builtins::Builtin::Copy => {
@@ -286,6 +289,7 @@ impl App {
             }
             builtins::Builtin::Unknown(name) => {
                 self.notice = Some((
+                    NoticeKind::Error,
                     crate::i18n::ta(
                         "app-unknown-built-in-command-name-try-settings",
                         &[("name", format!("{name}"))],
@@ -309,6 +313,7 @@ impl App {
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-ai-is-not-configured").to_owned(),
                 Instant::now(),
             ));
@@ -330,6 +335,7 @@ impl App {
         self.prompt_capture = PromptCapture::default();
         self.settled_prompt_frozen_until = None;
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::t("app-ai-mode-on-type-a-message-for").to_owned(),
             Instant::now(),
         ));
@@ -354,6 +360,7 @@ impl App {
         // of hiding it; the turn keeps the screen and `Esc` stops it.
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-esc-stops-it-2").to_owned(),
                 Instant::now(),
             ));
@@ -419,6 +426,7 @@ impl App {
             session.read_only = self.read_only;
         }
         self.notice = Some((
+            NoticeKind::Warn,
             crate::i18n::ta(
                 "app-read-only-mode",
                 &[(
@@ -442,6 +450,7 @@ impl App {
         // rows — say so instead, exactly as `:resume` does.
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-undo-is-unavailable").to_owned(),
                 Instant::now(),
             ));
@@ -450,6 +459,7 @@ impl App {
         }
         let Some(journal) = crate::journal::get() else {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-journal-not-initialized-nothing-to-undo").to_owned(),
                 Instant::now(),
             ));
@@ -463,6 +473,7 @@ impl App {
         let ops = crate::journal::restore::build_ops(&records, UNDO_LIST_LIMIT);
         if ops.is_empty() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-no-undoable-operations-in-the-journal").to_owned(),
                 Instant::now(),
             ));
@@ -487,6 +498,7 @@ impl App {
     pub(crate) fn open_history(&mut self) {
         let Some(journal) = crate::journal::get() else {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-journal-not-initialized-no-history").to_owned(),
                 Instant::now(),
             ));
@@ -519,6 +531,7 @@ impl App {
     fn open_resume(&mut self) {
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-resume-is-unavailable").to_owned(),
                 Instant::now(),
             ));
@@ -527,6 +540,7 @@ impl App {
         }
         let Some(dir) = crate::ai::persistence::sessions_dir() else {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-no-config-directory-no-saved-sessions").to_owned(),
                 Instant::now(),
             ));
@@ -536,6 +550,7 @@ impl App {
         let all = crate::ai::persistence::list_sessions(&dir);
         if all.is_empty() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-no-saved-sessions-yet").to_owned(),
                 Instant::now(),
             ));
@@ -569,6 +584,7 @@ impl App {
     fn toggle_afk(&mut self) {
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-ai-is-not-configured-afk-needs-it").to_owned(),
                 Instant::now(),
             ));
@@ -577,6 +593,7 @@ impl App {
         }
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-afk-rides-the-running-turn-press-esc").to_owned(),
                 Instant::now(),
             ));
@@ -602,6 +619,7 @@ impl App {
             }
         }
         self.notice = Some((
+            NoticeKind::Info,
             if self.afk {
                 crate::i18n::t("app-afk-on-read-only-commands-auto-run").to_owned()
             } else {
@@ -626,6 +644,7 @@ impl App {
     fn start_new_conversation(&mut self) {
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-ai-is-not-configured-new-needs-it").to_owned(),
                 Instant::now(),
             ));
@@ -634,6 +653,7 @@ impl App {
         }
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-press-esc-to").to_owned(),
                 Instant::now(),
             ));
@@ -642,6 +662,7 @@ impl App {
         }
         if self.ai.is_none() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-no-conversation-to-clear-the-next-turn").to_owned(),
                 Instant::now(),
             ));
@@ -654,6 +675,7 @@ impl App {
         self.pending = PendingLine::new();
         self.shell_log.clear();
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::t("app-new-conversation-started-the-old-one-is").to_owned(),
             Instant::now(),
         ));
@@ -682,6 +704,7 @@ impl App {
         };
         let Some(source) = source else {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-no-session-to-export-start-an-ai").to_owned(),
                 Instant::now(),
             ));
@@ -700,6 +723,7 @@ impl App {
 
         if clip {
             self.notice = Some((
+                NoticeKind::Info,
                 match crate::clipboard::copy(&markdown) {
                     Ok(()) => crate::i18n::ta(
                         "app-exported-line-s-to-the-clipboard",
@@ -712,6 +736,7 @@ impl App {
         } else {
             let Some(path) = crate::export::export_path(chrono::Local::now()) else {
                 self.notice = Some((
+                    NoticeKind::Error,
                     crate::i18n::t("app-export-failed-no-home-directory").to_owned(),
                     Instant::now(),
                 ));
@@ -719,6 +744,7 @@ impl App {
                 return;
             };
             self.notice = Some((
+                NoticeKind::Info,
                 match crate::export::write_file(&path, &markdown) {
                     Ok(()) => crate::i18n::ta(
                         "app-exported-to",
@@ -744,6 +770,7 @@ impl App {
         }
         if !Self::can_compact(self.ai.is_some(), self.turn.is_some()) {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-no-conversation-to-compact-start-an-ai").to_owned(),
                 Instant::now(),
             ));
@@ -763,6 +790,7 @@ impl App {
     fn compress_now(&mut self, focus: Option<String>) {
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-wait-for-it").to_owned(),
                 Instant::now(),
             ));
@@ -771,6 +799,7 @@ impl App {
         }
         if self.ai.is_none() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-no-conversation-to-compress-start-an-ai").to_owned(),
                 Instant::now(),
             ));
@@ -781,6 +810,7 @@ impl App {
         // nothing to measure (and the summary call would still cost a call).
         if crate::agent::compaction::auto_threshold(self.config.llm.context_size).is_none() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-compaction-needs-a-context-size-set-one").to_owned(),
                 Instant::now(),
             ));
@@ -822,6 +852,7 @@ impl App {
             .is_some_and(|turn| turn.approval_pending.is_some())
         {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-answer-the-approval-first-y-n-d-2").to_owned(),
                 Instant::now(),
             ));
@@ -840,6 +871,7 @@ impl App {
                 Ok(()) => {
                     self.panel_focus = PaneFocus::App;
                     self.notice = Some((
+                        NoticeKind::Info,
                         crate::i18n::ta(
                             "app-the-turn-moved-to-the-side-panel",
                             &[("arg1", format!("{}", input::Chord::Panel.label()))],
@@ -865,6 +897,7 @@ impl App {
             // excludes this; the guard keeps the method safe standalone and
             // now speaks — the lane can reach `:explain` mid-turn, task 112).
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-esc-stops-it-4").to_owned(),
                 Instant::now(),
             ));
@@ -878,6 +911,7 @@ impl App {
         // misleading capture.
         if self.app_owns_screen {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-explain-is-unavailable-while-a-full-screen").to_owned(),
                 Instant::now(),
             ));
@@ -886,6 +920,7 @@ impl App {
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-ai-is-not-configured-3").to_owned(),
                 Instant::now(),
             ));
@@ -900,6 +935,7 @@ impl App {
         let lines = crate::ai::screen::snapshot(self.state.term());
         if lines.is_empty() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-nothing-to-explain-run-a-command-first").to_owned(),
                 Instant::now(),
             ));

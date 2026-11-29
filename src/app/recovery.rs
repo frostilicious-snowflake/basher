@@ -5,6 +5,7 @@
 
 use std::time::Instant;
 
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::cell::Flags;
 
 use crate::input::editor::char_width;
@@ -82,6 +83,65 @@ impl PromptCapture {
     }
 }
 
+/// The stale-line settle gate (card 155, BR-020): [`PromptCapture`]'s shape,
+/// applied to the line read back at a `Stale` Enter whose first grid read came
+/// back empty.
+///
+/// A burst of input (a lagging link, scripted keys, a fast typeahead) can
+/// outrun the shell's echo: Basher forwards the whole line and its Enter before
+/// the shell has painted the echo, so the grid read is empty even though the
+/// owner typed a line. Rather than ask at once (the spurious confirmation
+/// BR-020 reports), the caller re-reads the grid over a short, bounded window
+/// and routes the line once a non-empty read **repeats** — a repeat means the
+/// echo has finished, so a half-painted line is never taken for the whole.
+/// Past the window the caller raises the `Unsure` gate (card 128), which shows
+/// `mirrored`, the best-known text.
+#[derive(Debug)]
+pub(crate) struct PendingStale {
+    /// The mirror's best-known text — what the `Unsure` gate shows if the
+    /// settle fails.
+    pub(crate) mirrored: String,
+    /// The withheld Enter, handed to the shell on decline (or written when the
+    /// settled line turns out to be a command).
+    pub(crate) enter: Vec<u8>,
+    /// The previous non-empty read, awaiting a confirming one.
+    candidate: Option<String>,
+    /// When the wait began (the settle deadline clock).
+    since: Instant,
+}
+
+impl PendingStale {
+    /// Begin settling a stale line whose first grid read was empty.
+    pub(crate) fn new(mirrored: String, enter: Vec<u8>) -> Self {
+        Self {
+            mirrored,
+            enter,
+            candidate: None,
+            since: Instant::now(),
+        }
+    }
+
+    /// Observe one grid read; returns `Some(settled)` the first time a
+    /// non-empty read repeats (the echo has finished). An empty read never
+    /// settles.
+    pub(crate) fn observe(&mut self, text: &str) -> Option<String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if self.candidate.as_deref() == Some(text) {
+            return Some(text.to_owned());
+        }
+        self.candidate = Some(text.to_owned());
+        None
+    }
+
+    /// Whether the settle window has expired (the `Unsure` gate fires).
+    pub(crate) fn expired(&self) -> bool {
+        self.since.elapsed() >= super::STALE_SETTLE_LIMIT
+    }
+}
+
 /// Whether a captured prompt row lines up with the grid cursor: the cursor
 /// sits at or after the prompt's **display** end.
 ///
@@ -133,7 +193,9 @@ pub(crate) struct RecoveredLine {
 /// in wrap order, prompt prefix stripped, taken up to the cursor — are the
 /// line bash is about to execute. The anchor is the settled prompt captured in
 /// every mode (task 159, DC-112) when it is known, otherwise the nearest row at
-/// or above the cursor that carries a shell-prompt marker (`$`, `%`, `>`, `#`).
+/// or above the cursor that both carries a shell-prompt marker (`$`, `%`, `>`,
+/// `#`) and begins the logical line (task 129) — a wrapped continuation row is
+/// never a prompt row.
 ///
 /// Nothing here is authoritative when the anchor cannot be found: the caller
 /// must ask rather than forward (`anchor_found == false`, or an empty `text`).
@@ -143,6 +205,7 @@ pub(crate) fn recover_line_from_grid(
 ) -> RecoveredLine {
     let term = state.term();
     let offset = term.grid().display_offset();
+    let term_width = term.grid().columns();
     // `input_needs_wrap` is readline's wrap-pending bit: with it set the
     // cursor sits *on* the last printed cell of the row (the next char wraps),
     // so that cell is part of the line.
@@ -190,11 +253,16 @@ pub(crate) fn recover_line_from_grid(
             }
         }
     }
-    // Fallback anchor: the nearest row at or above the cursor with a shell
-    // prompt marker.
+    // Fallback anchor: the nearest row at or above the cursor that carries a
+    // shell prompt marker, provided that row *begins* the logical line (task
+    // 129): a wrapped continuation row whose typed text contains a `$ `/`% `/
+    // `> `/`# ` sequence must not mis-anchor and drop the head of the line.
     if anchor.is_none() {
         for r in (0..=cursor_row).rev() {
-            if let Some(prefix) = prompt_prefix_len(&row_text(&rows[r])) {
+            let prev = r.checked_sub(1).map(|p| row_text(&rows[p]));
+            if let Some(prefix) =
+                prompt_anchor_prefix(&row_text(&rows[r]), prev.as_deref(), term_width)
+            {
                 anchor = Some((r, prefix, false));
                 break;
             }
@@ -244,4 +312,68 @@ pub(crate) fn prompt_prefix_len(row: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether a grid row's visible content reaches the terminal's last column: the
+/// terminal only auto-wraps a row once it is full, so a row that fills the
+/// width is continued on the next one.
+fn row_fills_width(row: &str, width: usize) -> bool {
+    row.trim_end().chars().map(char_width).sum::<usize>() >= width
+}
+
+/// The char index just past a shell-prompt marker on `row`, when `row`
+/// plausibly **begins** a fresh prompt line (task 129, DC-092).
+///
+/// The nearest row above the cursor that merely *contains* a `$ `/`% `/`> `/`# `
+/// sequence is not necessarily the prompt: a wrapped continuation row can hold
+/// one inside typed text (the report's `echo "$ x"`), and anchoring there drops
+/// the head of the line. A continuation row is one whose row above filled the
+/// terminal width (`prev_row`, `width`); such a row is skipped, and the caller
+/// keeps scanning upward for the row that does begin the logical line.
+///
+/// `None` when the row is a wrapped continuation, or carries no prompt marker.
+pub(crate) fn prompt_anchor_prefix(
+    row: &str,
+    prev_row: Option<&str>,
+    width: usize,
+) -> Option<usize> {
+    if let Some(prev) = prev_row {
+        if row_fills_width(prev, width) {
+            return None;
+        }
+    }
+    prompt_prefix_len(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Card 155 (BR-020): the settle only accepts the line once the echo has
+    /// finished — an empty read never settles, and a non-empty read must
+    /// repeat, so a half-painted line is never routed as if it were whole.
+    #[test]
+    fn the_stale_settle_accepts_only_a_stable_non_empty_read() {
+        let mut pending = PendingStale::new("echo hi".to_owned(), b"\r".to_vec());
+        // An empty read (the burst outran the echo) never settles.
+        assert_eq!(pending.observe(""), None);
+        assert_eq!(pending.observe("   "), None);
+        // The first non-empty read is only a candidate: the echo may still be
+        // painting the rest of the line.
+        assert_eq!(pending.observe("echo h"), None);
+        assert_eq!(pending.observe("echo hi"), None);
+        // The second identical read is the settled line.
+        assert_eq!(pending.observe("echo hi").as_deref(), Some("echo hi"));
+    }
+
+    /// The settle is bounded: past [`STALE_SETTLE_LIMIT`] the caller asks
+    /// (card 128's `Unsure` gate) instead of waiting forever.
+    #[test]
+    fn the_stale_settle_expires_after_the_window() {
+        let mut pending = PendingStale::new("ls".to_owned(), b"\r".to_vec());
+        assert!(!pending.expired());
+        pending.since = Instant::now() - crate::app::STALE_SETTLE_LIMIT - Duration::from_millis(1);
+        assert!(pending.expired());
+    }
 }

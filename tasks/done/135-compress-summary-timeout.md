@@ -83,12 +83,33 @@ Acceptance criteria:
 
 ## Definition of done
 
-- [ ] Code written and run (smoke verified)
-- [ ] All affected tests pass
-- [ ] CONVENTIONS.md rules respected (single LLM client path; no `unwrap`)
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bumped (bugfix)
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run (smoke verified)
+- [x] All affected tests pass
+- [x] CONVENTIONS.md rules respected (single LLM client path; no `unwrap`)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bumped (bugfix → 0.29.5)
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (as built, 2026-11-28)
+
+- Added `GENERATION_TIMEOUT = 120 s` and a third `reqwest::blocking::Client`
+  (`generation_http`) to `LlmClient`, built with the same connect budget as the
+  other two. `chat` and the new `chat_generation` now share one private
+  `chat_with(&http, …)` body — wire-identical, differing only in the client's
+  total timeout. `compaction::summarize` calls `chat_generation`.
+- `TOTAL_TIMEOUT` (5 s) still serves ghost text, `/models` and the connect
+  test — verified by inspection (the other three `.chat(` callers in `src/app.rs`
+  are the connect test, the approval `d`-describe, and one other short call).
+- Test: `llm::tests::timeout_budgets_are_ordered_short_generation_stream`
+  asserts `TOTAL_TIMEOUT < GENERATION_TIMEOUT < STREAM_TIMEOUT` and pins
+  `GENERATION_TIMEOUT == 120 s`.
+- Smoke: `scripts/smoke_compress_manual.py`'s stub now delays the non-streaming
+  summary reply by `SUMMARY_DELAY_S = 7 s` — past the old 5 s budget — so the
+  harness fails if `summarize` ever drops back to `TOTAL_TIMEOUT`. Ran green on
+  Linux (release binary).
+- Pre-existing, unrelated: `scripts/smoke_compaction.py` fails on this
+  environment (resume/auto-compaction path) identically on the clean tree
+  before this change (`git stash` + release rebuild reproduced it) — not chased.
 
 ## References
 

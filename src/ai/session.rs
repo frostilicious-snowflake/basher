@@ -48,11 +48,15 @@ const MAX_CONTEXT_LINES: usize = 30;
 /// user ran on the shell since the previous AI turn, plus the current
 /// working directory, prefixed to the input.
 ///
-/// An empty log leaves the input byte-identical, so normal turns are
-/// unaffected.
+/// The directory is per-turn context, not a property of the log (card 161,
+/// BR-031): the model must know "here" on **every** turn — including a prose
+/// ask with no shell command since the previous one, the case that used to
+/// drop it and let the model invent a directory. An unknown cwd adds no line
+/// (never a bogus path), so only a completely empty context — no lines *and*
+/// no cwd — leaves the input byte-identical.
 #[must_use]
 pub fn inject_shell_context(input: &str, log: &[String], cwd: Option<&std::path::Path>) -> String {
-    if log.is_empty() {
+    if log.is_empty() && cwd.is_none() {
         return input.to_owned();
     }
     let recent = if log.len() > MAX_CONTEXT_LINES {
@@ -60,14 +64,19 @@ pub fn inject_shell_context(input: &str, log: &[String], cwd: Option<&std::path:
     } else {
         log
     };
-    let mut out = String::from("(Since the previous turn, the user ran these shell commands:");
-    for command in recent {
-        out.push('\n');
-        out.push_str("$ ");
-        out.push_str(command);
+    let mut out = String::from("(");
+    if !log.is_empty() {
+        out.push_str("Since the previous turn, the user ran these shell commands:");
+        for command in recent {
+            out.push('\n');
+            out.push_str("$ ");
+            out.push_str(command);
+        }
+        if cwd.is_some() {
+            out.push('\n');
+        }
     }
     if let Some(dir) = cwd {
-        out.push('\n');
         out.push_str("Current shell directory: ");
         out.push_str(&dir.display().to_string());
     }
@@ -285,12 +294,22 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_shell_log_leaves_the_input_unchanged() {
+    fn an_unknown_cwd_with_an_empty_log_leaves_the_input_unchanged() {
+        // Only a completely empty context is byte-identical.
         assert_eq!(inject_shell_context("hello", &[], None), "hello");
+    }
+
+    /// Card 161 (BR-031): the model must know "here" on a prose ask with no
+    /// shell command since the previous turn — the directory was silently
+    /// dropped before, so the model invented one.
+    #[test]
+    fn the_cwd_is_injected_even_with_an_empty_shell_log() {
         assert_eq!(
-            inject_shell_context("hello", &[], Some(std::path::Path::new("/x"))),
-            "hello"
+            inject_shell_context("what is here?", &[], Some(std::path::Path::new("/tmp"))),
+            "(Current shell directory: /tmp)\n\nwhat is here?"
         );
+        // An unknown cwd still adds no line (never a bogus path).
+        assert_eq!(inject_shell_context("hello", &[], None), "hello");
     }
 
     #[test]

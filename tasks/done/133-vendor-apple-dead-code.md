@@ -76,14 +76,27 @@ Acceptance criteria:
 
 None.
 
+## Implementation notes (as built, 2026-11-28)
+
+- The `allow(dead_code)` moved onto the single `Apple` variant with the
+  `not(macos)` predicate, and `Vendor::label`'s guard became `not(linux)` (the
+  label is composed into a name only by `linux_gpus`, so it is dead on macOS and
+  Windows — the original `not(any(linux, windows))` guard left Windows warning).
+  Comments record *why* `Apple` is conditionally dead so it is not "fixed" back.
+- `cargo build` and `cargo build --release` on Linux: the `Apple` warning is
+  gone. One **unrelated, pre-existing** warning remains (`hud::ram::sum_tree`,
+  present on the clean branch before this card, an inverted guard of the same
+  class) — out of scope here; noted as a follow-up.
+- `sidecar::gpu` tests: 10 passed.
+
 ## Definition of done
 
-- [ ] Code written and run (`cargo build --release` warning-free)
-- [ ] All affected tests pass
-- [ ] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bumped (bugfix)
-- [ ] Task card moved to `tasks/done/`
+- [x] Code written and run (`cargo build --release` warning-free for this variant)
+- [x] All affected tests pass
+- [x] CONVENTIONS.md rules respected
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bumped (bugfix → 0.29.4)
+- [x] Task card moved to `tasks/done/`
 
 ## References
 

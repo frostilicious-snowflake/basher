@@ -450,6 +450,77 @@ pub fn from_paste(text: &str) -> InputAction {
     InputAction::Raw(text.as_bytes().to_vec())
 }
 
+/// Where a bracketed paste lands (task 127, DC-095): the pure policy the
+/// event loop's `Event::Paste` branch applies, so the whole table is a unit
+/// test rather than a chain of `if`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteTarget {
+    /// An open gate owns the keyboard (DC-020/DC-093): the paste is
+    /// swallowed, silently — it must never confirm something inside a program
+    /// or an app.
+    Swallowed,
+    /// The panel's prompt editor (the panel has focus, task 058).
+    Panel,
+    /// The human lane's editor — a turn is running and Basher owns the prompt
+    /// row (task 110, DC-095).
+    Lane,
+    /// The AI editor (AI mode at the prompt, no turn, DC-021).
+    AiEditor,
+    /// Raw bytes to the PTY, no mirror: a full-screen app (task 057) or a
+    /// foreground program (task 098) owns the tty.
+    Raw,
+    /// Raw bytes to the PTY **and** a mirror update: the shell's readline
+    /// (task 064).
+    ShellLine,
+    /// Nothing can take the paste: refused with a notice (never silent).
+    Refused,
+}
+
+/// The bracketed-paste policy (task 127, DC-095): which surface a paste
+/// belongs to. The order mirrors the key router ([`key_ownership`]): an open
+/// gate first (a paste must never confirm anything, DC-093), then the focused
+/// panel, then the tty's owner.
+///
+/// While a turn runs, Basher owns the prompt row and the paste lands in the
+/// human lane (task 110/DC-095) — the surface that owns the keyboard during a
+/// turn. A full-screen app or a foreground program is *not* the paste's target
+/// while a turn runs (the turn's overlay is Basher's), so such a paste is
+/// refused with a notice rather than written into a program the user is not
+/// interacting with — never silently dropped (`BR-002`).
+#[must_use]
+pub fn paste_target(
+    gates_open: bool,
+    panel_focused: bool,
+    owner: TtyOwner,
+    turn_running: bool,
+    ai_mode: bool,
+) -> PasteTarget {
+    if gates_open {
+        return PasteTarget::Swallowed;
+    }
+    if panel_focused {
+        return PasteTarget::Panel;
+    }
+    match owner {
+        TtyOwner::App | TtyOwner::Program => {
+            if turn_running {
+                PasteTarget::Refused
+            } else {
+                PasteTarget::Raw
+            }
+        }
+        TtyOwner::Shell => {
+            if turn_running {
+                PasteTarget::Lane
+            } else if ai_mode {
+                PasteTarget::AiEditor
+            } else {
+                PasteTarget::ShellLine
+            }
+        }
+    }
+}
+
 /// What a key press does while a full-screen app owns the alternate screen
 /// (task 057, DC-047).
 ///
@@ -2066,5 +2137,80 @@ mod tests {
         assert!(RESET_SEQUENCE.ends_with(b"\n"));
         let text = std::str::from_utf8(&RESET_SEQUENCE[1..]).unwrap_or_default();
         assert_eq!(text.lines().collect::<Vec<_>>(), vec!["reset", "stty sane"]);
+    }
+
+    /// Task 127 (DC-095): a bracketed paste lands in the surface that owns the
+    /// keyboard — and never silently. An open gate swallows it; the focused
+    /// panel takes it; at the prompt it is the AI editor (AI mode) or the
+    /// shell's readline; a full-screen app / foreground program gets raw bytes;
+    /// and during a turn it is the human lane, not a dropped paste (`BR-002`).
+    #[test]
+    fn the_paste_target_mirrors_the_key_ownership() {
+        use TtyOwner::{App, Program, Shell};
+
+        // An open gate owns the keyboard: the paste is swallowed, whatever
+        // else is true (it must never confirm something).
+        for owner in [Shell, Program, App] {
+            assert_eq!(
+                paste_target(true, true, owner, true, true),
+                PasteTarget::Swallowed,
+                "an open gate swallows the paste"
+            );
+        }
+
+        // The focused panel wins at the prompt and during a turn alike.
+        assert_eq!(
+            paste_target(false, true, Shell, false, false),
+            PasteTarget::Panel
+        );
+        assert_eq!(
+            paste_target(false, true, Shell, true, false),
+            PasteTarget::Panel
+        );
+
+        // At the prompt, no turn: AI mode uses its editor, the shell line its
+        // readline (raw bytes plus a mirror).
+        assert_eq!(
+            paste_target(false, false, Shell, false, true),
+            PasteTarget::AiEditor
+        );
+        assert_eq!(
+            paste_target(false, false, Shell, false, false),
+            PasteTarget::ShellLine
+        );
+
+        // An app or a foreground program owns the tty: raw bytes, no mirror.
+        assert_eq!(
+            paste_target(false, false, App, false, false),
+            PasteTarget::Raw
+        );
+        assert_eq!(
+            paste_target(false, false, Program, false, false),
+            PasteTarget::Raw
+        );
+
+        // During a turn Basher owns the prompt row: the paste lands in the
+        // human lane — never dropped (BR-002).
+        assert_eq!(
+            paste_target(false, false, Shell, true, false),
+            PasteTarget::Lane
+        );
+        assert_eq!(
+            paste_target(false, false, Shell, true, true),
+            PasteTarget::Lane,
+            "AI mode does not change the turn's lane target"
+        );
+
+        // A turn running over an app or a foreground program: nothing can take
+        // the paste, so it is refused with a notice rather than written into a
+        // program the user is not interacting with.
+        assert_eq!(
+            paste_target(false, false, App, true, false),
+            PasteTarget::Refused
+        );
+        assert_eq!(
+            paste_target(false, false, Program, true, false),
+            PasteTarget::Refused
+        );
     }
 }

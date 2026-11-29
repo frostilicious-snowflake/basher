@@ -83,6 +83,7 @@ app-ai-is-not-configured-2 = AI is not configured
 app-the-terminal-is-too-narrow-for-the-2 = the terminal is too narrow for the side panel (needs { $PANEL_MIN_TERMINAL_COLS } columns)
 app-answer-the-approval-first-y-n-d = answer the approval first (y/N/d/a)
 app-a-turn-is-already-running-wait-for = a turn is already running — wait for it to finish
+app-nothing-can-take-a-paste-right-now = nothing can take a paste right now — no prompt has focus
 app-unknown-built-in-command-name-press-f1 = unknown built-in command '{ $name }' — press F1 for the command list
 app-that-command-belongs-to-the-shell-prompt = that command belongs to the shell prompt — Esc returns to the app
 app-a-turn-is-running-esc-stops-it-2 = a turn is running — Esc stops it first, then settings opens
@@ -327,6 +328,7 @@ mod-failed-to-send-sigterm-to-pid-pid = failed to send SIGTERM to pid { $pid }: 
 mod-could-not-open-pid-pid-to-terminate = could not open pid { $pid } to terminate it (access denied)
 mod-could-not-terminate-pid-pid-access-denied = could not terminate pid { $pid } (access denied)
 mod-failed-to-send-sigterm-to-the-process = failed to send SIGTERM to the process group { $pid }: { $err }
+disk-not-enough-space-for-label-needed-free-deficit = not enough disk space for { $label }: { $needed } needed, { $free } free — free at least { $deficit } and try again
 policy-no-model-is-available-to-run-locally = no model is available to run locally
 policy-gb-of-gpu-memory-fits-at-128k = { $arg1 } GB of GPU memory — { $arg2 } fits at 128k
 policy-no-gpu-the-cpu-build-runs = no GPU — the CPU build runs { $arg1 }
@@ -386,7 +388,7 @@ app-dangerous-commands-can-t-be-trusted-with = dangerous commands can't be trust
 app-auto-on-the-assistant-runs-its-commands = AUTO on: the assistant runs its commands without asking — `:go off` stops it, Esc still stops a turn
 intent-that-reads-like-a-sentence-run-in = that reads like a sentence: run `{ $arg1 }` in the shell, or send it to the assistant? [y = assistant · ⏎/n = shell]
 intent-that-could-be-a-sentence-for-the = that could be a sentence for the assistant rather than a `{ $arg1 }` command: send it to the assistant, or run it in the shell? [y = assistant · ⏎/n = shell]
-intent-the-line-could-not-be-read-back = the line could not be read back from the terminal — it may be incomplete: send it to the assistant, or run it in the shell? [y = assistant · ⏎/n = shell]
+intent-the-line-could-not-be-read-back = the line could not be read back from the terminal — it may be incomplete: { $line } — send it to the assistant, or run it in the shell? [y = assistant · ⏎/n = shell]
 notes-notes-empty-the-ai-saves-durable-facts = notes: empty — the AI saves durable facts with its remember tool; add one with :note <text>
 llamacpp-the-local-model-is-not-installed-expected = the local model "{ $arg1 }" is not installed (expected { $arg2 } at { $arg3 })
 llamacpp-label-has-an-unexpected-size-expected-expected = { $label } has an unexpected size (expected { $expected } bytes, server sent { $remaining }); delete { $arg1 } and retry

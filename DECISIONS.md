@@ -172,6 +172,12 @@ build, the small model and a 32k ceiling. The served size is read back from the
 server. `:settings` can clear cached model files behind a two-Enter gate.
 — DC-063, DC-081.
 
+A managed download is gated by a **free-disk preflight**: Basher refuses before
+the first byte when the filesystem cannot hold the artifact plus a fixed margin,
+naming the exact shortfall, and a host that cannot report its free space is
+never refused. There is deliberately **no** RAM/VRAM preflight — llama.cpp's own
+load error is the signal. — DC-115.
+
 Web search is optional and either connects to the user's SearXNG or runs a
 Basher-managed sidecar (private `uv`, dynamic loopback port, health loop, torn
 down on exit). Page fetching uses managed trafilatura by default, or a crawl4ai
@@ -249,8 +255,9 @@ non-UTF-8 terminals. — DC-055, DC-057, DC-058.
 The core is portable; OS-specific behavior lives in named seams:
 `src/terminal/pty.rs` (spawn, cwd, shell resolution), `src/config` (paths),
 `src/hud` (metrics), `src/clipboard.rs` (copy), `src/sidecar/guard.rs` (process
-groups and teardown). Linux is tier 1; macOS and Windows are tier 2 and must
-compile and pass their unit tests. — DC-025, DC-056, DC-098, DC-109, DC-110.
+groups and teardown), `src/sidecar/disk.rs` (free-disk). Linux is tier 1; macOS
+and Windows are tier 2 and must compile and pass their unit tests. — DC-025,
+DC-056, DC-098, DC-109, DC-110, DC-115.
 
 Chords are the ones the platform's *default* terminal can send. macOS composes
 `Option` into text and never forwards `Cmd`, so the panel also answers `F12`
@@ -331,7 +338,7 @@ reachability test is advisory).
 | Tools, approvals, safety | 005, 014, 017, 028, 030, 071, 074, 096 |
 | Undo, journal, memory | 024, 027, 065, 103 |
 | Skills and notes | 023, 049, 079 |
-| Local model and sidecars | 034, 037, 043, 053, 062, 063, 081, 110 |
+| Local model and sidecars | 034, 037, 043, 053, 062, 063, 081, 110, 115 |
 | Configuration and settings | 006, 018, 026, 050, 054, 058, 064, 084, 114 |
 | UI, rendering, chrome | 012, 038, 042, 046, 055, 057, 060, 075, 077, 082, 084–091, 099, 102, 104, 105, 107, 108, 111, 114 |
 | Portability and distribution | 025, 034, 056, 059, 066, 078, 100, 109 |

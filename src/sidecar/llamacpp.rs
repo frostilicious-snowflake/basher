@@ -793,6 +793,13 @@ pub fn download_file(
         return Ok(DownloadOutcome::Installed(final_path.to_path_buf()));
     }
 
+    // Card 136 / DC-115: refuse before the first byte when the filesystem
+    // cannot hold what is left of the transfer (a resumed `.part` already
+    // occupies its bytes, so only the remainder is still needed). A preflight
+    // only — the transfer's own failure paths below are unchanged, and a host
+    // that cannot report its free space is never refused.
+    crate::sidecar::disk::check(final_path, bytes.saturating_sub(start), label)?;
+
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .user_agent(concat!("basher/", env!("CARGO_PKG_VERSION")))

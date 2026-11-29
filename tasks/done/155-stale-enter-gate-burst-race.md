@@ -97,14 +97,74 @@ Two deliverables, in order:
 
 ## Definition of done
 
-- [ ] Code written and run (smoke test verified)
-- [ ] All affected tests pass
-- [ ] CONVENTIONS.md rules respected
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] ADR written if a decision was made or changed
-- [ ] Task card moved to `tasks/done/`
-- [ ] Working tree clean (`git status --short` empty; ignored runtime dirs
+- [x] Code written and run (smoke test verified)
+- [x] All affected tests pass
+- [x] CONVENTIONS.md rules respected
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] ADR written if a decision was made or changed — not needed: the gate's
+      contract (an unreadable line is never forwarded blind) is unchanged; the
+      settle only avoids a *spurious* gate and is recorded here.
+- [x] Task card moved to `tasks/done/`
+- [x] Working tree clean (`git status --short` empty; ignored runtime dirs
       excepted)
+
+## Reproduction (2026-11-28) — reachable
+
+Reproduced with a PTY harness (a session driven through the real key path),
+under `BASHER_TRACE=1`:
+
+1. **Burst.** An unmodelled key (`F12`) degrades the mirror to `Stale`; then a
+   full line **and** its `\r` written in **one** `write(2)` (exactly what a
+   lagging link, `tmux send-keys`/`expect`, or a fast typeahead produces).
+   The trace:
+
+   ```
+   mirror: Enter at Stale confidence (13 mirrored chars)
+   mirror: grid anchor true, fallback false, recovered 0 chars
+   mirror: stale line not readable — asking, never forwarding
+   ```
+
+   The gate fired on a line the owner had typed — BR-020 exactly.
+
+2. **Control.** The same key sequence with the Enter sent *separately* (after
+   the echo) recovered the line (`recovered 13 chars`) and routed it — no gate.
+
+The mechanism is confirmed: Basher forwards the whole burst in fast loop passes
+(one key per pass, an immediate `try_recv` drain between them) and the shell
+process is not scheduled to echo before the Enter is handled, so the grid is
+still the bare prompt. The echo does land a moment later (via the wake pipe),
+which is the line the settle reads. Reachability is established: the card's
+candidates (a lagging link, scripted input, an unmodelled key + a burst whose
+Enter shares its read) are all the same byte stream this reproduces.
+
+## Implementation notes (as built, 2026-11-28)
+
+- **`src/app/recovery.rs`** — new `PendingStale` (the settle gate, mirroring
+  `PromptCapture`'s shape): `new(mirrored, enter)`, `observe(text) ->
+  Option<String>` (returns `Some` the first time a **non-empty** read
+  *repeats*, so a half-painted line is never taken for the whole), and
+  `expired()` (past `STALE_SETTLE_LIMIT`).
+- **`src/app.rs`** — `STALE_SETTLE_LIMIT = 500 ms`; an `App::pending_stale`
+  field; the stale-Enter resolve now yields a `StaleResolve::{Line, Gate,
+  Deferred}` — the empty read **defers** (the Enter stays withheld) instead of
+  asking at once. The inbound routing was lifted into `App::route_line(line,
+  enter) -> RoutedLine` so the exact path, the stale fast path and the settled
+  path share one routing function; `App::resolve_pending_stale()` is driven
+  from the loop just after the PTY drain, so the echo that resolves it is
+  already in the grid and the settle never blocks the loop. A failed settle
+  raises the same `Unsure` gate (card 128) with the mirrored text.
+- **Tests** — `app::recovery::tests::the_stale_settle_accepts_only_a_stable_non_empty_read`
+  and `…::the_stale_settle_expires_after_the_window`. Full `cargo test --bin
+  basher` → 1593 passed, 1 failed = the known environment-only
+  `sidecar::tests::sweep_reaps_an_orphaned_registry_entry`.
+- **Smokes** — `smoke_human_lane.py` 18/18, `smoke_split_panel.py` 30/30 (both
+  exercise the Enter/stale path). `smoke_intent_routing.py` fails the same 3
+  environmental checks on the clean tree (verified by `git stash` + rebuild),
+  so nothing here regressed; `smoke_zsh.py` needs zsh (absent) — skipped.
+- **Residual.** During the ≤500 ms settle a keystroke would be forwarded to the
+  shell and could join the settled line; the window is short and the case is
+  already a rare burst, so it is left as a documented residual rather than
+  adding a cancel-on-key path to the trust seam.
 
 ## References
 

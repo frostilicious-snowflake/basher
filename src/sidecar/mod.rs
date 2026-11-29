@@ -22,6 +22,7 @@
 //! gone.
 
 pub mod client;
+pub mod disk;
 pub mod fetch;
 pub mod gpu;
 pub mod guard;

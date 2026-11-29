@@ -524,8 +524,13 @@ pub fn ask_line(reason: AskReason, line: &str) -> String {
             &[("arg1", format!("{}", first_word(line).unwrap_or(line)))],
         ),
         // The line could not be read back (task 107, DC-092): never a silent
-        // forward. The default (Enter) is still the shell.
-        AskReason::Unsure => crate::i18n::t("intent-the-line-could-not-be-read-back").to_owned(),
+        // forward. The gate **shows the exact text** it would send (card 128,
+        // BR-003), the way the quote gate shows its line, so accepting is
+        // never a blind forward. The default (Enter) is still the shell.
+        AskReason::Unsure => crate::i18n::ta(
+            "intent-the-line-could-not-be-read-back",
+            &[("line", line.to_owned())],
+        ),
     }
 }
 
@@ -1041,8 +1046,14 @@ mod tests {
     fn the_unsure_prompt_says_the_line_could_not_be_read_back() {
         // Task 107: a stale line that cannot be reconciled asks; the default
         // (Enter) is still the shell, and the text names the ambiguity.
+        // Card 128 (BR-003): the gate must show the exact text it will send —
+        // accepting is never a forward of text the owner has not seen.
         let prompt = ask_line(AskReason::Unsure, "can you search online");
         assert!(prompt.contains("could not be read back"), "{prompt}");
+        assert!(
+            prompt.contains("can you search online"),
+            "the gate shows the exact line: {prompt}"
+        );
         assert!(prompt.contains("y = assistant"), "{prompt}");
         assert!(prompt.contains("shell"), "{prompt}");
     }

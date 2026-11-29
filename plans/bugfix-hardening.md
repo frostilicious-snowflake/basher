@@ -1,12 +1,12 @@
 # Plan — Bugfix / hardening sprint
 
-> **Status: QUEUED.** Branch `sprint/bugfix-hardening`. Nine cards on one branch,
+> **Status: QUEUED.** Branch `sprint/bugfix-hardening`. Ten cards on one branch,
 > one version bump per card. The owner verifies Linux (tier 1) at the end;
 > macOS/Windows stay tier 2.
 
 ## Why
 
-Nine cards on the board are fixes or hardening rather than new capability, and
+Ten cards on the board are fixes or hardening rather than new capability, and
 they share no plan of their own. This plan is their sprint board: one branch
 keeps `main` releasable while they land together (CONVENTIONS § Sprints).
 
@@ -23,6 +23,20 @@ keeps `main` releasable while they land together (CONVENTIONS § Sprints).
 | 161 | Basher's "here" can disagree with the shell's cwd | research → bugfix | `src/app.rs`, `src/ai/session.rs`, `src/agent/prompt.rs` |
 | 130 | The panel must compose its body once per change | perf | `src/app.rs`, `src/app/panel.rs` |
 | 136 | Check free disk before a model download | feature | `src/sidecar/`, `src/wizard/` |
+| 168 | Short-lived notices ride their own row, coloured by kind | bugfix | `src/hud/strip.rs`, `src/app/draw.rs`, `src/theme.rs` |
+
+Landed (one version bump per card):
+
+- [x] 133 — `[sidecar]` fix the inverted dead-code guard on `Vendor` (0.29.4)
+- [x] 135 — `[llm]` give the compaction summary a generation-sized budget (0.29.5)
+- [x] 127 — `[input]` route a mid-turn paste to the lane or refuse it with a notice (0.29.6)
+- [x] 128 — `[input]` show the exact text in the stale-Enter ask gate (0.29.7)
+- [x] 129 — `[app]` harden the grid-recovery fallback anchor against a wrapped continuation (0.29.8)
+- [x] 155 — `[app]` settle a bursted stale Enter before asking (0.29.9)
+- [x] 161 — `[ai]` always tell the model the current working directory (0.29.10)
+- [x] 130 — `[app]` cache the panel's committed-history compose once per change (0.29.11)
+- [x] 136 — `[sidecar]` refuse a managed download that cannot fit the disk (0.30.0)
+- [x] 168 — `[hud]` move the short-lived notice to its own row, with kinds (0.30.2)
 
 Order notes:
 
@@ -36,11 +50,11 @@ Order notes:
 
 ## Definition of done (plan)
 
-- [ ] Each card implemented and verified (`cargo test --bin basher`,
+- [x] Each card implemented and verified (`cargo test --bin basher`,
       `cargo fmt --check`, the touched `scripts/smoke_*.py`), committed with its
       version bump and CHANGELOG `[Unreleased]` bullet, and its card moved to
       `tasks/done/`.
-- [ ] The branch pushed after every card, and `main` merged into it per card
+- [x] The branch pushed after every card, and `main` merged into it per card
       (CONVENTIONS § Sprints).
 - [ ] The owner verifies on Linux; macOS/Windows deferred to the tier-2 gate.
 - [ ] Plan moved to `plans/done/` when the series lands on `main`.

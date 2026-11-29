@@ -48,6 +48,11 @@ STUB_SUMMARY = (
     "Goals: reliable tests. Decisions: isolate the port. Open: the CI cleanup."
 )
 
+# Card 135 / BR-011: the summary is a real non-streaming generation and must
+# outlast the old 5 s one-shot budget (`TOTAL_TIMEOUT`). Delay the reply past
+# that budget so this smoke fails if `summarize` ever drops back to it.
+SUMMARY_DELAY_S = 7.0
+
 
 def reap_children():
     for proc in _LIVE_PROCS:
@@ -77,6 +82,9 @@ class StubHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode() or "{}")
         is_stream = bool(body.get("stream"))
         if not is_stream:
+            # Card 135 / BR-011: a real summary generation is slow; sleeping
+            # past the old 5 s budget proves the client no longer aborts it.
+            time.sleep(SUMMARY_DELAY_S)
             data = json.dumps(
                 {"choices": [{"message": {"role": "assistant", "content": STUB_SUMMARY}}]}
             ).encode()

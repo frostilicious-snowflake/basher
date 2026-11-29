@@ -42,6 +42,10 @@ pub struct Theme {
     /// worse than no color at all). Never use the raw [`ansi`] red for a
     /// line that *must* be seen.
     pub alert: UiColor,
+    /// The advisory/warning color: amber, hand-tuned per palette so it keeps
+    /// a strong contrast against [`Self::bar_bg`] too (a notice rides the
+    /// bottom strip). Softer than [`Self::alert`], which stays for failures.
+    pub warn: UiColor,
     /// The 16-color ANSI ramp (0..7 normal, 8..15 bright).
     pub ansi: [UiColor; 16],
 }
@@ -54,6 +58,7 @@ const TOKYO_NIGHT: Theme = Theme {
     bar_bg: UiColor::Rgb(36, 38, 54),
     fg: UiColor::Rgb(192, 202, 245),
     alert: UiColor::Rgb(255, 117, 127),
+    warn: UiColor::Rgb(255, 203, 107),
     ansi: [
         UiColor::Rgb(50, 52, 74),
         UiColor::Rgb(255, 117, 127),
@@ -82,6 +87,7 @@ const GRUVBOX_DARK: Theme = Theme {
     bar_bg: UiColor::Rgb(52, 50, 45),
     fg: UiColor::Rgb(235, 219, 178),
     alert: UiColor::Rgb(255, 110, 92),
+    warn: UiColor::Rgb(250, 189, 47),
     ansi: [
         UiColor::Rgb(60, 56, 54),
         UiColor::Rgb(204, 36, 29),
@@ -110,6 +116,7 @@ const NORD: Theme = Theme {
     bar_bg: UiColor::Rgb(59, 66, 82),
     fg: UiColor::Rgb(216, 222, 233),
     alert: UiColor::Rgb(233, 140, 148),
+    warn: UiColor::Rgb(235, 203, 139),
     ansi: [
         UiColor::Rgb(59, 66, 82),
         UiColor::Rgb(191, 97, 106),
@@ -139,6 +146,7 @@ const SOLARIZED_LIGHT: Theme = Theme {
     bar_bg: UiColor::Rgb(238, 232, 213),
     fg: UiColor::Rgb(88, 110, 117),
     alert: UiColor::Rgb(203, 32, 30),
+    warn: UiColor::Rgb(143, 91, 0),
     ansi: [
         UiColor::Rgb(238, 232, 213),
         UiColor::Rgb(220, 50, 47),
@@ -225,6 +233,14 @@ pub fn fg() -> UiColor {
 #[must_use]
 pub fn alert() -> UiColor {
     current().alert
+}
+
+/// The advisory/warning color (amber, hand-tuned per theme for contrast on
+/// the bars). Use it for a notice that should be noticed but is not a failure
+/// — [`alert`] stays for those.
+#[must_use]
+pub fn warn() -> UiColor {
+    current().warn
 }
 
 /// The dim style of the transcript's lane rail and other de-emphasised lane
@@ -380,6 +396,52 @@ mod tests {
                 theme.name,
                 theme.alert,
                 theme.bg
+            );
+        }
+    }
+
+    /// The notice row sits on the page background; the *bar* background is
+    /// kept here as a stricter bound (a bar is a subtle step toward the
+    /// text). `warn` is new and must clear WCAG's 4.5:1 even there; `alert`
+    /// is hand-tuned for [`Theme::bg`] (its own test), so on the stricter bar
+    /// its bold text only needs the large-text floor — asserted at 4.0.
+    #[test]
+    fn every_theme_notice_colors_clear_a_readable_contrast() {
+        fn linear(channel: u8) -> f64 {
+            let c = f64::from(channel) / 255.0;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(color: UiColor) -> f64 {
+            let UiColor::Rgb(r, g, b) = color else {
+                unreachable!("palettes are RGB");
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        fn ratio_of(fg: UiColor, bg: UiColor) -> f64 {
+            let (fg, bg) = (luminance(fg), luminance(bg));
+            let (hi, lo) = (fg.max(bg), fg.min(bg));
+            (hi + 0.05) / (lo + 0.05)
+        }
+        for theme in THEMES.iter() {
+            let warn = ratio_of(theme.warn, theme.bar_bg);
+            assert!(
+                warn >= 4.5,
+                "{}: warn {:?} only reaches {warn:.2}:1 on bar_bg {:?}",
+                theme.name,
+                theme.warn,
+                theme.bar_bg
+            );
+            let alert = ratio_of(theme.alert, theme.bar_bg);
+            assert!(
+                alert >= 4.0,
+                "{}: alert {:?} only reaches {alert:.2}:1 on bar_bg {:?}",
+                theme.name,
+                theme.alert,
+                theme.bar_bg
             );
         }
     }

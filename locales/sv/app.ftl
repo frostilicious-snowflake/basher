@@ -99,6 +99,7 @@ app-ai-is-not-configured-2 = AI är inte konfigurerad
 app-the-terminal-is-too-narrow-for-the-2 = terminalen är för smal för sidopanelen (behöver { $PANEL_MIN_TERMINAL_COLS } kolumner)
 app-answer-the-approval-first-y-n-d = svara på godkännandet först (y/N/d/a)
 app-a-turn-is-already-running-wait-for = en tur körs redan — vänta tills den är klar
+app-nothing-can-take-a-paste-right-now = inget kan ta emot en inklistring just nu — ingen prompt har fokus
 app-unknown-built-in-command-name-press-f1 = okänt inbyggt kommando '{ $name }' — tryck F1 för kommandolistan
 app-that-command-belongs-to-the-shell-prompt = det kommandot tillhör shell-prompten — Esc återgår till appen
 app-a-turn-is-running-esc-stops-it-2 = en tur körs — Esc stoppar den först, sedan öppnas inställningar
@@ -387,6 +388,7 @@ mod-failed-to-send-sigterm-to-pid-pid = misslyckades med att skicka SIGTERM till
 mod-could-not-open-pid-pid-to-terminate = kunde inte öppna pid { $pid } för att avsluta den (åtkomst nekad)
 mod-could-not-terminate-pid-pid-access-denied = kunde inte avsluta pid { $pid } (åtkomst nekad)
 mod-failed-to-send-sigterm-to-the-process = misslyckades med att skicka SIGTERM till processgruppen { $pid }: { $err }
+disk-not-enough-space-for-label-needed-free-deficit = inte tillräckligt med diskutrymme för { $label }: { $needed } behövs, { $free } ledigt — frigör minst { $deficit } och försök igen
 policy-no-model-is-available-to-run-locally = ingen modell finns tillgänglig att köra lokalt
 policy-gb-of-gpu-memory-fits-at-128k = { $arg1 } GB GPU-minne — { $arg2 } får plats vid 128k
 policy-no-gpu-the-cpu-build-runs = ingen GPU — CPU-versionen kör { $arg1 }
@@ -446,7 +448,7 @@ app-dangerous-commands-can-t-be-trusted-with = farliga kommandon kan inte ges f�
 app-auto-on-the-assistant-runs-its-commands = AUTO på: assistenten kör sina kommandon utan att fråga — `:go off` stoppar det, \n             Esc stoppar fortfarande en turn
 intent-that-reads-like-a-sentence-run-in = det låter som en mening: kör \`{ $arg1 }\` i shell, eller skicka det till assistenten? \n [y = assistent · ⏎/n = shell]
 intent-that-could-be-a-sentence-for-the = det skulle kunna vara en mening till assistenten snarare än ett \`{ $arg1 }\` kommando: skicka det till assistenten, eller kör det i shell? [y = assistent · ⏎/n = shell]
-intent-the-line-could-not-be-read-back = raden kunde inte läsas tillbaka från terminalen — den kan vara ofullständig: skicka den till assistenten, eller kör den i shell? [y = assistent · ⏎/n = shell]
+intent-the-line-could-not-be-read-back = raden kunde inte läsas tillbaka från terminalen — den kan vara ofullständig: { $line } — skicka den till assistenten, eller kör den i shell? [y = assistent · ⏎/n = shell]
 notes-notes-empty-the-ai-saves-durable-facts = anteckningar: tomma — AI:n sparar bestående fakta med sitt verktyg för att minnas; lägg till en med :note <text>
 llamacpp-the-local-model-is-not-installed-expected = den lokala modellen "{ $arg1 }" är inte installerad (förväntade { $arg2 } på { $arg3 })
 llamacpp-label-has-an-unexpected-size-expected-expected = { $label } har en oväntad storlek (förväntade { $expected } bytes, servern skickade { $remaining }); radera { $arg1 } och försök igen

@@ -20,6 +20,7 @@ use crate::agent::ApprovalDecision;
 use crate::ai::trust::{classify_approval_key, ApprovalKey};
 use crate::error::AppError;
 use crate::hud;
+use crate::hud::strip::NoticeKind;
 use crate::input::{self, InputAction};
 
 use super::App;
@@ -293,6 +294,7 @@ impl App {
                     turn.auto_approved.push(command.clone());
                 }
                 self.notice = Some((
+                    NoticeKind::Info,
                     rule.map(|r| {
                         crate::i18n::ta(
                             "app-trust-r-is-now-auto-approved-this",
@@ -320,6 +322,7 @@ impl App {
                     turn.auto_approved.push(command.clone());
                 }
                 self.notice = Some((
+                    NoticeKind::Warn,
                     added.map_or_else(
                         || crate::i18n::t("app-trust-nothing-to-add-2").to_owned(),
                         |text| {
@@ -342,6 +345,7 @@ impl App {
                 // command — and it names the two real escapes instead of
                 // dead-ending (task 109, DC-096, requirement 6).
                 self.notice = Some((
+                    NoticeKind::Warn,
                     crate::i18n::t("app-dangerous-commands-can-t-be-trusted-with").to_owned(),
                     Instant::now(),
                 ));
@@ -998,6 +1002,7 @@ impl App {
             Some(ChoiceDecision::Decline) => {
                 self.go_choice = None;
                 self.notice = Some((
+                    NoticeKind::Warn,
                     crate::i18n::t("app-auto-not-enabled").to_owned(),
                     Instant::now(),
                 ));
@@ -1070,6 +1075,7 @@ impl App {
             }
             ChoiceDecision::Decline => {
                 self.notice = Some((
+                    NoticeKind::Info,
                     crate::i18n::t("app-quit-cancelled").to_owned(),
                     Instant::now(),
                 ));
@@ -1320,6 +1326,7 @@ impl App {
             self.human.queue.clear();
             crate::trace::log(format!("human lane: dropped {dropped} queued prompt(s)"));
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::ta(
                     "app-dropped-dropped-queued-prompt-s",
                     &[("dropped", format!("{dropped}"))],

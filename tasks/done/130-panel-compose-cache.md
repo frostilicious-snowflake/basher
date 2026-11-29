@@ -92,14 +92,60 @@ Acceptance criteria:
 
 ## Definition of done
 
-- [ ] Code written and run (smoke verified)
-- [ ] All affected tests pass (`cargo fmt --check` clean)
-- [ ] CONVENTIONS.md rules respected (no `unwrap`)
-- [ ] Session summary appended to CHANGELOG.md `[Unreleased]`
-- [ ] Version bumped (perf/feature → `y` if it adds a cache surface; a pure
+- [x] Code written and run (smoke verified)
+- [x] All affected tests pass (`cargo fmt --check` clean)
+- [x] CONVENTIONS.md rules respected (no `unwrap`)
+- [x] Session summary appended to CHANGELOG.md `[Unreleased]`
+- [x] Version bumped (perf/feature → `y` if it adds a cache surface; a pure
       internal optimisation may be argued as `z` — decide at hand-off)
-- [ ] ADR only if the cache key becomes a binding rule (extend DC-091)
-- [ ] Task card moved to `tasks/done/`
+- [x] ADR only if the cache key becomes a binding rule (extend DC-091)
+- [x] Task card moved to `tasks/done/`
+
+## Implementation notes (as built, 2026-11-28)
+
+**Version `z` (0.29.11).** A pure internal optimisation: no new surface, no new
+config, so nothing to extend DC-091 with (its width invariant is unchanged —
+the cached lines are byte-identical to the uncached composer).
+
+**What was built.** A `PanelBodyCache` on `App` (`src/app.rs`) holds the
+composed **committed-history** lines, keyed on `PanelBodyKey { serial, width,
+theme }`:
+
+- `serial` — a `Cell<u64>` bumped on every mutation of `panel_history`
+  (`record_panel_turn`'s push/evict, and the `:resume` clear), so a turn commit
+  or a `:resume` rebuilds.
+- `width` — a resize reflows the composed lines.
+- `theme` — `theme::active_index()`, so a palette switch rebuilds.
+
+`App::panel_history_lines(width)` composes through the cache and
+`App::panel_body_lines(width)` appends the live turn on top. The cache is a
+`RefCell` so the `&self` copy/selection path (`App::panel_lines`) shares it with
+the `&mut self` draw path.
+
+**Why the live turn is not cached (the design work the card left open).** The
+live turn carries the animation spinner (advanced on `SPINNER_TICK`), the
+streaming window, the human lane and the gate — it is genuinely per-frame, and a
+key that captured all of that would miss on every animation tick, re-parsing the
+history the cache exists to avoid. Caching only the immutable history is exactly
+the win the card names ("every keystroke, hover and animation tick re-parses the
+whole panel transcript"), with no spinner regression.
+
+**Measurement (card's requirement 4).** A `BASHER_TRACE=1` line
+(`panel body: composed history`, plus a `panel body` total) records the compose
+time and logs a hit. Measured for a 6-turn panel at 32 columns (6×4 000-char
+answers), 200 frames each:
+
+- uncached: ~1.68 ms/frame → cached: ~0.15 ms/frame (≈10.8×).
+
+**Tests.** `the_panel_body_cache_composes_once_per_key` (a matching key does not
+rebuild; each of `serial`/`width`/`theme` invalidates) and
+`the_panel_body_cache_is_byte_identical_to_a_fresh_compose`.
+
+**Verification.** `cargo test --bin basher` → 1596 passed, 1 failed (the known
+environment-only `sidecar::tests::sweep_reaps_an_orphaned_registry_entry`);
+`cargo fmt --check` clean; `scripts/smoke_split_panel.py` → 30/30 PASS (the panel
+render, scroll, selection and copy paths all exercise the cache).
+
 
 ## References
 

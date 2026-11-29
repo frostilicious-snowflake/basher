@@ -13,6 +13,7 @@
 //! (typed keys never reach the PTY) and only `Esc` (stop/deny) and `y`/`n`
 //! (approval) are handled.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -52,7 +53,7 @@ use crate::ai::trust::{describe_messages, sanitize_description, TrustRules, DESC
 use crate::brand;
 use crate::config::{BannerMode, Config, LlmMode};
 use crate::error::AppError;
-use crate::hud::{self, TopbarAction};
+use crate::hud::{self, strip::NoticeKind, TopbarAction};
 // The spinner frames live in `crate::hud` (the top-row badges animate with
 // the same rhythm); re-exported here so `app/draw.rs` and `app/turn_render.rs`
 // can keep importing them from `crate::app`.
@@ -142,6 +143,12 @@ const PROMPT_SETTLE_LIMIT: Duration = Duration::from_secs(1);
 /// prompt right then, and a mid-redraw capture would garble the AI-mode
 /// editor row with an erased cell (`khas hayar@host:~ $`).
 const PROMPT_FREEZE: Duration = Duration::from_millis(500);
+/// The stale-Enter settle window (card 155, BR-020): a burst of input can
+/// outrun the shell's echo, so a `Stale` Enter whose first grid read comes
+/// back empty is re-read for this long (the echo lands via the wake pipe)
+/// before the `Unsure` gate fires. It is [`PROMPT_SETTLE_LIMIT`]'s idea — a
+/// settle window, never a poll — applied to the stale line.
+const STALE_SETTLE_LIMIT: Duration = Duration::from_millis(500);
 /// How long the load badge's "model ready" flash stays up (card 160): a
 /// confirmation, not a stain — gone after a couple of seconds.
 const LOAD_READY_DISPLAY: Duration = Duration::from_millis(2000);
@@ -381,6 +388,67 @@ pub(crate) struct PanelView {
     reasoning_row: Option<usize>,
 }
 
+/// The cache key for the panel's committed-history lines (task 130, card 106's
+/// requirement 12 / DC-091). It is deliberately *cheap* — a serial number, the
+/// compose width and the active palette index — never a walk or hash of the very
+/// transcript text it exists to avoid re-parsing.
+///
+/// - `serial` is bumped on every mutation of `panel_history` (a turn commits, an
+///   old one is evicted at the cap, or the history is cleared on `:resume`).
+/// - `width` changes on a resize (the composed lines reflow).
+/// - `theme` is [`theme::active_index`]; a palette switch re-styles every line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PanelBodyKey {
+    serial: u64,
+    width: usize,
+    theme: usize,
+}
+
+/// Caches the panel's **committed-history** lines across frames.
+///
+/// The committed turns are immutable after [`App::record_panel_turn`] and are
+/// the expensive part of the body — up to `PANEL_HISTORY_MAX ×
+/// PANEL_TURN_MAX_CHARS` (24 000) characters of Markdown re-parsed on every
+/// frame today. The *live* turn is deliberately **not** cached: it carries the
+/// animation spinner (advanced on [`SPINNER_TICK`]), the streaming window, the
+/// human lane and the gate, so it is genuinely per-frame — and a key that
+/// captured all of that would re-parse the history on every animation tick,
+/// the opposite of the goal. So the cache holds the history and the live turn is
+/// rebuilt on top of it each draw.
+///
+/// A stale hit would break the DC-091 width invariant, which is worse than a
+/// slow frame, so the key over-approximates: any doubt is a rebuild.
+#[derive(Debug, Default)]
+struct PanelBodyCache {
+    /// The key the cached lines were built for, or `None` before the first
+    /// compose.
+    key: Option<PanelBodyKey>,
+    /// The composed committed-history lines for [`Self::key`].
+    lines: Vec<Line<'static>>,
+}
+
+impl PanelBodyCache {
+    /// The cached history lines for `key`, composed (and stored) on a miss.
+    /// `compose` runs only on a miss, so a hit skips the Markdown parse
+    /// entirely.
+    fn lines_with(
+        &mut self,
+        key: PanelBodyKey,
+        compose: impl FnOnce() -> Vec<Line<'static>>,
+    ) -> Vec<Line<'static>> {
+        if self.key == Some(key) {
+            crate::trace::log("panel body: history cache hit");
+            return self.lines.clone();
+        }
+        let at = Instant::now();
+        let lines = compose();
+        crate::trace::micros("panel body: composed history", at.elapsed());
+        self.key = Some(key);
+        self.lines = lines.clone();
+        lines
+    }
+}
+
 /// The local model's load state, as the top-row badge shows it (card 160):
 /// the phase and the spinner frame, plus the clocks that decide when the
 /// phase's display window ends.
@@ -508,9 +576,10 @@ struct App {
     /// The line that was in the shell when a browse started; restored on ↓ past
     /// the newest entry (readline's behaviour).
     recall_stash: String,
-    /// A one-line notice (text + when it was set). It stays until the next key
-    /// event clears it (BR-017) — no timer expiry.
-    notice: Option<(String, Instant)>,
+    /// A one-line notice (its kind, text + when it was set). It stays until
+    /// the next key event clears it (BR-017) — no timer expiry. The kind
+    /// picks the strip's notice colour (BR-034).
+    notice: Option<(NoticeKind, String, Instant)>,
     dirty: bool,
     last_hud: Instant,
     /// When the reasoning spinner last advanced (its animation tick clock).
@@ -644,6 +713,11 @@ struct App {
     /// capture would garble the AI-mode editor row. The pre-turn prompt is
     /// still correct (the shell receives no input in AI mode).
     settled_prompt_frozen_until: Option<Instant>,
+    /// A `Stale` Enter whose first grid read came back empty (card 155,
+    /// BR-020): the line is re-read over a short, bounded window before the
+    /// `Unsure` gate fires, so a burst of input that outran the shell's echo
+    /// does not raise a spurious confirmation. See [`PendingStale`].
+    pending_stale: Option<PendingStale>,
     /// The AI-mode line editor (the Basher-owned input line).
     editor: AiEditor,
     /// The shell lines run since the previous AI turn (the context
@@ -766,6 +840,11 @@ struct App {
     /// [`PANEL_HISTORY_MAX`]. Their transcripts are never injected into the
     /// app's PTY.
     panel_history: Vec<PanelTurn>,
+    /// A serial bumped on every mutation of `panel_history` (task 130) — the
+    /// cache key's fingerprint of the committed history.
+    panel_history_serial: Cell<u64>,
+    /// The committed-history compose cache (task 130); see [`PanelBodyCache`].
+    panel_body_cache: RefCell<PanelBodyCache>,
     /// How many transcript lines the panel is scrolled back from the live
     /// tail (PageUp/PageDown).
     panel_scroll: usize,
@@ -987,6 +1066,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         settled_prompt: String::new(),
         prompt_capture: PromptCapture::default(),
         settled_prompt_frozen_until: None,
+        pending_stale: None,
         editor: AiEditor::new(),
         shell_log: Vec::new(),
         hovered: None,
@@ -1027,6 +1107,8 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         human_busy: Arc::new(AtomicBool::new(false)),
         human_lease: None,
         panel_history: Vec::new(),
+        panel_history_serial: Cell::new(0),
+        panel_body_cache: RefCell::new(PanelBodyCache::default()),
         panel_scroll: 0,
         panel_scroll_base: None,
         panel_body_len: 0,
@@ -1097,6 +1179,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     spawn_llama_prewarm(&mut app, candidate, ctx, flavor);
                 } else {
                     app.notice = Some((
+                        NoticeKind::Info,
                         crate::i18n::ta(
                             "app-local-model-not-installed-open-settings-to",
                             &[("arg1", format!("{}", candidate.label))],
@@ -1107,6 +1190,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
             }
         } else {
             app.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::t("app-local-model-mode-is-on-but-no").to_owned(),
                 Instant::now(),
             ));
@@ -1173,6 +1257,16 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
         if !flushed.is_empty() {
             app.feed_grid(&flushed);
             app.dirty = true;
+        }
+
+        // Card 155 (BR-020): a `Stale` Enter whose first grid read was empty
+        // settles here — the shell's echo has landed (the wake pipe drained it
+        // just above) or the window has expired. Routing the settled line, or
+        // raising the `Unsure` gate, happens off the key path, so the settle
+        // never blocks the loop.
+        if app.resolve_pending_stale() {
+            app.cleanup();
+            return Ok(());
         }
 
         // Full-screen app ownership (task 057, DC-047): the alt-screen bit
@@ -1405,6 +1499,7 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     // minimum); the app gets its full width back.
                     if app.panel_open && panel_width(w).is_none() {
                         app.notice = Some((
+                            NoticeKind::Info,
                             crate::i18n::ta(
                                 "app-the-terminal-is-too-narrow-for-the",
                                 &[(
@@ -1794,16 +1889,23 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                         let mut submitted: Option<String> = None;
                         if let Some(sub) = app.watcher.take_submitted_line() {
                             let mirrored = sub.line;
+                            // The raw Enter bytes the key produced (`Some`
+                            // for the Enter this branch handles), reused by
+                            // every arm below.
+                            let enter = match crate::input::from_key(key) {
+                                InputAction::Raw(bytes) => Some(bytes),
+                                _ => None,
+                            };
                             // Task 107 (DC-092): an `Exact` mirror is
                             // trusted; a `Stale` one may not hold what the
                             // shell does, so it is reconciled with the grid
-                            // *before* anything is routed. `None` means the
-                            // stale line could not be read back — never a
-                            // silent forward (the ask gate below).
-                            let route_line: Option<String> = if sub.confidence
+                            // *before* anything is routed. An empty read means
+                            // the line is not on the grid yet — never a silent
+                            // forward (the ask gate below).
+                            let resolved = if sub.confidence
                                 == crate::input::builtins::Confidence::Exact
                             {
-                                Some(mirrored.clone())
+                                StaleResolve::Line(mirrored.clone())
                             } else {
                                 crate::trace::log(format!(
                                     "mirror: Enter at Stale confidence ({} mirrored chars)",
@@ -1816,136 +1918,58 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                                     !recovered.settled_anchor,
                                     recovered.text.chars().count()
                                 ));
-                                if recovered.text.trim().is_empty() {
+                                if !recovered.text.trim().is_empty() {
+                                    StaleResolve::Line(recovered.text)
+                                } else if let Some(enter) = enter.clone() {
+                                    // Card 155 (BR-020): a burst of input can
+                                    // outrun the shell's echo. Settle over a
+                                    // short, bounded window (the loop re-reads
+                                    // it) before asking; the Enter stays
+                                    // withheld in the meantime.
+                                    crate::trace::log(
+                                        "mirror: stale line not on the grid yet — settling before asking",
+                                    );
+                                    app.pending_stale =
+                                        Some(PendingStale::new(mirrored.clone(), enter));
+                                    app.dirty = true;
+                                    StaleResolve::Deferred
+                                } else {
                                     crate::trace::log(
                                         "mirror: stale line not readable — asking, never forwarding",
                                     );
-                                    None
-                                } else {
-                                    Some(recovered.text)
+                                    StaleResolve::Gate
                                 }
                             };
-                            match route_line {
-                                Some(line) => {
-                                    // BR-016: every submitted line (a shell
-                                    // command, a prose turn, or a `:`-line
-                                    // recovered at a stale Enter) joins the ↑/↓
-                                    // recall.
-                                    app.record_recall(&line);
-                                    // BR-019: a `:`-line reconciled from the
-                                    // grid is a built-in exactly as an exact one
-                                    // is, so parse it *before* the router —
-                                    // otherwise `intent::route` hands any
-                                    // `:`-line to bash (`:notes: command not
-                                    // found`), which is what made the built-ins
-                                    // look flaky after an unmodelled key (↑
-                                    // history recall, Tab) degraded the mirror.
-                                    if let Some(builtin) = crate::input::builtins::parse_line(&line)
-                                    {
-                                        // The same swallow the exact path does:
-                                        // erase the half-typed line, re-arm the
-                                        // mirror at the now-empty prompt, run it.
-                                        let _ = app.pty.writer().write(KILL_LINE);
-                                        app.ghost.abort();
-                                        app.ghost_input_at = None;
-                                        app.ghost_pending_at = None;
-                                        app.ghost_remembered = false;
-                                        app.ghost_stale = false;
-                                        app.watcher.rearm_at_prompt();
-                                        app.dirty = true;
-                                        if app.run_builtin(builtin) {
-                                            app.cleanup();
-                                            return Ok(());
-                                        }
-                                        intercepted = true;
-                                    } else {
-                                        app.pending.submit(&line);
-                                        // A definition typed at the prompt changes
-                                        // the shell's command set: keep the router
-                                        // in step for the next line (DC-067).
-                                        crate::input::shell_defs::learn(
-                                            &line,
-                                            &mut app.known_commands,
-                                        );
-                                        // Intent routing (task 051): decide where
-                                        // the line goes *before* the shell sees
-                                        // it. A phrase never costs a bash round
-                                        // trip (or a `command not found` flash), a
-                                        // command-shaped sentence asks (Enter = the
-                                        // shell), and with the assistant off every
-                                        // line is the shell's, as before.
-                                        let ai_on =
-                                            AiAvailability::from_config(&app.config).is_enabled();
-                                        let route = crate::input::intent::route(
-                                            &line,
-                                            &|word| app.known_commands.contains(word),
-                                            crate::input::intent::Context {
-                                                ai_enabled: ai_on,
-                                                after_ai: app.last_was_ai,
-                                            },
-                                        );
-                                        let enter = match crate::input::from_key(key) {
-                                            InputAction::Raw(bytes) => Some(bytes),
-                                            _ => None,
-                                        };
-                                        match (route, enter) {
-                                            (crate::input::intent::Route::Ai, Some(_)) => {
-                                                // Straight to the assistant: the
-                                                // line never reaches bash, so
-                                                // erase the half-typed text it
-                                                // echoed and start the turn on a
-                                                // clean prompt.
-                                                app.pending.take();
-                                                let _ = app.pty.writer().write(KILL_LINE);
-                                                app.watcher.rearm_at_prompt();
-                                                app.ghost.abort();
-                                                app.dirty = true;
-                                                app.start_turn(line.clone());
-                                                intercepted = true;
-                                            }
-                                            (
-                                                crate::input::intent::Route::Ask(reason),
-                                                Some(enter),
-                                            ) => {
-                                                // The Enter is withheld until the
-                                                // user answers; declining hands it
-                                                // over, so the shell behaviour is
-                                                // one keypress away and never a
-                                                // surprise.
-                                                app.quote_choice = Some(QuoteChoice {
-                                                    prompt: crate::input::intent::ask_line(
-                                                        reason, &line,
-                                                    ),
-                                                    line: line.clone(),
-                                                    release: enter,
-                                                });
-                                                app.dirty = true;
-                                                intercepted = true;
-                                            }
-                                            _ => {}
-                                        }
-                                        submitted = Some(line);
+                            match resolved {
+                                StaleResolve::Line(line) => {
+                                    let routed = app.route_line(line.clone(), enter);
+                                    if routed.quit {
+                                        app.cleanup();
+                                        return Ok(());
                                     }
+                                    intercepted = routed.intercepted;
+                                    submitted = Some(line);
                                 }
-                                None => {
+                                StaleResolve::Gate => {
                                     // The stale line could not be reconciled:
                                     // ask with the best-known text rather than
                                     // forward it blind (DC-080's gate, task
                                     // 107). The Enter is withheld, exactly as
-                                    // the quote stop withholds it.
-                                    if let InputAction::Raw(enter) = crate::input::from_key(key) {
-                                        app.quote_choice = Some(QuoteChoice {
-                                            prompt: crate::input::intent::ask_line(
-                                                crate::input::intent::AskReason::Unsure,
-                                                &mirrored,
-                                            ),
-                                            line: mirrored.clone(),
-                                            release: enter,
-                                        });
+                                    // the quote stop withholds it, and the gate
+                                    // shows the exact text it would send (card
+                                    // 128, BR-003) so accepting is never blind.
+                                    if let Some(enter) = enter {
+                                        app.quote_choice = Some(unsure_choice(&mirrored, enter));
                                         app.dirty = true;
                                         intercepted = true;
                                     }
                                     submitted = Some(mirrored);
+                                }
+                                StaleResolve::Deferred => {
+                                    // The Enter is withheld while the settle
+                                    // runs; `resolve_pending_stale` routes the
+                                    // settled line or raises the `Unsure` gate.
+                                    intercepted = true;
                                 }
                             }
                         }
@@ -1977,46 +2001,63 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                     }
                 }
                 Event::Paste(text) => {
-                    if app.exit_choice.is_some()
-                        || app.go_choice.is_some()
-                        || app.quote_choice.is_some()
-                        || app.approval_deferred
-                    {
-                        // An open choice owns the keyboard (DC-020, task 084),
-                        // and a deferred gate must not let pasted text confirm
-                        // something inside a program or an app (task 108,
-                        // DC-093): text pasted under either must not land in
-                        // the shell line, the AI editor or the owner's PTY.
-                    } else if app.turn.is_none() {
-                        if app.panel_open && app.panel_focus == PaneFocus::Panel {
+                    // One policy decides where the paste lands (task 127,
+                    // DC-095): the same precedence the key router uses, so a
+                    // paste and a keystroke never disagree about who owns the
+                    // keyboard. A paste during a turn lands in the human lane
+                    // (BR-002) instead of being silently discarded.
+                    match crate::input::paste_target(
+                        app.exit_choice.is_some()
+                            || app.go_choice.is_some()
+                            || app.quote_choice.is_some()
+                            || app.approval_deferred,
+                        app.panel_open && app.panel_focus == PaneFocus::Panel,
+                        app.tty_owner(),
+                        app.turn.is_some(),
+                        app.ai_mode,
+                    ) {
+                        crate::input::PasteTarget::Swallowed => {
+                            // An open choice owns the keyboard (DC-020, task
+                            // 084), and a deferred gate must not let pasted
+                            // text confirm something inside a program or an
+                            // app (task 108, DC-093): text pasted under
+                            // either must not land in the shell line, the AI
+                            // editor or the owner's PTY.
+                        }
+                        crate::input::PasteTarget::Panel => {
                             // The panel has focus (task 058): the paste goes
                             // into its prompt, never into the app's PTY.
                             app.panel_editor.insert_paste(&text);
                             app.dirty = true;
-                        } else if app.app_owns_screen {
-                            // A full-screen app owns the screen (task 057):
-                            // the paste is raw app input, never AI-editor
-                            // text — even when AI mode was left on before
-                            // the app started. No ghost bookkeeping either.
-                            if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
-                                writer.write(&bytes)?;
-                            }
-                        } else if !app.shell_foreground {
-                            // A foreground program owns the tty (task 098):
-                            // the paste is its input — forward it verbatim
-                            // and mirror nothing, so a pasted password can
-                            // never reach the assistant (neither the router
-                            // nor ghost text).
-                            if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
-                                writer.write(&bytes)?;
-                            }
-                        } else if app.ai_mode {
+                        }
+                        crate::input::PasteTarget::Lane => {
+                            // A turn is running (task 127, DC-095): the paste
+                            // lands in the human lane, the surface that owns
+                            // the keyboard while the turn works. Newlines
+                            // collapse to spaces (task 110).
+                            app.human.editor.insert_paste(&text);
+                            app.dirty = true;
+                        }
+                        crate::input::PasteTarget::AiEditor => {
                             // AI mode: the paste goes into the editor, not
                             // the shell (newlines collapse to spaces).
                             app.editor.insert_paste(&text);
                             app.dirty = true;
-                        } else if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
-                            writer.write(&bytes)?;
+                        }
+                        crate::input::PasteTarget::Raw => {
+                            // A full-screen app (task 057) or a foreground
+                            // program (task 098) owns the tty: the paste is
+                            // its input, forwarded verbatim and mirrored
+                            // nowhere, so a pasted password can never reach
+                            // the assistant. No ghost bookkeeping either.
+                            if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
+                                writer.write(&bytes)?;
+                            }
+                        }
+                        crate::input::PasteTarget::ShellLine => {
+                            if let InputAction::Raw(bytes) = crate::input::from_paste(&text) {
+                                writer.write(&bytes)?;
+                            }
                             // A bracketed paste is text the shell's readline
                             // inserts at the cursor: mirror it so the
                             // pre-shell intent routing (DC-044) sees the
@@ -2026,6 +2067,18 @@ fn run_inner(typeahead: &[splash::SplashInput], config: &Config) -> Result<(), A
                             // A paste reaches the shell (task 018): dismiss
                             // any suggestion and cancel an in-flight one.
                             app.ghost_input_changed();
+                        }
+                        crate::input::PasteTarget::Refused => {
+                            // Nothing can take the paste right now (a turn is
+                            // running over an app or a foreground program):
+                            // refuse it with a notice rather than swallow it
+                            // (BR-002). The user re-pastes once focused.
+                            app.notice = Some((
+                                NoticeKind::Info,
+                                crate::i18n::t("app-nothing-can-take-a-paste-right-now").to_owned(),
+                                Instant::now(),
+                            ));
+                            app.dirty = true;
                         }
                     }
                 }
@@ -2250,6 +2303,46 @@ pub fn quote_choice_line(line: &str) -> String {
         "app-unterminated-quote-line-talk-to-the-assistant",
         &[("line", format!("{line}"))],
     )
+}
+
+/// The ask gate for a `Stale` Enter whose line could not be read back from the
+/// grid (task 107, DC-092; card 128, `BR-003`).
+///
+/// The prompt **shows the exact text** it would send — the mirror's best-known
+/// line, the same one the grid read just failed to confirm — so accepting the
+/// assistant path is a confirmed choice, never a blind forward of text the
+/// owner has not seen. Declining still hands the intercepted Enter to the
+/// shell. The line wraps to the surface width (DC-091 head rules), so it is
+/// never silently truncated.
+#[must_use]
+pub fn unsure_choice(line: &str, release: Vec<u8>) -> QuoteChoice {
+    QuoteChoice {
+        prompt: crate::input::intent::ask_line(crate::input::intent::AskReason::Unsure, line),
+        line: line.to_owned(),
+        release,
+    }
+}
+
+/// How a submitted line resolves at the Enter (task 107, DC-092; card 155).
+enum StaleResolve {
+    /// Route this line: the trusted (`Exact`) mirror, or the line recovered
+    /// from the grid at a `Stale` Enter.
+    Line(String),
+    /// The stale line could not be read back at all: ask (the `Unsure` gate),
+    /// never a silent forward.
+    Gate,
+    /// The stale line is not on the grid yet (a burst outran the echo): settle
+    /// over a bounded window before asking (card 155, `BR-020`).
+    Deferred,
+}
+
+/// The outcome of [`App::route_line`]: whether the Enter was consumed (the key
+/// never reached the shell) and whether the caller must tear down (a built-in
+/// that re-enters a modal, per [`App::run_builtin`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RoutedLine {
+    intercepted: bool,
+    quit: bool,
 }
 
 /// The words that ask Basher to quit when they are typed in AI mode (task
@@ -2825,6 +2918,7 @@ impl App {
             // over the app. It is kept for the side panel — say so once.
             if self.turn.is_some() && !self.panel_open {
                 self.notice = Some((
+                    NoticeKind::Info,
                     crate::i18n::ta(
                         "app-a-full-screen-app-took-the-screen",
                         &[("arg1", format!("{}", crate::input::Chord::Panel.label()))],
@@ -2954,6 +3048,7 @@ impl App {
                 // keyboard chord is already the app's; the click refuses too.
                 if self.app_owns_screen {
                     self.notice = Some((
+                        NoticeKind::Warn,
                         crate::i18n::t("app-ai-mode-stays-off-while-a-full").to_owned(),
                         Instant::now(),
                     ));
@@ -2965,6 +3060,7 @@ impl App {
                 // cannot.
                 if self.turn.is_some() {
                     self.notice = Some((
+                        NoticeKind::Warn,
                         crate::i18n::t("app-a-turn-is-running-ctrl-space-toggles").to_owned(),
                         Instant::now(),
                     ));
@@ -3020,6 +3116,7 @@ impl App {
             .or_else(|| self.state.selection_text().filter(|text| !text.is_empty()));
         let Some(text) = text else {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-nothing-is-selected-drag-over-the-text").to_owned(),
                 Instant::now(),
             ));
@@ -3039,7 +3136,7 @@ impl App {
             ),
             Err(err) => err,
         };
-        self.notice = Some((notice, Instant::now()));
+        self.notice = Some((NoticeKind::Info, notice, Instant::now()));
         self.dirty = true;
         true
     }
@@ -3178,6 +3275,7 @@ impl App {
     fn reset_terminal(&mut self) {
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-esc-stops-it").to_owned(),
                 Instant::now(),
             ));
@@ -3192,6 +3290,7 @@ impl App {
         ));
         if let Err(err) = self.pty.writer().write(sequence) {
             self.notice = Some((
+                NoticeKind::Error,
                 crate::i18n::ta("app-reset-err", &[("err", format!("{err}"))]),
                 Instant::now(),
             ));
@@ -3212,6 +3311,7 @@ impl App {
         self.pending.take();
         self.scrollback_new_lines = 0;
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::ta(
                 "app-reset-interrupted-the-foreground-job-and-reset",
                 &[("arg1", format!("{}", crate::input::Chord::Reset.label()))],
@@ -3420,6 +3520,7 @@ impl App {
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-ai-is-not-configured-2").to_owned(),
                 Instant::now(),
             ));
@@ -3428,6 +3529,7 @@ impl App {
         }
         if panel_width(self.size.0).is_none() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::ta(
                     "app-the-terminal-is-too-narrow-for-the-2",
                     &[(
@@ -3497,6 +3599,7 @@ impl App {
             .is_some_and(|turn| turn.approval_pending.is_some())
         {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-answer-the-approval-first-y-n-d").to_owned(),
                 Instant::now(),
             ));
@@ -3568,6 +3671,7 @@ impl App {
     fn submit_panel_line(&mut self) {
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-already-running-wait-for").to_owned(),
                 Instant::now(),
             ));
@@ -3595,7 +3699,7 @@ impl App {
                 // full-screen app without leaving the app is the point.
                 crate::input::builtins::Builtin::Kill { target, force } => {
                     let line = self.kill_commands(target.as_deref(), force);
-                    self.notice = Some((line, Instant::now()));
+                    self.notice = Some((NoticeKind::Info, line, Instant::now()));
                 }
                 // Task 088: `:copy` reads the selection and writes the
                 // clipboard — the app pane is exactly where the text to copy
@@ -3613,6 +3717,7 @@ impl App {
                 }
                 crate::input::builtins::Builtin::Unknown(name) => {
                     self.notice = Some((
+                        NoticeKind::Error,
                         crate::i18n::ta(
                             "app-unknown-built-in-command-name-press-f1",
                             &[("name", format!("{name}"))],
@@ -3622,6 +3727,7 @@ impl App {
                 }
                 _ => {
                     self.notice = Some((
+                        NoticeKind::Warn,
                         crate::i18n::t("app-that-command-belongs-to-the-shell-prompt").to_owned(),
                         Instant::now(),
                     ));
@@ -3709,6 +3815,9 @@ impl App {
         while self.panel_history.len() > PANEL_HISTORY_MAX {
             self.panel_history.remove(0);
         }
+        // The committed history changed: the compose cache must rebuild.
+        self.panel_history_serial
+            .set(self.panel_history_serial.get() + 1);
     }
 
     /// Compose the panel's frame for one draw (task 058): the header, the
@@ -3778,7 +3887,9 @@ impl App {
             caret_row -= start;
         }
 
+        let body_at = Instant::now();
         let (mut lines, marker_index) = self.panel_body_lines(width);
+        crate::trace::micros("panel body", body_at.elapsed());
         let full_len = lines.len();
         // Sticky scroll (defect G): new output below an anchored viewport
         // raises the `↓ new` affordance; at the bottom we follow again.
@@ -3851,10 +3962,7 @@ impl App {
     /// Returns the lines and the index of the live turn's `⏺ Reasoning…`
     /// marker within them (the click target, DC-060), if any.
     fn panel_body_lines(&self, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        for turn in &self.panel_history {
-            push_panel_turn(&mut lines, turn, width);
-        }
+        let mut lines = self.panel_history_lines(width);
         let marker_index = self.turn.as_ref().and_then(|turn| {
             // The human lane belongs to the panel too (task 110, DC-095): a
             // turn watched in the panel must show the user's own line and the
@@ -3876,6 +3984,27 @@ impl App {
             }
         }
         (lines, marker_index)
+    }
+
+    /// The panel's **committed-history** lines at `width`, served from
+    /// [`PanelBodyCache`] (task 130). A redraw that does not change the history
+    /// — a keystroke, a hover, a scroll, an animation tick — reuses the cached
+    /// lines instead of re-parsing up to `PANEL_HISTORY_MAX ×
+    /// PANEL_TURN_MAX_CHARS` characters of Markdown. The live turn is appended
+    /// by [`Self::panel_body_lines`] and is not cached (see [`PanelBodyCache`]).
+    fn panel_history_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let key = PanelBodyKey {
+            serial: self.panel_history_serial.get(),
+            width,
+            theme: theme::active_index(),
+        };
+        self.panel_body_cache.borrow_mut().lines_with(key, || {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            for turn in &self.panel_history {
+                push_panel_turn(&mut lines, turn, width);
+            }
+            lines
+        })
     }
 
     /// A ghost-relevant keystroke just reached the shell (task 018): any
@@ -4181,6 +4310,7 @@ impl App {
         // numerator — refresh both, not just the total (BR-026).
         self.refresh_context_meter();
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::t("app-settings-saved-the-new-config-is-active").to_owned(),
             Instant::now(),
         ));
@@ -4247,6 +4377,7 @@ impl App {
         // eating `y`/`n`. Refuse it with a notice, like `:settings`.
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-esc-stops-it-3").to_owned(),
                 Instant::now(),
             ));
@@ -4280,7 +4411,7 @@ impl App {
         match crate::journal::restore::restore(&journal, &op, crate::journal::Author::Human) {
             Ok(report) if report.ok() => {
                 self.undo_view = None;
-                self.notice = Some((report.summary(), Instant::now()));
+                self.notice = Some((NoticeKind::Info, report.summary(), Instant::now()));
                 self.dirty = true;
             }
             Ok(report) => self.undo_error(report.summary()),
@@ -4370,6 +4501,7 @@ impl App {
         {
             self.resume_view = None;
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::t("app-already-in-this-conversation").to_owned(),
                 Instant::now(),
             ));
@@ -4432,6 +4564,7 @@ impl App {
             .set_session_cwd(&record.id, std::path::Path::new(cwd))
             {
                 self.notice = Some((
+                    NoticeKind::Error,
                     crate::i18n::ta(
                         "app-could-not-restore-the-session-cwd-err",
                         &[("err", format!("{err}"))],
@@ -4446,8 +4579,12 @@ impl App {
         // untouched; the normal shell path keeps the banner.
         if self.app_owns_screen {
             self.panel_history.clear();
+            // The committed history changed: the compose cache must rebuild.
+            self.panel_history_serial
+                .set(self.panel_history_serial.get() + 1);
             self.panel_screen_lines = 0;
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::t("app-resumed-a-saved-conversation-panel-history-reset").to_owned(),
                 Instant::now(),
             ));
@@ -4606,6 +4743,7 @@ impl App {
                 &[("pids", format!("{pids}"))],
             ));
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::ta(
                     "app-stopped-cancelling-first-command-the-terminal-service",
                     &[
@@ -4673,6 +4811,7 @@ impl App {
         }
         if failed.is_empty() {
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::ta(
                     "app-stopped-cancelling-first-command",
                     &[("first_command", format!("{first_command}"))],
@@ -4681,6 +4820,7 @@ impl App {
             ));
         } else {
             self.notice = Some((
+                NoticeKind::Error,
                 crate::i18n::ta(
                     "app-stopped-cancelling-first-command-kill-failed",
                     &[
@@ -4729,6 +4869,7 @@ impl App {
                 ],
             ));
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::ta(
                     "app-turn-ended-command-s-still-running-pids",
                     &[
@@ -4778,6 +4919,7 @@ impl App {
                 &[("pids", format!("{pids}"))],
             ));
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::ta(
                     "app-turn-ended-pids-left-running-the-terminal",
                     &[("pids", format!("{pids}"))],
@@ -4814,6 +4956,7 @@ impl App {
         let first = &pending[0].1;
         if failed.is_empty() {
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::ta(
                     "app-turn-ended-stopped-stopped-command-s-started",
                     &[
@@ -4825,6 +4968,7 @@ impl App {
             ));
         } else {
             self.notice = Some((
+                NoticeKind::Error,
                 crate::i18n::ta(
                     "app-turn-ended-killing-first-failed",
                     &[
@@ -4962,6 +5106,139 @@ impl App {
     fn recover_prompt_line(&mut self) -> RecoveredLine {
         recover_line_from_grid(&mut self.state, &self.settled_prompt)
     }
+
+    /// Route one submitted line — a shell command, a prose turn, or a
+    /// `:`-line — once it is trusted (task 107, DC-092). One path serves the
+    /// exact mirror, the line recovered at a stale Enter, and the deferred
+    /// stale settle (card 155), so they cannot drift.
+    ///
+    /// `enter` is the raw Enter bytes the key produced (`Some` for a real
+    /// Enter): a command forwards them to the shell below, a prose turn erases
+    /// the echoed line and starts the assistant, and the ask gate withholds
+    /// them. Returns whether the key was consumed and whether the caller must
+    /// tear down (a built-in that re-enters a modal, per [`App::run_builtin`]).
+    fn route_line(&mut self, line: String, enter: Option<Vec<u8>>) -> RoutedLine {
+        // BR-016: every submitted line (a shell command, a prose turn, or a
+        // `:`-line recovered at a stale Enter) joins the ↑/↓ recall.
+        self.record_recall(&line);
+        // BR-019: a `:`-line reconciled from the grid is a built-in exactly as
+        // an exact one is, so parse it *before* the router — otherwise
+        // `intent::route` hands any `:`-line to bash (`:notes: command not
+        // found`), which is what made the built-ins look flaky after an
+        // unmodelled key (↑ history recall, Tab) degraded the mirror.
+        if let Some(builtin) = crate::input::builtins::parse_line(&line) {
+            // The same swallow the exact path does: erase the half-typed line,
+            // re-arm the mirror at the now-empty prompt, run it.
+            let _ = self.pty.writer().write(KILL_LINE);
+            self.ghost.abort();
+            self.ghost_input_at = None;
+            self.ghost_pending_at = None;
+            self.ghost_remembered = false;
+            self.ghost_stale = false;
+            self.watcher.rearm_at_prompt();
+            self.dirty = true;
+            let quit = self.run_builtin(builtin);
+            return RoutedLine {
+                intercepted: true,
+                quit,
+            };
+        }
+        self.pending.submit(&line);
+        // A definition typed at the prompt changes the shell's command set:
+        // keep the router in step for the next line (DC-067).
+        crate::input::shell_defs::learn(&line, &mut self.known_commands);
+        // Intent routing (task 051): decide where the line goes *before* the
+        // shell sees it. A phrase never costs a bash round trip (or a
+        // `command not found` flash), a command-shaped sentence asks (Enter =
+        // the shell), and with the assistant off every line is the shell's, as
+        // before.
+        let ai_on = AiAvailability::from_config(&self.config).is_enabled();
+        let route = crate::input::intent::route(
+            &line,
+            &|word| self.known_commands.contains(word),
+            crate::input::intent::Context {
+                ai_enabled: ai_on,
+                after_ai: self.last_was_ai,
+            },
+        );
+        let mut intercepted = false;
+        match (route, enter) {
+            (crate::input::intent::Route::Ai, Some(_)) => {
+                // Straight to the assistant: the line never reaches bash, so
+                // erase the half-typed text it echoed and start the turn on a
+                // clean prompt.
+                self.pending.take();
+                let _ = self.pty.writer().write(KILL_LINE);
+                self.watcher.rearm_at_prompt();
+                self.ghost.abort();
+                self.dirty = true;
+                self.start_turn(line.clone());
+                intercepted = true;
+            }
+            (crate::input::intent::Route::Ask(reason), Some(enter)) => {
+                // The Enter is withheld until the user answers; declining
+                // hands it over, so the shell behaviour is one keypress away
+                // and never a surprise.
+                self.quote_choice = Some(QuoteChoice {
+                    prompt: crate::input::intent::ask_line(reason, &line),
+                    line: line.clone(),
+                    release: enter,
+                });
+                self.dirty = true;
+                intercepted = true;
+            }
+            _ => {}
+        }
+        RoutedLine {
+            intercepted,
+            quit: false,
+        }
+    }
+
+    /// Advance the deferred stale-Enter settle (card 155, BR-020): re-read the
+    /// grid, route the line once a non-empty read repeats (the echo has
+    /// finished), or raise the `Unsure` gate once the settle window expires.
+    /// Off the key path, so the settle never blocks the loop; the echo that
+    /// resolves it arrives via the wake pipe, which drains into the grid just
+    /// before this is called.
+    ///
+    /// Returns `true` when a settled line ran a built-in the caller must tear
+    /// down for (a re-entered modal), matching the key path.
+    fn resolve_pending_stale(&mut self) -> bool {
+        if self.pending_stale.is_none() {
+            return false;
+        }
+        let recovered = self.recover_prompt_line();
+        let settled = match self.pending_stale.as_mut() {
+            Some(pending) => pending.observe(&recovered.text),
+            None => None,
+        };
+        if let Some(text) = settled {
+            let Some(pending) = self.pending_stale.take() else {
+                return false;
+            };
+            let routed = self.route_line(text.clone(), Some(pending.enter.clone()));
+            if !routed.intercepted {
+                // A command: record the human line and hand the withheld Enter
+                // to the shell, exactly as the key path does.
+                self.note_human_command(&text);
+                let _ = self.pty.writer().write(&pending.enter);
+            }
+            self.dirty = true;
+            return routed.quit;
+        }
+        if self
+            .pending_stale
+            .as_ref()
+            .is_some_and(PendingStale::expired)
+        {
+            if let Some(pending) = self.pending_stale.take() {
+                self.quote_choice = Some(unsure_choice(&pending.mirrored, pending.enter));
+                self.dirty = true;
+            }
+        }
+        false
+    }
 }
 
 /// Replay the splash's type-ahead into the shell (task 107, DC-092).
@@ -5065,6 +5342,7 @@ impl App {
         // explain refuses); this is the backstop.
         if self.app_owns_screen && panel_prompt.is_none() {
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::ta(
                     "app-a-full-screen-app-owns-the-screen",
                     &[("arg1", format!("{}", crate::input::Chord::Panel.label()))],
@@ -5729,6 +6007,7 @@ impl App {
     fn queue_line(&mut self, line: String) {
         if !self.human.push(line) {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::ta(
                     "app-the-prompt-queue-is-full-queue-max",
                     &[("QUEUE_MAX", format!("{QUEUE_MAX}"))],
@@ -6006,6 +6285,7 @@ impl App {
         };
         let Some(plan) = crate::agent::compaction::plan(&session.state, keep_turns) else {
             self.notice = Some((
+                NoticeKind::Info,
                 crate::i18n::t("app-nothing-to-compact-yet-the-conversation-is").to_owned(),
                 Instant::now(),
             ));
@@ -6020,6 +6300,7 @@ impl App {
         // network round-trip, so without this the user sees nothing at all
         // until the completion note lands. `pump_compaction` clears it.
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::t("app-compressing-the-context").to_owned(),
             Instant::now(),
         ));
@@ -6079,6 +6360,7 @@ impl App {
                 }
                 Err(err) => {
                     self.notice = Some((
+                        NoticeKind::Error,
                         crate::i18n::ta("app-compaction-failed-err", &[("err", format!("{err}"))]),
                         Instant::now(),
                     ));
@@ -6214,7 +6496,7 @@ impl App {
             } else {
                 crate::i18n::t("app-auto-is-still-on-nothing-ran-on").to_owned()
             };
-            self.notice = Some((line, Instant::now()));
+            self.notice = Some((NoticeKind::Info, line, Instant::now()));
         }
         self.ai = state.map(|state| AiSession {
             state,
@@ -6250,6 +6532,7 @@ impl App {
                     if self.app_owns_screen {
                         self.deferred_action = Some(AppAction::Quit);
                         self.notice = Some((
+                            NoticeKind::Info,
                             crate::i18n::t("app-the-assistant-asked-to-quit-confirm-when")
                                 .to_owned(),
                             Instant::now(),
@@ -6264,6 +6547,7 @@ impl App {
                     // modal later would be worse than a notice now).
                     if self.app_owns_screen {
                         self.notice = Some((
+                            NoticeKind::Info,
                             crate::i18n::t("app-the-assistant-asked-to-open-settings-exit")
                                 .to_owned(),
                             Instant::now(),
@@ -6531,6 +6815,7 @@ impl App {
         // the gate. `:go off` stays live — it removes a mode, never adds one.
         if self.turn.is_some() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-a-turn-is-running-esc-stops-it-5").to_owned(),
                 Instant::now(),
             ));
@@ -6539,6 +6824,7 @@ impl App {
         }
         if !AiAvailability::from_config(&self.config).is_enabled() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-ai-is-not-configured-go-needs-it").to_owned(),
                 Instant::now(),
             ));
@@ -6547,6 +6833,7 @@ impl App {
         }
         if self.go_mode() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-auto-is-already-on-go-off-turns").to_owned(),
                 Instant::now(),
             ));
@@ -6572,6 +6859,7 @@ impl App {
         self.go_choice = None;
         if !self.go_mode() {
             self.notice = Some((
+                NoticeKind::Warn,
                 crate::i18n::t("app-auto-is-already-off").to_owned(),
                 Instant::now(),
             ));
@@ -6581,6 +6869,7 @@ impl App {
         let policy = ApprovalPolicy::from(self.config.agent.approval_policy);
         self.set_approval_policy(policy);
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::ta(
                 "app-auto-off-back-to-commands-ask-again",
                 &[("arg1", format!("{}", self.policy_label()))],
@@ -6594,6 +6883,7 @@ impl App {
         self.go_choice = None;
         self.set_approval_policy(ApprovalPolicy::AutoApprove);
         self.notice = Some((
+            NoticeKind::Info,
             crate::i18n::t("app-auto-on-the-assistant-runs-its-commands").to_owned(),
             Instant::now(),
         ));
@@ -7950,6 +8240,79 @@ mod tests {
             text.iter().any(|line| line.starts_with("│ body")),
             "answer rail missing: {text:?}"
         );
+    }
+
+    /// Task 130 (card 106 requirement 12, DC-091): the committed-history
+    /// compose cache serves a matching key without rebuilding, and rebuilds
+    /// when any dimension of the key changes.
+    #[test]
+    fn the_panel_body_cache_composes_once_per_key() {
+        let mut cache = PanelBodyCache::default();
+        let mut builds = 0;
+        let key = PanelBodyKey {
+            serial: 1,
+            width: 32,
+            theme: 0,
+        };
+        let first = cache.lines_with(key, || {
+            builds += 1;
+            vec![Line::from("history")]
+        });
+        let second = cache.lines_with(key, || {
+            builds += 1;
+            vec![Line::from("rebuilt")]
+        });
+        assert_eq!(builds, 1, "a matching key must not rebuild");
+        assert_eq!(first, second, "a hit returns the composed lines");
+
+        // Each dimension of the key invalidates the cache: a committed turn
+        // (serial), a resize (width), a palette switch (theme).
+        cache.lines_with(PanelBodyKey { serial: 2, ..key }, || {
+            builds += 1;
+            Vec::new()
+        });
+        cache.lines_with(PanelBodyKey { width: 40, ..key }, || {
+            builds += 1;
+            Vec::new()
+        });
+        cache.lines_with(PanelBodyKey { theme: 1, ..key }, || {
+            builds += 1;
+            Vec::new()
+        });
+        assert_eq!(
+            builds, 4,
+            "a turn commit, a resize and a theme change each rebuild"
+        );
+    }
+
+    /// Task 130: the cached lines equal what the uncached composer produces,
+    /// byte for byte (DC-091's width invariant is unaffected).
+    #[test]
+    fn the_panel_body_cache_is_byte_identical_to_a_fresh_compose() {
+        let turn = PanelTurn {
+            input: "hi".to_owned(),
+            answer: "**bold** text".to_owned(),
+            reasoning: false,
+            activity: Vec::new(),
+            notes: Vec::new(),
+            error: None,
+            stopped: false,
+            truncated: false,
+        };
+        let compose = || {
+            let mut lines = Vec::new();
+            push_panel_turn(&mut lines, &turn, 40);
+            lines
+        };
+        let fresh = compose();
+        let mut cache = PanelBodyCache::default();
+        let key = PanelBodyKey {
+            serial: 0,
+            width: 40,
+            theme: theme::active_index(),
+        };
+        let cached = cache.lines_with(key, compose);
+        assert_eq!(cached, fresh, "the cache must equal a fresh compose");
     }
 
     /// Task 090 (DC-077): the panel's transcript selection — the model, the
@@ -9799,6 +10162,47 @@ mod tests {
         assert_eq!(recovered.text, "ls -la");
     }
 
+    /// Task 129 (BR-004): a `$ ` inside the typed text of a wrapped
+    /// continuation row must not mis-anchor the fallback and drop the head of
+    /// the line. At 10 columns `$ abc echo "$ x"` wraps after `echo`; the `$`
+    /// in `"$ x"` sits on the continuation row. The recovery must keep the
+    /// whole line (never a truncated head).
+    #[test]
+    fn a_marker_inside_a_wrapped_continuation_does_not_mis_anchor() {
+        let mut state = TerminalState::new(24, 10);
+        state.feed(b"$ abc echo \"$ x\"");
+        let recovered = recover_line_from_grid(&mut state, "");
+        assert!(recovered.anchor_found);
+        assert!(!recovered.settled_anchor, "the fallback anchored it");
+        assert_eq!(recovered.text, "abc echo \"$ x\"");
+    }
+
+    /// …and a `>` in a wrapped continuation is likewise not a prompt: the
+    /// anchor lands on the row that begins the logical line, so the whole line
+    /// reads back.
+    #[test]
+    fn a_greater_than_inside_a_wrapped_continuation_does_not_mis_anchor() {
+        let mut state = TerminalState::new(24, 10);
+        state.feed(b"$ abcdefgh > x");
+        let recovered = recover_line_from_grid(&mut state, "");
+        assert!(recovered.anchor_found);
+        assert_eq!(recovered.text, "abcdefgh > x");
+    }
+
+    /// When the only marker row is a wrapped continuation and the row that
+    /// begins the logical line carries no marker, nothing anchors: the caller
+    /// asks rather than forwards a headless recovery (task 129 requirement 2).
+    #[test]
+    fn a_wrapped_continuation_without_a_prompt_row_is_not_recovered() {
+        // `abcdefghij` fills row 0 (no marker); the `$ ` is typed text on the
+        // continuation row, and the head has no prompt character at all.
+        let mut state = TerminalState::new(24, 10);
+        state.feed(b"abcdefghij$ z");
+        let recovered = recover_line_from_grid(&mut state, "");
+        assert!(!recovered.anchor_found, "no prompt row to anchor on");
+        assert!(recovered.text.is_empty());
+    }
+
     /// No prompt anchor at all: the read fails, and the caller must ask.
     #[test]
     fn a_grid_without_a_prompt_anchor_is_not_recovered() {
@@ -10064,6 +10468,36 @@ mod tests {
         assert_eq!(wrapped_reasoning_lines(&prompt, 80).len(), 1);
     }
 
+    /// Card 128 (`BR-003`): the stale-Enter gate must show the exact text it
+    /// will send. Accepting an `Unsure` gate hands `choice.line` to the
+    /// assistant, so the prompt must contain that same line — otherwise the
+    /// assistant can receive a prompt the owner never saw. The line wraps to
+    /// the surface (DC-091 head rules), never a silent truncation.
+    #[test]
+    fn the_unsure_gate_shows_the_text_it_will_send() {
+        let line = "cargo build --release --features full";
+        let choice = unsure_choice(line, b"\r".to_vec());
+        assert!(
+            choice.prompt.contains(line),
+            "the gate shows the exact line it would send: {}",
+            choice.prompt
+        );
+        assert!(
+            choice.prompt.contains("could not be read back"),
+            "{}",
+            choice.prompt
+        );
+        assert!(choice.prompt.contains("y = assistant"), "{}", choice.prompt);
+        // The accepted line is exactly the text the gate showed.
+        assert_eq!(choice.line, line);
+        // Wrapping keeps the whole line visible instead of clipping it.
+        let wrapped = wrapped_reasoning_lines(&choice.prompt, 44);
+        assert!(
+            wrapped.iter().any(|row| row.contains("features")),
+            "{wrapped:?}"
+        );
+    }
+
     /// The owner's decision: the ring lives only in the bottom strip, and an
     /// unset context size (0) renders no ring anywhere. `context_usage` is the
     /// single source both rows consume.
@@ -10166,6 +10600,27 @@ mod tests {
         assert!(prompt_capture_plausible("中> ", 5));
         // A partially redrawn row: the cursor is mid-row, old text beyond it.
         assert!(!prompt_capture_plausible("PROMPT> old-prompt", 8));
+    }
+
+    /// Task 129 (BR-004): the fallback anchor rejects a row that merely
+    /// continues the row above (a wrap), so a `$ `/`>` inside typed text is not
+    /// mistaken for the prompt; a row that begins the logical line still
+    /// anchors.
+    #[test]
+    fn the_fallback_anchor_rejects_a_wrapped_continuation_row() {
+        // Row above filled the width → this row is a wrap, not a prompt.
+        assert_eq!(
+            prompt_anchor_prefix(" \"$ x\"", Some("$ abc echo"), 10),
+            None
+        );
+        // The row above did not fill the width → a genuine prompt row.
+        assert_eq!(prompt_anchor_prefix("user@host:~ $ ls", None, 80), Some(13));
+        assert_eq!(
+            prompt_anchor_prefix("user@host:~ $ ls", Some("some output"), 80),
+            Some(13)
+        );
+        // A row with no marker never anchors, wrap or not.
+        assert_eq!(prompt_anchor_prefix("just text", None, 80), None);
     }
 
     /// The post-commit freeze keeps the pre-turn prompt (the shell redraws
