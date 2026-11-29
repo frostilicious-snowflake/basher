@@ -1,8 +1,9 @@
 # Plan — Bugfix / hardening sprint
 
-> **Status: QUEUED.** Branch `sprint/bugfix-hardening`. Ten cards on one branch,
-> one version bump per card. The owner verifies Linux (tier 1) at the end;
-> macOS/Windows stay tier 2.
+> **Status: LANDED (2026-11-29).** Branch `sprint/bugfix-hardening` merged to
+> `main` as `cd14b93` (no-ff) at 0.30.2. Ten cards, one version bump each. The
+> owner chose to land without the manual Linux pass, so the tier-2 gate
+> (macOS/Windows) stays open.
 
 ## Why
 
@@ -56,8 +57,9 @@ Order notes:
       `tasks/done/`.
 - [x] The branch pushed after every card, and `main` merged into it per card
       (CONVENTIONS § Sprints).
-- [ ] The owner verifies on Linux; macOS/Windows deferred to the tier-2 gate.
-- [ ] Plan moved to `plans/done/` when the series lands on `main`.
+- [x] Landed on the owner's instruction without the manual Linux pass;
+      macOS/Windows remain the tier-2 gate.
+- [x] Plan moved to `plans/done/`.
 
 ## References
 

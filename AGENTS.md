@@ -32,7 +32,7 @@ changes it.
 | `tasks/NNN-*.md` | Active task cards (sequential numbering) |
 | `tasks/done/` | Completed task cards |
 | `tasks/TEMPLATE.md` | Template for new task cards |
-| `BUG_REPORTS.md` | Bug inbox — capture first, triage into `tasks/`, delete the row |
+| `BUG_REPORTS.md` | Optional bug inbox — a holding pen for observations not triaged at once; owner-reported bugs go straight to a card |
 | `plans/` | Feature plans for larger work items (live) |
 | `plans/done/` | Completed/superseded plans (mirror of `tasks/done/`) |
 | `scripts/tokens.py` | Token counter — reads opencode's storage, writes `data/tokens.json` |
@@ -51,7 +51,7 @@ changes it.
 - **No secrets in git**: API keys and endpoints live in config (`~/.config/basher/config.json`) or the environment. `.env` is gitignored; `.env.example` is the template.
 - **Failures are data**: log the exact error and how it was resolved in the session summary.
 - **Rust safety**: no `.unwrap()` or `.expect()` in production code paths. Use `?`, `Result`, and proper error types. Panics are only acceptable in unrecoverable initialization.
-- **Bug intake**: capture a report in `BUG_REPORTS.md` before investigating (see below).
+- **Bug intake**: a bug the **owner** reports goes straight to a card (or a one-line fix) — no `BUG_REPORTS.md` row is required first. The inbox is an optional holding pen for observations that are not triaged at once (see below).
 - **Token tracking**: run `python3 scripts/tokens.py` at the end of each session or after each commit (details in `CONVENTIONS.md`).
 
 ## Portability Rules
@@ -88,18 +88,19 @@ after the bump; the release binary is what the smoke harnesses run.
 
 ## Bug Intake
 
-> A report from the owner is an observation, not a work item yet. It goes into
-> `BUG_REPORTS.md` the moment it is heard — before any investigation — and it
-> leaves the file the moment it becomes a card, a fix, or a dismissal.
+> A bug the owner reports is a work item, not an observation to file: card it
+> (or fix it in one line) directly. `BUG_REPORTS.md` is an optional holding pen
+> for observations that cannot be triaged at once — a row never outlives its
+> card.
 
-- "X doesn't work" → append a row with the next free `BR-NNN`, then triage.
-  Do not diagnose first; capture is cheap, a lost observation is not.
-- Triage: reproduce, then either card it (`tasks/NNN-*.md`, cite `BR-NNN` in
-  the card's **Origin**), fix it in one line, or dismiss it with a reason —
-  and **delete the row in the same commit**.
-- Rows never outlive their card: a row pointing at a card is a duplicate
-  waiting to drift. The file is an inbox; git history is the ledger.
-- Keep it under about ten rows. More than that means triage is behind.
+- "X doesn't work" → reproduce it, then write the card (`tasks/NNN-*.md`) — no
+  `BUG_REPORTS.md` row in between.
+- Capture into the inbox only when triage must wait: append the next free
+  `BR-NNN`, then triage later. Capture is cheap; a lost observation is not.
+- When you clear a row: card it (cite `BR-NNN` in the card's **Origin**), fix
+  it in one line, or dismiss it with a reason — and **delete the row in the
+  same commit**. A row pointing at a card is a duplicate waiting to drift.
+- Keep the file under about ten rows. More than that means triage is behind.
 
 ## Token Tracking
 

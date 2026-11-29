@@ -1,21 +1,25 @@
-# Bug Reports — the inbox
+# Bug Reports — the optional inbox
 
-This file is where a bug lives between "the owner noticed something" and "a
-task card exists". It is an **inbox, not a ledger**: a row is deleted the
-moment it is triaged, and the card — or the fix, or the rejection — is the
-record that survives. `git log -- BUG_REPORTS.md` is the history.
+This file is an **optional holding pen** for a bug between "someone noticed
+something" and "a task card exists". A bug the **owner** reports does **not**
+need a row here — reproduce it and card it (or fix it) directly — so this file
+is used only when triage has to wait. It is an **inbox, not a ledger**: a row
+is deleted the moment it is triaged, and the card — or the fix, or the
+rejection — is the record that survives. `git log -- BUG_REPORTS.md` is the
+history.
 
 ## How to use it
 
-**Capturing (anyone, any time).** The owner does not have to reproduce,
-diagnose or phrase anything; a sentence is enough:
+**Capturing (optional).** A bug the owner reports goes straight to a card (or a
+one-line fix) — no row here. Use this file only when triage has to wait:
 
-> Owner: "the panel eats my last line" → the agent appends a row below.
+> Owner: "the panel eats my last line" → carded now; a row only if triage must
+> wait.
 
 An agent that hears "X doesn't work", "this looks wrong", "that used to be
-faster" adds a row **immediately, before investigating**. Capture is cheap;
-losing the observation is not. Take the next free `BR-NNN` (numbers are never
-reused) and append at the end of **Open reports**.
+faster" and cannot triage it yet appends a row with the next free `BR-NNN`
+(numbers are never reused) at the end of **Open reports**. Capture is cheap;
+losing the observation is not.
 
 A row needs two things to be useful:
 
