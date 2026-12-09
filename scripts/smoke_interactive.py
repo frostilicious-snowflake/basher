@@ -8,6 +8,7 @@ grepping for words that are redrawn cell-by-cell.
 import os
 import pty
 import select
+import shlex
 import subprocess
 import sys
 import time
@@ -43,6 +44,7 @@ def reap_children():
                 pass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
 
 
 def read_available(fd, duration):
@@ -82,7 +84,7 @@ def main():
     read_available(master, 2.5)
 
     # Move into the project dir (the login profile may have cd'd to $HOME).
-    send(master, "cd /home/user/dev/basher\r")
+    send(master, f"cd {shlex.quote(REPO_ROOT)}\r")
     read_available(master, 1.0)
 
     ok = True

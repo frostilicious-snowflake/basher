@@ -10575,14 +10575,14 @@ mod tests {
         let mut capture = PromptCapture::default();
         // A mid-redraw row (one erased cell) is plausible but only seen once:
         // it must not settle.
-        assert!(capture.observe("khas hayar@host:~ $", 22, false));
+        assert!(capture.observe("khas hayar@host:~ $", 20, false));
         assert_eq!(capture.settled, "");
         assert!(capture.settling());
         // The redraw completes: the clean capture differs → still waiting.
-        assert!(capture.observe("user@host:~ $", 21, false));
+        assert!(capture.observe("user@host:~ $", 14, false));
         assert_eq!(capture.settled, "");
         // A second identical clean capture settles it.
-        assert!(!capture.observe("user@host:~ $", 21, false));
+        assert!(!capture.observe("user@host:~ $", 14, false));
         assert_eq!(capture.settled, "user@host:~ $");
         assert!(!capture.settling());
     }
